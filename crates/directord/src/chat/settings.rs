@@ -404,7 +404,8 @@ impl Chat {
                         .expect("the session was created in this transaction");
                 }
                 let entry = chat_store::insert_user(&tx, session.id, &text, None)?;
-                chat_store::refresh_context(&tx, session.id, context, unread)?;
+                let read = chat_store::Read::All { unread };
+                chat_store::refresh_context(&tx, session.id, context, read)?;
                 chat_store::begin_turn(&tx, session.id, TurnKind::Messages)?;
                 tx.commit()?;
                 Ok(Ok((session, entry)))

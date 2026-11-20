@@ -277,15 +277,52 @@ impl Chat {
             .db
             .call(move |conn| sessions::settings(conn, id))
             .await?;
+        self.settings_context(&settings).await
+    }
+
+    /// `read_context` for a session with `settings`.
+    async fn settings_context(
+        &self,
+        settings: &sessions::Settings,
+    ) -> rusqlite::Result<(ChatContext, Option<String>)> {
         let who = (settings.role, settings.parent, settings.agent_type.clone());
         self.read_context(
             (who, settings.team.map(|team| team.id), settings.user),
             settings.machine.as_ref(),
             &settings.folders,
-            offered_tools(&settings, self.inference.keys()),
+            offered_tools(settings, self.inference.keys()),
             settings.this_computer,
         )
         .await
+    }
+
+    /// Session `id`'s context for its next message or wake (`chat_store::refresh_context`): read
+    /// whole only at a checkpoint (`chat_store::is_checkpoint`), so a long conversation's prompt
+    /// stays as it was and no message waits on its machine to read the folders. Between
+    /// checkpoints, only as its settings give it: the branch's newest entry gives the rest.
+    pub(super) async fn message_context(
+        &self,
+        id: i64,
+    ) -> rusqlite::Result<(ChatContext, chat_store::Read)> {
+        let settings = self
+            .db
+            .call(move |conn| sessions::settings(conn, id))
+            .await?;
+        let now = chat_context(
+            (settings.role, settings.parent, settings.agent_type.clone()),
+            settings.machine.as_ref(),
+            &settings.folders,
+            offered_tools(&settings, self.inference.keys()),
+        );
+        let (checkpoint, now) = self
+            .db
+            .call(move |conn| Ok((chat_store::is_checkpoint(conn, id, &now)?, now)))
+            .await?;
+        if !checkpoint {
+            return Ok((now, chat_store::Read::Settings));
+        }
+        let (context, unread) = self.settings_context(&settings).await?;
+        Ok((context, chat_store::Read::All { unread }))
     }
 }
 
@@ -640,8 +677,10 @@ mod tests {
         assert!(!kinds.contains(&"context"));
     }
 
+    /// A folder the user adds is a checkpoint: the next message writes a fresh system prompt that
+    /// names it, though it turns on no tool.
     #[tokio::test]
-    async fn a_folder_change_reaches_the_model_with_the_next_message_and_the_prompt_stays() {
+    async fn a_folder_change_is_a_checkpoint_with_a_fresh_system_prompt() {
         let h = harness(vec![text_reply("one"), text_reply("two")]).await;
         let ws = give_folder(&h).await;
         h.say("first").await;
@@ -662,31 +701,21 @@ mod tests {
         h.say("second").await;
 
         let second = h.request_messages(1);
-        assert_eq!(
-            second[0],
-            h.request_messages(0)[0],
-            "the prompt stays as it was"
+        assert_ne!(second[0], h.request_messages(0)[0]);
+        let folders = format!("\n- Folders: {ws} (shell commands start here), {other}\n");
+        assert!(
+            second[0]["content"].as_str().unwrap().contains(&folders),
+            "{}",
+            second[0]
         );
         {
             let seen = h.fake.seen();
             assert_eq!(seen[1].body["tools"], seen[0].body["tools"]);
         }
-        let change = format!(
-            "The chat's context changed:\n- Folders: {ws} (shell commands start here), {other}\
-             \n\nsecond"
-        );
-        assert_eq!(second.last().unwrap()["content"], change.as_str());
-        // The transcript shows the change after the message it came with.
+        assert_eq!(second.last().unwrap()["content"], "second");
         assert_eq!(
             kinds(&h.full_transcript_of(SESSION).await),
-            [
-                "user",
-                "system",
-                "assistant",
-                "user",
-                "context",
-                "assistant"
-            ]
+            ["user", "system", "assistant", "user", "system", "assistant"]
         );
     }
 
@@ -730,7 +759,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_folders_instructions_and_skills_are_in_the_prompt_and_a_change_comes_later() {
+    async fn a_folders_instructions_and_skills_are_in_the_prompt_and_a_change_waits() {
         let h = harness(vec![text_reply("one"), text_reply("two")]).await;
         let ws = give_folder(&h).await;
         let agents = std::path::Path::new(&ws).join("AGENTS.md");
@@ -764,19 +793,14 @@ mod tests {
         );
         assert_eq!(h.request_messages(0)[0]["content"], prompt.as_str());
 
-        // The file changes: the next message brings its new text, and the prompt stays.
+        // The file changes: it waits for a checkpoint, so the next message comes as it was
+        // written, after the same prompt.
         std::fs::write(&agents, "Use spaces.").unwrap();
         h.say("second").await;
         let second = h.request_messages(1);
         assert_eq!(second[0]["content"], prompt.as_str());
-        assert_eq!(
-            second.last().unwrap()["content"],
-            format!(
-                "The chat's context changed:\n<instructions path=\"{agents}\">\nUse spaces.\n\
-                 </instructions>\n\nsecond"
-            )
-            .as_str()
-        );
+        assert_eq!(second.last().unwrap()["content"], "second");
+        assert!(!kinds(&h.full_transcript_of(SESSION).await).contains(&"context"));
     }
 
     #[tokio::test]
@@ -808,10 +832,10 @@ mod tests {
         assert_eq!(messages.len(), 4, "the prompt, before, old, after");
     }
 
-    /// A chat offered the wiki is told its team's index in its system prompt, and a new revision
-    /// of it with its next message; one with the wiki hidden isn't told.
+    /// A chat offered the wiki is told its team's index in its system prompt; a new revision
+    /// waits for a checkpoint. One with the wiki hidden isn't told.
     #[tokio::test]
-    async fn a_chat_is_told_its_teams_wiki_index_and_its_changes() {
+    async fn a_chat_is_told_its_teams_wiki_index_and_a_change_waits() {
         let h = harness(vec![text_reply("a"), text_reply("b"), text_reply("c")]).await;
         let (team, user) = (team_of(&h.db, h.user).id, h.user);
         let index = move |text: &'static str| {
@@ -844,16 +868,9 @@ mod tests {
             .await
             .unwrap();
         h.say("two").await;
-        let told = h.request_messages(1).last().unwrap()["content"].clone();
-        let told = told.as_str().unwrap();
-        assert!(
-            told.starts_with("The chat's context changed:\n")
-                && told.ends_with(
-                    "<wiki_index revision=\"2\">\n- how/build: building\n- how/release: \
-                 releasing\n</wiki_index>\n\ntwo"
-                ),
-            "{told}"
-        );
+        let second = h.request_messages(1);
+        assert_eq!(second[0]["content"], prompt.as_str());
+        assert_eq!(second.last().unwrap()["content"], "two");
 
         let other = h.new_session("vendor/model").await;
         patch_tools(&h, other, json!({ "hidden_toolsets": ["wiki"] })).await;
@@ -906,10 +923,10 @@ mod tests {
             .system
     }
 
-    /// A note is in a new chat's prompt; another chat's change to it reaches that chat as a
-    /// change with its next message.
+    /// A note is in a new chat's prompt; another chat's change to it waits for that chat's next
+    /// checkpoint.
     #[tokio::test]
-    async fn a_note_is_in_every_chats_prompt_and_its_change_reaches_each_at_its_next_message() {
+    async fn a_note_is_in_every_chats_prompt_and_its_change_waits_for_a_checkpoint() {
         let edit = json!({ "name": "memory", "old_text": "Fridays", "new_text": "Thursdays" });
         let h = priced_harness(
             vendor_model_prices(),
@@ -943,27 +960,16 @@ mod tests {
         );
         assert!(!h.full_transcript_of(second).await.is_empty());
 
+        let prompt = frozen_prompt(&h, first).await;
         h.say_in(first, "and now?").await;
-        let changes: Vec<String> = h
-            .full_transcript_of(first)
-            .await
-            .into_iter()
-            .filter_map(|entry| match entry {
-                ChatEntry::Context { text, .. } => Some(text),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            changes.iter().any(|text| text
-                .contains("<note name=\"memory\" revision=\"2\">\nShips Thursdays.\n</note>")),
-            "{changes:?}"
-        );
+        assert_eq!(frozen_prompt(&h, first).await, prompt);
+        assert!(!kinds(&h.full_transcript_of(first).await).contains(&"context"));
     }
 
     /// Every chat is told the account's machines, with their stored facts and About lines; a
-    /// changed About reaches a chat with its next message, and its prompt stays as it was.
+    /// changed About waits for a checkpoint.
     #[tokio::test]
-    async fn the_users_machines_are_in_a_chats_prompt_and_an_about_change_reaches_it() {
+    async fn the_users_machines_are_in_a_chats_prompt_and_an_about_change_waits() {
         let h = priced_harness(
             vendor_model_prices(),
             vec![text_reply("Hi."), text_reply("Seen.")],
@@ -1000,21 +1006,7 @@ mod tests {
         about("Builds and GPU work.").await.unwrap();
         h.say_in(id, "and now?").await;
         assert_eq!(frozen_prompt(&h, id).await, prompt);
-        let changes: Vec<String> = h
-            .full_transcript_of(id)
-            .await
-            .into_iter()
-            .filter_map(|entry| match entry {
-                ChatEntry::Context { text, .. } => Some(text),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            changes
-                .iter()
-                .any(|text| text.contains("- TOWER (windows): Builds and GPU work.")),
-            "{changes:?}"
-        );
+        assert!(!kinds(&h.full_transcript_of(id).await).contains(&"context"));
     }
 
     /// A chat that keeps the notes is told all five; a No memory chat, the user's own; a hire,

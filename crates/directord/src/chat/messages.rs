@@ -123,7 +123,15 @@ impl Chat {
         self.check_unlocked(session.machine_id)?;
 
         let reservation = self.reserve(id)?;
-        let (context, unread) = self.session_context(id).await?;
+        let (context, read) = match version_of {
+            // A version starts a branch, which may have no system entry yet: a checkpoint that
+            // `message_context` can't see from the branch on screen.
+            Some(_) => {
+                let (context, unread) = self.session_context(id).await?;
+                (context, chat_store::Read::All { unread })
+            }
+            None => self.message_context(id).await?,
+        };
         let entry = self
             .db
             .call(move |conn| {
@@ -133,7 +141,7 @@ impl Chat {
                     chat_store::deliver_queued(&tx, id)?;
                 }
                 let entry =
-                    chat_store::begin_message_turn(&tx, id, &text, version_of, context, unread)?;
+                    chat_store::begin_message_turn(&tx, id, &text, version_of, context, read)?;
                 tx.commit()?;
                 Ok(entry)
             })
@@ -260,7 +268,7 @@ impl Chat {
         let session = self.owned(user, id).await?;
         self.check_ready(id, &session.provider).await?;
         let reservation = self.reserve(id)?;
-        let (context, unread) = self.session_context(id).await?;
+        let (context, read) = self.message_context(id).await?;
         let entry = self
             .db
             .call(move |conn| {
@@ -275,7 +283,7 @@ impl Chat {
                     "Run anyway: I allow the {tool} call you were denied. Make it again, exactly \
                      as before."
                 );
-                let entry = chat_store::begin_message_turn(&tx, id, &text, None, context, unread)?;
+                let entry = chat_store::begin_message_turn(&tx, id, &text, None, context, read)?;
                 tx.commit()?;
                 Ok(Ok(entry))
             })

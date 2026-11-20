@@ -47,7 +47,7 @@ impl Chat {
         if !due {
             return Ok(false);
         }
-        let (context, unread) = self.session_context(id).await?;
+        let (context, read) = self.message_context(id).await?;
         let started = self
             .db
             .call(move |conn| {
@@ -64,7 +64,7 @@ impl Chat {
                     return Ok(false);
                 }
                 chat_store::deliver_queued(&tx, id)?;
-                chat_store::refresh_context(&tx, id, context, unread)?;
+                chat_store::refresh_context(&tx, id, context, read)?;
                 chat_store::begin_turn(&tx, id, TurnKind::Messages)?;
                 tx.commit()?;
                 Ok(true)

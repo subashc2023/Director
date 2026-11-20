@@ -224,6 +224,32 @@ impl ChatContext {
         self.snapshot.problems.push(why);
     }
 
+    /// Takes `earlier`'s prompt data in place of this one's, which wasn't read: its instruction
+    /// files, notes, the wiki's index, the machines, skills, agent types and what of them couldn't
+    /// be read. Between checkpoints (`chat_store::is_checkpoint`) only the settings this one was
+    /// made from reach the model.
+    pub fn carry_from(&mut self, earlier: ChatContext) {
+        let ChatContext {
+            snapshot,
+            texts,
+            index,
+            note_texts,
+            machines_text,
+            ..
+        } = earlier;
+        self.snapshot.instructions = snapshot.instructions;
+        self.snapshot.skills = snapshot.skills;
+        self.snapshot.agent_types = snapshot.agent_types;
+        self.snapshot.wiki_index = snapshot.wiki_index;
+        self.snapshot.notes = snapshot.notes;
+        self.snapshot.machines = snapshot.machines;
+        self.snapshot.problems = snapshot.problems;
+        self.texts = texts;
+        self.index = index;
+        self.note_texts = note_texts;
+        self.machines_text = machines_text;
+    }
+
     /// The text of a system entry for this context, with where its parts begin recorded here
     /// (`breaks`).
     pub fn freeze_prompt(&mut self) -> String {

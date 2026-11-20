@@ -355,35 +355,70 @@ fn newest_context(
         .map_err(|err| corrupt("context_json", err))
 }
 
+/// How much of a chat's context was read for `refresh_context`.
+#[derive(Debug)]
+pub enum Read {
+    /// Only what its settings give (`chat::prompt::chat_context`), as between checkpoints
+    /// (`is_checkpoint`), where the branch's newest entry gives the rest.
+    Settings,
+    /// All of it, as at a checkpoint. `unread`: why its folders' instruction files, skills and
+    /// types couldn't be read, if they couldn't; then the branch keeps the ones it had
+    /// (`ChatContext::keep_files_of`).
+    All { unread: Option<String> },
+}
+
+/// The branch on screen's newest system or context entry's context, and the tools its newest
+/// system entry froze; `None` for a branch with no system entry yet.
+fn told(conn: &Connection, session: i64) -> rusqlite::Result<Option<(ChatContext, Vec<ToolSpec>)>> {
+    let Some(before) = newest_context(conn, session, "('system', 'context')")? else {
+        return Ok(None);
+    };
+    Ok(newest_context(conn, session, "('system')")?.map(|system| (before, system.tool_specs)))
+}
+
+/// Whether the branch on screen's next message is a checkpoint (`checkpoint`), given the chat's
+/// context `now` as its settings give it: only then is its prompt data read
+/// (`chat::prompt::message_context`). `refresh_context` decides the same way.
+pub fn is_checkpoint(conn: &Connection, session: i64, now: &ChatContext) -> rusqlite::Result<bool> {
+    Ok(match told(conn, session)? {
+        Some((before, frozen)) => checkpoint(&before, &frozen, now),
+        None => true,
+    })
+}
+
 /// Records what the model should know of the chat's context `now` (the date is filled in here;
 /// `now.tool_specs` are the tools offered now), right after the transcript's newest entry, the
-/// user message it goes with: a system entry, the whole prompt with the tools frozen, when the
-/// branch has none yet, a tool is offered that its newest one didn't freeze, or the chat's role
-/// isn't the one it was told (a plain chat that became the Director's); else what changed
-/// since the branch's newest system or context entry, if anything the model is told did, frozen
-/// tools turned off included (`ContextSnapshot::tools_off`). Never between a message and its
-/// parent, so a message's versions stay siblings. `unread`: why the folders' instruction files
-/// and skills couldn't be read; the branch keeps the ones it had (`ChatContext::keep_files_of`).
+/// user message it goes with. At a checkpoint (a branch with no system entry yet, or
+/// `checkpoint`): a system entry, the whole prompt from `now` with the tools frozen. Between
+/// checkpoints, the prompt data is the branch's newest entry's whatever was read
+/// (`ChatContext::carry_from`), and only a change to the date or to the frozen tools that are off
+/// (`ContextSnapshot::tools_off`) is told, as a context entry. Never between a message and its
+/// parent, so a message's versions stay siblings. A checkpoint with only the settings `read` (a
+/// change to them since the caller's `is_checkpoint`) carries the branch's prompt data into the
+/// fresh prompt too; the next checkpoint reads it.
 pub fn refresh_context(
     conn: &Connection,
     session: i64,
     mut now: ChatContext,
-    unread: Option<String>,
+    read: Read,
 ) -> rusqlite::Result<()> {
     now.snapshot.date = today(conn)?;
-    let before = newest_context(conn, session, "('system', 'context')")?;
-    if let Some(why) = unread {
-        match &before {
-            Some(before) => now.keep_files_of(before.clone(), why),
-            None => now.snapshot.problems.push(why),
-        }
-    }
-    let frozen = match before {
-        Some(_) => newest_context(conn, session, "('system')")?.map(|system| system.tool_specs),
-        None => None,
+    let told = told(conn, session)?;
+    let fresh = match &told {
+        Some((before, frozen)) => checkpoint(before, frozen, &now),
+        None => true,
     };
-    let (kind, text) = match (before, frozen) {
-        (Some(before), Some(frozen)) if !checkpoint(&before, &frozen, &now) => {
+    match (read, &told) {
+        (_, Some((before, _))) if !fresh => now.carry_from(before.clone()),
+        (Read::Settings, Some((before, _))) => now.carry_from(before.clone()),
+        (Read::All { unread: Some(why) }, Some((before, _))) => {
+            now.keep_files_of(before.clone(), why);
+        }
+        (Read::All { unread: Some(why) }, None) => now.snapshot.problems.push(why),
+        (Read::All { unread: None }, _) | (Read::Settings, None) => {}
+    }
+    let (kind, text) = match told {
+        Some((before, frozen)) if !fresh => {
             now.snapshot.tools_off = frozen
                 .iter()
                 .filter(|old| !now.tool_specs.iter().any(|tool| tool.name == old.name))
@@ -408,12 +443,16 @@ pub fn refresh_context(
     Ok(())
 }
 
-/// Whether a message with the chat's context `now` (as its settings give it) needs a fresh system
-/// prompt, on a branch whose newest system or context entry records `before` and whose newest
-/// system entry froze the tools `frozen`: the chat's role isn't the one it was told (a plain chat
-/// that became the Director's), or it is offered a tool `frozen` lacks.
+/// Whether a message with the chat's context `now` (as its settings give it) is a checkpoint,
+/// where its prompt data is read and a fresh system prompt written, on a branch whose newest
+/// system or context entry records `before` and whose newest system entry froze the tools
+/// `frozen`: a change the user made to the chat's role (or a plain chat that became the
+/// Director's), its computer or its folders, or a tool offered that `frozen` lacks. A compaction
+/// is one too (`insert_compaction`).
 fn checkpoint(before: &ChatContext, frozen: &[ToolSpec], now: &ChatContext) -> bool {
-    before.snapshot.role != now.snapshot.role
+    let (was, is) = (&before.snapshot, &now.snapshot);
+    (&was.role, &was.computer, &was.os, &was.folders)
+        != (&is.role, &is.computer, &is.os, &is.folders)
         || !now
             .tool_specs
             .iter()
@@ -958,10 +997,10 @@ pub fn begin_message_turn(
     text: &str,
     version_of: Option<i64>,
     context: ChatContext,
-    unread: Option<String>,
+    read: Read,
 ) -> rusqlite::Result<ChatEntry> {
     let entry = insert_user(conn, session, text, version_of)?;
-    refresh_context(conn, session, context, unread)?;
+    refresh_context(conn, session, context, read)?;
     sessions::touch(conn, session)?;
     sessions::attended(conn, session)?;
     begin_turn(conn, session, TurnKind::Messages)?;
@@ -2567,7 +2606,7 @@ mod tests {
                     insert_compaction(conn, S, None, "openrouter", None, &summary, &new)
                 };
                 insert_user(conn, S, "q", None)?; // 1
-                refresh_context(conn, S, chat_context(&["/w"]), None)?; // 2: system
+                refresh_context(conn, S, chat_context(&["/w"]), ALL)?; // 2: system
                 insert_assistant(conn, S, None, "openrouter", None, &reply(Some("a"), vec![]))?; // 3
                 // Compacted by hand after the turn finished (4, and its system entry 5).
                 compact(3)?;
@@ -2680,6 +2719,9 @@ mod tests {
         .unwrap();
     }
 
+    /// A context read whole, as at a checkpoint.
+    const ALL: Read = Read::All { unread: None };
+
     /// A context on `folders`, offering `calculate`.
     fn chat_context(folders: &[&str]) -> ChatContext {
         with_tools(folders, &["calculate"])
@@ -2712,13 +2754,20 @@ mod tests {
         }
     }
 
+    /// The first message gets a system prompt; later ones only a change to the date or to the
+    /// tools that are off. Prompt data read between checkpoints waits for one: the branch's stays.
     #[tokio::test]
     async fn the_first_message_gets_a_system_prompt_and_later_ones_only_what_changed() {
         let db = open().await;
+        let with_file = |text: &str| {
+            let mut context = chat_context(&["/w"]);
+            context.add_instructions("/w/AGENTS.md".into(), text.into(), false);
+            context
+        };
         let history = db
-            .call(|conn| {
+            .call(move |conn| {
                 insert_user(conn, S, "q1", None)?; // 1
-                refresh_context(conn, S, chat_context(&["/w"]), None)?; // 2: system
+                refresh_context(conn, S, with_file("Use tabs."), ALL)?; // 2: system
                 insert_assistant(
                     conn,
                     S,
@@ -2728,7 +2777,7 @@ mod tests {
                     &reply(Some("a1"), vec![]),
                 )?; // 3
                 insert_user(conn, S, "q2", None)?; // 4
-                refresh_context(conn, S, chat_context(&["/w"]), None)?; // nothing changed
+                refresh_context(conn, S, with_file("Use spaces."), ALL)?; // nothing: it waits
                 insert_assistant(
                     conn,
                     S,
@@ -2738,7 +2787,8 @@ mod tests {
                     &reply(Some("a2"), vec![]),
                 )?; // 5
                 insert_user(conn, S, "q3", None)?; // 6
-                refresh_context(conn, S, chat_context(&["/w", "/x"]), None)?; // 7: context
+                let off = with_tools(&["/w"], &[]);
+                refresh_context(conn, S, off, Read::Settings)?; // 7: context
                 assert_eq!(
                     kinds(&entries(conn, S, None)?),
                     [
@@ -2760,11 +2810,13 @@ mod tests {
         assert_eq!(tools, [spec("calculate")]);
         assert!(system.starts_with(context::BASE_PROMPT));
         assert!(system.contains("- Folders: /w (shell commands start here)\n"));
+        assert!(system.contains("Use tabs.") && !system.contains("Use spaces."));
         // The change arrives with the message it follows, ahead of the user's own words.
         assert_eq!(
             history.messages.last(),
             Some(&Message::User(
-                "The chat's context changed:\n- Folders: /w (shell commands start here), /x\n\nq3"
+                "The chat's context changed:\n- Tools: all off now, so calls to them are \
+                 refused; you can only talk\n\nq3"
                     .into()
             ))
         );
@@ -2776,13 +2828,13 @@ mod tests {
         let db = open().await;
         db.call(|conn| {
             insert_user(conn, S, "q1", None)?; // 1
-            refresh_context(conn, S, chat_context(&["/w"]), None)?; // 2: system
+            refresh_context(conn, S, chat_context(&["/w"]), ALL)?; // 2: system
             let ChatEntry::User { id, versions, .. } = insert_user(conn, S, "q1'", Some(1))? else {
                 panic!("expected a user entry");
             };
             assert_eq!((id, versions), (3, vec![1, 3]));
             // The new branch has no system entry yet, so it gets one.
-            refresh_context(conn, S, chat_context(&["/w"]), None)?; // 4
+            refresh_context(conn, S, chat_context(&["/w"]), ALL)?; // 4
             assert_eq!(kinds(&entries(conn, S, None)?), ["user", "system"]);
             assert_eq!(shown(conn)?.0, [3, 4]);
             Ok(())
@@ -2791,46 +2843,53 @@ mod tests {
         .unwrap();
     }
 
+    /// A checkpoint whose folders couldn't be read keeps the files the branch had and says why;
+    /// with none yet, it only says why. A checkpoint seen only once the settings alone were read
+    /// (they changed since `is_checkpoint`) carries the branch's files too.
     #[tokio::test]
     async fn files_that_couldnt_be_read_are_kept_as_the_branch_had_them() {
         let db = open().await;
-        let (first, second) = db
+        let entries = db
             .call(|conn| {
+                let offline = || Read::All {
+                    unread: Some("TOWER is offline".into()),
+                };
                 insert_user(conn, S, "q1", None)?;
-                // The first read finds nothing to read: the problem shows on the system entry.
-                refresh_context(
-                    conn,
-                    S,
-                    chat_context(&["/w"]),
-                    Some("TOWER is offline".into()),
-                )?;
+                refresh_context(conn, S, chat_context(&["/w"]), offline())?; // system: unread
                 insert_user(conn, S, "q2", None)?;
-                let mut with_file = chat_context(&["/w"]);
+                let mut with_file = chat_context(&["/w", "/x"]);
                 with_file.add_instructions("/w/AGENTS.md".into(), "Use tabs.".into(), false);
-                refresh_context(conn, S, with_file, None)?; // context: the file arrives
+                refresh_context(conn, S, with_file, ALL)?; // system: a folder added
                 insert_user(conn, S, "q3", None)?;
-                // Now unreadable: no "removed", no entry at all.
-                refresh_context(
-                    conn,
-                    S,
-                    chat_context(&["/w"]),
-                    Some("TOWER is offline".into()),
-                )?;
-                Ok((entries(conn, S, None)?, history(conn, S)?))
+                refresh_context(conn, S, chat_context(&["/w"]), offline())?; // system: unread
+                insert_user(conn, S, "q4", None)?;
+                let moved = chat_context(&["/w", "/y"]);
+                refresh_context(conn, S, moved, Read::Settings)?; // system: settings only
+                entries(conn, S, None)
             })
             .await
             .unwrap();
-        assert_eq!(kinds(&first), ["user", "system", "user", "context", "user"]);
-        let ChatEntry::System { snapshot, .. } = &first[1] else {
-            panic!("expected the system entry");
+        let systems: Vec<&ContextSnapshot> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::System { snapshot, .. } => Some(snapshot),
+                _ => None,
+            })
+            .collect();
+        let files = |snapshot: &ContextSnapshot| -> Vec<String> {
+            snapshot
+                .instructions
+                .iter()
+                .map(|file| file.path.clone())
+                .collect()
         };
-        assert_eq!(snapshot.problems, ["TOWER is offline"]);
-        assert!(snapshot.instructions.is_empty());
-        assert_eq!(
-            second.messages.last(),
-            Some(&Message::User("q3".into())),
-            "nothing changed for the model"
-        );
+        assert_eq!(systems.len(), 4);
+        assert_eq!(systems[0].problems, ["TOWER is offline"]);
+        assert!(systems[0].instructions.is_empty());
+        assert_eq!(files(systems[1]), ["/w/AGENTS.md"]);
+        assert_eq!(files(systems[2]), ["/w/AGENTS.md"], "kept, not removed");
+        assert_eq!(systems[2].problems, ["TOWER is offline"]);
+        assert_eq!(files(systems[3]), ["/w/AGENTS.md"], "carried");
     }
 
     /// The history tools read the branch on screen only: newest first in pages of `SCAN_ROWS`
@@ -2890,7 +2949,7 @@ mod tests {
         let (request, history, estimate, full) = db
             .call(|conn| {
                 insert_user(conn, S, "q1", None)?; // 1
-                refresh_context(conn, S, chat_context(&["/w"]), None)?; // 2: system
+                refresh_context(conn, S, chat_context(&["/w"]), ALL)?; // 2: system
                 let long = "a".repeat(100_000); // 25,000 tokens
                 insert_assistant(
                     conn,
@@ -2999,7 +3058,7 @@ mod tests {
         let history = db
             .call(move |conn| {
                 insert_user(conn, S, "q", None)?; // 1
-                refresh_context(conn, S, chat_context(&["/w"]), None)?; // 2: system
+                refresh_context(conn, S, chat_context(&["/w"]), ALL)?; // 2: system
                 let calling = claude("before", tool_use.clone(), vec![call("c")]);
                 insert_assistant(conn, S, None, "anthropic", None, &calling)?; // 3
                 insert_tool_result(conn, S, &call("c"), &Outcome::ok("r".into()), None)?; // 4
@@ -3056,17 +3115,17 @@ mod tests {
         let (off, on, entries) = db
             .call(move |conn| {
                 insert_user(conn, S, "q1", None)?; // 1
-                refresh_context(conn, S, with_tools(&["/w"], &["calculate"]), None)?; // 2: system
+                refresh_context(conn, S, with_tools(&["/w"], &["calculate"]), ALL)?; // 2: system
                 insert_assistant(conn, S, None, "anthropic", None, &claude("one"))?; // 3
                 insert_user(conn, S, "q2", None)?; // 4
                 // Turned off: the system entry still sends it.
-                refresh_context(conn, S, with_tools(&["/w"], &[]), None)?; // 5: context
+                refresh_context(conn, S, with_tools(&["/w"], &[]), ALL)?; // 5: context
                 insert_assistant(conn, S, None, "anthropic", None, &claude("two"))?; // 6
                 let off = history(conn, S)?;
                 insert_user(conn, S, "q3", None)?; // 7
                 // On again, with one it didn't freeze: a fresh system entry freezes them all.
                 let both = with_tools(&["/w"], &["calculate", "get_budget"]);
-                refresh_context(conn, S, both, None)?; // 8: system
+                refresh_context(conn, S, both, ALL)?; // 8: system
                 insert_assistant(conn, S, None, "anthropic", None, &claude("three"))?; // 9
                 Ok((off, history(conn, S)?, entries(conn, S, None)?))
             })
@@ -3117,9 +3176,9 @@ mod tests {
             .call(|conn| {
                 insert_user(conn, S, "q1", None)?; // 1
                 let both = with_tools(&["/w"], &["calculate", "get_budget"]);
-                refresh_context(conn, S, both, None)?; // 2: system
+                refresh_context(conn, S, both, ALL)?; // 2: system
                 insert_user(conn, S, "q2", None)?; // 3
-                refresh_context(conn, S, chat_context(&["/w"]), None)?; // 4: get_budget is off
+                refresh_context(conn, S, chat_context(&["/w"]), ALL)?; // 4: get_budget is off
                 let new = NewCompaction {
                     text: "Summary.".into(),
                     first_kept: 3,
@@ -3136,7 +3195,7 @@ mod tests {
                     &new,
                 )?; // 5, 6
                 insert_user(conn, S, "q3", None)?; // 7
-                refresh_context(conn, S, chat_context(&["/w"]), None)?; // nothing changed
+                refresh_context(conn, S, chat_context(&["/w"]), ALL)?; // nothing changed
                 Ok((entries(conn, S, None)?, history(conn, S)?))
             })
             .await
@@ -3162,11 +3221,11 @@ mod tests {
         let history = db
             .call(|conn| {
                 insert_user(conn, S, "q1", None)?;
-                refresh_context(conn, S, chat_context(&["/w"]), None)?; // system
+                refresh_context(conn, S, chat_context(&["/w"]), ALL)?; // system
                 insert_user(conn, S, "q2", None)?;
-                refresh_context(conn, S, chat_context(&["/w", "/x"]), None)?; // context
+                refresh_context(conn, S, with_tools(&["/w"], &[]), ALL)?; // context: tools off
                 // As a compaction does: a fresh system prompt that holds the change.
-                let mut fresh = chat_context(&["/w", "/x"]);
+                let mut fresh = with_tools(&["/w"], &[]);
                 fresh.snapshot.date = today(conn)?;
                 conn.execute(
                     &format!(
@@ -3176,7 +3235,7 @@ mod tests {
                     params![S, serde_json::to_string(&fresh).unwrap()],
                 )?;
                 insert_user(conn, S, "q3", None)?;
-                refresh_context(conn, S, chat_context(&["/w", "/x"]), None)?; // nothing changed
+                refresh_context(conn, S, with_tools(&["/w"], &[]), ALL)?; // nothing changed
                 history(conn, S)
             })
             .await
