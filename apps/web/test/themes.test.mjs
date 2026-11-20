@@ -5,7 +5,11 @@ import { test } from "node:test";
 import { ACCENTS, PALETTES, themeTokens } from "../app/themes.ts";
 import { cssProblems, themeProblems } from "../app/theme-check.ts";
 
-const LAYOUT_VARS = ["bar", "chat-width", "left-w", "right-w", "left-open-w", "right-open-w"];
+const LAYOUT_VARS = [
+  ...["bar", "chat-width", "left-w", "right-w", "left-open-w", "right-open-w"],
+  ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((step) => `space-${step}`),
+  ...["xs", "sm", "md", "lg", "xl", "2xl"].map((size) => `text-${size}`),
+];
 
 test("every palette and accent combination is a valid theme", () => {
   const problems = themeProblems(PALETTES, ACCENTS, themeTokens);
