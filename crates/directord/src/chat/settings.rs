@@ -345,6 +345,7 @@ impl Chat {
 
         let title = sessions::title_from(&input.text);
         let text = input.text;
+        let autopilot = input.autopilot;
         let options = CallOptions {
             effort: input.effort,
             max_output_tokens: input.max_output_tokens,
@@ -380,6 +381,13 @@ impl Chat {
                 let owner = sessions::Owner { user, team };
                 let created =
                     sessions::create(&tx, owner, &title, &model, &tools, provider.id, options)?;
+                if autopilot {
+                    let marks = sessions::Marks {
+                        autopilot: Some(true),
+                        ..Default::default()
+                    };
+                    sessions::mark(&tx, user, created.id, marks)?;
+                }
                 let mut session = sessions::make_director(&tx, user, created.id)?;
                 if !folders.is_empty() || machine_id.is_some() || model_machine_id.is_some() {
                     let changes = sessions::Changes {
@@ -439,7 +447,11 @@ impl Chat {
         let max_output_tokens = update.max_output_tokens;
         let team_id = update.team_id;
         let budget = update.budget;
-        let (starred, archived) = (update.starred, update.archived);
+        let marks = sessions::Marks {
+            starred: update.starred,
+            archived: update.archived,
+            autopilot: update.autopilot,
+        };
         if let Some(budget) = budget {
             sessions::check_budget(budget).map_err(SessionError::Invalid)?;
         }
@@ -641,13 +653,14 @@ impl Chat {
                     team_id,
                     budget,
                 };
-                if starred.is_some() || archived.is_some() {
+                if marks.starred.is_some() || marks.archived.is_some() || marks.autopilot.is_some()
+                {
                     if current.parent_id.is_some() {
                         return Ok(Err(HIRES_GO_WITH.into()));
                     }
-                    sessions::mark(&tx, user, id, starred, archived)?;
+                    sessions::mark(&tx, user, id, marks)?;
                 }
-                // Starring or archiving alone leaves `updated_at`, and the chat's place.
+                // Starring, archiving or Autopilot alone leaves `updated_at`, and the chat's place.
                 let session = match changes == sessions::Changes::default() {
                     true => sessions::get(&tx, user, id)?,
                     false => sessions::update(&tx, user, id, &changes)?,
@@ -663,10 +676,10 @@ impl Chat {
             .map_err(SessionError::Invalid)?
             .ok_or(SessionError::NotFound)?;
         // An archived chat is stopped, with its agents, as Stop does, and their kernels end.
-        if archived == Some(true) {
+        if marks.archived == Some(true) {
             self.stop(user, id).await?;
             self.end_sessions(id).await?;
-        } else if starred.is_some() || archived.is_some() {
+        } else if marks.starred.is_some() || marks.archived.is_some() || marks.autopilot.is_some() {
             self.list_changed();
         }
         session.running = self.lock().is_busy(id);
@@ -2531,6 +2544,78 @@ mod tests {
         }
         let (_, body) = patch(SESSION, json!({ "starred": false })).await;
         assert_eq!(body["starred"], false);
+    }
+
+    /// Autopilot is chosen when a chat starts and changed on it later, without moving it in
+    /// time; its hires show the chat's, live, and can't change it.
+    #[tokio::test]
+    async fn autopilot_is_the_chats_for_its_whole_tree() {
+        // Their first turns stop before any call: the harness's prices can't be read.
+        let h = harness(vec![]).await;
+        let app = app(&h);
+        let mut chats = Vec::new();
+        for fields in [
+            json!({ "text": "hi", "autopilot": true }),
+            json!({ "text": "hi" }),
+        ] {
+            let (status, body) = call(&app, Method::POST, "/sessions", Some(fields)).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            chats.push((
+                body["session"]["id"].as_i64().unwrap(),
+                body["session"]["autopilot"].clone(),
+            ));
+        }
+        let [(on, ref was_on), (off, ref was_off)] = chats[..] else {
+            unreachable!()
+        };
+        assert_eq!((was_on, was_off), (&json!(true), &json!(false)));
+        for &(chat, _) in &chats {
+            h.chat.wait_for_turn(chat).await;
+        }
+        let worker = hire(&h, on, "worker", 1).await;
+        h.db.call(|conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET updated_at = '2026-01-01T00:00:00.000Z'",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        let autopilot_of = |id: i64| {
+            let app = app.clone();
+            async move {
+                let (_, state) = call(&app, Method::GET, &format!("/sessions/{id}"), None).await;
+                state["session"]["autopilot"].clone()
+            }
+        };
+        assert_eq!(autopilot_of(worker).await, true);
+
+        let patch = |id: i64, fields: Value| {
+            let app = app.clone();
+            async move {
+                let uri = format!("/sessions/{id}");
+                call(&app, Method::PATCH, &uri, Some(fields)).await
+            }
+        };
+        let (status, body) = patch(on, json!({ "autopilot": false })).await;
+        assert_eq!(
+            (status, &body["autopilot"], &body["updated_at"]),
+            (
+                StatusCode::OK,
+                &json!(false),
+                &json!("2026-01-01T00:00:00.000Z")
+            )
+        );
+        assert_eq!(autopilot_of(worker).await, false);
+        let (status, body) = patch(worker, json!({ "autopilot": true })).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (StatusCode::BAD_REQUEST, Some(HIRES_GO_WITH))
+        );
+        let (_, body) = patch(off, json!({ "autopilot": true })).await;
+        assert_eq!(body["autopilot"], true);
+        let (_, body) = patch(off, json!({ "starred": true })).await;
+        assert_eq!(body["autopilot"], true, "left out: unchanged");
     }
 
     /// Archiving stops a chat's tree as Stop does, mid-call; the user's next message there brings

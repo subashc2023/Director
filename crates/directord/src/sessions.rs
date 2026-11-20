@@ -209,6 +209,10 @@ pub struct Session {
     /// Archived, a chat nobody hired: its tree was stopped, and it's listed last. The user's next
     /// word in its tree brings it back.
     pub archived: bool,
+    /// Whether the sentinel decides the calls this chat's tree would ask the user about (a tool
+    /// whose policy is ask), instead of the user. Set on a chat nobody hired; a hire shows its
+    /// chat's.
+    pub autopilot: bool,
     /// Whether a turn is running in this session.
     pub running: bool,
     /// The timer it set (`wake_after`), until it fires or is cancelled (`DELETE
@@ -287,6 +291,10 @@ pub struct NewSession {
     /// The team whose keys pay, one the caller may use; `null` or left out: their personal team.
     #[ts(optional = nullable)]
     pub team_id: Option<i64>,
+    /// `Session::autopilot`. Left out: false.
+    #[serde(default)]
+    #[ts(optional, as = "Option<bool>")]
+    pub autopilot: bool,
 }
 
 /// `NewSession::memory` left out.
@@ -372,6 +380,11 @@ pub struct SessionUpdate {
     /// brings it back; 400 for a hire.
     #[ts(optional)]
     pub archived: Option<bool>,
+    /// Left out: unchanged. Turns `Session::autopilot` on or off for a chat nobody hired and its
+    /// whole tree; 400 for a hire. Applies from the tree's next tool call: a call already
+    /// waiting stays with whoever holds it.
+    #[ts(optional)]
+    pub autopilot: Option<bool>,
 }
 
 /// A field whose `null` isn't the same as leaving it out: `Some(None)` for `null`, `None` (by
@@ -524,13 +537,23 @@ fn context_limits(conn: &Connection, user: Option<i64>) -> rusqlite::Result<Cont
     }
 }
 
-/// A session's columns, its timer's (`timers`) as `timer_due_at` and `timer_note` (NULL
-/// without one), and its running jobs (`jobs`) as `jobs_json`, a JSON array. Also a `RETURNING`
-/// clause's, so the timer's and the jobs' are subqueries rather than joins.
+/// A session's columns, its tree's `autopilot` (the root's, as `ROOT` finds it) as
+/// `tree_autopilot`, its timer's (`timers`) as `timer_due_at` and `timer_note` (NULL without
+/// one), and its running jobs (`jobs`) as `jobs_json`, a JSON array. Also a `RETURNING` clause's,
+/// so all but its own columns are subqueries rather than joins.
 const COLUMNS: &str = "id, title, role, budget_nanos, parent_id, paused, model, hidden_toolsets, \
                        tool_policies, awaiting_call_id, awaiting_with, provider, model_machine_id, effort, \
                        max_output_tokens, folders, machine_id, team_id, created_at, updated_at, \
                        agent_type, starred_at, archived_at, \
+                       (WITH RECURSIVE up(id, parent_id) AS ( \
+                            SELECT chat_sessions.id, chat_sessions.parent_id \
+                            UNION ALL \
+                            SELECT s.id, s.parent_id FROM chat_sessions s \
+                            JOIN up ON s.id = up.parent_id \
+                        ) \
+                        SELECT r.autopilot FROM chat_sessions r \
+                        WHERE r.id = (SELECT id FROM up WHERE parent_id IS NULL)) \
+                           AS tree_autopilot, \
                        (SELECT due_at FROM chat_timers WHERE session_id = chat_sessions.id) \
                            AS timer_due_at, \
                        (SELECT note FROM chat_timers WHERE session_id = chat_sessions.id) \
@@ -579,6 +602,7 @@ fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
         team_id: row.get("team_id")?,
         starred: row.get::<_, Option<String>>("starred_at")?.is_some(),
         archived: row.get::<_, Option<String>>("archived_at")?.is_some(),
+        autopilot: row.get("tree_autopilot")?,
         running: false,
         timer: match (row.get("timer_due_at")?, row.get("timer_note")?) {
             (Some(due_at), Some(note)) => Some(Timer { due_at, note }),
@@ -998,15 +1022,17 @@ pub fn list(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<Session>> {
     .collect()
 }
 
-/// Stars or unstars, archives or brings back `user`'s session `id`, as each `Some` says; neither
-/// moves `updated_at`. The table's CHECK refuses either on a hire.
-pub fn mark(
-    conn: &Connection,
-    user: UserId,
-    id: i64,
-    starred: Option<bool>,
-    archived: Option<bool>,
-) -> rusqlite::Result<()> {
+/// What `mark` changes on a chat nobody hired: each `Some` sets it, `None` leaves it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Marks {
+    pub starred: Option<bool>,
+    pub archived: Option<bool>,
+    pub autopilot: Option<bool>,
+}
+
+/// Stars or unstars, archives or brings back, and turns Autopilot on or off for `user`'s session
+/// `id`, as `marks` says; none moves `updated_at`. The table's CHECKs refuse each on a hire.
+pub fn mark(conn: &Connection, user: UserId, id: i64, marks: Marks) -> rusqlite::Result<()> {
     const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
     conn.execute(
         &format!(
@@ -1016,10 +1042,11 @@ pub fn mark(
                               END,
                  archived_at = CASE WHEN ?4 IS NULL THEN archived_at
                                     WHEN ?4 THEN COALESCE(archived_at, {NOW})
-                               END
+                               END,
+                 autopilot = COALESCE(?5, autopilot)
              WHERE id = ?1 AND user_id = ?2"
         ),
-        params![id, user.0, starred, archived],
+        params![id, user.0, marks.starred, marks.archived, marks.autopilot],
     )?;
     Ok(())
 }

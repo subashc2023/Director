@@ -116,6 +116,12 @@ starred: boolean,
  */
 archived: boolean, 
 /**
+ * Whether the sentinel decides the calls this chat's tree would ask the user about (a tool
+ * whose policy is ask), instead of the user. Set on a chat nobody hired; a hire shows its
+ * chat's.
+ */
+autopilot: boolean, 
+/**
  * Whether a turn is running in this session.
  */
 running: boolean, 

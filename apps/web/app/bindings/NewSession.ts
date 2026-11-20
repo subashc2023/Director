@@ -43,4 +43,8 @@ machine_id?: number | null,
 /**
  * The team whose keys pay, one the caller may use; `null` or left out: their personal team.
  */
-team_id?: number | null, };
+team_id?: number | null, 
+/**
+ * `Session::autopilot`. Left out: false.
+ */
+autopilot?: boolean, };

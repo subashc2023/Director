@@ -1168,6 +1168,11 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX wiki_revisions_by_session ON wiki_revisions (session_id)
         WHERE session_id IS NOT NULL;
     CREATE INDEX shell_jobs_by_session ON shell_jobs (session_id);",
+    // 56: Autopilot (`plans/autopilot.md`): the sentinel decides the calls a tree would ask the
+    // user about. Set on a chat nobody hired and read there for its whole tree, as
+    // `unattended_turns` is; a hire's stays 0. Only adds.
+    "ALTER TABLE chat_sessions ADD COLUMN autopilot INTEGER NOT NULL DEFAULT 0
+        CHECK (autopilot IN (0, 1) AND (autopilot = 0 OR parent_id IS NULL));",
 ];
 
 /// The schema version this build writes: the number of migrations.

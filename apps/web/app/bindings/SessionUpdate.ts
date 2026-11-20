@@ -68,4 +68,10 @@ starred?: boolean,
  * Left out: unchanged. Archives a chat nobody hired, stopping its tree as `stop` does, or
  * brings it back; 400 for a hire.
  */
-archived?: boolean, };
+archived?: boolean, 
+/**
+ * Left out: unchanged. Turns `Session::autopilot` on or off for a chat nobody hired and its
+ * whole tree; 400 for a hire. Applies from the tree's next tool call: a call already
+ * waiting stays with whoever holds it.
+ */
+autopilot?: boolean, };
