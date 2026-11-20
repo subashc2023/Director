@@ -3,8 +3,8 @@
 Status: **approved 2026-11-19 UTC with every pick; steps 1 to 5 built, pushed and deployed; the
 type is installed; the paid run's first try stopped on a gap in the type (no hire under the fixer
 could write files); the type now supports both harnesses and the fixer editing itself, deployed as
-director-0.1.0-21b6ce2d75; its reinstall waits for your Allow in Director chat 14** (Progress at
-the end). It follows "the self-fix loop" in the
+director-0.1.0-21b6ce2d75; the paid run's second try passed: draft pull request 2 waits for your
+review** (Progress at the end). It follows "the self-fix loop" in the
 follow-ups of `plans/the-company.md` and `plans/robust-tools.md`, and `plans/machine-self-update.md`,
 which made shipping a fix to every machine one button.
 
@@ -678,3 +678,36 @@ Each is one commit and leaves `pnpm check` green, unless marked otherwise.
     new type, with TOWER, `C:\dev\Director-wt` and 20 GB filled in.
   - The message names nobody to make the change. TOWER offers no Claude Code harness, so the fixer
     makes it itself.
+- **Step 7 passed, second try** (2026-11-19 23:45 UTC to 2026-11-20 00:03 UTC):
+  - You allowed the write: `agents/papercut-fixer` is at revision 2.
+  - The Director hired fixer #17, which took `fix/kernel-py-crlf` over:
+    - It switched to the branch and fast-forwarded it to `origin/direct-providers`.
+    - It made the change itself: a `.gitattributes` line, and the test
+      `the_kernel_source_has_lf_line_ends` in `kernels.rs`. It watched the test fail on the CRLF
+      copy, then pass once the file was checked out again.
+    - It reports `cargo test -p director-machine` (152 passed) and `pnpm check` (exit 0).
+    - Reviewer #18 found nothing blocking.
+    - It committed 4e3761b, pushed, and opened draft pull request
+      https://github.com/subashc2023/Director/pull/2.
+    - It set the page's last line to "Fix proposed: <url>" and detached `fix` at
+      `origin/direct-providers`.
+  - **Spend** on the Agents page:
+    - second try about $0.09: Director $0.05, fixer $0.04, reviewer $0.003;
+    - both tries together about $0.12.
+  - **Found** (none blocks the pull request):
+    - **The test's failure message is wrong.** It says to run
+      `git checkout -- crates/director-machine/src/kernel.py`. The fixer's own run showed that this
+      leaves the file with CRLF (`i/lf w/crlf attr/text eol=lf`): git sees nothing changed, so it
+      writes nothing. 48a8c97's messages say to delete the files first. The reviewer missed this.
+    - **The PR body shows backslashes where its backticks should be.** The fixer wrote `` \` ``,
+      a bash habit, inside a PowerShell string, and PowerShell kept the backslash.
+    - **The Director briefed the fixer with its own steps again,** where the type says the page's
+      path is enough. Those steps suggested the `git checkout --` that doesn't work.
+    - **The first `shell_run` again had no working folder.** It failed, and the next call set one.
+    - **The build folder is over the cap.** It was 20.0 GB before the run and is 26.3 GB after, so
+      the next fix will run `cargo clean` first, as the type says.
+    - **The repository has no CI,** so I ran `cargo test -p director-machine` on 4e3761b in a
+      scratch worktree:
+      - 152 passed, the new test among them;
+      - `kernel.py` checks out as `i/lf w/lf`.
+      I didn't run the rest of `pnpm check`.
