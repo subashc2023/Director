@@ -4,7 +4,8 @@ Status: **approved 2026-11-19 UTC with every pick; steps 1 to 5 built, pushed an
 type is installed; the paid run's first try stopped on a gap in the type (no hire under the fixer
 could write files); the type now supports both harnesses and the fixer editing itself, deployed as
 director-0.1.0-21b6ce2d75; the paid run's second try passed, and pull request 2 is merged and
-deployed as director-0.1.0-868a02ce87; the machines' update waits for you** (Progress at the end). It follows "the self-fix loop" in the
+deployed as director-0.1.0-868a02ce87, and the next pass deleted its papercut; the machines'
+update waits for you** (Progress at the end). It follows "the self-fix loop" in the
 follow-ups of `plans/the-company.md` and `plans/robust-tools.md`, and `plans/machine-self-update.md`,
 which made shipping a fix to every machine one button.
 
@@ -771,3 +772,19 @@ Each is one commit and leaves `pnpm check` green, unless marked otherwise.
     - the old release uploads in the box's `/root`;
     - the page `papercuts/kernel-py-crlf`, which the next pass deletes (the type's step 1:
       merged → `wiki_delete`).
+- **The merged pass** (your "Run the pass", 2026-11-20 00:40 UTC):
+  - I asked the Director in chat 14 to hire a fixer briefed with the page's path only, at a
+    $1 budget. It hired fixer #21 with the brief `papercuts/kernel-py-crlf`.
+  - The fixer ran `gh pr view`, saw pull request 2 merged, deleted the page with `wiki_delete`,
+    and reported it fixed. It changed, committed and pushed nothing.
+  - **Checked:**
+    - the wiki lists no `papercuts/kernel-py-crlf`, and the Agents page shows one open
+      papercut (`flaky-chat-tests`);
+    - the merged `kernels.rs` (line 540) says to delete the file before checking it out.
+  - **Spend:** about $0.008 — the fixer $0.0019, the Director $0.0062.
+  - **Found:** the fixer raised your review comment as an open point, since `gh pr view`
+    shows the comment but not that 4d51853 answered it. The Director answered from fixer #19's
+    report. Harmless: the page is deleted only after the merge, which the user has already
+    looked at.
+  - The loop has now run each of its paths once: a new fix, a takeover, a comment pass and a
+    merged pass.
