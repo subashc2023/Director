@@ -117,6 +117,8 @@ Daemon settings are environment variables:
 | `DIRECTOR_DATA_DIR`         | `data`                       | Directory for `director.db` and `secret.key`.                                           |
 | `DIRECTOR_WEB_DIR`          | `apps/web/build/client`      | Built UI to serve; when unset and absent, API only.                                     |
 | `DIRECTOR_MAX_TURNS`        | `16`                         | Chat turns that run at once across all teams (1 to 1,000), four at most per team.       |
+| `DIRECTOR_CHAT_STORAGE_MB`  | `2000`                       | What each account's chats may hold, hires' included, in decimal MB (at least 10). The server owner's aren't limited. |
+| `DIRECTOR_WIKI_STORAGE_MB`  | `128`                        | What each org's wiki may hold, its teams' pages and their history, in MB (at least 1).  |
 | `RUST_LOG`                  | `info`                       | Log filter, e.g. `info,directord::http=warn` to leave out the line each request logs.   |
 | `OPENROUTER_API_KEY`        | unset                        | OpenRouter inference key: model calls, and the key spend in Settings → Providers. Or Settings. |
 | `OPENROUTER_MANAGEMENT_KEY` | unset                        | OpenRouter management key, read-only: the credit balance. Or Settings.                  |

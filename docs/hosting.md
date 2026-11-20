@@ -87,6 +87,16 @@ sqlite3 data/director.db "VACUUM INTO 'director-backup.db'"
 That's one consistent copy. Keep `secret.key` as well, stored apart from the copies (see "Where a
 key comes from" in the [README](../README.md)).
 
+**Sizing the disk.** The database grows with what accounts keep:
+- Each account's chats are held to `DIRECTOR_CHAT_STORAGE_MB` (2 GB by default).
+- Each org's wiki is held to `DIRECTOR_WIKI_STORAGE_MB` (128 MB).
+- An account owns at most 5 orgs besides its personal one.
+
+So by default one account can make the server keep about 2.8 GB, except the server owner, whose
+own chats and personal org aren't limited. Size the disk for the accounts you let in, plus room
+for the backups. The counts track the database's size within a few percent. Deleting chats makes
+room for new ones at once, but the file only shrinks with `VACUUM`.
+
 ## On a Linux server
 
 `deploy/` holds what runs Director as a service on a Debian server, with Caddy in front.

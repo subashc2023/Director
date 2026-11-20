@@ -150,6 +150,25 @@ With them, the cookie would have to be third-party, and webviews block or partit
     (the environment), and only that account may use "This computer", the daemon's own disk. A
     server with a public URL offers that disk to nobody: `Machines` refuses everything asked of it
     there.
+- **Storage** (`storage.rs`, `plans/storage-limits.md`).
+  - Triggers count what is stored, inside the statement that writes it, cascades included. An
+    entry's or a review's UTF-8 bytes (plus 200 for the row) go into its chat's `stored_bytes`,
+    and on into `users.chat_bytes`. A wiki revision's (plus 100) go into its page's
+    `revision_bytes`, and the page's text plus those into `teams.wiki_bytes`. There are two levels
+    so that a cascade's order doesn't matter.
+  - An account's chats, hires' included, are held to `DIRECTOR_CHAT_STORAGE_MB` (2 GB). At the
+    limit, what the account starts answers 409, and a running turn stops at its next model call
+    (`Turn::reserve`, compaction's calls included) or before a harness worker's CLI starts.
+  - An org's wiki (all its teams' pages and their history) is held to `DIRECTOR_WIKI_STORAGE_MB`
+    (128 MB) in `wiki::write`. A team's managers delete a page with its history to make room.
+  - An account owns at most 5 orgs besides its personal one, and an org has at most 20 teams, so
+    one account's bound is the chat limit plus 6 wiki limits.
+  - The operator's account and its personal org are counted, never limited, and the caps don't
+    apply to it.
+  - Settings → Usage shows both against their limits, with the 20 biggest chats
+    (`GET /api/me/storage`). The account menu warns from 80% (`AuthState.storage`).
+  - Deleting frees room under the limit at once, not disk: SQLite reuses the pages, and nothing
+    runs `VACUUM`.
 
 **Keys** (`keys.rs`):
 
@@ -573,7 +592,9 @@ turned on at the computer, so a stolen login or a compromised server can't open 
   - 64 tool calls per reply;
   - per call, the session's reply length (8,192 output tokens unless it sets one) and 120 s per
     8,192 tokens of it, at most 30 minutes;
-  - the model's window, kept by compaction (above), never by cutting history silently.
+  - the model's window, kept by compaction (above), never by cutting history silently;
+  - the account's storage (Storage, under Accounts), checked before each call: at the limit the
+    turn ends with a notice.
 - **Untrusted output.** Model output, including tool names and arguments, is parsed into typed
   values before anything runs.
 

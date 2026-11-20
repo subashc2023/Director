@@ -3,7 +3,7 @@
 Pages a team's people and agents share, kept by Director, so every chat in the team reaches them whatever machine it is on. Look in it before working something out again, and file what the team will want again: decisions and their reasons, how-tos, gotchas, and where things are.
 
 - A path is lowercase letters, digits, . _ and -, in segments joined by /, at most 200 characters, such as how/release or repos/app/build.
-- A page is at most 64,000 characters, and a team keeps at most 2,000 pages.
+- A page is at most 64,000 characters, and a team keeps at most 2,000 pages. An org's teams share one limit on what their wikis hold, history included (director/limits).
 - Every change is a revision that names who made it: a person, or an agent's chat. A page keeps its newest 200 revisions.
 
 ## Pages with a role

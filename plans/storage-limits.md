@@ -642,6 +642,14 @@ when it has more than one. The owner's lines read "· no limit", with no bar. Ac
 Storage column. `app/storage.ts` holds the figures (`formatBytes` as the daemon's `size`,
 `percentFull`, `useText`, `storageWarning`), with tests.
 
+**Step 7, docs.**
+- ARCHITECTURE: Storage under Accounts, orgs, teams, keys, and the storage check among the
+  turn's hard limits.
+- README's table and `deploy/env.example`: the two variables.
+- `docs/hosting.md`: sizing the disk.
+- The manual's `limits.md`: a Storage line telling agents why a turn stopped and that
+  `wiki_delete` frees almost nothing. `wiki.md` points to it.
+
 Refreshed 2026-11-19 against 9e7a0aa (the draft was written before migrations 51 to 53):
 
 - Migration number 51 is now 54 (schema 53 today), in the interfaces, tests, steps and rollback.
