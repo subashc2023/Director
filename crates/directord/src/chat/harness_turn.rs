@@ -584,40 +584,20 @@ impl Turn<'_> {
                         interrupt: false,
                     }));
                 }
-                if policy == Policy::Ask {
-                    return Ok(Answered::Waits(crate::agents::Ask::Policy));
-                }
+                // Under Autopilot, a command its policy asks about is the sentinel's to decide.
+                let rule = match policy {
+                    Policy::Ask if settings.autopilot => {
+                        sentinel::asked(Some(sentinel::rule(command)))
+                    }
+                    Policy::Ask => return Ok(Answered::Waits(crate::agents::Ask::Policy)),
+                    _ => sentinel::rule(command),
+                };
                 let call = ToolCall {
                     id: ask.call_id.clone(),
                     name: "shell_run".to_owned(),
                     arguments: json!({ "command": command, "cwd": cwd }).to_string(),
                 };
-                let reviewed = self
-                    .chat
-                    .env
-                    .sentinel
-                    .review(
-                        &self.chat.db,
-                        self.session,
-                        settings,
-                        &call,
-                        sentinel::rule(command),
-                    )
-                    .await?;
-                Ok(match reviewed.verdict {
-                    Verdict::Allow => {
-                        self.stats.denials_in_a_row = 0;
-                        Answered::Now(Decision::Allow)
-                    }
-                    Verdict::AskUser => Answered::Waits(crate::agents::Ask::SentinelReferral),
-                    Verdict::Deny => {
-                        self.stats.denials_in_a_row += 1;
-                        Answered::Now(Decision::Deny {
-                            why: format!("Director's sentinel denied this: {}", reviewed.reason),
-                            interrupt: self.stats.denials_in_a_row >= sentinel::DENIALS_IN_A_ROW,
-                        })
-                    }
-                })
+                self.review(&call, rule).await
             }
             Asked::Files { paths } | Asked::Read { paths } => {
                 let (tool, doing) = match &ask.asked {
@@ -639,14 +619,53 @@ impl Turn<'_> {
                     || paths
                         .iter()
                         .any(|path| harness::outside_or_protected(os, &settings.folders, path));
-                // A path outside the folders or protected is the user's alone.
+                // A path outside the folders or protected is the user's alone. Under Autopilot,
+                // the sentinel decides the rest, as it would a call of `tool` on those paths.
                 Ok(match (policy, asks) {
                     (Policy::Allow, false) => Answered::Now(Decision::Allow),
                     (_, true) => Answered::Waits(crate::agents::Ask::Protected),
+                    (_, false) if settings.autopilot => {
+                        let call = ToolCall {
+                            id: ask.call_id.clone(),
+                            name: tool.to_owned(),
+                            arguments: json!({ "paths": paths }).to_string(),
+                        };
+                        return self.review(&call, sentinel::asked(None)).await;
+                    }
                     (_, false) => Answered::Waits(crate::agents::Ask::Policy),
                 })
             }
         }
+    }
+
+    /// The sentinel's review of `call`, what the CLI asks to run, given what its rules make of
+    /// it: allowed, it runs; denied, the CLI is told why, and interrupted after
+    /// `sentinel::DENIALS_IN_A_ROW` in a row; left to the user, it waits.
+    async fn review(
+        &mut self,
+        call: &ToolCall,
+        rule: sentinel::Rule,
+    ) -> rusqlite::Result<Answered> {
+        let reviewed = self
+            .chat
+            .env
+            .sentinel
+            .review(&self.chat.db, self.session, self.settings, call, rule)
+            .await?;
+        Ok(match reviewed.verdict {
+            Verdict::Allow => {
+                self.stats.denials_in_a_row = 0;
+                Answered::Now(Decision::Allow)
+            }
+            Verdict::AskUser => Answered::Waits(crate::agents::Ask::SentinelReferral),
+            Verdict::Deny => {
+                self.stats.denials_in_a_row += 1;
+                Answered::Now(Decision::Deny {
+                    why: format!("Director's sentinel denied this: {}", reviewed.reason),
+                    interrupt: self.stats.denials_in_a_row >= sentinel::DENIALS_IN_A_ROW,
+                })
+            }
+        })
     }
 }
 
@@ -742,7 +761,7 @@ mod tests {
     use super::{fit_prompt, instructions};
     use crate::chat::test_support::{
         Harness, SESSION, assert_valid, brief_by_hand, harness, harness_with_storage, kinds,
-        notice_text, screen_reply,
+        notice_text, review_reply, screen_reply,
     };
     use crate::sessions::tests::owner;
 
@@ -1283,6 +1302,53 @@ mod tests {
             .unwrap()
             .awaiting_approval;
         assert_eq!(awaiting, None);
+    }
+
+    /// Under Autopilot, a command or a change inside the folders that its policy asks about goes
+    /// to the reviewer, past the cheap stage, which decides it; a protected name still waits for
+    /// the user, unreviewed.
+    #[tokio::test]
+    async fn under_autopilot_the_sentinel_decides_a_codex_ask() {
+        for (call, tool, decision) in [
+            (FakeCall::Command("npm test"), Some("shell"), "accept"),
+            (
+                FakeCall::Change(r"C:\work\notes.md"),
+                Some("write_file"),
+                "accept",
+            ),
+            (FakeCall::Change(r"C:\work\.env"), None, "cancel"),
+        ] {
+            let h = harness(vec![review_reply("allow", "low")]).await;
+            let (session, machine) = codex_worker(&h, "ask").await;
+            h.db.call(move |conn| {
+                conn.execute(
+                    r#"UPDATE chat_sessions SET autopilot = 1,
+                           tool_policies = '{"shell_run":"ask","files_write":"ask"}'
+                       WHERE id = ?1"#,
+                    [session],
+                )
+            })
+            .await
+            .unwrap();
+            let heard = Arc::new(Mutex::new(Vec::new()));
+            let machines = Arc::clone(&h.chat.env.machines);
+            let cli = fake_codex_holding(call, Arc::clone(&heard), None);
+            let _machine =
+                tokio::spawn(async move { machines.serve_fake_harness(machine, cli).await });
+
+            h.say_in(session, "Go.").await;
+            let heard = heard.lock().unwrap().last().unwrap()["result"]["decision"].clone();
+            assert_eq!(heard, decision, "{tool:?}");
+            let seen = h.fake.seen();
+            assert_eq!(seen.len(), usize::from(tool.is_some()), "{tool:?}");
+            if let Some(tool) = tool {
+                assert_eq!(seen[0].body["model"], sentinel::REVIEW_MODEL);
+                let input: Value =
+                    serde_json::from_str(seen[0].body["messages"][1]["content"].as_str().unwrap())
+                        .unwrap();
+                assert_eq!(input["tool"], tool);
+            }
+        }
     }
 
     /// Where its policy lets a worker change files, a change inside its folders runs; one outside

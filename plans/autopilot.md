@@ -286,3 +286,8 @@ Then the paid checks, if you approve them.
   server tests pass, clippy clean.
   - A test hung for 10 minutes: mine, holding `FakeEndpoint::seen()`'s `MutexGuard` across the
     next model call, which blocked the runtime thread. Scoped it, as the other tests do.
+- **Step 5.** Harness workers: under Autopilot, a command whose policy asks is reviewed with
+  `asked`, and a file ask inside the folders as `files_read` or `files_write` with its paths; a
+  path outside or protected still waits. `HarnessTurn::review` holds the verdict handling both
+  share. The test covers a command, a change and a protected change on a Codex worker; turning
+  off either arm fails it.
