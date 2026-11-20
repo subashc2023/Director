@@ -1830,6 +1830,40 @@ mod tests {
         );
     }
 
+    /// The Agents page gives each agent's context its model's window, as the context panel finds
+    /// it, and lists a manager the user started before it hires anyone.
+    #[tokio::test]
+    async fn the_agents_page_gives_each_agents_context_its_models_window() {
+        let mut h = harness(vec![vendor_model_prices(), text_reply("Hi.")]).await;
+        read_prices_from_the_fake(&mut h);
+        h.db.call(|conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET role = 'manager', budget_nanos = 100000000,
+                     max_output_tokens = 800 WHERE id = ?1",
+                [SESSION],
+            )
+        })
+        .await
+        .unwrap();
+        h.say("hi").await;
+        let page = h.chat.agents_page(h.user).await.unwrap();
+        let [manager] = &page.board.agents[..] else {
+            panic!("{:?}", page.board.agents)
+        };
+        // The call reported 100 prompt and 20 reply tokens; the catalog lists a 200k window.
+        assert_eq!(
+            (manager.id, &manager.context, manager.cache_percent),
+            (
+                SESSION,
+                &Some(agents::BoardContext {
+                    tokens: 120,
+                    window: Some(200_000)
+                }),
+                Some(0)
+            )
+        );
+    }
+
     /// A hire with no title is refused while the chat's frozen tools say a title is needed; one
     /// whose tools froze before then hires, titled by its brief's first line, cut.
     #[tokio::test]
