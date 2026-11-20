@@ -609,6 +609,20 @@ screens in dark and light at 1440×900 and at 390×844, compared step by step. B
 204 KB → 207 KB brotli, plus the font's 111 KB. `pnpm check` passes: fmt, clippy with warnings
 as errors, 1112 Rust tests, 90 web tests, the build.
 
+**Deployed.** On "merge and deploy" (2026-11-20): direct-providers fast-forwarded to c39ead5 and
+pushed; `release-linux.ps1` built director-0.1.0-c39ead50aa (no crate changed, so the Rust build
+was cached); `upgrade.sh` installed it at 11:04:03 UTC (snapshot
+`pre-upgrade-20261120T110403Z.db`), and both machines relinked within 1.5 s, with no errors in the
+log. On director.subash.us afterwards:
+- `/assets/JetBrainsMono-BeqGHA24.woff2` answers 200, `font/woff2`, 113,672 bytes, `public,
+  max-age=31536000, immutable`;
+- in the user's Chrome, JetBrains Mono is loaded at 100-800, and Memory and Tools sit in the
+  bottom-right corner, both on, with all 13 toolsets shown.
+
+No schema change; machines need no update. Rollback: director-0.1.0-c413242976 is still in
+`/opt/director/releases` with the same schema, so point `/opt/director/current` back at it and
+restart directord (`upgrade.sh` refuses a release that's already installed).
+
 Follow-ups:
 
 - The capture without the theme's tokens: not seen again in later runs, cause unknown. If a user
