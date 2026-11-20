@@ -530,6 +530,18 @@ mod tests {
 
     const SECOND: Duration = Duration::from_secs(1);
 
+    /// The kernel goes into the binary as it is, so a checkout with CRLF line ends would put
+    /// carriage returns in its source. `.gitattributes` checks it out with LF; a checkout made
+    /// before that keeps CRLF until it's checked out again.
+    #[test]
+    fn the_kernel_source_has_lf_line_ends() {
+        assert!(
+            !KERNEL.contains('\r'),
+            "kernel.py has CR in it: check it out again (git checkout -- \
+             crates/director-machine/src/kernel.py)"
+        );
+    }
+
     fn dir() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
     }

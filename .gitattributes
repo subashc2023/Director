@@ -9,3 +9,6 @@ apps/web/app/bindings/*.ts text eol=lf
 # carriage returns in every hire's prompt and every manual page, a release built here included.
 crates/directord/src/agent_types/*.md text eol=lf
 docs/manual/*.md text eol=lf
+# The binary builds this in (include_str!) and runs it as `python -c`: a checkout with CRLF would
+# put carriage returns in the kernel's source, and a release built from one would carry them.
+crates/director-machine/src/kernel.py text eol=lf
