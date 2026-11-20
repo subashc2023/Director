@@ -1147,6 +1147,27 @@ const MIGRATIONS: &[&str] = &[
             - OLD.revision_bytes
             WHERE id = OLD.team_id;
     END;",
+    // 55: an index for each reference that deleting a chat looks up (`plans/storage-limits.md`).
+    // With foreign keys on, SQLite looks for the rows referring to each row a delete removes, and
+    // without an index whose first column is the referring one, that is a scan of the whole table
+    // per row: a chat of 8,000 entries, which refer to each other, took 107 s to delete, holding the
+    // one connection, and each chat, review and entry it removed scanned every account's entries.
+    // Partial, since a lookup is never for NULL: they hold only the rows that refer to something.
+    "CREATE INDEX chat_entries_by_parent_id ON chat_entries (parent_id)
+        WHERE parent_id IS NOT NULL;
+    CREATE INDEX chat_entries_by_first_kept ON chat_entries (first_kept_id)
+        WHERE first_kept_id IS NOT NULL;
+    CREATE INDEX chat_entries_by_review ON chat_entries (review_id) WHERE review_id IS NOT NULL;
+    CREATE INDEX chat_entries_by_sender ON chat_entries (from_session_id)
+        WHERE from_session_id IS NOT NULL;
+    CREATE INDEX chat_sessions_by_head ON chat_sessions (head_id) WHERE head_id IS NOT NULL;
+    CREATE INDEX chat_sessions_by_awaiting ON chat_sessions (awaiting_with)
+        WHERE awaiting_with IS NOT NULL;
+    CREATE INDEX chat_queue_by_sender ON chat_queue (from_session_id)
+        WHERE from_session_id IS NOT NULL;
+    CREATE INDEX wiki_revisions_by_session ON wiki_revisions (session_id)
+        WHERE session_id IS NOT NULL;
+    CREATE INDEX shell_jobs_by_session ON shell_jobs (session_id);",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -2934,7 +2955,11 @@ mod tests {
             ),
             [
                 "chat_entries_become_head",
+                "chat_entries_by_first_kept",
                 "chat_entries_by_parent",
+                "chat_entries_by_parent_id",
+                "chat_entries_by_review",
+                "chat_entries_by_sender",
                 "chat_entries_by_session",
                 "chat_entries_by_team",
                 "chat_entries_stored_delete",
@@ -3476,6 +3501,62 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// Deleting a chat removes its entries, reviews, sub-chats and wiki pages' rows; for each, SQLite
+    /// looks up what refers to it, which without an index is a scan of the whole table per row.
+    #[test]
+    fn every_reference_a_chats_delete_looks_up_has_an_index() {
+        let db = Db::open_in_memory().unwrap();
+        let unindexed = db
+            .call_now(|conn| {
+                let tables: Vec<String> = conn
+                    .prepare(
+                        "SELECT name FROM sqlite_master
+                         WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                    )?
+                    .query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let mut unindexed = Vec::new();
+                for table in &tables {
+                    let references: Vec<(String, String)> = conn
+                        .prepare("SELECT \"table\", \"from\" FROM pragma_foreign_key_list(?1)")?
+                        .query_map([table], |row| Ok((row.get(0)?, row.get(1)?)))?
+                        .collect::<rusqlite::Result<_>>()?;
+                    for (parent, column) in references {
+                        let deleted = [
+                            "chat_sessions",
+                            "chat_entries",
+                            "tool_reviews",
+                            "wiki_pages",
+                        ];
+                        if !deleted.contains(&parent.as_str()) {
+                            continue;
+                        }
+                        // An index led by the column (a partial one only for the column's non-NULL
+                        // rows, which every lookup is for), or the column as the table's rowid.
+                        let indexed: bool = conn.query_row(
+                            "SELECT EXISTS (SELECT 1 FROM pragma_index_list(?1) AS l,
+                                                          pragma_index_info(l.name) AS i
+                                            WHERE i.seqno = 0 AND i.name = ?2
+                                              AND (NOT l.partial
+                                                   OR (SELECT sql FROM sqlite_master
+                                                       WHERE name = l.name)
+                                                      LIKE '%WHERE ' || ?2 || ' IS NOT NULL'))
+                                 OR EXISTS (SELECT 1 FROM pragma_table_info(?1)
+                                            WHERE name = ?2 AND pk = 1 AND type = 'INTEGER')",
+                            [table, &column],
+                            |row| row.get(0),
+                        )?;
+                        if !indexed {
+                            unindexed.push(format!("{table}.{column} refers to {parent}"));
+                        }
+                    }
+                }
+                Ok(unindexed)
+            })
+            .unwrap();
+        assert!(unindexed.is_empty(), "{unindexed:#?}");
     }
 
     #[test]

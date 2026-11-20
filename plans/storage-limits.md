@@ -581,6 +581,19 @@ the triggers stay as planned. The 200 and 100 stay: both mixes are within 2% of 
 The snapshot (19 Nov 10:00 UTC, schema 49, a copy on TOWER): migration 54 took 5.5 ms over 227
 entries; one account's chats hold 444 KB; two teams' wikis 14 KB and 0.
 
+**Found: deleting a chat was quadratic, before this plan (migration 55, needs your OK).** Each
+row a delete removes makes SQLite look for rows referring to it, and with no index led by the
+referring column, that is a scan of the table per row. Deleting a chat took 1 s at 1,000 entries,
+6 s at 2,000 and 94-107 s at 8,000, at schema 53 as at 54, holding the one connection, so the
+whole server waited. Its entries refer to each other (`parent_id`, `first_kept_id`, and
+`chat_sessions.head_id`), and each chat, review and entry removed also scanned every account's
+entries (`from_session_id`, `review_id`) and revisions. With indexes on the first three the 8,000
+took 0.25 s. At this plan's 2 GB a chat can hold ~500,000 entries, so "delete chats to make room"
+couldn't work without it. Migration 55 adds a partial index for each of the nine references
+(non-NULL rows only), as its own commit, which can be dropped if you'd rather not;
+`every_reference_a_chats_delete_looks_up_has_an_index` fails if a reference to a row a chat's
+delete removes has none.
+
 Refreshed 2026-11-19 against 9e7a0aa (the draft was written before migrations 51 to 53):
 
 - Migration number 51 is now 54 (schema 53 today), in the interfaces, tests, steps and rollback.
