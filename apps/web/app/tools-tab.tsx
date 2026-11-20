@@ -1,8 +1,11 @@
+import { Eye, PenLine } from "lucide-react";
+import { Fragment } from "react";
 import type { Policy } from "./bindings/Policy";
 import type { ToolsetInfo } from "./bindings/ToolsetInfo";
 import { MCP_PREFIX, policyOf, useShell, type ChatView } from "./shell-state";
 import { Loaded, type Loadable } from "./load";
 import { Switch } from "./switch";
+import { ICON_SIZE, toolsetIcon } from "./icons";
 
 const POLICIES: { id: Policy; label: string }[] = [
   { id: "allow", label: "Allow" },
@@ -84,6 +87,7 @@ export function ToolsTab({ view }: { view: ChatView }) {
       </div>
       {toolsets.map((toolset) => {
         const names = toolset.tools.map((tool) => tool.name);
+        const Glyph = toolsetIcon(toolset.id);
         return (
           <section key={toolset.id} className="toolset">
             <div className="tool-head">
@@ -92,6 +96,7 @@ export function ToolsTab({ view }: { view: ChatView }) {
                 disabled={locked.has(toolset.id)}
                 onChange={(on) => setShown(view, [toolset.id], on)}
               >
+                <Glyph size={ICON_SIZE.menu} aria-hidden="true" />
                 <strong>{toolset.label}</strong>
                 {toolset.id.startsWith(MCP_PREFIX) && <span className="tag">MCP</span>}
                 {locked.has(toolset.id) ? (
@@ -111,9 +116,12 @@ export function ToolsTab({ view }: { view: ChatView }) {
               {toolset.tools.map((tool) => (
                 <li key={tool.name}>
                   <div className="tool-head">
-                    <span className="switch-label">
-                      <code>{tool.name}</code>
-                      <span className="tag">{tool.writes ? "writes" : "reads"}</span>
+                    <span className="switch-label tool-name">
+                      <span className="tool-kind" title={tool.writes ? "Writes" : "Reads"}>
+                        {tool.writes ? <PenLine size={ICON_SIZE.inline} aria-hidden="true" /> : <Eye size={ICON_SIZE.inline} aria-hidden="true" />}
+                        <span className="visually-hidden">{tool.writes ? "writes" : "reads"}</span>
+                      </span>
+                      <ToolName name={tool.name} />
                     </span>
                     {toolset.tools.length > 1 && (
                       <PolicyPicker
@@ -132,6 +140,24 @@ export function ToolsTab({ view }: { view: ChatView }) {
         );
       })}
     </>
+  );
+}
+
+/** A tool's name, which a narrow panel breaks after an underscore rather than anywhere. */
+function ToolName({ name }: { name: string }) {
+  return (
+    <code>
+      {name.split("_").map((part, index) => (
+        <Fragment key={index}>
+          {index > 0 && (
+            <>
+              _<wbr />
+            </>
+          )}
+          {part}
+        </Fragment>
+      ))}
+    </code>
   );
 }
 

@@ -567,8 +567,8 @@ main {
 }
 
 /*
- * Behind the page, filling exactly its area: the neon grid backdrop.tsx draws. The canvas is
- * taken out of flow so its pixel size never sizes the grid's tracks.
+ * Behind a new chat's draft, filling exactly the page's area: the neon grid backdrop.tsx draws.
+ * The canvas is taken out of flow so its pixel size never sizes the grid's tracks.
  */
 .backdrop {
   position: relative;
@@ -1294,6 +1294,20 @@ main[data-fill] {
   margin: var(--space-1) 0 0;
 }
 
+/* A tool: whether it reads or writes, as an icon before its name, so a long name never moves it. */
+.switch-label.tool-name {
+  flex-wrap: nowrap;
+  align-items: flex-start;
+}
+
+/* As tall as a line, so the icon stays level with a name's first line when the name breaks. */
+.tool-kind {
+  display: inline-flex;
+  align-items: center;
+  height: 1lh;
+  color: var(--fg-muted);
+}
+
 /* A row with a name on the left and its controls on the right: "All tools", a toolset, a tool. */
 .tool-head {
   display: flex;
@@ -1931,8 +1945,23 @@ section h2 {
   font-size: var(--text-lg);
 }
 
+/*
+ * A wide table scrolls sideways, with a shadow at each edge that has more past it. The shadows
+ * stay put (scroll); covers in the colour behind the table (--table-bg) travel with the content
+ * (local) and hide the shadow at an edge it has reached.
+ */
 .table-scroll {
+  --table-bg: var(--bg);
   overflow-x: auto;
+  background:
+    linear-gradient(to right, var(--table-bg) 30%, transparent) left / 2.5rem 100% no-repeat local,
+    linear-gradient(to left, var(--table-bg) 30%, transparent) right / 2.5rem 100% no-repeat local,
+    radial-gradient(farthest-side at 0 50%, var(--line-strong), transparent) left / 0.75rem 100% no-repeat scroll,
+    radial-gradient(farthest-side at 100% 50%, var(--line-strong), transparent) right / 0.75rem 100% no-repeat scroll;
+}
+
+dialog.settings .table-scroll {
+  --table-bg: var(--raised);
 }
 
 table {
@@ -2464,6 +2493,11 @@ tfoot :is(th, td) {
 
 .icon {
   display: block;
+  flex: none;
+}
+
+/* No icon shrinks in a tight flex row (Settings' Organizations did). */
+svg.lucide {
   flex: none;
 }
 

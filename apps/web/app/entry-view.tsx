@@ -1,4 +1,4 @@
-import { ChevronDown, CornerDownRight, Shield, Wrench } from "lucide-react";
+import { ChevronDown, CornerDownRight, Shield } from "lucide-react";
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import type { ChatEntry } from "./bindings/ChatEntry";
@@ -9,7 +9,8 @@ import { compactTokens, formatDuration } from "./format";
 import { reviewLabel } from "./labels";
 import { Markdown } from "./markdown-view";
 import { useHold, type UserEntry } from "./message-actions";
-import { ICON_SIZE } from "./icons";
+import { ICON_SIZE, toolIcon } from "./icons";
+import { useShell } from "./shell-state";
 
 export type ToolResult = Extract<ChatEntry, { kind: "tool_result" }>;
 
@@ -226,6 +227,8 @@ function ToolRow({
   /** Null for a result whose call isn't in the page. */
   rerun: Rerun | null;
 }) {
+  const { tools } = useShell();
+  const Icon = toolIcon(name, tools.status === "ready" ? tools.data : []);
   const asking = result === null && approval !== null && approval.callId === callId;
   const review = result?.review ?? (asking ? approval.review : null);
   const [open, setOpen] = useState(false);
@@ -268,7 +271,7 @@ function ToolRow({
   return (
     <div className={`call${outcome}${whole ? " whole" : ""}`}>
       <div className="call-line">
-        <Wrench className="icon" size={ICON_SIZE.menu} aria-hidden="true" />
+        <Icon className="icon" size={ICON_SIZE.menu} aria-hidden="true" />
         <code className="call-name">{name}</code>
         <span ref={argsLine} className="call-args">
           {pairs === null

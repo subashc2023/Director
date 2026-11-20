@@ -44,7 +44,7 @@ const TABS: { id: SettingsTab; label: string; icon: typeof UserRound }[] = [
   { id: "machines", label: "Machines", icon: Monitor },
   { id: "appearance", label: "Appearance", icon: PaletteIcon },
   // The server owner's alone (`serverOwner`).
-  { id: "accounts", label: "Accounts", icon: Users },
+  { id: "accounts", label: "All accounts", icon: Users },
 ];
 
 /**

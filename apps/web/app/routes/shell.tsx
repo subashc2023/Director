@@ -14,7 +14,7 @@ import {
 } from "../prefs";
 import { RightBottomCorner, RightCorner, RightSidebar } from "../right-sidebar";
 import { SettingsDialog } from "../settings-dialog";
-import { formatDateTime } from "../format";
+import { formatDateTime, timeAgo } from "../format";
 import { useShell, ShellProvider } from "../shell-state";
 import type { Route } from "./+types/shell";
 
@@ -98,7 +98,8 @@ function useAttention(waiting: number) {
 /**
  * Four rem bars on all four sides and a square in each corner. The sidebars are the left and
  * right bars; expanding one widens its column, which turns its corners into rectangles, and
- * gives it an edge to drag. Behind the page, in the same grid area, is the animated backdrop.
+ * gives it an edge to drag. Behind the page of a new chat's draft, in the same grid area, is the
+ * animated backdrop; every other page is plain.
  * The grid places each part by its area, so the order here is only the keyboard's: after the
  * page come its bottom bar (a docked composer's controls) and the chat's switches in the corner,
  * then the session sidebar, then the account corner.
@@ -134,7 +135,9 @@ function Grid({
       <div className="topbar">
         <h1>{title}</h1>
         {view?.session && (
-          <time dateTime={view.session.created_at}>Created {formatDateTime(view.session.created_at)}</time>
+          <time dateTime={view.session.created_at} title={formatDateTime(view.session.created_at)}>
+            Created {timeAgo(view.session.created_at)}
+          </time>
         )}
       </div>
       <div className="corner tr">
@@ -145,7 +148,7 @@ function Grid({
         <LeftSidebar />
       </aside>
       {leftOpen && <SidebarEdge side="left" />}
-      <Backdrop />
+      {view?.session === null && <Backdrop />}
       <main data-fill={handle.fill ? "" : undefined}>
         <Outlet />
       </main>
