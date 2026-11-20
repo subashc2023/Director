@@ -1,7 +1,8 @@
 # Storage limits
 
 Status: approved 2026-11-20 ("begin on storage limits", with the first pick of each open
-question); being built on branch `storage-limits`. Progress at the end.
+question); built and checked end to end on branch `storage-limits`, not merged, pushed or
+deployed. Migration 55 (indexes, found while building) waits for your OK. Progress at the end.
 
 ## Goal
 
@@ -649,6 +650,50 @@ Storage column. `app/storage.ts` holds the figures (`formatBytes` as the daemon'
 - `docs/hosting.md`: sizing the disk.
 - The manual's `limits.md`: a Storage line telling agents why a turn stopped and that
   `wiki_delete` frees almost nothing. `wiki.md` points to it.
+
+**Step 8, the end-to-end check.** Passed, free, on 2026-11-20: 58 checks.
+- **Setup.** A QA daemon on 127.0.0.1:7798 with a fresh data folder, no keys, sign-up open,
+  `DIRECTOR_CHAT_STORAGE_MB=10` and `DIRECTOR_WIKI_STORAGE_MB=1`. A scripted fake model serves
+  replies of about 1 MB that each call `wiki_list`, so a turn goes on.
+- **Bea, a second account** (the owner is exempt), gets the model through a QA director-machine.
+  Headless Edge walks the UI, one browser per theme.
+
+1. A chat of 8 steps leaves Bea's chats at 8.0 MB. The account menu's Usage item then reads
+   "Storage 80%".
+2. A second chat stops mid-turn with the notice as its last entry, nothing left running, at
+   10,057,663 bytes. That is one step past the limit, as planned.
+3. At the limit:
+   - a send and a new chat are 409s and store nothing;
+   - the composer shows the 409's text.
+4. Usage shows "10.1 MB of 10.0 MB · 100%" in red, the chats biggest first, and Bea's personal
+   wiki with its 1 MB limit. Delete in Usage removes the 8 MB chat. Usage reloads at 20%, the
+   next message is answered, and the menu says nothing of storage.
+5. The wiki:
+   - eight 60,000-character pages fit, and the ninth is refused with a 400;
+   - the editor shows the refusal;
+   - "Delete with history" is offered to Bea as her team's manager, and removes the page and
+     its history, freeing over 120 KB;
+   - the next write fits.
+6. Caps:
+   - Bea's 6th org and her org's 21st team are refused;
+   - the owner makes 6 orgs.
+7. The owner is not limited:
+   - a 12-step chat ran to 12 MB with no stop;
+   - their own wiki took 9 full pages, past 1 MB;
+   - Accounts shows each account's chats;
+   - their Usage on a phone says "no limit".
+8. After a restart, all 53 counters equal a recount from the rows.
+
+Found while running it, all in the test harness and none in the app:
+- **Black light pages.** Headless Edge sometimes paints a light-theme page black once that
+  browser has rendered dark, though the app's tokens and `color-scheme` are light (confirmed with
+  a probe). Each theme now runs in its own Edge, and Usage opens over the new-chat page. The light
+  shot of the 409 on the 10 MB chat still came out black; its dark one is right.
+- **Slow requests.** Some browser requests went out about 25 s late while the daemon was idle
+  (database p99 10 ms), so the waits are 60 s. Not explained.
+- **Long words.** A 60,000-character word with no spaces is slow for Edge to lay out, so the
+  test pages use ordinary words. A probe shows the wiki page renders a 60,000-character page of
+  words in about 125 ms.
 
 Refreshed 2026-11-19 against 9e7a0aa (the draft was written before migrations 51 to 53):
 
