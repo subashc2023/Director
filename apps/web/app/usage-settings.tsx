@@ -2,9 +2,11 @@ import { useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router";
 import { api } from "./api";
 import type { ChatSize } from "./bindings/ChatSize";
+import type { DeletedPage } from "./bindings/DeletedPage";
 import type { DemandRow } from "./bindings/DemandRow";
 import type { Ledger } from "./bindings/Ledger";
 import type { ModelRow } from "./bindings/ModelRow";
+import type { OrgWiki } from "./bindings/OrgWiki";
 import type { Storage } from "./bindings/Storage";
 import type { SupplyRow } from "./bindings/SupplyRow";
 import type { SupplySource } from "./bindings/SupplySource";
@@ -21,7 +23,8 @@ import { SpendCells } from "./usage";
 
 /**
  * Settings → Usage. First what the account's chats and its orgs' wikis hold against this server's
- * limits (`GET /api/me/storage`), with its biggest chats to delete. Then what each team the
+ * limits (`GET /api/me/storage`), with its biggest chats to delete and, to an org's managers, its
+ * deleted pages to delete with their history. Then what each team the
  * account manages paid for in chats, by period (`GET /api/teams/:id/spend`), its members' chats
  * included. Then the ledger (`GET /api/ledger`): the account's own chats' model calls over the
  * last 30 days, by the team that paid and where each call went (supply), then by model or by the
@@ -76,7 +79,7 @@ export function UsageSettings() {
   );
 }
 
-/** Your chats and each org's wiki against their limits, and your biggest chats. */
+/** Your chats and each org's wiki against their limits, your biggest chats, its deleted pages. */
 function StorageSection() {
   const [storage, reload] = useLoad<Storage>("/me/storage");
   return (
@@ -96,6 +99,7 @@ function StorageSection() {
                   {org.teams.map((team) => `${team.name} ${formatBytes(team.bytes)}`).join(" · ")}
                 </p>
               )}
+              {org.deleted.length > 0 && <DeletedPages org={org} onPurged={reload} />}
             </div>
           ))}
         </>
@@ -176,6 +180,63 @@ function BiggestChats({ rows, onDeleted }: { rows: ChatSize[]; onDeleted: () => 
                 <td>
                   <button type="button" className="danger" disabled={action.pending} onClick={() => remove(row)}>
                     Delete
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {action.error !== null && (
+        <p role="alert" className="error">
+          {action.error}
+        </p>
+      )}
+    </>
+  );
+}
+
+/**
+ * An org's deleted pages, which still hold their history, for its managers: each to delete with
+ * that history for room (`DELETE .../wiki/page?purge=true`, from the deletion's revision).
+ */
+function DeletedPages({ org, onPurged }: { org: OrgWiki; onPurged: () => void }) {
+  const action = useAction(onPurged);
+
+  function purge(page: DeletedPage) {
+    if (!window.confirm(`Delete ${page.path}'s history? This can't be undone.`)) return;
+    const query = `path=${encodeURIComponent(page.path)}&revision=${page.revision}&purge=true`;
+    void action.run(() => api<void>(`/teams/${page.team_id}/wiki/page?${query}`, { method: "DELETE" }));
+  }
+
+  return (
+    <>
+      <div className="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Deleted page</th>
+              <th className="num">Size</th>
+              <th>Deleted</th>
+              <th>
+                <span className="visually-hidden">Delete history</span>
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {org.deleted.map((page) => (
+              <tr key={`${page.team_id}:${page.path}`}>
+                <td>
+                  {page.path}
+                  {org.teams.length > 1 && (
+                    <div className="muted small">{org.teams.find((team) => team.team_id === page.team_id)?.name}</div>
+                  )}
+                </td>
+                <td className="num">{formatBytes(page.bytes)}</td>
+                <td>{timeAgo(page.deleted_at)}</td>
+                <td>
+                  <button type="button" className="danger" disabled={action.pending} onClick={() => purge(page)}>
+                    Delete history
                   </button>
                 </td>
               </tr>

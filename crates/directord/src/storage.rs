@@ -17,7 +17,7 @@ use ts_rs::TS;
 use crate::auth::UserId;
 use crate::db::column_error;
 
-/// Most chats `GET /api/me/storage` lists.
+/// Most chats, and most deleted pages an org, `GET /api/me/storage` lists.
 const BIGGEST: i64 = 20;
 
 /// The limits the server's owner set, in bytes.
@@ -133,7 +133,8 @@ pub fn wiki_refused(used: Use, text: &str) -> Option<String> {
     (used.bytes + adds > limit).then(|| {
         format!(
             "This organization's wiki holds {}; this server's limit for an organization is {}. \
-             Delete pages with their history in the Wiki page to make room.",
+             Delete pages with their history in the Wiki page, or deleted pages' history in \
+             Settings → Usage, to make room.",
             size(used.bytes),
             size(limit)
         )
@@ -183,6 +184,9 @@ pub struct OrgWiki {
     pub wiki: Use,
     /// Each of its teams, biggest first.
     pub teams: Vec<TeamWiki>,
+    /// For the org's owners and admins, who manage its teams: its deleted pages, whose history
+    /// still counts, the `BIGGEST` first. Empty for anyone else.
+    pub deleted: Vec<DeletedPage>,
 }
 
 #[derive(Debug, PartialEq, Serialize, TS)]
@@ -191,6 +195,19 @@ pub struct TeamWiki {
     pub team_id: i64,
     pub name: String,
     pub bytes: u64,
+}
+
+/// A deleted page, which a manager deletes with its history (`wiki::purge`) to make room.
+#[derive(Debug, PartialEq, Serialize, TS)]
+#[ts(export)]
+pub struct DeletedPage {
+    pub team_id: i64,
+    pub path: String,
+    /// The deletion's, the page's newest: what the purge is made from.
+    pub revision: i64,
+    /// What the purge frees: the page's row and its history.
+    pub bytes: u64,
+    pub deleted_at: String,
 }
 
 /// What `user`'s chats and wikis hold, against `limits`. Its walk of the account's chat trees
@@ -219,16 +236,18 @@ pub fn storage(conn: &Connection, limits: Limits, user: UserId) -> rusqlite::Res
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let orgs: Vec<(i64, String, bool)> = conn
+    let orgs: Vec<(i64, String, bool, bool)> = conn
         .prepare(
-            "SELECT o.id, o.name, o.personal_of IS NOT NULL FROM orgs o
-             JOIN org_members m ON m.org_id = o.id AND m.user_id = ?1
+            "SELECT o.id, o.name, o.personal_of IS NOT NULL, m.role IN ('owner', 'admin')
+             FROM orgs o JOIN org_members m ON m.org_id = o.id AND m.user_id = ?1
              ORDER BY o.personal_of IS NULL, o.name, o.id",
         )?
-        .query_map([user.0], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .query_map([user.0], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
         .collect::<rusqlite::Result<_>>()?;
     let mut wikis = Vec::with_capacity(orgs.len());
-    for (org_id, name, personal) in orgs {
+    for (org_id, name, personal, manages) in orgs {
         let teams: Vec<TeamWiki> = conn
             .prepare(
                 "SELECT id, name, wiki_bytes FROM teams WHERE org_id = ?1
@@ -246,6 +265,26 @@ pub fn storage(conn: &Connection, limits: Limits, user: UserId) -> rusqlite::Res
             conn.query_row("SELECT operator FROM orgs WHERE id = ?1", [org_id], |row| {
                 row.get(0)
             })?;
+        let deleted = if manages {
+            conn.prepare(
+                "SELECT p.team_id, p.path, p.revision, 100 + p.revision_bytes, p.updated_at
+                 FROM wiki_pages p JOIN teams t ON t.id = p.team_id
+                 WHERE t.org_id = ?1 AND p.text IS NULL
+                 ORDER BY p.revision_bytes DESC, p.id LIMIT ?2",
+            )?
+            .query_map(params![org_id, BIGGEST], |row| {
+                Ok(DeletedPage {
+                    team_id: row.get(0)?,
+                    path: row.get(1)?,
+                    revision: row.get(2)?,
+                    bytes: bytes_at(row, 3)?,
+                    deleted_at: row.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?
+        } else {
+            Vec::new()
+        };
         wikis.push(OrgWiki {
             org_id,
             name,
@@ -255,6 +294,7 @@ pub fn storage(conn: &Connection, limits: Limits, user: UserId) -> rusqlite::Res
                 limit: (!operator).then_some(limits.wiki),
             },
             teams,
+            deleted,
         });
     }
     Ok(Storage {
@@ -1019,6 +1059,84 @@ pub(crate) mod tests {
             // The server's owner sees theirs with no limit.
             let owner = storage(conn, limits, UserId(1))?;
             assert_eq!((owner.chats.limit, owner.wikis[0].wiki.limit), (None, None));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn an_orgs_managers_see_its_deleted_pages_biggest_first_and_a_purge_frees_what_one_holds() {
+        let db = Db::open_in_memory().unwrap();
+        db.call_now(|conn| {
+            let conn: &Connection = conn;
+            let limits = Limits {
+                chats: 10_000_000,
+                wiki: 1_000_000,
+            };
+            insert_user(conn, "owner@example.com");
+            let bob = insert_user(conn, "bob@example.com");
+            let cat = insert_user(conn, "cat@example.com");
+            conn.execute_batch(
+                "INSERT INTO orgs (id, name) VALUES (50, 'Acme');
+                 INSERT INTO teams (id, org_id, name) VALUES (60, 50, 'One'), (61, 50, 'Two');",
+            )?;
+            conn.execute(
+                "INSERT INTO org_members (org_id, user_id, role)
+                 VALUES (50, ?1, 'admin'), (50, ?2, 'member')",
+                params![bob.0, cat.0],
+            )?;
+            let write = |team: i64, path: &str, text: Option<&str>| {
+                wiki::write(conn, limits, team, path, text, Author::Person(bob), None)
+                    .map(|written| written.unwrap())
+            };
+            // One deleted page more than are listed, across both teams, each written a character
+            // longer than the last; and a live page.
+            for n in 0..=BIGGEST {
+                let path = format!("p{n}");
+                let text = "x".repeat(usize::try_from(n).unwrap() + 1);
+                write(60 + n % 2, &path, Some(&text))?;
+                write(60 + n % 2, &path, None)?;
+            }
+            write(60, "live", Some("abc"))?;
+            let acme = |user| -> rusqlite::Result<OrgWiki> {
+                let wikis = storage(conn, limits, user)?.wikis;
+                Ok(wikis.into_iter().find(|org| org.org_id == 50).unwrap())
+            };
+
+            let seen = acme(bob)?;
+            assert_eq!(seen.deleted.len(), 20);
+            let first = &seen.deleted[0];
+            // Its row, its revision of 21 characters, and the deletion's.
+            assert_eq!(
+                (
+                    first.team_id,
+                    first.path.as_str(),
+                    first.revision,
+                    first.bytes
+                ),
+                (60, "p20", 2, 100 + (100 + 21) + 100)
+            );
+            assert!(seen.deleted.windows(2).all(|w| w[0].bytes >= w[1].bytes));
+            assert!(
+                seen.deleted
+                    .iter()
+                    .all(|page| !["p0", "live"].contains(&page.path.as_str())),
+                "past the 20th, and live pages, aren't listed"
+            );
+            assert_eq!(acme(cat)?.deleted, [], "a member sees none");
+
+            // A purge from the revision listed frees what the list said, and the next one shows.
+            assert_eq!(
+                wiki::purge(conn, first.team_id, &first.path, first.revision)?,
+                Some(Ok(()))
+            );
+            let after = acme(bob)?;
+            assert_eq!(after.wiki.bytes, seen.wiki.bytes - first.bytes);
+            assert_eq!(after.deleted.len(), 20);
+            assert_eq!(
+                after.deleted.last().map(|page| page.path.as_str()),
+                Some("p0")
+            );
             Ok(())
         })
         .unwrap();

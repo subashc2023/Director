@@ -160,13 +160,15 @@ With them, the cookie would have to be third-party, and webviews block or partit
     limit, what the account starts answers 409, and a running turn stops at its next model call
     (`Turn::reserve`, compaction's calls included) or before a harness worker's CLI starts.
   - An org's wiki (all its teams' pages and their history) is held to `DIRECTOR_WIKI_STORAGE_MB`
-    (128 MB) in `wiki::write`. A team's managers delete a page with its history to make room.
+    (128 MB) in `wiki::write`. A team's managers delete a page with its history to make room, a
+    live one in the Wiki page and a deleted one in Settings → Usage.
   - An account owns at most 5 orgs besides its personal one, and an org has at most 20 teams, so
     one account's bound is the chat limit plus 6 wiki limits.
   - The operator's account and its personal org are counted, never limited, and the caps don't
     apply to it.
-  - Settings → Usage shows both against their limits, with the 20 biggest chats
-    (`GET /api/me/storage`). The account menu warns from 80% (`AuthState.storage`).
+  - Settings → Usage shows both against their limits, with the 20 biggest chats and, for an
+    org's owners and admins, its 20 biggest deleted pages (`GET /api/me/storage`). The account
+    menu warns from 80% (`AuthState.storage`).
   - Deleting frees room under the limit at once, not disk: SQLite reuses the pages, and nothing
     runs `VACUUM`.
 

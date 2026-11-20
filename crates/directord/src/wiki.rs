@@ -1829,7 +1829,8 @@ mod tests {
     fn wiki_full(held: &str) -> String {
         format!(
             "This organization's wiki holds {held}; this server's limit for an organization is \
-             1.0 MB. Delete pages with their history in the Wiki page to make room."
+             1.0 MB. Delete pages with their history in the Wiki page, or deleted pages' history \
+             in Settings → Usage, to make room."
         )
     }
 
