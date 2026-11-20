@@ -8,7 +8,7 @@ import type { HeldAsk } from "../bindings/HeldAsk";
 import type { WikiPages } from "../bindings/WikiPages";
 import { reviewLabel, ROLE_NAMES } from "../labels";
 import { timeAgo } from "../format";
-import { boardDot, boardText, PAUSED } from "../status";
+import { boardDot, PAUSED } from "../status";
 import { StatusDot } from "../status-dot";
 import { Loaded, useAction, useLoad } from "../load";
 import { formatUsd } from "../money";
@@ -184,7 +184,7 @@ function AgentRow({ agent, all, titles }: { agent: BoardAgent; all: BoardAgent[]
   const money =
     agent.spent === null ? null : agent.budget === null ? formatUsd(agent.spent) : `${formatUsd(agent.spent)} of ${formatUsd(agent.budget)}`;
   const meta = [
-    boardText(agent.state, titles),
+    dot?.label ?? "Idle",
     agent.machine === null ? agent.model : `${agent.model} on ${agent.machine}`,
     money,
     timeAgo(agent.last_active),

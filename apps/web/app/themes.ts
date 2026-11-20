@@ -20,6 +20,8 @@ export type TokenName =
   | "success"
   | "success-tint"
   | "danger-tint"
+  | "info"
+  | "info-tint"
   | "tool"
   | "bubble"
   | "on-bubble"
@@ -38,7 +40,7 @@ export type TokenName =
   | "backdrop";
 
 /** Tokens computed from the palette and accent rather than listed in them. */
-type Derived = "accent" | "on-accent" | "on-bubble" | "success-tint" | "danger-tint";
+type Derived = "accent" | "on-accent" | "on-bubble" | "success-tint" | "danger-tint" | "info-tint";
 
 export interface Palette {
   id: string;
@@ -74,6 +76,7 @@ export const PALETTES: readonly Palette[] = [
       "fg-muted": "#52525b",
       danger: "#b91c1c",
       success: "#166534",
+      info: "#0369a1",
       tool: "#6d28d9",
       bubble: "#2563eb",
       "glow-1": "#1d4ed8",
@@ -103,6 +106,7 @@ export const PALETTES: readonly Palette[] = [
       "fg-muted": "#57534e",
       danger: "#b91c1c",
       success: "#166534",
+      info: "#0369a1",
       tool: "#6d28d9",
       bubble: "#2563eb",
       "glow-1": "#1d4ed8",
@@ -132,6 +136,7 @@ export const PALETTES: readonly Palette[] = [
       "fg-muted": "#a1a1aa",
       danger: "#f87171",
       success: "#4ade80",
+      info: "#22d3ee",
       tool: "#c4b5fd",
       bubble: "#2f6fe4",
       "glow-1": "#60a5fa",
@@ -161,6 +166,7 @@ export const PALETTES: readonly Palette[] = [
       "fg-muted": "#9a9aa3",
       danger: "#ff7a7a",
       success: "#4ade80",
+      info: "#22d3ee",
       tool: "#c4b5fd",
       bubble: "#2f6fe4",
       "glow-1": "#60a5fa",
@@ -190,6 +196,7 @@ export const PALETTES: readonly Palette[] = [
       "fg-muted": "#9aa4b2",
       danger: "#ff8a80",
       success: "#4ade80",
+      info: "#22d3ee",
       tool: "#c4b5fd",
       bubble: "#2f6fe4",
       "glow-1": "#60a5fa",
@@ -235,7 +242,7 @@ function onAccent(accent: string): string {
   return ink >= paper ? INK : PAPER;
 }
 
-/** How much of a status colour tints a finished tool call's block. */
+/** How much of a status colour tints a tool call's block. */
 const TINT = 0.14;
 
 /** `top` laid over `base` at `alpha`, as #rrggbb, so the contrast check can test the result. */
@@ -250,7 +257,7 @@ function mix(top: string, base: string, alpha: number): string {
 
 export function themeTokens(palette: Palette, accent: Accent): Record<TokenName, string> {
   const fill = palette.mode === "light" ? accent.light : accent.dark;
-  const { surface, success, danger } = palette.colors;
+  const { surface, success, danger, info } = palette.colors;
   return {
     ...palette.colors,
     accent: fill,
@@ -258,5 +265,6 @@ export function themeTokens(palette: Palette, accent: Accent): Record<TokenName,
     "on-bubble": onAccent(palette.colors.bubble),
     "success-tint": mix(success, surface, TINT),
     "danger-tint": mix(danger, surface, TINT),
+    "info-tint": mix(info, surface, TINT),
   };
 }

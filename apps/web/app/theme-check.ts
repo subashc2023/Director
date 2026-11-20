@@ -8,8 +8,8 @@ type Tokens = Record<TokenName, string>;
 
 const SURFACES: readonly TokenName[] = ["bg", "surface", "surface-2", "raised", "control"];
 const SEGMENTS: readonly TokenName[] = ["seg-system", "seg-tools", "seg-messages"];
-/** A finished tool call's background when it is filled; its text and controls sit on it. */
-const TINTS: readonly TokenName[] = ["success-tint", "danger-tint"];
+/** A tool call's background when it is filled (running, ok or failed); its text and controls sit on it. */
+const TINTS: readonly TokenName[] = ["success-tint", "danger-tint", "info-tint"];
 /** The stops of the gradient that "Thinking" is written in: each one is text. */
 const GLOWS: readonly TokenName[] = ["glow-1", "glow-2", "glow-3", "glow-4"];
 
@@ -26,6 +26,7 @@ const CONTRAST_RULES: readonly ContrastRule[] = [
   { fg: "fg-muted", on: SURFACES, min: 4.5 },
   { fg: "danger", on: SURFACES, min: 4.5 },
   { fg: "success", on: SURFACES, min: 4.5 },
+  { fg: "info", on: [...SURFACES, ...TINTS], min: 4.5 },
   { fg: "fg", on: TINTS, min: 7 },
   { fg: "fg-muted", on: TINTS, min: 4.5 },
   { fg: "success", on: ["success-tint"], min: 4.5 },
@@ -45,13 +46,15 @@ const CONTRAST_RULES: readonly ContrastRule[] = [
 // OKLab Euclidean distance (about 1 from black to white; 0.02 is a just-noticeable difference).
 // Segments sit side by side in a bar, so 0.1 (clearly different hues or lightness) keeps three
 // neighbours readable. Accent vs danger is stricter, 0.12, because mixing up "primary action"
-// with "error" costs more than mixing up two meter segments.
+// with "error" costs more than mixing up two meter segments. `info` (running) sits beside the
+// accent (needs you), success, danger and the user's bubble, so it keeps the segments' 0.1 from each.
 const MIN_SEGMENT_DISTANCE = 0.1;
 const MIN_ACCENT_DANGER_DISTANCE = 0.12;
+const INFO_NEIGHBOURS: readonly TokenName[] = ["accent", "bubble", "success", "danger"];
 
 const HEX = /^#[0-9a-f]{6}$/i;
 const HEX_TOKENS: readonly TokenName[] = [
-  "bg", "surface", "surface-2", "raised", "control", "fg", "fg-muted", "danger", "success", "tool",
+  "bg", "surface", "surface-2", "raised", "control", "fg", "fg-muted", "danger", "success", "info", "tool",
   "line", "line-strong", "accent", "on-accent", "bubble", "on-bubble", ...SEGMENTS, ...TINTS, ...GLOWS,
 ];
 
@@ -123,6 +126,12 @@ export function themeProblems(
       const d = distance(t.accent, t.danger);
       if (d < MIN_ACCENT_DANGER_DISTANCE) {
         problems.push(`${label}: accent vs danger distance is ${d.toFixed(3)}, needs ${MIN_ACCENT_DANGER_DISTANCE}`);
+      }
+      for (const other of INFO_NEIGHBOURS) {
+        const d = distance(t.info, t[other]);
+        if (d < MIN_SEGMENT_DISTANCE) {
+          problems.push(`${label}: info vs ${other} distance is ${d.toFixed(3)}, needs ${MIN_SEGMENT_DISTANCE}`);
+        }
       }
     }
   }

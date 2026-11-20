@@ -1,61 +1,84 @@
 import type { BoardState } from "./bindings/BoardState";
+import type { KeyInfo } from "./bindings/KeyInfo";
+import type { Machine } from "./bindings/Machine";
 import type { Paused } from "./bindings/Paused";
 import type { Session } from "./bindings/Session";
 
 /**
- * Statuses as one vocabulary: what a chat or an agent is doing, as a dot's tone, shape and words.
- * Pure, so `node --test` runs it; `StatusDot` draws the result.
+ * Statuses as one vocabulary, the same in the chat list, on the Agents page, for machines and for
+ * keys: a dot's tone, shape and words. Running is `info`, what waits for you is the accent, and a
+ * pause, a wait or an ask an agent holds is muted. Pure, so `node --test` runs it; `StatusDot`
+ * draws the result.
  */
-export type Tone = "accent" | "muted";
+export type Tone = "info" | "accent" | "muted" | "success" | "danger";
 
 export interface Dot {
   tone: Tone;
   shape: "pulse" | "solid" | "ring";
-  /** What the dot means, for screen readers. */
+  /** What the dot means, for screen readers and its tooltip. */
   label: string;
 }
 
-/** Why an agent paused, as the Agents page words it. */
+/** Why an agent paused, in the words its dot and the Agents page use. */
 export const PAUSED: Record<Paused, string> = { stopped: "Stopped", unattended: "Out of turns", budget: "Out of budget" };
 
-/** A chat in the list: working, asking for a decision, paused, or waiting for its timer or a background command; null when idle. */
-export function sessionDot(session: Session): Dot | null {
-  if (session.running) return { tone: "accent", shape: "pulse", label: "working" };
-  if (session.awaiting_approval !== null) return { tone: "accent", shape: "ring", label: "needs approval" };
-  if (session.paused !== null) return { tone: "muted", shape: "solid", label: "paused" };
-  if (session.timer !== null || session.jobs.length > 0) return { tone: "muted", shape: "ring", label: "waiting" };
+const WORKING: Dot = { tone: "info", shape: "pulse", label: "Working" };
+const NEEDS_YOU: Dot = { tone: "accent", shape: "solid", label: "Needs you" };
+const WAITING: Dot = { tone: "muted", shape: "ring", label: "Waiting" };
+const paused = (why: Paused): Dot => ({ tone: "muted", shape: "solid", label: PAUSED[why] });
+/** An ask an agent holds for one of its hires, named by the holder's title. */
+const asks = (holder: number, titles: ReadonlyMap<number, string>): Dot => ({
+  tone: "muted",
+  shape: "ring",
+  label: `Asks ${titles.get(holder) ?? `#${holder}`}`,
+});
+
+/**
+ * A chat in the list: working, then an ask (yours, or one an agent holds), then paused, then
+ * waiting for its timer or a background command; null when idle. `titles` names the chats by id.
+ */
+export function sessionDot(session: Session, titles: ReadonlyMap<number, string>): Dot | null {
+  if (session.running) return WORKING;
+  if (session.awaiting_approval !== null) {
+    return session.awaiting_with === null ? NEEDS_YOU : asks(session.awaiting_with, titles);
+  }
+  if (session.paused !== null) return paused(session.paused);
+  if (session.timer !== null || session.jobs.length > 0) return WAITING;
   return null;
 }
 
-/** What an agent on the Agents page is doing, in a word or two; an ask names who holds it. */
-export function boardText(state: BoardState, titles: ReadonlyMap<number, string>): string {
+/** An agent on the Agents page, as `sessionDot` words a chat; null when idle. */
+export function boardDot(state: BoardState, titles: ReadonlyMap<number, string>): Dot | null {
   switch (state.kind) {
     case "working":
-      return "Working";
+      return WORKING;
     case "asking":
-      return state.held_by === null ? "Asks you" : `Asks ${titles.get(state.held_by) ?? `#${state.held_by}`}`;
+      return state.held_by === null ? NEEDS_YOU : asks(state.held_by, titles);
     case "paused":
-      return PAUSED[state.why];
+      return paused(state.why);
     case "waiting":
-      return "Waiting";
+      return WAITING;
     case "idle":
-      return "Idle";
+      return null;
   }
 }
 
-/** An agent's dot on the Agents page, worded as `boardText`; null when idle. */
-export function boardDot(state: BoardState, titles: ReadonlyMap<number, string>): Dot | null {
-  const label = boardText(state, titles);
-  switch (state.kind) {
-    case "working":
-      return { tone: "accent", shape: "pulse", label };
-    case "asking":
-      return { tone: "accent", shape: "ring", label };
-    case "paused":
-      return { tone: "muted", shape: "solid", label };
-    case "waiting":
-      return { tone: "muted", shape: "ring", label };
-    case "idle":
-      return null;
+/** A machine: online, or offline. */
+export function machineDot(machine: Pick<Machine, "online">): Dot {
+  return machine.online
+    ? { tone: "success", shape: "solid", label: "Online" }
+    : { tone: "muted", shape: "ring", label: "Offline" };
+}
+
+/** A provider key: set (saved or from the environment), not set, or saved but unreadable. */
+export function keyDot(key: Pick<KeyInfo, "source">): Dot {
+  switch (key.source) {
+    case "saved":
+    case "environment":
+      return { tone: "success", shape: "solid", label: "Set" };
+    case "missing":
+      return { tone: "muted", shape: "ring", label: "Not set" };
+    case "unreadable":
+      return { tone: "danger", shape: "solid", label: "Unreadable" };
   }
 }

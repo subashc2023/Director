@@ -14,6 +14,8 @@ import { HARNESS_LABELS } from "./harnesses";
 import { errorText, Loaded, useAction } from "./load";
 import { useShell } from "./shell-state";
 import { formatDateTime } from "./format";
+import { machineDot } from "./status";
+import { StatusDot } from "./status-dot";
 
 /** How often the list reloads while the tab is open, so a machine that joins or stops shows. */
 const REFRESH_MS = 5000;
@@ -225,15 +227,18 @@ function MachineRow({
         <ModelTeams machine={machine} onChange={onChange} />
       </td>
       <td>
-        {machine.online ? (
-          machine.offers_models ? (
-            "Online · offers models"
+        <span className="status-line">
+          <StatusDot dot={machineDot(machine)} />
+          {machine.online ? (
+            machine.offers_models ? (
+              "Online · offers models"
+            ) : (
+              "Online"
+            )
           ) : (
-            "Online"
-          )
-        ) : (
-          <span className="muted">Offline · last seen {formatDateTime(machine.last_seen_at)}</span>
-        )}
+            <span className="muted">Offline · last seen {formatDateTime(machine.last_seen_at)}</span>
+          )}
+        </span>
         {machine.online && machine.lock.state !== "off" && (
           <div className="row">
             <span>

@@ -262,8 +262,9 @@ function ToolRow({
   else if (approval !== null) status = "waiting";
   else status = running ? "running…" : "no result";
   const tone = result === null ? "" : result.is_error ? " error" : " ok";
-  // Finished calls are green or red, as a block or a border (the toolStyle preference).
-  const outcome = result === null ? (asking ? " asking" : "") : result.is_error ? " failed" : " ok";
+  // A running call is `info`, finished ones green or red, as a block or a border (the toolStyle preference).
+  const outcome =
+    result !== null ? (result.is_error ? " failed" : " ok") : asking ? " asking" : approval === null && running ? " running" : "";
   return (
     <div className={`call${outcome}${whole ? " whole" : ""}`}>
       <div className="call-line">

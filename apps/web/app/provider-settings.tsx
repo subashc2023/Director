@@ -7,6 +7,8 @@ import { Loaded, useAction, useLoad } from "./load";
 import { OpenRouterPanel } from "./openrouter-panel";
 import { useShell } from "./shell-state";
 import { useSubmit, value } from "./form";
+import { keyDot } from "./status";
+import { StatusDot } from "./status-dot";
 
 /**
  * The keys of a team the account manages, its personal team first: where each key in use comes
@@ -118,7 +120,8 @@ function KeyForm({
   const error = save.error ?? removal.error;
   return (
     <form className="stack key-form" onSubmit={(event) => void save.onSubmit(event)}>
-      <div>
+      <div className="status-line">
+        <StatusDot dot={keyDot(info)} />
         <strong>{info.label}</strong> <span className="muted small">· {info.used_for}</span>
       </div>
       <p className={info.source === "unreadable" ? "error small" : "muted small"}>{keyStatus(info)}</p>

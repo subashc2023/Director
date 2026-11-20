@@ -1010,6 +1010,7 @@ main[data-fill] {
 
 /* A status (status.ts): its tone is the colour, its shape a filled square, a pulsing one or an outline. */
 .dot {
+  display: inline-block;
   flex: none;
   width: 8px;
   height: 8px;
@@ -1027,8 +1028,26 @@ main[data-fill] {
   border: 2px solid;
 }
 
+.dot[data-tone="info"] {
+  color: var(--info);
+}
+
 .dot[data-tone="accent"] {
   color: var(--accent);
+}
+
+.dot[data-tone="success"] {
+  color: var(--success);
+}
+
+.dot[data-tone="danger"] {
+  color: var(--danger);
+}
+
+/* A dot before the words it goes with, in their line: a machine's state, a key's name. */
+.status-line > .dot {
+  margin-inline-end: var(--space-3);
+  vertical-align: 0.05em;
 }
 
 .dot[data-tone="muted"] {
@@ -2640,8 +2659,8 @@ dialog.sheet::backdrop {
 /*
  * A tool call: a wrench, its name, arguments and status on one line; an arrow, its result and how
  * long the tool ran on the next. Each line is cut to fit; `whole` (opened, or waiting for approval) wraps both in full,
- * one argument a line. A finished call is green (ok) or red (failed): a tinted block and border,
- * or, with data-tool-style="outline" on <html>, the border only.
+ * one argument a line. A running call is `info`, a finished one green (ok) or red (failed): a
+ * tinted block and border, or, with data-tool-style="outline" on <html>, the border only.
  */
 .call {
   padding: var(--space-2) var(--space-4);
@@ -2660,7 +2679,12 @@ dialog.sheet::backdrop {
   background: var(--danger-tint);
 }
 
-:root[data-tool-style="outline"] .call:is(.ok, .failed) {
+.call.running {
+  border-color: var(--info);
+  background: var(--info-tint);
+}
+
+:root[data-tool-style="outline"] .call:is(.ok, .failed, .running) {
   background: var(--surface-2);
 }
 

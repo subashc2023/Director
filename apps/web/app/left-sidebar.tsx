@@ -129,18 +129,19 @@ export function deleteQuestion(chat: Session, all: Session[]): string {
  */
 function ChatList() {
   const { sessions, refreshSessions } = useShell();
-  const list = (all: Session[], chats: Session[]) => (
+  const list = (all: Session[], titles: Map<number, string>, chats: Session[]) => (
     <ul className="nav-list">
       {chats
         .flatMap((chat) => tree(all, chat))
         .map((row) => (
-          <ChatRow key={row.session.id} row={row} all={all} />
+          <ChatRow key={row.session.id} row={row} all={all} titles={titles} />
         ))}
     </ul>
   );
   let shown = null;
   if (sessions.status === "ready") {
     const all = sessions.data;
+    const titles = new Map(all.map((s) => [s.id, s.title]));
     const chats = all.filter((s) => s.parent_id === null);
     const starred = chats.filter((s) => s.starred && !s.archived);
     const archived = chats.filter((s) => s.archived);
@@ -152,17 +153,18 @@ function ChatList() {
           {starred.length > 0 && (
             <>
               <h3 className="nav-group">Starred</h3>
-              {list(all, starred)}
+              {list(all, titles, starred)}
             </>
           )}
           {list(
             all,
+            titles,
             chats.filter((s) => !s.starred && !s.archived),
           )}
           {archived.length > 0 && (
             <details className="nav-archived">
               <summary>Archived</summary>
-              {list(all, archived)}
+              {list(all, titles, archived)}
             </details>
           )}
         </>
@@ -181,8 +183,8 @@ function ChatList() {
 }
 
 /** One chat in the list; a chat nobody hired has its menu beside it. */
-function ChatRow({ row: { session, depth }, all }: { row: Row; all: Session[] }) {
-  const dot = sessionDot(session);
+function ChatRow({ row: { session, depth }, all, titles }: { row: Row; all: Session[]; titles: Map<number, string> }) {
+  const dot = sessionDot(session, titles);
   return (
     <li className="nav-row" style={{ paddingInlineStart: `${depth * 14}px` }}>
       <NavLink to={`/chat/${session.id}`}>
