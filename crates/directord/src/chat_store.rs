@@ -383,13 +383,7 @@ pub fn refresh_context(
         None => None,
     };
     let (kind, text) = match (before, frozen) {
-        (Some(before), Some(frozen))
-            if before.snapshot.role == now.snapshot.role
-                && now
-                    .tool_specs
-                    .iter()
-                    .all(|tool| frozen.iter().any(|old| old.name == tool.name)) =>
-        {
+        (Some(before), Some(frozen)) if !checkpoint(&before, &frozen, &now) => {
             now.snapshot.tools_off = frozen
                 .iter()
                 .filter(|old| !now.tool_specs.iter().any(|tool| tool.name == old.name))
@@ -412,6 +406,18 @@ pub fn refresh_context(
         params![session, kind, text, json],
     )?;
     Ok(())
+}
+
+/// Whether a message with the chat's context `now` (as its settings give it) needs a fresh system
+/// prompt, on a branch whose newest system or context entry records `before` and whose newest
+/// system entry froze the tools `frozen`: the chat's role isn't the one it was told (a plain chat
+/// that became the Director's), or it is offered a tool `frozen` lacks.
+fn checkpoint(before: &ChatContext, frozen: &[ToolSpec], now: &ChatContext) -> bool {
+    before.snapshot.role != now.snapshot.role
+        || !now
+            .tool_specs
+            .iter()
+            .all(|tool| frozen.iter().any(|old| old.name == tool.name))
 }
 
 /// What a branch's newest system entry froze: the system prompt and the tools its calls send.
