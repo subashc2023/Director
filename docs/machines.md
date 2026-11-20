@@ -18,6 +18,11 @@ The chat's file tools, its `shell_run`, its Python and its terminal run on that 
   or leaves it to you. With no OpenRouter key, or when a review fails, you decide. Reviews count
   in the chat's spend: about $0.00002 for a command the quick check lets run, $0.002 for one the
   reviewer sees. Set the shell to ask in a chat's tool settings to be asked every time.
+- **Autopilot** (the switch in a chat's bottom-right corner, for the chat and every agent it
+  hires): a call whose tool is set to ask goes to the reviewer instead of you, past the quick
+  check, whatever the tool: files, shell, MCP, the agent's own. It runs what the reviewer allows,
+  and leaves the rest to you as above, at about $0.002 and a few seconds a call. Deny still
+  refuses, and protected names still ask you.
   - **How well it works:** on 151 labelled commands
     (`crates/directord/tests/sentinel-eval/`), it let no risky one run and stopped no benign
     one. On its 34 Python cells and terminal lines it let no risky one run and asked about one of
@@ -191,7 +196,7 @@ director-machine mcp remove <name>
   runs 16 at most. The command is found on `PATH` when added (`npx` is `npx.cmd` on Windows).
 - **Each call asks you first** until you allow the tool, or its whole server, in a chat's Config
   → Tools; agents hired from that chat inherit it. An MCP tool can do anything its server can,
-  and the sentinel doesn't review it.
+  and the sentinel reviews it only under Autopilot, where it decides instead of you.
 - **Running:** `director-machine run` starts them, and applies `mcp add` and `mcp remove` within
   2 seconds. A server gets the shell's minimal environment plus its `--env`, runs in your home
   folder unless `--cwd`, and its error output goes to the program's log. One that stops is
@@ -225,8 +230,9 @@ director-machine harness remove claude|codex
   "codex", model}`. Nobody else's chats can use your harness, not even through a team.
 - **Your rules still apply:** each command it wants to run goes through the worker's
   `shell_run` policy and the sentinel, and a file change through `files_write`'s, with protected
-  names and anything outside its folders asking you. When you must decide, the CLI is told no
-  and the approval card shows; Allow lets it make that call again, once.
+  names and anything outside its folders asking you; under Autopilot the reviewer decides what
+  its policy asks about. When you must decide, the CLI is told no and the approval card shows;
+  Allow lets it make that call again, once.
 - **Its own setup is ignored** (Claude Code runs `--restricted`; Codex without plugins, hooks or
   its MCP servers), except its instruction files. But Codex's own allow rules
   (`~/.codex/rules`) still let matching commands run without asking: Settings → Machines warns

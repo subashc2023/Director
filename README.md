@@ -26,7 +26,9 @@ that runs on each computer, wired together end to end. They support these featur
   it pauses for your next one. Managers hire managers and workers, down to six levels below the
   Director. An agent's tool call that needs a decision goes to the agent that hired it, which allows
   it, denies it or passes it up; what reaches you waits on the Agents page, beside every agent of
-  yours and what each is doing (Settings → Director can send every ask to you). The count of asks
+  yours and what each is doing (Settings → Director can send every ask to you). With a chat's
+  Autopilot on (its bottom-right corner), the sentinel decides its tree's asks instead, leaving
+  you only what it can't settle or a protected name. The count of asks
   you hold plus paused chats shows on the Agents item in the left strip, in the tab's title ("(2)
   Director") and, where the browser supports it, on the installed app's icon. Agents file what gets
   in their way as papercuts/ pages in the wiki. Stop on an agent stops and pauses everything below

@@ -667,11 +667,12 @@ description that passes it raises the number in the same change, with the reason
     anyway. A chat already under way keeps sending them until its next system entry (in The chat),
     and its next message tells the model which are off.
   - Each tool is allow (the default), ask or deny; an MCP tool asks by default, since the
-    sentinel doesn't review it (`tools::default_policy`), and a policy is stored only where it
+    sentinel reviews it only under Autopilot (`tools::default_policy`), and a policy is stored only where it
     differs from its tool's default. A denied tool isn't offered either (`prompt::offered`), so a
     model never believes it has one it can't call; as with a hidden toolset, a chat under way
     keeps sending it until its next system entry, is told it's off, and a call is refused.
   - **Ask** ends the turn and stores the waiting call on the session. Nothing waits in memory.
+    Under Autopilot the sentinel decides it first (The sentinel, below).
   - The user's decision goes to `POST /api/sessions/:id/decision`. Allow resumes the turn with
     that call. Deny answers it and ends the turn. A new message instead answers it "not run".
   - **Asks go up** (`plans/the-company.md`, migration 48). A hired agent's ask goes first to the
@@ -712,6 +713,18 @@ description that passes it raises the number in the same change, with the reason
   `plans/robust-tools.md`). A write to a protected name (a `.env` file, a key, anything inside
   `.git`) always asks the user. The machine says so when asked to run it, and the reviewer then sees
   it, skipping the cheap stage, so the question carries a summary; a denial stands.
+- **Autopilot** (`plans/autopilot.md`, migration 56): a switch on a chat nobody hired, read for its
+  whole tree from the root (`chat_sessions.autopilot`, the bottom-right corner). On, a call whose
+  policy asks goes to the sentinel instead of waiting: the rules (`sentinel::asked`: a hardline
+  still denies), then straight to the reviewer, past the cheap stage, whose threshold was set on
+  allowed shell calls only. That holds for any tool: a machine's (`machine_tool`, MCP included,
+  then sent as an allowed call, so the machine still checks its path and asks about a protected
+  name), the daemon's own (`reviewed_daemon_tool`, its review linked to its result) and a harness
+  worker's command or file change inside its folders. The reviewer's verdict is the same as for an
+  allowed call; leaving it to the user waits as an ask does. Deny still refuses, Allow is reviewed
+  as without Autopilot, and a protected ask (a protected name, the guarded wiki pages and notes, a
+  URL only the model wrote, a harness worker's path outside its folders) still goes to the user
+  unreviewed. Off, nothing changes.
 
 ## Agents
 

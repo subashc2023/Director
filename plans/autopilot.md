@@ -291,3 +291,23 @@ Then the paid checks, if you approve them.
   path outside or protected still waits. `HarnessTurn::review` holds the verdict handling both
   share. The test covers a command, a change and a protected change on a Codex worker; turning
   off either arm fails it.
+- **Step 6.** Web: the third switch, the draft's state sent with the new chat, PATCH on a chat,
+  disabled on a hire, read from the session list (fresher, as pause and timer are). Two changes
+  from the plan, both found by the end-to-end run:
+  - **No wrap on a phone:** below 720px the collapsed corner is hidden, so a phone never shows the
+    square. The three glyphs are the inline size (14px), since three at 16px filled the 59px
+    desktop square to its edges.
+  - **The open corner is smaller:** at the panel's default 360px the three switches wrapped, and
+    on a phone two rows overflowed the 3rem bar by 5px. Small type and tighter steps make one row
+    down to a 375px phone, and a 4px row gap lets two rows fit the bar on a narrower one.
+- **Step 7.** Docs: ARCHITECTURE (policies, the sentinel), machines.md, README, and the agents'
+  manual (tools, roles-and-hiring). Free end-to-end run (scratchpad `autopilot/qa.mjs`: fake
+  model, QA daemon on 7797 with its own data folder, headless Edge): 23 checks pass. A chat
+  started from a draft with Autopilot on gets it; its wiki_list ask (set to ask) went to the
+  sentinel, which had no key and left it to the user with that reason, shown on the page; the
+  corner turns it off and on, saved; a chat with it off waits unreviewed; the collapsed square
+  names all three and dims the plane when off; the open corner holds one row at 1440px and on
+  390px and 375px phones; no page errors.
+  - Not verified: a hire's disabled switch in the browser (the API refusal and the live read are
+    in the Rust tests); a light-theme phone screenshot, which headless Edge drew black while the
+    light tokens were set (the desktop light screenshots are right; not this change's code).

@@ -82,7 +82,7 @@ Agents' messages may start at most 100 turns by default in a tree of agents sinc
 
 ## Asks
 
-When a hired agent's tool call needs a decision (its policy is ask, or the sentinel leaves it to the user), the agent's turn stops, and the ask comes to the agent that hired it: a message that names the agent, the call and why it asks. Answer it with agents_decide:
+When a hired agent's tool call needs a decision (its policy is ask and the user hasn't turned on Autopilot, or the sentinel leaves it to the user), the agent's turn stops, and the ask comes to the agent that hired it: a message that names the agent, the call and why it asks. Answer it with agents_decide:
 
 - allow: the call runs, the agent is told you allowed it, with your note, and its turn goes on;
 - deny: the call gets your note as its error, and the agent's turn ends, so it reports;
