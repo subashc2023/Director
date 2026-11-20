@@ -711,3 +711,7 @@ Each is one commit and leaves `pnpm check` green, unless marked otherwise.
       - 152 passed, the new test among them;
       - `kernel.py` checks out as `i/lf w/lf`.
       I didn't run the rest of `pnpm check`.
+  - **Change requested** (your "Yes, comment", 2026-11-20 00:06 UTC): I commented on pull
+    request 2 (issuecomment-7025833181), asking for the test's message to say to delete the
+    file and check it out again. The next pass makes the change on the same branch (the type's
+    step 1); starting it is a paid run, and waits for your word.
