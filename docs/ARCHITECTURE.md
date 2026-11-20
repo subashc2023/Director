@@ -403,10 +403,10 @@ turned on at the computer, so a stolen login or a compromised server can't open 
   (`plans/append-only-requests.md`). When any of those differ at a later message, a `context`
   entry saying what changed comes with that message, and the model gets it ahead of the
   message's text. A tool offered that the system entry didn't freeze (a toolset shown again, a
-  chat's first folder, a tool a new build adds) writes a fresh system entry instead, as a
-  compaction does; a build's new wording of a tool waits for that. Both kinds show in the
-  transcript, folded. A branch from before system entries, or from before frozen tools, gets
-  them with its next message.
+  tool no longer denied, a chat's first folder, a tool a new build adds) writes a fresh system
+  entry instead, as a compaction does; a build's new wording of a tool waits for that. Both
+  kinds show in the transcript, folded. A branch from before system entries, or from before
+  frozen tools, gets them with its next message.
 - **Instruction files and skills** are read when a message is stored, in one round trip to the
   computer holding the folders (`Op::LoadContext`, `director-machine/src/context.rs`): the
   first of `AGENTS.md` or `CLAUDE.md` in each folder and its parents within what that computer
@@ -645,8 +645,9 @@ description that passes it raises the number in the same change, with the reason
     and its next message tells the model which are off.
   - Each tool is allow (the default), ask or deny; an MCP tool asks by default, since the
     sentinel doesn't review it (`tools::default_policy`), and a policy is stored only where it
-    differs from its tool's default. Deny keeps the tool offered and answers each call with an
-    error.
+    differs from its tool's default. A denied tool isn't offered either (`prompt::offered`), so a
+    model never believes it has one it can't call; as with a hidden toolset, a chat under way
+    keeps sending it until its next system entry, is told it's off, and a call is refused.
   - **Ask** ends the turn and stores the waiting call on the session. Nothing waits in memory.
   - The user's decision goes to `POST /api/sessions/:id/decision`. Allow resumes the turn with
     that call. Deny answers it and ends the turn. A new message instead answers it "not run".
@@ -771,8 +772,9 @@ Config changes its own.
   (`chat_sessions.agent_type`), and the agent's prompt says the type's text in place of the
   plain role's, then Director's own lines: its job and the report. A type's tools only
   take away from the hirer's: a toolset with none of them is hidden, and the rest of a shown
-  one are denied, an MCP server on the hire's machine counting as a toolset. Its model comes
-  after the call's `model` or `tier`, and a tier left unset is the hirer's model.
+  one are denied, so the hire is offered none outside its type's, an MCP server on the hire's
+  machine counting as a toolset. Its model comes after the call's `model` or `tier`, and a
+  tier left unset is the hirer's model.
 - **The team wiki** (`wiki.rs`, migration 39). Pages a team's people and agents share, in the
   database so every member reaches them whatever machine they use: a path (lowercase segments of
   `a-z0-9._-` joined by `/`, at most 200 characters) and its text (at most 64,000 characters; 2,000

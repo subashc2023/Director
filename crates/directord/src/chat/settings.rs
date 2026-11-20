@@ -304,7 +304,7 @@ impl Chat {
             })
             .await?;
         let offered = offered(
-            &shown.hidden_toolsets,
+            &shown,
             (!folders.is_empty(), role),
             machine.as_ref(),
             &mcp,

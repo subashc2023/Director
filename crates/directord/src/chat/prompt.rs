@@ -74,7 +74,7 @@ fn fallback_prompt(
 /// again, and what runs.
 pub(super) fn offered_tools(settings: &sessions::Settings, keys: &Keys) -> Vec<ToolSpec> {
     offered(
-        &settings.tools.hidden_toolsets,
+        &settings.tools,
         (!settings.folders.is_empty(), settings.role),
         settings.machine.as_ref(),
         &settings.mcp,
@@ -87,13 +87,14 @@ pub(super) fn searches(keys: &Keys, team: Option<Team>) -> bool {
     team.is_some_and(|team| keys.get(team, providers::TAVILY_KEY_VAR).is_some())
 }
 
-/// The tools offered to a session that hides the toolsets `hidden`, does or doesn't hold a
-/// folder, and has `role`, which says whether it hires and is a chat with the Director
+/// The tools offered to a session with the tool settings `settings`, which does or doesn't hold
+/// a folder, and has `role`, which says whether it hires and is a chat with the Director
 /// (`tools::offered_specs`), on `machine` (`None`: this computer), whose MCP servers are `mcp`,
 /// and whose team can or can't search (`searches`): the built-in tools, then the MCP servers'
-/// (`tools::mcp_specs`).
+/// (`tools::mcp_specs`), less those its toolsets hide or its policies deny. A denied call is
+/// refused (`tool_calls::gate`), so a model offered the tool would believe it has one it hasn't.
 pub(super) fn offered(
-    hidden: &[String],
+    settings: &ToolSettings,
     (has_folders, role): (bool, Option<Role>),
     machine: Option<&OnMachine>,
     mcp: &[McpServer],
@@ -101,10 +102,12 @@ pub(super) fn offered(
 ) -> Vec<ToolSpec> {
     let directs = role == Some(Role::Foreman);
     let hires = agents::hires(role);
+    let hidden = &settings.hidden_toolsets;
     let mut offered = tools::offered_specs(hidden, has_folders, (hires, directs), searches);
     if let Some(machine) = machine {
         offered.extend(tools::mcp_specs(&machine.name, mcp, hidden));
     }
+    offered.retain(|tool| settings.policy(&tool.name) != Policy::Deny);
     offered
 }
 
@@ -372,7 +375,6 @@ mod tests {
         assert_eq!(
             h.request_tools(1).unwrap(),
             [
-                "history_search",
                 "history_read",
                 "wiki_list",
                 "wiki_read",
@@ -469,6 +471,58 @@ mod tests {
             h.request_tools(1).unwrap(),
             [&before[..], &["wake_after"], &after].concat()
         );
+        {
+            let seen = h.fake.seen();
+            assert_eq!(seen[2].body["tools"], seen[1].body["tools"]);
+        }
+        let systems = h
+            .full_transcript_of(SESSION)
+            .await
+            .iter()
+            .filter(|e| matches!(e, ChatEntry::System { .. }))
+            .count();
+        assert_eq!(
+            systems, 2,
+            "the first message's, and the one that froze wake_after"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_denied_tool_isnt_offered_and_one_denied_between_turns_is_told_off() {
+        let h = harness(vec![text_reply("a"), text_reply("b")]).await;
+        give_folder(&h).await;
+        let deny = |tool: &str| json!({ "tool_policies": { tool: "deny" } });
+        patch_tools(&h, SESSION, deny("files_write")).await;
+        h.say("one").await;
+        let offered = h.request_tools(0).unwrap();
+        assert!(!offered.contains(&"files_write".to_owned()), "{offered:?}");
+        assert!(offered.contains(&"files_edit".to_owned()), "{offered:?}");
+
+        // The tools go as the first message froze them, and the model is told which is off.
+        patch_tools(&h, SESSION, deny("files_edit")).await;
+        h.say("two").await;
+        let seen = h.fake.seen();
+        assert_eq!(seen[1].body["tools"], seen[0].body["tools"]);
+        assert_eq!(
+            seen[1].body["messages"].as_array().unwrap().last().unwrap()["content"],
+            "The chat's context changed:\n\
+             - Tools off now, so calls to them are refused: files_edit\n\ntwo"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tool_no_longer_denied_freezes_the_tools_once_more() {
+        let h = harness(vec![text_reply("a"), text_reply("b"), text_reply("c")]).await;
+        let policy = |policy: &str| json!({ "tool_policies": { "wake_after": policy } });
+        patch_tools(&h, SESSION, policy("deny")).await;
+        h.say("one").await;
+        patch_tools(&h, SESSION, policy("ask")).await;
+        h.say("two").await;
+        h.say("three").await;
+
+        let wake = "wake_after".to_owned();
+        assert!(!h.request_tools(0).unwrap().contains(&wake));
+        assert!(h.request_tools(1).unwrap().contains(&wake));
         {
             let seen = h.fake.seen();
             assert_eq!(seen[2].body["tools"], seen[1].body["tools"]);
@@ -1071,7 +1125,13 @@ mod tests {
 
     #[test]
     fn the_directors_tools_stay_within_their_size_limit() {
-        let offered = offered(&[], (true, Some(Role::Foreman)), None, &[], true);
+        let offered = offered(
+            &ToolSettings::default(),
+            (true, Some(Role::Foreman)),
+            None,
+            &[],
+            true,
+        );
         let chars = tool_chars(&offered);
         assert!(
             chars <= MOST_DIRECTOR_TOOL_CHARS,

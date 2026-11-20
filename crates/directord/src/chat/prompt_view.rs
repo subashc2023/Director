@@ -155,13 +155,7 @@ impl Chat {
                         None => return Ok(Err("agent type")),
                     },
                 };
-                let offered = offered(
-                    &settings.hidden_toolsets,
-                    (true, Some(role)),
-                    None,
-                    &[],
-                    false,
-                );
+                let offered = offered(&settings, (true, Some(role)), None, &[], false);
                 let tool_chars = tool_chars(&offered);
                 let has = |name: &str| offered.iter().any(|tool| tool.name == name);
                 let told = notes::told(Some(role), has("notes_read"));

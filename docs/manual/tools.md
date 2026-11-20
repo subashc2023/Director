@@ -1,6 +1,6 @@
 # Tools
 
-A chat's tools come in toolsets, each tool named `<toolset>_<verb>`. The user may hide a toolset from a chat, and sets each tool's policy: allow, ask (each call waits for the user) or deny.
+A chat's tools come in toolsets, each tool named `<toolset>_<verb>`. The user may hide a toolset from a chat, and sets each tool's policy: allow, ask (each call waits for the user) or deny. You are offered only the tools you may call: a hidden or denied one isn't in your list.
 
 - history: history_search and history_read find and read what compaction took out of the chat, or an agent's below it (director/compaction-and-recall).
 - wiki: wiki_list, wiki_read, wiki_search, wiki_write, wiki_edit and wiki_delete, which deletes a page and keeps its history (director/wiki).
