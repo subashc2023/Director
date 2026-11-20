@@ -3,8 +3,8 @@
 Status: **approved 2026-11-19 UTC with every pick; steps 1 to 5 built, pushed and deployed; the
 type is installed; the paid run's first try stopped on a gap in the type (no hire under the fixer
 could write files); the type now supports both harnesses and the fixer editing itself, deployed as
-director-0.1.0-21b6ce2d75; the paid run's second try passed: draft pull request 2 waits for your
-review** (Progress at the end). It follows "the self-fix loop" in the
+director-0.1.0-21b6ce2d75; the paid run's second try passed, and pull request 2 is merged and
+deployed as director-0.1.0-868a02ce87; the machines' update waits for you** (Progress at the end). It follows "the self-fix loop" in the
 follow-ups of `plans/the-company.md` and `plans/robust-tools.md`, and `plans/machine-self-update.md`,
 which made shipping a fix to every machine one button.
 
@@ -738,3 +738,36 @@ Each is one commit and leaves `pnpm check` green, unless marked otherwise.
       Whether fixers should file papercuts is a choice for the type.
     - **The comment pass skips the build folder's cap check,** which is in step 4. The folder
       stays over 20 GB until the next new fix.
+- **Merged, shipped and cleaned up** (your "merge it and push and ship everything and cleanup",
+  2026-11-20 00:20 to 00:35 UTC):
+  - **Merged into `direct-providers`** with merge commits, as the repo's earlier merges are:
+    - pull request 2 (a652451); GitHub marked it merged on the push;
+    - the denied-tools fix from the side session (4bab188, merge 868a02c). A model is offered
+      only the tools its policies let it call, so a fixer's hires no longer see `wiki_write`.
+  - **This checkout's `kernel.py` stayed CRLF after the merge** (`i/lf w/crlf`). Deleting it and
+    checking it out again, as the new test's message says, made it LF.
+  - **`pnpm check` passed on 868a02c** in 139 s: 909 directord tests, 152 + 22 + 1
+    director-machine tests, and the web checks and build.
+  - **Pushed** (e59a976..868a02c).
+  - **Deployed:**
+    - Release director-0.1.0-868a02ce87 was installed by `upgrade.sh` at 00:27:12 UTC.
+    - The snapshot is `/var/backups/director/pre-upgrade-20261120T002712Z.db`. The schema
+      stays 53, with no migration.
+    - There have been no warnings or errors since it started. Both machines relinked within a
+      second, and the public health check answers 200.
+    - Rollback: `upgrade.sh` with `/root/director-0.1.0-21b6ce2d75-linux-x86_64.tar.gz`, since
+      no migration lies between them.
+  - **The machines are not updated;** both show Out of date:
+    - This session's permission check refused my Update click on TOWER.
+    - fedora is locked, and unlocking takes your passkey.
+    - Pull request 2's change is in director-machine, so it reaches a machine only when that
+      machine updates.
+  - **Cleaned up:**
+    - the branches `fix/kernel-py-crlf` (here and on origin), `lf-built-in-text`,
+      `prompt-layers` and `claude/objective-cray-45d93d`;
+    - the side session, archived, and its worktree (7.9 GB), removed.
+  - **Left as they are:**
+    - TOWER's `fix` worktree (detached at 17367ac) and its build folder, which the loop reuses;
+    - the old release uploads in the box's `/root`;
+    - the page `papercuts/kernel-py-crlf`, which the next pass deletes (the type's step 1:
+      merged → `wiki_delete`).
