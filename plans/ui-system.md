@@ -602,8 +602,21 @@ so the harness stops Edge by its profile path; the daemon gives up on a model ca
 so a "running" chat is started per screen set. Once, a screen was captured before the theme's
 tokens were on `<html>`; the harness now waits for them (cause not found, see Follow-ups).
 
+**End to end** (8d8fc73, the QA server above): 44 checks pass, every assertion this plan lists
+plus the font's (one face, 100-800, loaded from `/assets/` with a year's cache) and the Tools
+switch's (on with another machine's MCP server hidden; the build before 8d8fc73 fails both). 34
+screens in dark and light at 1440×900 and at 390×844, compared step by step. Build: code and CSS
+204 KB → 207 KB brotli, plus the font's 111 KB. `pnpm check` passes: fmt, clippy with warnings
+as errors, 1112 Rust tests, 90 web tests, the build.
+
 Follow-ups:
 
 - The capture without the theme's tokens: not seen again in later runs, cause unknown. If a user
   ever sees an unthemed first paint, start from `prefs.ts`'s `apply` (app.css falls back to the
   browser's Canvas colours until it runs).
+- A first visit draws in the fallback until the font arrives (`swap`); a `<link rel="preload">`
+  from `root.tsx` would start the fetch before the CSS is parsed. Not measured on a slow link.
+- Italic is the browser's slant of the upright face; the italic file is another 123 KB.
+- The QA harness (screens, layout compare, 44 checks) lives in the session's scratchpad, not the
+  repo; keeping it in `apps/web/scripts/` would make the next UI change cheaper to check.
+- 9B (a proportional face for prose) is still your call.
