@@ -71,7 +71,7 @@ starred?: boolean,
 archived?: boolean, 
 /**
  * Left out: unchanged. Turns `Session::autopilot` on or off for a chat nobody hired and its
- * whole tree; 400 for a hire. Applies from the tree's next tool call: a call already
- * waiting stays with whoever holds it.
+ * whole tree; 400 for a hire. Applies to the calls of each agent's next reply (a CLI
+ * worker's next turn): a call already waiting stays with whoever holds it.
  */
 autopilot?: boolean, };

@@ -107,7 +107,8 @@ pub autopilot: bool,
 
 // SessionUpdate
 /// Left out: unchanged. A chat nobody hired; 400 for a hire, which goes with the chat that hired
-/// it. Applies from the tree's next tool call; a call already waiting stays with whoever holds it.
+/// it. Applies to the calls of each agent's next reply (a CLI worker's next turn); a call already
+/// waiting stays with whoever holds it.
 #[ts(optional)]
 pub autopilot: Option<bool>,
 ```
