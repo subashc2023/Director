@@ -6,7 +6,7 @@ import { ACCENTS, PALETTES, themeTokens } from "../app/themes.ts";
 import { cssProblems, themeProblems } from "../app/theme-check.ts";
 
 const LAYOUT_VARS = [
-  ...["bar", "chat-width", "left-w", "right-w", "left-open-w", "right-open-w", "table-bg"],
+  ...["bar", "chat-width", "left-w", "right-w", "left-open-w", "right-open-w", "left-phone-w", "avatar", "table-bg"],
   ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((step) => `space-${step}`),
   ...["xs", "sm", "md", "lg", "xl", "2xl"].map((size) => `text-${size}`),
 ];
@@ -16,7 +16,21 @@ test("every palette and accent combination is a valid theme", () => {
   assert.equal(problems.length, 0, `${problems.length} problem(s)\n  ${problems.join("\n  ")}`);
 });
 
-test("app.css has no colour literals and uses only known variables", () => {
+test("spacing and type take a step: a raw length is named; tokens, 0, 1px, em and calc of them pass", () => {
+  const known = ["space-4", "text-sm", "bar"];
+  assert.deepEqual(cssProblems(".a { padding: 10px; }", known), ["line 1: raw length 10px in padding"]);
+  const lines = `.a {
+  color: inherit;
+  font-size: 0.8rem;
+}`;
+  assert.deepEqual(cssProblems(lines, known), ["line 3: raw length 0.8rem in font-size"]);
+  assert.deepEqual(cssProblems(".a { margin-top: calc(-1 * 12px); }", known), ["line 1: raw length 12px in margin-top"]);
+  const fine = `.a { margin: 0 auto 1px; margin-left: -1px; gap: var(--space-4); font-size: var(--text-sm);
+    padding: 0.5em calc(var(--bar) - 1px); width: 37px; --custom: 13px; }`;
+  assert.deepEqual(cssProblems(fine, known), []);
+});
+
+test("app.css has no colour literals, uses only known variables, and takes every spacing and type step from a token", () => {
   const tokenNames = Object.keys(themeTokens(PALETTES[0], ACCENTS[0]));
   const css = readFileSync(new URL("../app/app.css", import.meta.url), "utf8");
   const problems = cssProblems(css, [...tokenNames, ...LAYOUT_VARS]);

@@ -14,7 +14,12 @@
   --chat-width: 48rem;
   --left-open-w: 18rem;
   --right-open-w: 24rem;
-  /* The spacing steps (padding, margin, gap) and the type sizes. */
+  /* The account corner's circle, centred in its square. */
+  --avatar: 2.25rem;
+  /*
+   * The spacing steps (padding, margin, gap) and the type sizes: test/themes.test.mjs fails on any
+   * other length in those properties but 0, 1px and em.
+   */
   --space-1: 2px;
   --space-2: 4px;
   --space-3: 6px;
@@ -85,16 +90,16 @@ body {
 
 h1 {
   margin: 0 0 var(--space-7);
-  font-size: 1.5rem;
+  font-size: var(--text-2xl);
 }
 
 h2 {
-  margin: 28px 0 var(--space-4);
+  margin: var(--space-9) 0 var(--space-4);
   font-size: var(--text-lg);
 }
 
 h3 {
-  margin: 20px 0 var(--space-2);
+  margin: var(--space-8) 0 var(--space-2);
   font-size: var(--text-md);
 }
 
@@ -195,7 +200,7 @@ select:disabled {
 
   optgroup {
     padding-top: var(--space-3);
-    font-size: 0.8rem;
+    font-size: var(--text-sm);
     color: var(--fg-muted);
   }
 
@@ -265,7 +270,7 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
 }
 
 .small {
-  font-size: 0.8rem;
+  font-size: var(--text-sm);
 }
 
 /* Sign-in and sign-up, outside the shell */
@@ -280,7 +285,7 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
 .card {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: var(--space-7);
   width: min(24rem, 100%);
   padding: var(--space-8);
   border: 1px solid var(--line);
@@ -290,7 +295,7 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
 
 .card h1 {
   margin: 0;
-  font-size: 1.25rem;
+  font-size: var(--text-xl);
 }
 
 /* The shell: four rem bars on all four sides, and a corner square where two meet. */
@@ -343,7 +348,7 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
 .edge.left {
   grid-column: 1;
   justify-self: end;
-  margin-right: -5px;
+  margin-right: calc(1px - var(--space-3));
 }
 
 .edge.right {
@@ -498,7 +503,7 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
   align-content: center;
   align-items: baseline;
   column-gap: var(--space-7);
-  padding: 0 20px;
+  padding: 0 var(--space-8);
   overflow: hidden;
   white-space: nowrap;
   border-bottom: 1px solid var(--line);
@@ -514,7 +519,7 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
 }
 
 .topbar time {
-  font-size: 0.8rem;
+  font-size: var(--text-sm);
   color: var(--fg-muted);
 }
 
@@ -618,7 +623,7 @@ pre.wiki-text {
 }
 
 .wiki-history {
-  padding-left: 1.5rem;
+  padding-left: var(--space-8);
 }
 
 /* The Agents page (routes/agents.tsx): asks you hold as cards, then the company as a tree. */
@@ -644,7 +649,7 @@ pre.wiki-text {
 
 .prompt-chat {
   margin: var(--space-3) 0;
-  padding-left: 18px;
+  padding-left: var(--space-7);
 }
 
 .about-list {
@@ -693,7 +698,7 @@ pre.wiki-text {
 .ask-notes,
 .paused-list {
   margin: var(--space-3) 0;
-  padding-left: 18px;
+  padding-left: var(--space-7);
 }
 
 .board {
@@ -787,7 +792,7 @@ main[data-fill] {
   padding: 0 var(--space-2);
   color: var(--on-accent);
   background: var(--accent);
-  font-size: 0.7rem;
+  font-size: var(--text-xs);
   font-weight: 600;
   line-height: 1.1rem;
   text-align: center;
@@ -821,6 +826,8 @@ main[data-fill] {
 @media (max-width: 719.98px) {
   :root {
     --bar: 3rem;
+    /* The open navigation's width, over the page. */
+    --left-phone-w: min(18rem, calc(100vw - var(--bar)));
   }
 
   .shell,
@@ -847,7 +854,7 @@ main[data-fill] {
   }
 
   .shell[data-left="open"] :is(.tl, .side.left, .bl) {
-    width: min(18rem, calc(100vw - var(--bar)));
+    width: var(--left-phone-w);
     justify-self: start;
     z-index: 5;
   }
@@ -860,7 +867,7 @@ main[data-fill] {
     grid-column: 1 / -1;
     justify-self: start;
     z-index: 6;
-    margin-left: calc(min(18rem, calc(100vw - var(--bar))) - var(--bar));
+    margin-left: calc(var(--left-phone-w) - var(--bar));
   }
 
   .shell[data-right="open"] :is(.tr, .side.right, .br) {
@@ -902,7 +909,7 @@ main[data-fill] {
   align-items: center;
   justify-content: center;
   gap: var(--space-2);
-  padding: var(--space-2) 5px;
+  padding: var(--space-2) var(--space-3);
   color: var(--fg-muted);
   background: none;
   border-color: transparent;
@@ -928,7 +935,7 @@ main[data-fill] {
 }
 
 .panel h2 {
-  margin: 20px 0 var(--space-3);
+  margin: var(--space-8) 0 var(--space-3);
   font-size: var(--text-xs);
   font-weight: 600;
   letter-spacing: 0.04em;
@@ -1101,7 +1108,7 @@ main[data-fill] {
   align-items: center;
   gap: var(--space-4);
   width: 100%;
-  padding: 0 calc((var(--bar) - 2.25rem) / 2 - 1px);
+  padding: 0 calc((var(--bar) - var(--avatar)) / 2 - 1px);
   text-align: left;
   color: var(--fg);
   background: none;
@@ -1125,9 +1132,9 @@ main[data-fill] {
   display: grid;
   flex: none;
   place-items: center;
-  width: 2.25rem;
-  height: 2.25rem;
-  font-size: 0.8rem;
+  width: var(--avatar);
+  height: var(--avatar);
+  font-size: var(--text-sm);
   font-weight: 700;
   color: var(--on-accent);
   background: var(--accent);
@@ -1240,7 +1247,7 @@ main[data-fill] {
 
 .rows th,
 .rows td {
-  padding: 3px var(--space-2);
+  padding: var(--space-2) var(--space-2);
   font-size: var(--text-sm);
   border-bottom: 0;
 }
@@ -1472,13 +1479,13 @@ dialog.settings::backdrop {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: var(--space-5) var(--space-5) var(--space-5) 20px;
+  padding: var(--space-5) var(--space-5) var(--space-5) var(--space-8);
   border-bottom: 1px solid var(--line);
 }
 
 .settings-head h2 {
   margin: 0;
-  font-size: 1.1rem;
+  font-size: var(--text-lg);
 }
 
 .settings-head .icon-btn {
@@ -1523,12 +1530,12 @@ dialog.settings::backdrop {
   position: relative;
   grid-area: panel;
   min-height: 0;
-  padding: 20px var(--space-8);
+  padding: var(--space-8) var(--space-8);
   overflow: auto;
 }
 
 .settings-panel section + section {
-  margin-top: 28px;
+  margin-top: var(--space-9);
 }
 
 .settings-panel h3 {
@@ -1541,7 +1548,7 @@ dialog.settings::backdrop {
 }
 
 :is(.key-form, .openrouter-panel) + .key-form {
-  margin-top: 22px;
+  margin-top: var(--space-8);
 }
 
 .key-form p {
@@ -1550,13 +1557,13 @@ dialog.settings::backdrop {
 
 /* The Organizations tab: per org, its members, its teams (each with who is in it), and invites. */
 .settings-panel h4 {
-  margin: 18px 0 var(--space-4);
-  font-size: 0.95rem;
+  margin: var(--space-7) 0 var(--space-4);
+  font-size: var(--text-md);
 }
 
 /* The By model / By chat toggle stands where a table's heading would. */
 .settings-panel .breakdown {
-  margin: 18px 0 var(--space-4);
+  margin: var(--space-7) 0 var(--space-4);
 }
 
 /* Settings → Usage's storage: a part's name and figures on a line, its bar under them. */
@@ -1593,7 +1600,7 @@ dialog.settings::backdrop {
 .storage-warning {
   margin-left: auto;
   padding-left: var(--space-6);
-  font-size: 0.8rem;
+  font-size: var(--text-sm);
   color: var(--danger);
 }
 
@@ -1608,7 +1615,7 @@ dialog.settings::backdrop {
 .team-members {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--space-2) 14px;
+  gap: var(--space-2) var(--space-7);
   margin: 0;
   padding: 0;
   list-style: none;
@@ -1623,14 +1630,14 @@ dialog.settings::backdrop {
 .team-picks {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--space-2) 14px;
+  gap: var(--space-2) var(--space-7);
   margin: 0;
   padding: var(--space-4) var(--space-5);
   border: 1px solid var(--line);
 }
 
 .org-leave {
-  margin-top: 18px;
+  margin-top: var(--space-7);
 }
 
 /* Which team a tab or page shows: the Providers tab's keys, the Usage page's spend. */
@@ -1638,7 +1645,7 @@ dialog.settings::backdrop {
   display: flex;
   align-items: center;
   gap: var(--space-4);
-  margin-bottom: 18px;
+  margin-bottom: var(--space-7);
 }
 
 .card.invite h2 {
@@ -1734,7 +1741,7 @@ dialog.settings::backdrop {
 }
 
 .setting {
-  margin: 0 0 22px;
+  margin: 0 0 var(--space-8);
   padding: 0;
   border: 0;
 }
@@ -1774,7 +1781,7 @@ dialog.settings::backdrop {
 }
 
 .segmented label {
-  padding: var(--space-3) 14px;
+  padding: var(--space-3) var(--space-7);
   background: var(--control);
   border: 1px solid var(--line-strong);
 }
@@ -1795,7 +1802,8 @@ dialog.settings::backdrop {
 }
 
 .segmented.compact label {
-  padding: 1px 7px;
+  /* --space-3, not the table's 8px: a tool's name beside it keeps its room. */
+  padding: 1px var(--space-3);
   font-size: var(--text-xs);
 }
 
@@ -1831,7 +1839,7 @@ dialog.settings::backdrop {
 .palettes {
   display: flex;
   flex-wrap: wrap;
-  gap: 14px;
+  gap: var(--space-7);
 }
 
 .palettes label {
@@ -1922,7 +1930,7 @@ dialog.settings::backdrop {
 /* Lists, tables and facts on the plain pages */
 
 .list {
-  margin: 20px 0 0;
+  margin: var(--space-8) 0 0;
   padding: 0;
   list-style: none;
   border-top: 1px solid var(--line);
@@ -1941,7 +1949,7 @@ dialog.settings::backdrop {
 }
 
 section h2 {
-  margin: 28px 0 var(--space-4);
+  margin: var(--space-9) 0 var(--space-4);
   font-size: var(--text-lg);
 }
 
@@ -2000,7 +2008,7 @@ tfoot :is(th, td) {
 .tag {
   margin-left: var(--space-3);
   padding: 1px var(--space-3);
-  font-size: 0.8rem;
+  font-size: var(--text-sm);
   color: var(--fg-muted);
   border: 1px solid var(--line-strong);
 }
@@ -2031,7 +2039,7 @@ tfoot :is(th, td) {
 }
 
 .facts .strong {
-  font-size: 1.4rem;
+  font-size: var(--text-xl);
 }
 
 /* Chat */
@@ -2109,7 +2117,7 @@ tfoot :is(th, td) {
   display: block;
   width: 100%;
   height: 10px;
-  padding: 0 0 0 3px;
+  padding: 0 0 0 var(--space-2);
   background: none;
   border: 0;
   cursor: pointer;
@@ -2291,7 +2299,7 @@ tfoot :is(th, td) {
   grid-template-columns: max-content minmax(0, 8rem) max-content;
   gap: var(--space-3) var(--space-4);
   align-items: center;
-  margin-bottom: 22px;
+  margin-bottom: var(--space-8);
 }
 
 .context-limits .budget-form {
@@ -2307,7 +2315,7 @@ tfoot :is(th, td) {
 
 .agent-list {
   margin: 0;
-  padding-left: 18px;
+  padding-left: var(--space-7);
 }
 
 .msg.user.editing {
@@ -2373,7 +2381,7 @@ tfoot :is(th, td) {
 }
 
 .md h4 {
-  font-size: 1.05rem;
+  font-size: var(--text-lg);
 }
 
 .md :is(h5, h6) {
@@ -2381,7 +2389,7 @@ tfoot :is(th, td) {
 }
 
 .md :is(ul, ol) {
-  padding-left: 1.5rem;
+  padding-left: 1.5em;
 }
 
 .md li.task {
@@ -2420,7 +2428,7 @@ tfoot :is(th, td) {
   justify-content: space-between;
   gap: var(--space-4);
   padding: var(--space-1) var(--space-1) 0 var(--space-5);
-  font-size: 0.8rem;
+  font-size: var(--text-sm);
   color: var(--fg-muted);
 }
 
@@ -2458,7 +2466,7 @@ tfoot :is(th, td) {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  font-size: 0.8rem;
+  font-size: var(--text-sm);
 }
 
 .msg-actions button {
@@ -2519,7 +2527,7 @@ svg.lucide {
 /* A menu placed under its button when it opens (CopyMenu sets top and left). */
 .menu.anchored {
   inset: auto;
-  font-size: 0.9rem;
+  font-size: var(--text-md);
 }
 
 /*
@@ -2769,7 +2777,7 @@ dialog.sheet::backdrop {
 /* Level with the line's first row of text, which `whole` may wrap into several. */
 .call-line > .icon {
   align-self: flex-start;
-  margin-top: 3px;
+  margin-top: 0.2em;
   color: var(--tool);
 }
 
@@ -2973,8 +2981,8 @@ dialog.sheet::backdrop {
   align-items: center;
   gap: var(--space-4);
   min-width: 0;
-  margin-block: -3px;
-  padding-block: 3px;
+  margin-block: calc(-1 * var(--space-2));
+  padding-block: var(--space-2);
   overflow: clip;
   overflow-clip-margin: 3px;
 }
@@ -3073,7 +3081,7 @@ dialog.sheet::backdrop {
   min-width: 16rem;
   padding: var(--space-2);
   overflow: auto;
-  font-size: 0.9rem;
+  font-size: var(--text-md);
   background: var(--raised);
   border: 1px solid var(--line);
   box-shadow: var(--shadow);

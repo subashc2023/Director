@@ -549,4 +549,48 @@ Then the end-to-end check, its numbers recorded here under Progress.
 
 ## Progress
 
-Nothing built yet.
+Built on branch `ui-system` from db35e55. Each step's check: `pnpm --filter @director/web check`,
+then a QA server on 127.0.0.1:7797 (scratchpad `ui/qa.mjs`: fake model on 11537, fresh data
+folder, no keys; headless Edge over CDP; 24+ screens' screenshots and layout dumps, compared with
+`ui/compare.mjs`; assertions in `ui/checks.mjs` and `ui/corner-checks.mjs`).
+
+1. **Shared parts** (2d71ae2): `Switch`, `status.ts` + `StatusDot` (+ `status.test.mjs`), lucide
+   for `icon.tsx`'s eight glyphs, every size from `ICON_SIZE`. Against db35e55 the only box that
+   moved is Settings' close icon (18 → 16 px). Found and fixed: the pulse's reduced-motion rule
+   never applied (same specificity, earlier in the file).
+2. **Tokens, exact matches** (555d059, codemod in the commit message): 246 spacing and 30 type
+   lengths. Every element's box, font size, padding, margin and gap equal step 1's on all 24
+   screens.
+3. **Status** (4855c2c): `info` #22d3ee / #0369a1 and `info-tint`; one table. Deviations: a paused dot keeps
+   its reason (Stopped, Out of turns, Out of budget) instead of "Paused"; a key that can't be
+   decrypted is a danger dot, "Unreadable".
+4. **The accent rule** (dd0c1a8): chosen options, swatches and (beyond the plan's list, under its rule) on
+   switches are neutral; policies mark only Ask (accent) and Deny (danger); Send is primary, Stop
+   danger. Deviation: `.send` stays as the composer's end slot (Unlock uses it too); merging its
+   layout into `primary` would have moved sign-in's button. One `.icon-btn`: every box equal to
+   step 3's except Settings' close keeps its 36 px through `.settings-head .icon-btn`.
+5. **The corner** (faa408c): as planned, plus the shell's children reordered so Tab goes from the
+   composer to its controls and then Memory and Tools (it crossed the whole Tools tab first).
+6. **Empty states and the first run** (9dc2d4b): as planned. Deviation: no `EmptyState`; no empty
+   state needs an action, so it would only wrap the `<p className="muted">` each already is.
+7. **Small items** (308495c): as planned. Deviation: a tool's reads/writes icon goes before its
+   name, and a long name breaks after an underscore (`<wbr>`), never mid-word; after the name, the
+   icon wrapped under long names at the panel's width.
+8. **Snap and check** (scripts in the commit message): 10 exact edits first (a value kept in `em`
+   or `calc` of a token, or a layout size named: `--avatar`, `--left-phone-w`), then 46 snaps by
+   the table (29 spacing, 17 type; 1.4rem → xl, 1.5rem → 2xl, the nearest). Deviation: the compact
+   Allow/Ask/Deny takes 7 → 6 px, not 8: at 8 `history_search` wrapped beside it; at 6 the names
+   that wrapped in step 7 fit on one line. `cssProblems` now names any other length in a spacing or
+   type property; on the pre-snap file it reports 54.
+
+QA harness lessons: headless Edge needs `--disable-features=BackForwardCache` (cached pages kept
+their event streams open and new navigations stalled after about 15 pages); its launcher exits,
+so the harness stops Edge by its profile path; the daemon gives up on a model call after 120 s,
+so a "running" chat is started per screen set. Once, a screen was captured before the theme's
+tokens were on `<html>`; the harness now waits for them (cause not found, see Follow-ups).
+
+Follow-ups:
+
+- The capture without the theme's tokens: not seen again in later runs, cause unknown. If a user
+  ever sees an unthemed first paint, start from `prefs.ts`'s `apply` (app.css falls back to the
+  browser's Canvas colours until it runs).

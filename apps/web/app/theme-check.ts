@@ -1,6 +1,7 @@
 /*
- * Guards for "things that should differ never look the same". Pure functions: the data comes in
- * as parameters. Type-only imports, so Node can run this file with native type stripping.
+ * Guards for "things that should differ never look the same", and for app.css using only the
+ * theme's colours and the spacing and type steps. Pure functions: the data comes in as
+ * parameters. Type-only imports, so Node can run this file with native type stripping.
  */
 import type { Accent, Palette, TokenName } from "./themes";
 
@@ -144,6 +145,10 @@ const HEX_COLOR = /#(?:[0-9a-f]{8}|[0-9a-f]{6}|[0-9a-f]{4}|[0-9a-f]{3})(?![\w-])
 const NAMED_COLOR =
   /(?<![\w-])(?:white|black|red|green|blue|gray|grey|yellow|orange|purple|pink|silver|navy)(?![\w-])/gi;
 const VAR_USE = /var\(\s*--([\w-]+)/g;
+/** The properties that take spacing and type steps: `--space-*` and `--text-*` (app.css's :root). */
+const STEPPED = /^(?:font-size|padding(?:-[a-z-]+)?|margin(?:-[a-z-]+)?|gap|row-gap|column-gap)$/;
+// A length other than em (prose spacing that scales with its text), standing alone in the value.
+const RAW_LENGTH = /(?<![\w.#-])-?(\d*\.?\d+)(px|rem|vw|vh|vmin|vmax|dvh|svh|lvh|%|ch|ex|lh|pt|pc|cm|mm|in)(?![\w-])/gi;
 
 /** Blank out comments, keeping newlines so offsets still map to lines. */
 function stripComments(css: string): string {
@@ -158,6 +163,7 @@ function blankOpaque(text: string): string {
 }
 
 interface Declaration {
+  property: string;
   value: string;
   offset: number;
 }
@@ -181,7 +187,7 @@ function declarations(text: string): Declaration[] {
       const segment = text.slice(start, i);
       const colon = segment.indexOf(":");
       if (colon >= 0 && !segment.trimStart().startsWith("@")) {
-        found.push({ value: segment.slice(colon + 1), offset: start + colon + 1 });
+        found.push({ property: segment.slice(0, colon).trim(), value: segment.slice(colon + 1), offset: start + colon + 1 });
       }
       start = i + 1;
     }
@@ -194,11 +200,18 @@ export function cssProblems(css: string, knownVars: readonly string[]): string[]
   const lineAt = (offset: number) => text.slice(0, offset).split("\n").length;
   const found: { offset: number; message: string }[] = [];
 
-  for (const { value, offset } of declarations(blankOpaque(text))) {
+  for (const { property, value, offset } of declarations(blankOpaque(text))) {
     for (const re of [HEX_COLOR, COLOR_FUNCTION, NAMED_COLOR]) {
       for (const m of value.matchAll(re)) {
         const literal = m[0].endsWith("(") ? m[0].slice(0, -1) + "()" : m[0];
         found.push({ offset: offset + (m.index ?? 0), message: `colour literal ${literal}` });
+      }
+    }
+    // Spacing and type are steps: a token, 0, 1px (a hairline) or em; calc() and the like too.
+    if (STEPPED.test(property)) {
+      for (const m of value.matchAll(RAW_LENGTH)) {
+        const hairline = m[2]?.toLowerCase() === "px" && (m[1] === "0" || m[1] === "1");
+        if (!hairline) found.push({ offset: offset + (m.index ?? 0), message: `raw length ${m[0]} in ${property}` });
       }
     }
   }
