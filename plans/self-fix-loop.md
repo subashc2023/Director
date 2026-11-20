@@ -715,3 +715,26 @@ Each is one commit and leaves `pnpm check` green, unless marked otherwise.
     request 2 (issuecomment-7025833181), asking for the test's message to say to delete the
     file and check it out again. The next pass makes the change on the same branch (the type's
     step 1); starting it is a paid run, and waits for your word.
+- **The comment pass** (your "Yes, start it", 2026-11-20 00:07 to 00:16 UTC):
+  - I asked the Director to brief the fixer with the page's path only. It did, hiring fixer #19
+    with the brief `papercuts/kernel-py-crlf`.
+  - The fixer read your comment through `gh pr view` (step 1) and made the change itself:
+    - the test's message and doc comment now say to delete the file and check it out again, and
+      to keep a copy of any local edits first;
+    - it pushed 4d51853 to the branch, which updated pull request 2;
+    - the page still ends "Fix proposed", which is right while the PR is open.
+  - **Its checks:**
+    - The first `pnpm check` failed 3 directord chat tests, on 10-second waits in
+      `test_support.rs` (lines 257 and 956): the fanout and background tests. They pass alone, and
+      the rerun on the same tree passed. TOWER may have been busy: this session and the
+      denied-tools session were building there around then.
+    - A reviewer found nothing blocking, and its two wording points were applied.
+    - I checked 4d51853 in a scratch worktree: `cargo fmt --check` is clean, and
+      `cargo test -p director-machine` passes all 152 tests.
+  - **Spend:** about $0.065 — the fixer $0.03, the reviewer $0.005, the Director $0.03.
+  - **Found:**
+    - **The fixer couldn't file a papercut for the flaky tests.** The type has no `wiki_write`,
+      so its hires are denied it. The Director filed it instead, as `papercuts/flaky-chat-tests`.
+      Whether fixers should file papercuts is a choice for the type.
+    - **The comment pass skips the build folder's cap check,** which is in step 4. The folder
+      stays over 20 GB until the next new fix.
