@@ -26,6 +26,7 @@ import { cuttable } from "./format";
 import { HARNESS_LABELS, harnessOf } from "./harnesses";
 import { pickable } from "./model-visibility";
 import { providerReady, useShell, type ChatView } from "./shell-state";
+import { ICON_SIZE } from "./icons";
 
 /**
  * Room the list and a side menu need side by side, right of the button, in pixels: .menu-panel's
@@ -282,7 +283,7 @@ function ProviderMenu({ view }: { view: ChatView }) {
   const cap = { maxHeight: `min(${room.above}px, 70dvh, 32rem)`, maxWidth: `min(${room.right}px, 26rem)` };
   const back = stacked && (
     <button type="button" className="menu-row" data-row onClick={closeSide}>
-      <ChevronLeft size={16} aria-hidden="true" />
+      <ChevronLeft size={ICON_SIZE.menu} aria-hidden="true" />
       <span className="row-name">Back</span>
     </button>
   );
@@ -337,7 +338,7 @@ function ProviderMenu({ view }: { view: ChatView }) {
                 <span className="row-name">{row.name}</span>
                 {row.model?.supports_tools === false && <span className="muted small">no tools</span>}
                 {row.model === null && list.status === "ready" && <span className="muted small">not listed</span>}
-                <Check className="tick" size={16} aria-hidden="true" />
+                <Check className="tick" size={ICON_SIZE.menu} aria-hidden="true" />
               </button>
               <button
                 type="button"
@@ -348,7 +349,7 @@ function ProviderMenu({ view }: { view: ChatView }) {
                 disabled={pins.pins.status !== "ready"}
                 onClick={() => pins.save(togglePin(pinned, pin))}
               >
-                <Pin size={14} aria-hidden="true" fill={isPinned ? "currentColor" : "none"} />
+                <Pin size={ICON_SIZE.inline} aria-hidden="true" fill={isPinned ? "currentColor" : "none"} />
               </button>
             </div>
           );
@@ -395,7 +396,7 @@ function ProviderMenu({ view }: { view: ChatView }) {
             onClick={() => choose(pickOnMachine(machine.id, model, view.effort))}
           >
             <span className="row-name">{model.name}</span>
-            <Check className="tick" size={16} aria-hidden="true" />
+            <Check className="tick" size={ICON_SIZE.menu} aria-hidden="true" />
           </button>
         ))}
       </section>
@@ -424,7 +425,7 @@ function ProviderMenu({ view }: { view: ChatView }) {
         </span>
         {modelMachine !== undefined && <span className="muted">· {modelMachine.name}</span>}
         {level !== null && <span className="muted model-level">· {level}</span>}
-        <ChevronUp size={14} aria-hidden="true" />
+        <ChevronUp size={ICON_SIZE.inline} aria-hidden="true" />
       </button>
       <div
         id={`${id}-menu`}
@@ -440,7 +441,7 @@ function ProviderMenu({ view }: { view: ChatView }) {
             <div className="menu-panel" data-panel="main" hidden={stacked && side !== null} style={cap}>
               {(teamChoices.length > 1 || teamGone) && (
                 <label className="menu-machine">
-                  <Building2 size={14} aria-hidden="true" />
+                  <Building2 size={ICON_SIZE.inline} aria-hidden="true" />
                   <span className="muted small">Paid by</span>
                   <select
                     data-row
@@ -492,7 +493,7 @@ function ProviderMenu({ view }: { view: ChatView }) {
                   >
                     <span className="row-name">{model?.name ?? pin.model}</span>
                     <span className="muted small">{model === undefined && listed ? "not listed" : label}</span>
-                    <Check className="tick" size={16} aria-hidden="true" />
+                    <Check className="tick" size={ICON_SIZE.menu} aria-hidden="true" />
                   </button>
                 );
               })}
@@ -533,7 +534,7 @@ function ProviderMenu({ view }: { view: ChatView }) {
                   >
                     <span className="row-name">Thinking</span>
                     <span className="muted">{level}</span>
-                    <ChevronRight size={16} aria-hidden="true" />
+                    <ChevronRight size={ICON_SIZE.menu} aria-hidden="true" />
                   </button>
                 </>
               )}
@@ -549,7 +550,7 @@ function ProviderMenu({ view }: { view: ChatView }) {
                 onPointerEnter={hover("more")}
               >
                 <span className="row-name">More models</span>
-                <ChevronRight size={16} aria-hidden="true" />
+                <ChevronRight size={ICON_SIZE.menu} aria-hidden="true" />
               </button>
             </div>
             {side === "thinking" && currentModel !== undefined && (
@@ -579,7 +580,7 @@ function ProviderMenu({ view }: { view: ChatView }) {
                           ? "Default"
                           : `Default (${EFFORT_LABELS[currentModel.default_effort].toLowerCase()})`}
                     </span>
-                    <Check className="tick" size={16} aria-hidden="true" />
+                    <Check className="tick" size={ICON_SIZE.menu} aria-hidden="true" />
                   </button>
                 ))}
               </div>

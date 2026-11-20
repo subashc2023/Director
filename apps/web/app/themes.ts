@@ -1,6 +1,6 @@
 /*
  * Theme data. No runtime imports: this file is loaded by Vite and by Node's native type
- * stripping (scripts/check-themes.mjs), so it only uses erasable TypeScript.
+ * stripping (test/themes.test.mjs), so it only uses erasable TypeScript.
  *
  * Palette ids are unique within a mode, not overall: light and dark may both have "zinc".
  * Look a palette up by (mode, id). `theme-check.ts` guards every palette x accent pair.

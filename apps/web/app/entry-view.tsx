@@ -1,3 +1,4 @@
+import { ChevronDown, CornerDownRight, Shield, Wrench } from "lucide-react";
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import type { ChatEntry } from "./bindings/ChatEntry";
@@ -6,9 +7,9 @@ import type { ToolReview } from "./bindings/ToolReview";
 import { CopyButton } from "./copy";
 import { compactTokens, formatDuration } from "./format";
 import { reviewLabel } from "./labels";
-import { Icon } from "./icon";
 import { Markdown } from "./markdown-view";
 import { useHold, type UserEntry } from "./message-actions";
+import { ICON_SIZE } from "./icons";
 
 export type ToolResult = Extract<ChatEntry, { kind: "tool_result" }>;
 
@@ -266,7 +267,7 @@ function ToolRow({
   return (
     <div className={`call${outcome}${whole ? " whole" : ""}`}>
       <div className="call-line">
-        <Icon name="tool" />
+        <Wrench className="icon" size={ICON_SIZE.menu} aria-hidden="true" />
         <code className="call-name">{name}</code>
         <span ref={argsLine} className="call-args">
           {pairs === null
@@ -290,13 +291,13 @@ function ToolRow({
             title={open ? "Show less" : "Show all"}
             onClick={() => setOpen(!open)}
           >
-            <Icon name="chevron" />
+            <ChevronDown className="icon" size={ICON_SIZE.menu} aria-hidden="true" />
           </button>
         )}
       </div>
       {output !== null && (
         <div className="call-line call-reply">
-          <Icon name="result" />
+          <CornerDownRight className="icon" size={ICON_SIZE.menu} aria-hidden="true" />
           <div ref={resultLine} className="call-result">
             {whole ? prettyJson(output) : output}
           </div>
@@ -400,7 +401,7 @@ function ReviewLine({
   return (
     <div className="call-review">
       <div className="call-line">
-        <Icon name="shield" />
+        <Shield className="icon" size={ICON_SIZE.menu} aria-hidden="true" />
         <span className="call-review-label" title={why ? undefined : review.reason}>
           {reviewLabel(review)}
         </span>

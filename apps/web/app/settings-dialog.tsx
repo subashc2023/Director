@@ -21,6 +21,7 @@ import { UsageSettings } from "./usage-settings";
 import { AccountSettings } from "./account-settings";
 import { AppearanceSettings } from "./appearance-settings";
 import { ProviderSettings } from "./provider-settings";
+import { ICON_SIZE } from "./icons";
 
 export type SettingsTab =
   | "account"
@@ -97,7 +98,7 @@ export function SettingsDialog({
           <header className="settings-head">
             <h2 id="settings-title">Settings</h2>
             <button type="button" className="icon-btn" aria-label="Close" onClick={() => dialog.current?.close()}>
-              <X size={18} aria-hidden="true" />
+              <X size={ICON_SIZE.menu} aria-hidden="true" />
             </button>
           </header>
           <nav className="settings-nav" aria-label="Settings sections">
@@ -110,7 +111,7 @@ export function SettingsDialog({
                   aria-current={item.id === tab ? "page" : undefined}
                   onClick={() => onTab(item.id)}
                 >
-                  <Icon size={16} aria-hidden="true" />
+                  <Icon size={ICON_SIZE.menu} aria-hidden="true" />
                   {item.label}
                 </button>
               );

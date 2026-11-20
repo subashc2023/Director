@@ -28,9 +28,12 @@ import { errorText, Loaded } from "./load";
 import { openLeft, setPrefs, usePrefs } from "./prefs";
 import type { SettingsTab } from "./settings-dialog";
 import { storageWarning } from "./storage";
+import { sessionDot } from "./status";
+import { StatusDot } from "./status-dot";
 import { PromptList } from "./prompt-list";
 import { WikiList } from "./wiki-list";
 import { useShell } from "./shell-state";
+import { ICON_SIZE } from "./icons";
 
 /**
  * The left sidebar's expand/collapse toggle, in the top row: at the right end of the logo's corner
@@ -49,7 +52,7 @@ export function LeftToggle() {
       aria-controls="left-sidebar"
       onClick={() => (leftOpen ? setPrefs({ leftOpen: false }) : openLeft())}
     >
-      {leftOpen ? <PanelLeftClose size={22} aria-hidden="true" /> : <PanelLeftOpen size={22} aria-hidden="true" />}
+      {leftOpen ? <PanelLeftClose size={ICON_SIZE.bar} aria-hidden="true" /> : <PanelLeftOpen size={ICON_SIZE.bar} aria-hidden="true" />}
     </button>
   );
 }
@@ -69,10 +72,10 @@ export function LeftSidebar() {
     <>
       <nav className="strip" aria-label="Sections">
         <NavLink to="/chat" className="square" aria-label="Chat" title="Chat">
-          <MessagesSquare size={22} aria-hidden="true" />
+          <MessagesSquare size={ICON_SIZE.bar} aria-hidden="true" />
         </NavLink>
         <NavLink to="/wiki" className="square" aria-label="Wiki" title="Wiki">
-          <BookOpen size={22} aria-hidden="true" />
+          <BookOpen size={ICON_SIZE.bar} aria-hidden="true" />
         </NavLink>
         <NavLink
           to="/agents"
@@ -80,7 +83,7 @@ export function LeftSidebar() {
           aria-label={waiting > 0 ? `Agents, ${waiting} need you` : "Agents"}
           title={waiting > 0 ? `Agents · ${waiting} need you` : "Agents"}
         >
-          <Network size={22} aria-hidden="true" />
+          <Network size={ICON_SIZE.bar} aria-hidden="true" />
           {waiting > 0 && (
             <span className="count" aria-hidden="true">
               {waiting}
@@ -88,7 +91,7 @@ export function LeftSidebar() {
           )}
         </NavLink>
         <NavLink to="/prompt" className="square" aria-label="Prompt" title="Prompt">
-          <ScrollText size={22} aria-hidden="true" />
+          <ScrollText size={ICON_SIZE.bar} aria-hidden="true" />
         </NavLink>
       </nav>
       {leftOpen && <div className="panel">{onWiki ? <WikiList /> : onPrompt ? <PromptList /> : <ChatList />}</div>}
@@ -168,7 +171,7 @@ function ChatList() {
   return (
     <>
       <Link to="/chat" className="button new-chat">
-        <Plus size={16} aria-hidden="true" />
+        <Plus size={ICON_SIZE.menu} aria-hidden="true" />
         New chat
       </Link>
       <Loaded what="chats" state={sessions} retry={refreshSessions} />
@@ -179,12 +182,13 @@ function ChatList() {
 
 /** One chat in the list; a chat nobody hired has its menu beside it. */
 function ChatRow({ row: { session, depth }, all }: { row: Row; all: Session[] }) {
+  const dot = sessionDot(session);
   return (
     <li className="nav-row" style={{ paddingInlineStart: `${depth * 14}px` }}>
       <NavLink to={`/chat/${session.id}`}>
         <span className="nav-title">{session.title}</span>
         <span className="nav-meta muted">
-          <StatusDot session={session} />
+          {dot !== null && <StatusDot dot={dot} />}
           <time dateTime={session.updated_at}>{timeAgo(session.updated_at)}</time>
         </span>
       </NavLink>
@@ -243,19 +247,19 @@ function ChatMenu({ chat, all }: { chat: Session; all: Session[] }) {
   return (
     <>
       <button type="button" ref={button} className="nav-more" popoverTarget={id} aria-label={`${chat.title}: menu`}>
-        <Ellipsis size={16} aria-hidden="true" />
+        <Ellipsis size={ICON_SIZE.menu} aria-hidden="true" />
       </button>
       <div id={id} popover="auto" ref={menu} className="menu anchored" aria-label="Chat menu">
         <button type="button" onClick={() => void mark({ starred: !chat.starred })}>
-          {chat.starred ? <StarOff size={16} aria-hidden="true" /> : <Star size={16} aria-hidden="true" />}
+          {chat.starred ? <StarOff size={ICON_SIZE.menu} aria-hidden="true" /> : <Star size={ICON_SIZE.menu} aria-hidden="true" />}
           {chat.starred ? "Unstar" : "Star"}
         </button>
         <button type="button" onClick={() => void mark({ archived: !chat.archived })}>
-          <Archive size={16} aria-hidden="true" />
+          <Archive size={ICON_SIZE.menu} aria-hidden="true" />
           {chat.archived ? "Unarchive" : "Archive"}
         </button>
         <button type="button" onClick={remove}>
-          <Trash size={16} aria-hidden="true" />
+          <Trash size={ICON_SIZE.menu} aria-hidden="true" />
           Delete
         </button>
         {error && (
@@ -268,16 +272,6 @@ function ChatMenu({ chat, all }: { chat: Session; all: Session[] }) {
   );
 }
 
-/** Working, asking for a decision, paused, or waiting for its timer or a background command; nothing when idle. */
-function StatusDot({ session }: { session: Session }) {
-  if (session.running) return <span className="dot" role="img" aria-label="working" />;
-  if (session.awaiting_approval !== null)
-    return <span className="dot asking" role="img" aria-label="needs approval" />;
-  if (session.paused !== null) return <span className="dot paused" role="img" aria-label="paused" />;
-  if (session.timer !== null || session.jobs.length > 0)
-    return <span className="dot waiting" role="img" aria-label="waiting" />;
-  return null;
-}
 
 function initials(name: string): string {
   const letters = name
@@ -338,7 +332,7 @@ export function UserCorner({
               <span className="who-name">{user.name}</span>
               <span className="who-email muted">{user.email}</span>
             </span>
-            <ChevronUp size={16} aria-hidden="true" />
+            <ChevronUp size={ICON_SIZE.menu} aria-hidden="true" />
           </>
         )}
       </button>
@@ -350,7 +344,7 @@ export function UserCorner({
             onSettings("account");
           }}
         >
-          <Settings size={16} aria-hidden="true" />
+          <Settings size={ICON_SIZE.menu} aria-hidden="true" />
           Settings
         </button>
         <button
@@ -360,12 +354,12 @@ export function UserCorner({
             onSettings("usage");
           }}
         >
-          <ChartColumn size={16} aria-hidden="true" />
+          <ChartColumn size={ICON_SIZE.menu} aria-hidden="true" />
           Usage
           {warning !== null && <span className="storage-warning">{warning}</span>}
         </button>
         <button type="button" onClick={() => void signOut()}>
-          <LogOut size={16} aria-hidden="true" />
+          <LogOut size={ICON_SIZE.menu} aria-hidden="true" />
           Sign out
         </button>
         {error && (

@@ -1,5 +1,6 @@
+import { Check, Copy } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
-import { Icon } from "./icon";
+import { ICON_SIZE } from "./icons";
 
 /** How long "Copied" shows after a copy. */
 const COPIED_MS = 1500;
@@ -30,9 +31,10 @@ export const COPY_LABEL = { idle: "Copy", copied: "Copied", failed: "Copy failed
 
 /** The copy icon, a check once copied, and a word when it failed. */
 export function CopyFace({ state }: { state: "idle" | "copied" | "failed" }) {
+  const Glyph = state === "copied" ? Check : Copy;
   return (
     <>
-      <Icon name={state === "copied" ? "check" : "copy"} />
+      <Glyph className="icon" size={ICON_SIZE.menu} aria-hidden="true" />
       {state === "failed" && <span>Failed</span>}
     </>
   );

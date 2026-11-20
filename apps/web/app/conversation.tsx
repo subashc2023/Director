@@ -22,6 +22,7 @@ import { errorText } from "./load";
 import { MessageRail } from "./message-rail";
 import { formatUsd } from "./money";
 import { useShell, type ChatView, type ConfigPatch, type ToolPolicies } from "./shell-state";
+import { Switch } from "./switch";
 import { HARNESS_LABELS, harnessOf } from "./harnesses";
 import {
   AgentMessage,
@@ -659,16 +660,9 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       <div className="chat chat-draft">
         {composer}
         <div className="draft-kind">
-          <label className="switch" title="Without past chats or the wiki">
-            <input
-              type="checkbox"
-              role="switch"
-              checked={!draftMemory}
-              onChange={(event) => setDraftMemory(!event.target.checked)}
-            />
-            <span className="track" aria-hidden="true" />
-            <span className="switch-label">No memory</span>
-          </label>
+          <Switch checked={!draftMemory} onChange={(on) => setDraftMemory(!on)} title="Without past chats or the wiki">
+            No memory
+          </Switch>
         </div>
       </div>
     );

@@ -1,7 +1,7 @@
 /*
  * Colours are tokens only: themes.ts defines them per palette and accent, and prefs.ts puts the
- * chosen set on <html>. This file holds no colour values (scripts/check-themes.mjs fails the
- * build if it does), so a palette can't leave a rule half-themed. Until the tokens are applied,
+ * chosen set on <html>. This file holds no colour values (test/themes.test.mjs fails the
+ * checks if it does), so a palette can't leave a rule half-themed. Until the tokens are applied,
  * the page uses the browser's own Canvas colours.
  *
  * The look is plain and square: no rounded corners anywhere (so no border-radius), and one
@@ -842,10 +842,6 @@ main[data-fill] {
   .shell {
     transition: none;
   }
-
-  .dot {
-    animation: none;
-  }
 }
 
 /* Sidebar parts */
@@ -996,31 +992,31 @@ main[data-fill] {
   font-size: 0.75rem;
 }
 
+/* A status (status.ts): its tone is the colour, its shape a filled square, a pulsing one or an outline. */
 .dot {
+  flex: none;
   width: 8px;
   height: 8px;
-  background: var(--accent);
-  animation: pulse 1.2s ease-in-out infinite;
+  background: currentColor;
 }
 
-/* A session waiting for the user: a still outline rather than the running pulse. */
-.dot.asking {
+@media (prefers-reduced-motion: no-preference) {
+  .dot[data-shape="pulse"] {
+    animation: pulse 1.2s ease-in-out infinite;
+  }
+}
+
+.dot[data-shape="ring"] {
   background: transparent;
-  border: 2px solid var(--accent);
-  animation: none;
+  border: 2px solid;
 }
 
-/* A paused agent: still, and in the muted text color. */
-.dot.paused {
-  background: var(--fg-muted);
-  animation: none;
+.dot[data-tone="accent"] {
+  color: var(--accent);
 }
 
-/* A chat waiting for its timer or a background command: a still outline in the muted text color. */
-.dot.waiting {
-  background: transparent;
-  border: 2px solid var(--fg-muted);
-  animation: none;
+.dot[data-tone="muted"] {
+  color: var(--fg-muted);
 }
 
 @keyframes pulse {

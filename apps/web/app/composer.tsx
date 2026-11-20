@@ -9,6 +9,7 @@ import { clockTime } from "./format";
 import { LockButton } from "./machine-lock";
 import { ModelMenu, NoKeyNote } from "./model-menu";
 import { providerReady, useShell, type ChatView } from "./shell-state";
+import { ICON_SIZE } from "./icons";
 
 const FORM_ID = "composer-form";
 const KEYS_ID = "composer-keys";
@@ -111,7 +112,7 @@ export function Composer({
                 title="Cancel timer"
                 onClick={onCancelTimer}
               >
-                <X size={14} aria-hidden="true" />
+                <X size={ICON_SIZE.inline} aria-hidden="true" />
               </button>
             </li>
           </ul>
@@ -134,7 +135,7 @@ export function Composer({
                   title="Stop job"
                   onClick={() => onStopJob(job.id)}
                 >
-                  <Square size={12} aria-hidden="true" />
+                  <Square size={ICON_SIZE.inline} aria-hidden="true" />
                 </button>
               </li>
             ))}
@@ -153,7 +154,7 @@ export function Composer({
                   title="Take back"
                   onClick={() => onUnqueue(message.id)}
                 >
-                  <X size={14} aria-hidden="true" />
+                  <X size={ICON_SIZE.inline} aria-hidden="true" />
                 </button>
               </li>
             ))}
@@ -237,7 +238,7 @@ function ConfigLine({
   const locked = machine !== undefined && machine.online && machine.lock.state === "locked";
   const stop = (
     <button type="button" className="send" onClick={onStop} disabled={stopping}>
-      <Square size={14} aria-hidden="true" />
+      <Square size={ICON_SIZE.inline} aria-hidden="true" />
       {stopping ? "Stopping…" : stopLabel}
     </button>
   );
@@ -258,7 +259,7 @@ function ConfigLine({
             <NoKeyNote view={view} className="key-note muted small" />
           ) : (
             <button type="submit" form={FORM_ID} className="send" disabled={!canSend}>
-              <ArrowUp size={14} aria-hidden="true" />
+              <ArrowUp size={ICON_SIZE.inline} aria-hidden="true" />
               Send
             </button>
           )}

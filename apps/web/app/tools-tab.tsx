@@ -1,8 +1,8 @@
-import type { ReactNode } from "react";
 import type { Policy } from "./bindings/Policy";
 import type { ToolsetInfo } from "./bindings/ToolsetInfo";
 import { MCP_PREFIX, policyOf, useShell, type ChatView } from "./shell-state";
 import { Loaded } from "./load";
+import { Switch } from "./switch";
 
 const POLICIES: { id: Policy; label: string }[] = [
   { id: "allow", label: "Allow" },
@@ -61,9 +61,9 @@ export function ToolsTab({ view }: { view: ChatView }) {
       )}
       {view.sharedTools && <p className="muted small">For every chat with the Director.</p>}
       <div className="tool-head all">
-        <ToolSwitch checked={hidden.size === 0} onChange={(on) => setShown(toolsets.map((t) => t.id), on)}>
+        <Switch checked={hidden.size === 0} onChange={(on) => setShown(toolsets.map((t) => t.id), on)}>
           <strong>All tools</strong>
-        </ToolSwitch>
+        </Switch>
         <PolicyPicker name="policy-all" label="All tools" value={shared(allNames)} onChange={(p) => setPolicy(allNames, p)} />
       </div>
       {toolsets.map((toolset) => {
@@ -71,7 +71,7 @@ export function ToolsTab({ view }: { view: ChatView }) {
         return (
           <section key={toolset.id} className="toolset">
             <div className="tool-head">
-              <ToolSwitch
+              <Switch
                 checked={!hidden.has(toolset.id) && !locked.has(toolset.id)}
                 disabled={locked.has(toolset.id)}
                 onChange={(on) => setShown([toolset.id], on)}
@@ -83,7 +83,7 @@ export function ToolsTab({ view }: { view: ChatView }) {
                 ) : (
                   hidden.has(toolset.id) && <span className="tag">hidden</span>
                 )}
-              </ToolSwitch>
+              </Switch>
               <PolicyPicker
                 name={`policy-set-${toolset.id}`}
                 label={toolset.label}
@@ -140,31 +140,5 @@ function PolicyPicker({
         </label>
       ))}
     </div>
-  );
-}
-
-function ToolSwitch({
-  checked,
-  disabled = false,
-  onChange,
-  children,
-}: {
-  checked: boolean;
-  disabled?: boolean;
-  onChange: (on: boolean) => void;
-  children: ReactNode;
-}) {
-  return (
-    <label className="switch">
-      <input
-        type="checkbox"
-        role="switch"
-        checked={checked}
-        disabled={disabled}
-        onChange={(event) => onChange(event.target.checked)}
-      />
-      <span className="track" aria-hidden="true" />
-      <span className="switch-label">{children}</span>
-    </label>
   );
 }

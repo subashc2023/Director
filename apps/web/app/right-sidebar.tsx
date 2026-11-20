@@ -3,6 +3,7 @@ import { openRight, setPrefs, usePrefs, type RightTab } from "./prefs";
 import { useShell } from "./shell-state";
 import { ConfigTab } from "./config-tab";
 import { ToolsTab } from "./tools-tab";
+import { ICON_SIZE } from "./icons";
 
 const TABS: { id: RightTab; label: string; icon: typeof Wrench }[] = [
   { id: "config", label: "Config", icon: SlidersHorizontal },
@@ -27,7 +28,7 @@ export function RightCorner() {
         aria-controls="right-sidebar"
         onClick={() => (rightOpen ? setPrefs({ rightOpen: false }) : openRight(rightTab))}
       >
-        {rightOpen ? <PanelRightClose size={22} aria-hidden="true" /> : <PanelRightOpen size={22} aria-hidden="true" />}
+        {rightOpen ? <PanelRightClose size={ICON_SIZE.bar} aria-hidden="true" /> : <PanelRightOpen size={ICON_SIZE.bar} aria-hidden="true" />}
       </button>
     </>
   );
@@ -54,7 +55,7 @@ export function RightSidebar() {
               title={tab.label}
               onClick={() => openRight(tab.id)}
             >
-              <Icon size={22} aria-hidden="true" />
+              <Icon size={ICON_SIZE.bar} aria-hidden="true" />
             </button>
           );
         })}

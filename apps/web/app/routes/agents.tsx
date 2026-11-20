@@ -3,13 +3,13 @@ import { Link } from "react-router";
 import { api, json } from "../api";
 import type { AgentsPage } from "../bindings/AgentsPage";
 import type { BoardAgent } from "../bindings/BoardAgent";
-import type { BoardState } from "../bindings/BoardState";
 import type { Decision } from "../bindings/Decision";
 import type { HeldAsk } from "../bindings/HeldAsk";
-import type { Paused } from "../bindings/Paused";
 import type { WikiPages } from "../bindings/WikiPages";
 import { reviewLabel, ROLE_NAMES } from "../labels";
 import { timeAgo } from "../format";
+import { boardDot, boardText, PAUSED } from "../status";
+import { StatusDot } from "../status-dot";
 import { Loaded, useAction, useLoad } from "../load";
 import { formatUsd } from "../money";
 import { useShell } from "../shell-state";
@@ -24,7 +24,6 @@ import { wikiHref } from "../wiki-list";
  */
 export const handle = { title: "Agents" };
 
-const PAUSED: Record<Paused, string> = { stopped: "Stopped", unattended: "Out of turns", budget: "Out of budget" };
 
 export default function Agents() {
   const { sessions, teams } = useShell();
@@ -175,42 +174,17 @@ function AskCard({ ask, decided }: { ask: HeldAsk; decided: () => void }) {
   );
 }
 
-/** What an agent is doing, in a word or two; an ask names who holds it. */
-function stateText(state: BoardState, titles: Map<number, string>): string {
-  switch (state.kind) {
-    case "working":
-      return "Working";
-    case "asking":
-      return state.held_by === null ? "Asks you" : `Asks ${titles.get(state.held_by) ?? `#${state.held_by}`}`;
-    case "paused":
-      return PAUSED[state.why];
-    case "waiting":
-      return "Waiting";
-    case "idle":
-      return "Idle";
-  }
-}
-
-/** The status dot's class for a state, as the chat list draws them; none when idle. */
-const DOT: Record<BoardState["kind"], string | null> = {
-  working: "dot",
-  asking: "dot asking",
-  paused: "dot paused",
-  waiting: "dot waiting",
-  idle: null,
-};
-
 /**
  * One agent, indented by its level: its title (a link to its chat), type or role, state, model and
  * machine, spent of its budget, when it was last active, the asks it holds, and its last report.
  */
 function AgentRow({ agent, all, titles }: { agent: BoardAgent; all: BoardAgent[]; titles: Map<number, string> }) {
-  const dot = DOT[agent.state.kind];
+  const dot = boardDot(agent.state, titles);
   const held = all.filter((other) => other.state.kind === "asking" && other.state.held_by === agent.id);
   const money =
     agent.spent === null ? null : agent.budget === null ? formatUsd(agent.spent) : `${formatUsd(agent.spent)} of ${formatUsd(agent.budget)}`;
   const meta = [
-    stateText(agent.state, titles),
+    boardText(agent.state, titles),
     agent.machine === null ? agent.model : `${agent.model} on ${agent.machine}`,
     money,
     timeAgo(agent.last_active),
@@ -218,7 +192,7 @@ function AgentRow({ agent, all, titles }: { agent: BoardAgent; all: BoardAgent[]
   return (
     <li className="board-row" style={{ paddingInlineStart: `${agent.level * 16}px` }}>
       <div className="board-title">
-        {dot !== null && <span className={dot} role="img" aria-label={stateText(agent.state, titles)} />}
+        {dot !== null && <StatusDot dot={dot} />}
         <Link to={`/chat/${agent.id}`}>{agent.title}</Link>
         <span className="tag">{agent.agent_type ?? ROLE_NAMES[agent.role]}</span>
       </div>

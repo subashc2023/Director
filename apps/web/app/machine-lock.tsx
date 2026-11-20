@@ -6,6 +6,7 @@ import type { UnlockMachine } from "./bindings/UnlockMachine";
 import type { Unlocking } from "./bindings/Unlocking";
 import { useAction } from "./load";
 import { getPasskey } from "./passkey";
+import { ICON_SIZE } from "./icons";
 
 /**
  * Unlocks machine `id` with one of the account's passkeys: the machine issues a challenge, the
@@ -47,7 +48,7 @@ export function LockButton({
   return (
     <>
       <button type="button" className={className} onClick={act} disabled={busy}>
-        {state === "locked" ? <LockOpen size={14} aria-hidden="true" /> : <Lock size={14} aria-hidden="true" />}
+        {state === "locked" ? <LockOpen size={ICON_SIZE.inline} aria-hidden="true" /> : <Lock size={ICON_SIZE.inline} aria-hidden="true" />}
         {state === "locked" ? (busy ? "Unlocking…" : "Unlock") : busy ? "Locking…" : "Lock now"}
       </button>
       {error !== null && (

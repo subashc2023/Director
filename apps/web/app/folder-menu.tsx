@@ -20,6 +20,7 @@ import { cuttable } from "./format";
 import { errorText } from "./load";
 import { LockButton } from "./machine-lock";
 import { useShell, type ChatView } from "./shell-state";
+import { ICON_SIZE } from "./icons";
 
 /** One folder's subfolders, as the menu holds them. */
 type Listed = { status: "loading" } | { status: "ready"; data: FolderListing } | { status: "error"; message: string };
@@ -230,10 +231,10 @@ export function FolderMenu({ view }: { view: ChatView }) {
           title={path}
           onClick={() => choose(path)}
         >
-          <Folder size={14} aria-hidden="true" />
+          <Folder size={ICON_SIZE.inline} aria-hidden="true" />
           <span className="row-name">{name}</span>
           {where && <span className="muted small row-path">{folderParent(path)}</span>}
-          <Check className="tick" size={16} aria-hidden="true" />
+          <Check className="tick" size={ICON_SIZE.menu} aria-hidden="true" />
         </button>
         <button
           type="button"
@@ -242,7 +243,7 @@ export function FolderMenu({ view }: { view: ChatView }) {
           title="Show its folders"
           onClick={() => browse(path)}
         >
-          <ChevronRight size={16} aria-hidden="true" />
+          <ChevronRight size={ICON_SIZE.menu} aria-hidden="true" />
         </button>
       </div>
     );
@@ -260,7 +261,7 @@ export function FolderMenu({ view }: { view: ChatView }) {
       }}
     >
       <span className="row-name">No folder</span>
-      <Check className="tick" size={16} aria-hidden="true" />
+      <Check className="tick" size={ICON_SIZE.menu} aria-hidden="true" />
     </button>
   );
 
@@ -327,11 +328,11 @@ export function FolderMenu({ view }: { view: ChatView }) {
             : on + chosen.join("\n")
         }
       >
-        <Folder size={14} aria-hidden="true" />
+        <Folder size={ICON_SIZE.inline} aria-hidden="true" />
         <span className="folder-label" data-long={cuttable(label) ? "" : undefined}>
           {label}
         </span>
-        <ChevronUp size={14} aria-hidden="true" />
+        <ChevronUp size={ICON_SIZE.inline} aria-hidden="true" />
       </button>
       <div
         id={`${id}-menu`}
@@ -346,7 +347,7 @@ export function FolderMenu({ view }: { view: ChatView }) {
           <div className="menu-panel folders" style={cap}>
             {(machineList.length > 0 || machineId !== null) && (
               <label className="menu-machine">
-                <Monitor size={14} aria-hidden="true" />
+                <Monitor size={ICON_SIZE.inline} aria-hidden="true" />
                 <span className="muted small">On</span>
                 <select
                   data-row
@@ -435,7 +436,7 @@ export function FolderMenu({ view }: { view: ChatView }) {
                         setMakeError(null);
                       }}
                     >
-                      <FolderPlus size={14} aria-hidden="true" />
+                      <FolderPlus size={ICON_SIZE.inline} aria-hidden="true" />
                       <span className="row-name">New folder</span>
                     </button>
                   ) : (
@@ -463,7 +464,7 @@ export function FolderMenu({ view }: { view: ChatView }) {
                   ))}
                 {makeError !== null && <p className="menu-note error">{makeError}</p>}
                 <button type="button" className="menu-row" data-row onClick={() => void openFolder()}>
-                  <FolderOpen size={14} aria-hidden="true" />
+                  <FolderOpen size={ICON_SIZE.inline} aria-hidden="true" />
                   <span className="row-name">Open folder…</span>
                 </button>
                 {homeError !== null && (

@@ -1,7 +1,8 @@
+import { Copy, PenLine, RotateCw } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState, type HTMLAttributes, type ReactNode } from "react";
 import type { ChatEntry } from "./bindings/ChatEntry";
 import { COPY_LABEL, CopyButton, CopyFace, useCopy } from "./copy";
-import { Icon } from "./icon";
+import { ICON_SIZE } from "./icons";
 
 export type UserEntry = Extract<ChatEntry, { kind: "user" }>;
 type Reply = Extract<ChatEntry, { kind: "assistant" }>;
@@ -123,7 +124,7 @@ export function UserMessage({ entry, actions }: { entry: UserEntry; actions: Mes
           title={resendBlocked ?? "Edit"}
           onClick={edit}
         >
-          <Icon name="edit" />
+          <PenLine className="icon" size={ICON_SIZE.menu} aria-hidden="true" />
         </button>
         <button
           type="button"
@@ -133,7 +134,7 @@ export function UserMessage({ entry, actions }: { entry: UserEntry; actions: Mes
           title={resendBlocked ?? "Retry"}
           onClick={retry}
         >
-          <Icon name="retry" />
+          <RotateCw className="icon" size={ICON_SIZE.menu} aria-hidden="true" />
         </button>
       </div>
       {sheet && (
@@ -149,7 +150,7 @@ export function UserMessage({ entry, actions }: { entry: UserEntry; actions: Mes
               edit();
             }}
           >
-            <Icon name="edit" />
+            <PenLine className="icon" size={ICON_SIZE.menu} aria-hidden="true" />
             Edit
           </button>
           <button
@@ -160,7 +161,7 @@ export function UserMessage({ entry, actions }: { entry: UserEntry; actions: Mes
               retry();
             }}
           >
-            <Icon name="retry" />
+            <RotateCw className="icon" size={ICON_SIZE.menu} aria-hidden="true" />
             Retry
           </button>
           {resendBlocked !== null && <p className="muted small">{resendBlocked}</p>}
@@ -298,7 +299,7 @@ function SheetCopy({ text, onCopied, children }: { text: string | null; onCopied
       disabled={text === null}
       onClick={() => text !== null && void copy(text).then((copied) => copied && onCopied())}
     >
-      <Icon name="copy" />
+      <Copy className="icon" size={ICON_SIZE.menu} aria-hidden="true" />
       {state === "failed" ? "Copy failed" : children}
     </button>
   );
