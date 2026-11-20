@@ -1247,20 +1247,7 @@ pub fn context_estimate(
 ) -> rusqlite::Result<u32> {
     let compacted = newest_compaction(conn, session)?;
     let since = compacted.as_ref().map_or(0, |compacted| compacted.id);
-    let reported: Option<(i64, i64)> = conn
-        .query_row(
-            &format!(
-                "{PATH} SELECT id, prompt_tokens + completion_tokens FROM chat_entries
-                 WHERE id IN path AND kind = 'assistant' AND id > ?2
-                   AND prompt_tokens IS NOT NULL AND completion_tokens IS NOT NULL
-                 ORDER BY id DESC LIMIT 1"
-            ),
-            params![session, since],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    if let Some((id, tokens)) = reported {
-        let tokens = u32::try_from(tokens).unwrap_or(u32::MAX);
+    if let Some((id, tokens)) = reported_since(conn, session, since)? {
         let after = compaction::tokens(chars_from(conn, session, id + 1)?);
         return Ok(tokens.saturating_add(after));
     }
@@ -1275,6 +1262,37 @@ pub fn context_estimate(
     };
     let chars = kept.saturating_add(chars_from(conn, session, start)?);
     Ok(fixed_tokens.saturating_add(compaction::tokens(chars)))
+}
+
+/// What the branch's context held after its newest call since the last compaction that reported
+/// its tokens, as `context_estimate` starts from it: that call's prompt and reply tokens. `None`
+/// without one.
+pub fn newest_call_tokens(conn: &Connection, session: i64) -> rusqlite::Result<Option<u32>> {
+    let since = newest_compaction(conn, session)?.map_or(0, |compacted| compacted.id);
+    Ok(reported_since(conn, session, since)?.map(|(_, tokens)| tokens))
+}
+
+/// The branch's newest call after entry `since` that reported its tokens: its id, and its prompt
+/// and reply tokens together.
+fn reported_since(
+    conn: &Connection,
+    session: i64,
+    since: i64,
+) -> rusqlite::Result<Option<(i64, u32)>> {
+    conn.query_row(
+        &format!(
+            "{PATH} SELECT id, prompt_tokens + completion_tokens FROM chat_entries
+             WHERE id IN path AND kind = 'assistant' AND id > ?2
+               AND prompt_tokens IS NOT NULL AND completion_tokens IS NOT NULL
+             ORDER BY id DESC LIMIT 1"
+        ),
+        params![session, since],
+        |row| {
+            let tokens: i64 = row.get(1)?;
+            Ok((row.get(0)?, u32::try_from(tokens).unwrap_or(u32::MAX)))
+        },
+    )
+    .optional()
 }
 
 /// What a compaction of the branch works from.

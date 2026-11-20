@@ -805,11 +805,15 @@ Config changes its own.
   the board (`agents::board`): every agent below the caller, and for a chat with the Director
   every agent of the account and each manager the user started, in tree order, each with its
   folders, what it is doing (an ask names who
-  holds it), its budget and spend, when it was last active and its last report's first line;
-  at most 200 rows, and agents idle for 7 days with nothing newer below them only counted.
-  `GET /api/agents` serves the same board for the account with the asks the user holds, for
-  the web app's Agents page (`routes/agents.tsx`), which reads it again on each list the
-  session stream sends.
+  holds it), its budget and spend, when it was last active and its last report's first
+  paragraph (600 characters at most), how full its context is (its newest call's tokens since
+  its last compaction) and the share of its last 20 calls' prompt read from the cache; at most
+  200 rows, and agents idle for 7 days with nothing newer below them only counted.
+  `GET /api/agents` serves the same board for the account with the asks the user holds and
+  each model's window, for the web app's Agents page (`routes/agents.tsx`), which reads it
+  again on each list the session stream sends. `agents_delegate` needs a `title` to hire, at
+  most 60 characters; a chat whose frozen tools predate that is told the brief's first line is
+  the default, and gets it, cut at a word boundary before 48 characters (`tools::title_needed`).
 - **Agent types** (`agent_types.rs`, migration 38). A type is a markdown file with
   frontmatter, a superset of Claude Code's `.claude/agents/*.md`: `name`, `description`,
   `role`, `model` (a tier, `provider/model` or `inherit`; Claude Code's haiku, sonnet and opus

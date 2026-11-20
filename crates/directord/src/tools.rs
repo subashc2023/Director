@@ -370,6 +370,8 @@ pub struct NewAgent {
     pub role: Option<Role>,
     /// An agent type's name (`agent_types`); `None`: the plain role's.
     pub agent_type: Option<String>,
+    /// At most `MAX_TITLE_CHARS`, not blank. `None` only hires from a chat whose frozen tools
+    /// are older than the title being needed (`title_needed`).
     pub title: Option<String>,
     /// A machine's name, or `agents::THIS_COMPUTER`.
     pub machine: Option<String>,
@@ -413,10 +415,59 @@ struct DelegateArguments {
     budget_usd: Option<f64>,
 }
 
+/// Longest `agents_delegate` title, in characters.
+pub const MAX_TITLE_CHARS: usize = 60;
+/// Where a title made from a brief is cut (`fallback_title`), in characters.
+const FALLBACK_TITLE_CHARS: usize = 48;
+/// What `agents_delegate`'s spec says of its title: a frozen spec that says otherwise is older
+/// than the title being needed (`title_needed`).
+const TITLE_DESCRIPTION: &str = "Needed to hire: a few words that name the job, at most 60 \
+                                 characters, for the user's board and your list of agents.";
+
+/// Whether a hire from a chat whose frozen `agents_delegate` spec is `frozen` needs a title: yes
+/// when it says so, and with none frozen, whose calls send the spec as it is now. A chat frozen
+/// before titles were needed was told the brief's first line is the default (`fallback_title`).
+pub fn title_needed(frozen: Option<&ToolSpec>) -> bool {
+    frozen.is_none_or(|spec| {
+        spec.parameters["properties"]["title"]["description"] == TITLE_DESCRIPTION
+    })
+}
+
+/// A hire's title when its call gave none: its brief's first non-blank line, cut at the last word
+/// boundary before `FALLBACK_TITLE_CHARS` characters, with "…" after the cut.
+pub fn fallback_title(brief: &str) -> String {
+    let line = brief
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let Some((end, _)) = line.char_indices().nth(FALLBACK_TITLE_CHARS) else {
+        return line.to_owned();
+    };
+    let head = &line[..end];
+    // A word that ends at the cut is whole.
+    let words = match line[end..].starts_with(char::is_whitespace) {
+        true => head,
+        false => head
+            .rfind(char::is_whitespace)
+            .map_or(head, |space| &head[..space]),
+    };
+    format!("{}…", words.trim_end())
+}
+
 impl DelegateArguments {
     fn check(self) -> Result<Delegation, String> {
         if self.brief.trim().is_empty() {
             return Err("brief must not be blank".into());
+        }
+        if self
+            .title
+            .as_ref()
+            .is_some_and(|title| title.trim().chars().count() > MAX_TITLE_CHARS)
+        {
+            return Err(format!(
+                "title must be at most {MAX_TITLE_CHARS} characters"
+            ));
         }
         if self.brief.chars().count() > MAX_BRIEF_CHARS {
             return Err(format!(
@@ -458,7 +509,10 @@ impl DelegateArguments {
                     Some(_) => return Err("role must be worker or manager".into()),
                 },
                 agent_type: self.kind,
-                title: self.title.filter(|title| !title.trim().is_empty()),
+                title: self
+                    .title
+                    .map(|title| title.trim().to_owned())
+                    .filter(|title| !title.is_empty()),
                 machine: self.machine,
                 folders: self.folders,
                 new_folder: self.new_folder,
@@ -1370,7 +1424,7 @@ fn agents_specs() -> Vec<ToolSpec> {
                     },
                     "title": {
                         "type": "string",
-                        "description": "A few words for your list of agents. Default: the brief's first line."
+                        "description": TITLE_DESCRIPTION
                     },
                     "machine": {
                         "type": "string",
@@ -2594,6 +2648,8 @@ mod tests {
             }))
         );
         let long = json!({ "brief": "x".repeat(MAX_BRIEF_CHARS + 1), "budget_usd": 1 }).to_string();
+        let long_title = json!({ "brief": "x", "budget_usd": 1, "title": "t".repeat(61) });
+        let long_title = long_title.to_string();
         for (arguments, expected) in [
             (
                 r#"{"brief":"  ","budget_usd":1}"#,
@@ -2645,11 +2701,45 @@ mod tests {
                 r#"{"brief":"x","budget_usd":1,"boss":true}"#,
                 "unknown field",
             ),
+            (long_title.as_str(), "title must be at most 60 characters"),
         ] {
             let err = Tool::parse("agents_delegate", arguments).unwrap_err();
             assert!(err.contains(expected), "{arguments}: {err}");
         }
         assert_eq!(Tool::parse("agents_overview", ""), Ok(Tool::Overview));
+    }
+
+    /// A hire needs a title when the chat's frozen spec says so, or none is frozen; a spec frozen
+    /// before then gets the brief's first line, cut at a word boundary before 48 characters.
+    #[test]
+    fn a_title_is_needed_unless_the_frozen_spec_is_older_and_then_it_comes_from_the_brief() {
+        let now = agents_specs().swap_remove(0);
+        assert_eq!(now.name, "agents_delegate");
+        assert!(TITLE_DESCRIPTION.contains(&format!("at most {MAX_TITLE_CHARS} characters")));
+        assert!(title_needed(None) && title_needed(Some(&now)));
+        let mut older = now.clone();
+        older.parameters["properties"]["title"]["description"] =
+            json!("A few words for your list of agents. Default: the brief's first line.");
+        assert!(!title_needed(Some(&older)));
+
+        assert_eq!(
+            fallback_title("\n  Fix the login bug.\nThen test."),
+            "Fix the login bug."
+        );
+        let long = "Write the release notes for version 2.4 and post them in the channel.";
+        // The 48th character ends "post", which stays whole.
+        assert_eq!(
+            fallback_title(long),
+            "Write the release notes for version 2.4 and post…"
+        );
+        assert_eq!(
+            fallback_title("Write the release notes for version 2.4 and posting them."),
+            "Write the release notes for version 2.4 and…"
+        );
+        assert_eq!(
+            fallback_title(&"a".repeat(60)),
+            format!("{}…", "a".repeat(48))
+        );
     }
 
     #[test]

@@ -76,18 +76,51 @@ impl Chat {
         Ok(sessions)
     }
 
-    /// Every agent of `user`'s, with what each is doing (`agents::board`), and the asks `user`
-    /// holds (`agents::held_asks`).
+    /// Every agent of `user`'s, with what each is doing (`agents::board`) and its model's window,
+    /// and the asks `user` holds (`agents::held_asks`).
     pub async fn agents_page(&self, user: UserId) -> rusqlite::Result<agents::AgentsPage> {
         let busy = self.lock().busy();
-        self.db
+        let (mut page, routes) = self
+            .db
             .call(move |conn| {
-                Ok(agents::AgentsPage {
+                let page = agents::AgentsPage {
                     board: agents::board(conn, agents::Scope::Account(user), &busy)?,
                     asks: agents::held_asks(conn, user)?,
-                })
+                };
+                // Where each agent with a context calls its model, for the model's window.
+                let mut routes = Vec::new();
+                for (index, agent) in page.board.agents.iter().enumerate() {
+                    if agent.context.is_some() {
+                        let settings = sessions::settings(conn, agent.id)?;
+                        if let Ok(route) = callable(&settings) {
+                            routes.push((index, route, settings.model));
+                        }
+                    }
+                }
+                Ok((page, routes))
             })
-            .await
+            .await?;
+        // Each model's window once: one read per model, however many agents use it.
+        let mut windows = Vec::new();
+        for (index, route, model) in routes {
+            let key = (
+                route.provider.id,
+                model.clone(),
+                route.machine.as_ref().map(|on| on.id),
+            );
+            let window = match windows.iter().find(|(known, _)| *known == key) {
+                Some((_, window)) => *window,
+                None => {
+                    let window = self.inference.context_window(&route, &model).await;
+                    windows.push((key, window));
+                    window
+                }
+            };
+            if let Some(context) = &mut page.board.agents[index].context {
+                context.window = window;
+            }
+        }
+        Ok(page)
     }
 
     /// The session and its entries after `after` (see `chat_store::entries`).

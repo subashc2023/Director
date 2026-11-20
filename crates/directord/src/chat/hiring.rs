@@ -66,17 +66,34 @@ impl Chat {
                 "budget_usd is more than your own budget of ${own}"
             )));
         }
-        let (hirer, depth) = self
+        let (hirer, depth, frozen) = self
             .db
             .call(move |conn| {
+                // The spec the hirer's calls send, which says whether a title is needed.
+                let frozen = chat_store::frozen(conn, parent)?.and_then(|frozen| {
+                    let mut specs = frozen.tools.into_iter();
+                    specs.find(|spec| tools::canonical(&spec.name) == "agents_delegate")
+                });
                 Ok((
                     agents::agent(conn, parent)?,
                     agents::depth(conn, parent)? + 1,
+                    frozen,
                 ))
             })
             .await?;
         let Some((hirer, _)) = hirer else {
             return Ok(Err("only an agent hires".into()));
+        };
+        let title = match new.title {
+            Some(title) => sessions::title_from(&title),
+            None if tools::title_needed(frozen.as_ref()) => {
+                return Ok(Err(format!(
+                    "title is needed to hire: a few words that name the job, at most {} \
+                     characters",
+                    tools::MAX_TITLE_CHARS
+                )));
+            }
+            None => tools::fallback_title(brief),
         };
         // Its type, read now from where it came from, so the newest version: one the hirer's
         // prompt lists, or with none named the plain role's.
@@ -217,7 +234,6 @@ impl Chat {
             }
             None => String::new(),
         };
-        let title = sessions::title_from(new.title.as_deref().unwrap_or(brief));
         let text = format!("Brief from {hirer}:\n\n{brief}");
         // Never wider than the hirer's: a type's tools only take away, MCP tools on its machine
         // included.
@@ -1122,17 +1138,19 @@ mod tests {
                 (
                     "d1",
                     "agents_delegate",
-                    json!({ "brief": "On my model.", "budget_usd": 0.01 }),
+                    json!({ "brief": "On my model.", "title": "Mine", "budget_usd": 0.01 }),
                 ),
                 (
                     "d2",
                     "agents_delegate",
-                    json!({ "brief": "Named.", "budget_usd": 0.01, "model": on("gufo (Test)") }),
+                    json!({ "brief": "Named.", "title": "Named", "budget_usd": 0.01,
+                            "model": on("gufo (Test)") }),
                 ),
                 (
                     "d3",
                     "agents_delegate",
-                    json!({ "brief": "Unshared.", "budget_usd": 0.01, "model": on("attic (Test)") }),
+                    json!({ "brief": "Unshared.", "title": "Unshared", "budget_usd": 0.01,
+                            "model": on("attic (Test)") }),
                 ),
             ]),
         ];
@@ -1658,7 +1676,7 @@ mod tests {
         let mut h = harness(vec![]).await;
         make_foreman(&h, SESSION, 100_000_000).await;
         let worker = hire(&h, SESSION, "worker", 10_000_000).await;
-        let new = json!({ "brief": "Help.", "budget_usd": 0.01 }).to_string();
+        let new = json!({ "brief": "Help.", "title": "Help", "budget_usd": 0.01 }).to_string();
         let again = json!({ "brief": "Again.", "agent": worker }).to_string();
         let g = gated(vec![calls_reply(&[
             ("a", "agents_delegate", &new),
@@ -1708,7 +1726,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_foreman_hires_a_worker_whose_turn_runs_and_whose_report_wakes_the_foreman() {
-        let brief = json!({ "brief": "Write the notes.\nKeep them short.", "budget_usd": 0.05 });
+        let brief = json!({ "brief": "Write the notes.\nKeep them short.",
+                            "title": "Write the notes.", "budget_usd": 0.05 });
         // After the hire, the foreman's and the worker's calls race to the fake, so every reply
         // after it is the same.
         let mut h = harness(vec![
@@ -1811,12 +1830,73 @@ mod tests {
         );
     }
 
+    /// A hire with no title is refused while the chat's frozen tools say a title is needed; one
+    /// whose tools froze before then hires, titled by its brief's first line, cut.
+    #[tokio::test]
+    async fn a_hire_without_a_title_is_refused_unless_the_chats_tools_froze_before_titles() {
+        let untitled = |brief: &str| json!({ "brief": brief, "budget_usd": 0.01 }).to_string();
+        let (first, second) = (
+            untitled("Help."),
+            untitled(
+                "Write the release notes for version 2.4 and post them in the channel.\nKeep \
+                 them short.",
+            ),
+        );
+        let mut script = vec![
+            vendor_model_prices(),
+            calls_reply(&[("d1", "agents_delegate", &first)]),
+            text_reply("Noted."),
+            calls_reply(&[("d2", "agents_delegate", &second)]),
+        ];
+        script.extend((0..4).map(|_| text_reply("Done.")));
+        let mut h = harness(script).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        h.say("Hire someone.").await;
+        let why = "title is needed to hire: a few words that name the job, at most 60 characters";
+        assert_eq!(
+            results(&h.transcript().await),
+            [("d1".to_owned(), why.to_owned(), true)]
+        );
+        assert!(hired_by(&h, SESSION).await.is_empty());
+
+        // Its system entry's spec, as one frozen before titles were needed says it.
+        h.db.call(|conn| {
+            conn.execute(
+                "UPDATE chat_entries SET context_json = (
+                     SELECT json_set(chat_entries.context_json,
+                         '$.tool_specs[' || spec.key || '].parameters.properties.title.description',
+                         'A few words for your list of agents. Default: the brief''s first line.')
+                     FROM json_each(chat_entries.context_json, '$.tool_specs') AS spec
+                     WHERE json_extract(spec.value, '$.name') = 'agents_delegate')
+                 WHERE session_id = ?1 AND kind = 'system'",
+                [SESSION],
+            )
+        })
+        .await
+        .unwrap();
+        h.say("Try again.").await;
+        let [worker] = hired_by(&h, SESSION).await[..] else {
+            panic!("one worker hired")
+        };
+        h.chat.wait_idle().await;
+        let (_, listed) = call(&app(&h), Method::GET, &format!("/sessions/{worker}"), None).await;
+        assert_eq!(
+            listed["session"]["title"],
+            "Write the release notes for version 2.4 and post…"
+        );
+    }
+
     /// A hire on a tier gets the model the account chose for it, and one on a tier it hasn't set
     /// gets the hirer's own; `agents_overview` lists them both ways.
     #[tokio::test]
     async fn a_hire_on_a_tier_gets_its_model_and_one_on_an_unset_tier_the_hirers() {
-        let fast = json!({ "brief": "Quick.", "tier": "fast", "budget_usd": 0.01 }).to_string();
-        let strong = json!({ "brief": "Hard.", "tier": "strong", "budget_usd": 0.01 }).to_string();
+        let fast = json!({ "brief": "Quick.", "title": "Quick", "tier": "fast",
+                           "budget_usd": 0.01 })
+        .to_string();
+        let strong = json!({ "brief": "Hard.", "title": "Hard", "tier": "strong",
+                             "budget_usd": 0.01 })
+        .to_string();
         let calls = [
             ("o", "agents_overview", "{}"),
             ("a", "agents_delegate", fast.as_str()),
@@ -1876,7 +1956,8 @@ mod tests {
     #[tokio::test]
     async fn a_hire_of_a_type_gets_its_text_its_tools_and_its_model() {
         let hire = |kind: &str, role: Option<&str>| {
-            let mut call = json!({ "brief": "Commit it.", "type": kind, "budget_usd": 0.01 });
+            let mut call = json!({ "brief": "Commit it.", "title": "Commit", "type": kind,
+                                   "budget_usd": 0.01 });
             if let Some(role) = role {
                 call["role"] = json!(role);
             }
@@ -1995,7 +2076,8 @@ mod tests {
     #[tokio::test]
     async fn a_folders_type_beats_a_built_in_one_and_is_read_again_at_the_hire() {
         let words = |body: &str| format!("---\nname: committer\ndescription: Ours.\n---\n{body}\n");
-        let brief = json!({ "brief": "Commit it.", "type": "committer", "budget_usd": 0.01 });
+        let brief = json!({ "brief": "Commit it.", "title": "Commit", "type": "committer",
+                            "budget_usd": 0.01 });
         // The file changes after the foreman's system entry, while its call is answered.
         let file: Arc<std::sync::Mutex<Option<std::path::PathBuf>>> = Arc::default();
         let (changed, newer) = (Arc::clone(&file), words("New words."));
@@ -2041,7 +2123,8 @@ mod tests {
     /// text.
     #[tokio::test]
     async fn a_teams_wiki_types_and_skills_are_listed_and_its_type_hired() {
-        let brief = json!({ "brief": "Test it.", "type": "tester", "budget_usd": 0.01 });
+        let brief = json!({ "brief": "Test it.", "title": "Test", "type": "tester",
+                            "budget_usd": 0.01 });
         let mut script = vec![
             vendor_model_prices(),
             calls_reply(&[("d", "agents_delegate", &brief.to_string())]),
@@ -2125,7 +2208,8 @@ mod tests {
     async fn two_hires_of_a_type_in_one_folder_send_claude_the_same_cached_parts() {
         const CLAUDE: &str = "anthropic/claude-x";
         let brief = |text: &str| {
-            json!({ "brief": text, "type": "reviewer", "budget_usd": 0.01 }).to_string()
+            json!({ "brief": text, "title": "Review", "type": "reviewer", "budget_usd": 0.01 })
+                .to_string()
         };
         let (first, second) = (brief("Review a.rs."), brief("Review b.rs."));
         let mut script = vec![
@@ -2204,7 +2288,8 @@ mod tests {
     /// race to the fake; an allowed call's turn gets a fresh one.
     #[tokio::test]
     async fn a_committer_hired_into_a_repo_commits_through_shell_run() {
-        let brief = json!({ "brief": "Commit notes.md as \"Add notes\".", "type": "committer",
+        let brief = json!({ "brief": "Commit notes.md as \"Add notes\".", "title": "Commit notes",
+                            "type": "committer",
                             "budget_usd": 0.01 });
         let commit = json!({ "command": "git add notes.md; git commit -q -m \"Add notes\"" });
         let limits = TurnLimits {
@@ -2291,7 +2376,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_worker_isnt_offered_delegate_and_a_call_anyway_is_refused() {
-        let brief = json!({ "brief": "Help.", "budget_usd": 0.01 }).to_string();
+        let brief = json!({ "brief": "Help.", "title": "Help", "budget_usd": 0.01 }).to_string();
         let mut h = harness(vec![
             vendor_model_prices(),
             calls_reply(&[("d1", "agents_delegate", &brief)]),
@@ -2323,19 +2408,19 @@ mod tests {
     #[tokio::test]
     async fn a_hire_that_cant_be_says_why_and_hires_no_one() {
         let calls = [
-            ("a", json!({ "brief": "x", "budget_usd": 1 })),
+            ("a", json!({ "brief": "x", "title": "X", "budget_usd": 1 })),
             (
                 "b",
-                json!({ "brief": "x", "budget_usd": 0.01, "machine": "nowhere" }),
+                json!({ "brief": "x", "title": "X", "budget_usd": 0.01, "machine": "nowhere" }),
             ),
             (
                 "c",
-                json!({ "brief": "x", "budget_usd": 0.01,
+                json!({ "brief": "x", "title": "X", "budget_usd": 0.01,
                         "model": { "provider": "machine", "model": "qwen" } }),
             ),
             (
                 "d",
-                json!({ "brief": "x", "budget_usd": 0.01, "folders": ["relative"] }),
+                json!({ "brief": "x", "title": "X", "budget_usd": 0.01, "folders": ["relative"] }),
             ),
             ("e", json!({ "brief": "x", "agent": 99 })),
         ]
@@ -2434,14 +2519,14 @@ mod tests {
             .collect();
         let in_ws = |name: &str| json!({ "parent": ws, "name": name });
         let calls = [
-            json!({ "brief": "x", "budget_usd": 0.01, "new_folder": in_ws("job") }),
-            json!({ "brief": "x", "budget_usd": 0.01, "new_folder": in_ws("job") }),
-            json!({ "brief": "x", "budget_usd": 0.01,
+            json!({ "brief": "x", "title": "X", "budget_usd": 0.01, "new_folder": in_ws("job") }),
+            json!({ "brief": "x", "title": "X", "budget_usd": 0.01, "new_folder": in_ws("job") }),
+            json!({ "brief": "x", "title": "X", "budget_usd": 0.01,
                     "new_folder": { "parent": resolved(unshared.clone()), "name": "job" } }),
-            json!({ "brief": "x", "budget_usd": 0.01, "new_folder": in_ws("typo"),
+            json!({ "brief": "x", "title": "X", "budget_usd": 0.01, "new_folder": in_ws("typo"),
                     "model": { "provider": "machine", "model": "qwen" } }),
-            json!({ "brief": "x", "budget_usd": 0.01, "folders": [ws], "new_folder": in_ws("inner") }),
-            json!({ "brief": "x", "budget_usd": 0.01, "folders": many, "new_folder": in_ws("extra") }),
+            json!({ "brief": "x", "title": "X", "budget_usd": 0.01, "folders": [ws], "new_folder": in_ws("inner") }),
+            json!({ "brief": "x", "title": "X", "budget_usd": 0.01, "folders": many, "new_folder": in_ws("extra") }),
         ]
         .map(|args| args.to_string());
         let ids = ["a", "b", "c", "d", "e", "f"];
@@ -2534,21 +2619,21 @@ mod tests {
         let calls = [
             (
                 "a",
-                json!({ "brief": "x", "budget_usd": 0.01, "role": "manager", "model": codex }),
+                json!({ "brief": "x", "title": "X", "budget_usd": 0.01, "role": "manager", "model": codex }),
             ),
             (
                 "b",
-                json!({ "brief": "x", "budget_usd": 0.01,
+                json!({ "brief": "x", "title": "X", "budget_usd": 0.01,
                         "model": { "provider": "codex", "model": "gpt-5.6-luna", "on": "OTHER" } }),
             ),
             (
                 "c",
-                json!({ "brief": "x", "budget_usd": 0.01,
+                json!({ "brief": "x", "title": "X", "budget_usd": 0.01,
                         "model": { "provider": "claude-code", "model": "opus" } }),
             ),
             (
                 "d",
-                json!({ "brief": "x", "budget_usd": 0.01, "model": codex }),
+                json!({ "brief": "x", "title": "X", "budget_usd": 0.01, "model": codex }),
             ),
             ("e", json!({})),
         ]
@@ -2631,7 +2716,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_hire_and_the_calls_result_are_stored_together_or_not_at_all() {
-        let brief = json!({ "brief": "x", "budget_usd": 0.01 }).to_string();
+        let brief = json!({ "brief": "x", "title": "X", "budget_usd": 0.01 }).to_string();
         let mut h = harness(vec![
             vendor_model_prices(),
             calls_reply(&[("d1", "agents_delegate", &brief)]),

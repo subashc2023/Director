@@ -501,3 +501,10 @@ On branch `unified-director`, one commit per step:
   on recorded request bodies: two reviewers hired into one folder send identical first three
   blocks (fails on the old layout). The Prompt tab names the project's pieces; none for the
   Director.
+- **Step 8 (Part 4, server)**: the board's `context` (the newest call's prompt and reply tokens
+  since the last compaction, as compaction's estimate starts from it, rather than the prompt
+  alone; the window filled by `GET /api/agents`, once per model) and `cache_percent` (a whole
+  percent rather than an `f32`, so the board keeps `Eq` and the page shows it as is);
+  `last_report` is the first paragraph, 600 characters, in `agents_overview` too. `agents_delegate`
+  needs a title of at most 60 characters; a chat whose frozen spec has the old title wording gets
+  the brief's first line cut before 48 characters (`tools::title_needed`, `fallback_title`).

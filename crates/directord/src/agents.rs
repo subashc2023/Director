@@ -430,7 +430,9 @@ pub const BOARD_ROWS: usize = 200;
 /// board rather than listed.
 pub const BOARD_IDLE_DAYS: u32 = 7;
 /// Longest `BoardAgent::last_report`, in characters.
-const LAST_REPORT_CHARS: usize = 200;
+const LAST_REPORT_CHARS: usize = 600;
+/// How many of an agent's newest calls `BoardAgent::cache_percent` covers.
+const CACHE_CALLS: u32 = 20;
 
 /// Whose agents `board` lists.
 #[derive(Clone, Copy, Debug)]
@@ -491,9 +493,26 @@ pub struct BoardAgent {
     pub spent: Option<UsdNanos>,
     /// When its newest entry was stored, else when it was made. UTC, RFC 3339.
     pub last_active: String,
-    /// The first line of the answer in its newest report to its hirer, or how it stopped, cut at
-    /// 200 characters.
+    /// The first paragraph of the answer in its newest report to its hirer, or how it stopped, cut
+    /// at 600 characters.
     pub last_report: Option<String>,
+    /// How full its context is; `null` with no call since its last compaction.
+    pub context: Option<BoardContext>,
+    /// The share of its last 20 calls' prompt tokens read from the cache, in percent; `null`
+    /// before any call.
+    pub cache_percent: Option<u8>,
+}
+
+/// How full an agent's context is (`BoardAgent::context`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[ts(export)]
+pub struct BoardContext {
+    /// What it held after its newest call since its last compaction, in tokens: that call's
+    /// prompt and reply (`chat_store::newest_call_tokens`).
+    pub tokens: u32,
+    /// Its model's window, in tokens, when its provider lists it; filled by `GET /api/agents`, as
+    /// the context panel finds it.
+    pub window: Option<u32>,
 }
 
 /// Every agent in a `Scope`, with what each is doing: `agents_overview` and `GET /api/agents`.
@@ -593,6 +612,8 @@ pub fn board(conn: &Connection, scope: Scope, busy: &HashSet<i64>) -> rusqlite::
                     spent: None,
                     last_active: newest.unwrap_or(created),
                     last_report: None,
+                    context: None,
+                    cache_percent: None,
                 },
                 old: row.get("old")?,
             })
@@ -611,8 +632,35 @@ pub fn board(conn: &Connection, scope: Scope, busy: &HashSet<i64>) -> rusqlite::
         if let Some(hirer) = agent.hired_by {
             agent.last_report = newest_report(conn, agent.id, hirer)?;
         }
+        agent.context =
+            chat_store::newest_call_tokens(conn, agent.id)?.map(|tokens| BoardContext {
+                tokens,
+                window: None,
+            });
+        agent.cache_percent = cache_percent(conn, agent.id)?;
     }
     Ok(board)
+}
+
+/// The share of agent `id`'s last `CACHE_CALLS` calls' prompt tokens read from the cache, in
+/// percent, rounded; `None` before a call that reported its prompt. Every prompt token counts,
+/// the cached ones among them (`Completion::prompt_tokens`).
+fn cache_percent(conn: &Connection, id: i64) -> rusqlite::Result<Option<u8>> {
+    let (cached, prompt): (Option<i64>, Option<i64>) = conn.query_row(
+        "SELECT SUM(COALESCE(cached_tokens, 0)), SUM(prompt_tokens) FROM (
+             SELECT cached_tokens, prompt_tokens FROM chat_entries
+             WHERE session_id = ?1 AND kind = 'assistant' AND prompt_tokens > 0
+             ORDER BY id DESC LIMIT ?2)",
+        params![id, CACHE_CALLS],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(match (cached, prompt) {
+        (Some(cached), Some(prompt)) if prompt > 0 => {
+            let percent = (cached.clamp(0, prompt) * 100 + prompt / 2) / prompt;
+            Some(u8::try_from(percent).unwrap_or(100))
+        }
+        _ => None,
+    })
 }
 
 /// What an agent is doing, by precedence: a running turn, an ask waiting, a pause, a timer or
@@ -747,8 +795,8 @@ pub fn readable(
     )
 }
 
-/// The first line of the answer in agent `id`'s newest report to `hirer`, else the report's own
-/// first line ("… stopped without a final answer: …"), cut at `LAST_REPORT_CHARS`.
+/// The first paragraph of the answer in agent `id`'s newest report to `hirer`, else the report's
+/// own first line ("… stopped without a final answer: …"), cut at `LAST_REPORT_CHARS`.
 fn newest_report(conn: &Connection, id: i64, hirer: i64) -> rusqlite::Result<Option<String>> {
     let text: Option<String> = conn
         .query_row(
@@ -765,18 +813,22 @@ fn newest_report(conn: &Connection, id: i64, hirer: i64) -> rusqlite::Result<Opt
         )
         .optional()?
         .flatten();
-    Ok(text.map(|text| cut(&report_line(&text), LAST_REPORT_CHARS)))
+    Ok(text.map(|text| cut(&report_paragraph(&text), LAST_REPORT_CHARS)))
 }
 
-/// A report's first line worth showing: the answer's, past the "Report from …:" line it starts
-/// with, else its own first line.
-fn report_line(text: &str) -> String {
+/// A report's first paragraph worth showing: the answer's, past the "Report from …:" line it
+/// starts with, its lines as written; else the report's own first line.
+fn report_paragraph(text: &str) -> String {
     let mut lines = text.lines();
     let first = lines.next().unwrap_or_default();
-    if first.starts_with(REPORT)
-        && let Some(answer) = lines.find(|line| !line.trim().is_empty())
-    {
-        return answer.trim().to_owned();
+    if first.starts_with(REPORT) {
+        let answer: Vec<&str> = lines
+            .skip_while(|line| line.trim().is_empty())
+            .take_while(|line| !line.trim().is_empty())
+            .collect();
+        if !answer.is_empty() {
+            return answer.join("\n").trim().to_owned();
+        }
     }
     first.trim().to_owned()
 }
@@ -1114,9 +1166,19 @@ mod tests {
                     conn,
                     2,
                     3,
-                    "Report from worker #3 (t):\n\n  All tests pass.\nMore.",
+                    "Report from worker #3 (t):\n\n  All tests pass.\nMore.\n\nLater.",
                 )?;
                 chat_store::deliver_queued(conn, 2)?;
+                // Two calls of the worker's: its context is the newest's, its cache share both's.
+                for (prompt, cached, completion) in [(1000, 0, 10), (3000, 2500, 20)] {
+                    let call = Completion {
+                        prompt_tokens: Some(prompt),
+                        cached_tokens: Some(cached),
+                        completion_tokens: Some(completion),
+                        ..reply(Some("Working."), vec![])
+                    };
+                    chat_store::insert_assistant(conn, 3, None, "openrouter", None, &call)?;
+                }
                 chat_store::queue_from(
                     conn,
                     1,
@@ -1160,8 +1222,28 @@ mod tests {
             [
                 None,
                 None,
-                Some("All tests pass."),
+                Some("All tests pass.\nMore."),
                 Some("Worker #4 (t) stopped without a final answer: out of budget"),
+            ]
+        );
+        let fill: Vec<(Option<u32>, Option<u8>)> = account
+            .agents
+            .iter()
+            .map(|agent| {
+                (
+                    agent.context.as_ref().map(|c| c.tokens),
+                    agent.cache_percent,
+                )
+            })
+            .collect();
+        // 2,500 of 4,000 prompt tokens cached.
+        assert_eq!(
+            fill,
+            [
+                (None, None),
+                (None, None),
+                (Some(3020), Some(63)),
+                (None, None)
             ]
         );
         let worker = &account.agents[2];

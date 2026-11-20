@@ -14,6 +14,7 @@ agents_delegate hires an agent, or gives more work to one you hired. It returns 
 
 A new agent gets your account, team, tool settings, machine, folders and model, unless the call names others:
 
+- `title`: a few words that name the job, at most 60 characters, for the user's board and your list of agents. Needed to hire.
 - `type`: an agent type your system prompt lists (director/agent-types). Its text tells the agent its job, and it may narrow the tools and set the model.
 - `role`: worker or manager. Default: the type's, else worker.
 - `machine` and `folders`: where it works, as agents_overview lists them. Each folder must already exist, inside one its machine shares.
@@ -22,13 +23,13 @@ A new agent gets your account, team, tool settings, machine, folders and model, 
 - `budget_usd`: what it and the agents it hires may spend in all, at most your own budget. Needed to hire (director/limits). A chat the user started has an allowance instead: what its tree may spend between the user's messages, which each message renews; a hire's budget is for its lifetime.
 
 ```agents_delegate
-{"brief": "Review the change on branch fix-login against main in C:\\src\\app. Report each bug with the file, line and the input that makes it fail.", "type": "reviewer", "tier": "strong", "budget_usd": 0.5}
+{"brief": "Review the change on branch fix-login against main in C:\\src\\app. Report each bug with the file, line and the input that makes it fail.", "title": "Review fix-login", "type": "reviewer", "tier": "strong", "budget_usd": 0.5}
 ```
 
 A throwaway job gets a folder of its own, not one that holds the user's work:
 
 ```agents_delegate
-{"brief": "Write a Python script that prints the first 20 primes, run it, and report its output.", "machine": "TOWER", "new_folder": {"parent": "C:\\scratch", "name": "primes"}, "budget_usd": 0.05}
+{"brief": "Write a Python script that prints the first 20 primes, run it, and report its output.", "title": "First 20 primes", "machine": "TOWER", "new_folder": {"parent": "C:\\scratch", "name": "primes"}, "budget_usd": 0.05}
 ```
 
 To give an agent you hired more work, name it with `agent`, as agents_overview lists it, and give only the brief and, if it needs one, a new budget:
@@ -46,7 +47,7 @@ What every agent is told comes in four parts, most stable first. Director's: the
 agents_overview lists the harnesses each of the user's machines offers: Codex or Claude Code, signed in there to the user's own subscription, so they spend no budget. A worker hired on one runs its turns in that CLI, with the CLI's own tools, in folders on that machine. Name its provider and model in `model`, and its `machine` and `folders` when they aren't yours:
 
 ```agents_delegate
-{"brief": "Make the failing test in tests/login.rs pass in C:\\src\\app, run the tests, and report what you changed.", "model": {"provider": "codex", "model": "gpt-5.6-luna"}, "machine": "TOWER", "folders": ["C:\\src\\app"], "budget_usd": 0.1}
+{"brief": "Make the failing test in tests/login.rs pass in C:\\src\\app, run the tests, and report what you changed.", "title": "Fix the login test", "model": {"provider": "codex", "model": "gpt-5.6-luna"}, "machine": "TOWER", "folders": ["C:\\src\\app"], "budget_usd": 0.1}
 ```
 
 - Only workers, and only on the user's own machines: never a machine a team shares.
@@ -76,7 +77,7 @@ The scores come from people voting between two replies, or from the arena's agen
 
 agents_overview shows the user's machines, each with the folders it shares while it is online, and those their team shares for models, your model and the user's pinned models with their prices and windows (models_pick lists more, by task), the tiers, your budget, and the user's track record over the last 30 days: for each type on each model, the agents hired, their reports, those that ended without a final answer, and what each spent on average. Prefer what has worked.
 
-It also lists every agent below you, each right after the one that hired it, with its level, type, model, machine and folders, what it is doing (working, waiting on a decision and who holds it, paused, waiting for a timer, idle), its budget and spend, when it was last active, and the first line of its last report. In a chat with the Director, that is every agent of the user's, under each chat that hired any, and each project's manager the user started. Agents idle for 7 days with nothing newer below them are counted rather than listed, and so is every agent past the first 200.
+It also lists every agent below you, each right after the one that hired it, with its level, type, model, machine and folders, what it is doing (working, waiting on a decision and who holds it, paused, waiting for a timer, idle), its budget and spend, when it was last active, and the first paragraph of its last report. In a chat with the Director, that is every agent of the user's, under each chat that hired any, and each project's manager the user started. Agents idle for 7 days with nothing newer below them are counted rather than listed, and so is every agent past the first 200.
 
 Agents' messages may start at most 100 turns by default in a tree of agents since the user last wrote in it (the user sets 10 to 10,000 in Settings, Director); the next pauses the chat until the user writes again, so nothing loops unwatched.
 
