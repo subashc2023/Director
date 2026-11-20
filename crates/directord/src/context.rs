@@ -2,9 +2,10 @@
 //! kept as transcript entries (`chat_store::ChatEntry::System` and `Context`) so the prompt never
 //! changes under the cache and the user sees what the model saw (`plans/harness-core.md`).
 //!
-//! A system prompt is three parts, most stable first (`system_parts`): Director's (`BASE_PROMPT`
-//! and the role), the account's (the Director's notes), and the chat's own context: where it
-//! works, its folders' instruction files and its skills. Its prompt data (the files, notes, the
+//! A system prompt is four parts, most stable first (`system_parts`): Director's (`BASE_PROMPT`
+//! and the role), the account's (the Director's notes and the machines), the project's (its
+//! folders' instruction files, skills and types), and the chat's own: where it works, who hired
+//! it, the wiki's index and the team's skills and types. Its prompt data (the files, notes, the
 //! wiki's index, the machines, skills and types) is read only at a checkpoint, which writes a
 //! fresh prompt (`chat_store::is_checkpoint`, a compaction), naming what it reloaded
 //! (`reloaded`). Between checkpoints only the date and the tools turned off change, each told as
@@ -274,31 +275,40 @@ impl ChatContext {
     }
 }
 
-/// The system prompt's three parts, most stable first (`plans/prompt-layers.md`), so a new chat
-/// can read from the cache what another chat sent: Director's (the base rules, the role and the
-/// papercuts line), the same for every chat of its kind; the account's (its notes), the same for
-/// its chats until a note changes; and the chat's (where it works, who hired it, its folders'
-/// files, the wiki's index, skills and types). Each part but the last ends with the "\n\n" that
-/// joins it to the next, so `concat` is the prompt exactly; an empty part is left out.
+/// The system prompt's four parts, most stable first (`plans/prompt-layers.md`,
+/// `plans/unified-director.md`), so a new chat can read from the cache what another chat sent:
+/// Director's (the base rules, the role and the papercuts line), the same for every chat of its
+/// kind; the account's (its notes and machines), the same for its chats until a note changes; the
+/// project's (its folders' instruction files, skills and types), the same for every agent of one
+/// kind in those folders; and the chat's (where it works, who hired it, the date, the wiki's index
+/// and the team's skills and types). Each part but the last ends with the "\n\n" that joins it to
+/// the next, so `concat` is the prompt exactly; an empty part is left out. Claude caches each
+/// part but the last at its end: three breakpoints, and the conversation's makes the four a
+/// request may have.
 #[derive(Debug, PartialEq, Eq)]
 pub struct SystemParts {
     pub fixed: String,
     pub yours: String,
+    pub project: String,
     pub chat: String,
 }
 
 impl SystemParts {
     pub fn concat(&self) -> String {
-        [self.fixed.as_str(), &self.yours, &self.chat].concat()
+        [self.fixed.as_str(), &self.yours, &self.project, &self.chat].concat()
     }
 
     /// Where each part after the first begins in `concat`'s text, as byte offsets; an empty part
     /// begins nowhere.
     pub fn breaks(&self) -> Vec<u32> {
         let offset = |len: usize| u32::try_from(len).expect("a system prompt is under 4 GB");
-        let mut breaks = vec![offset(self.fixed.len())];
-        if !self.yours.is_empty() {
-            breaks.push(offset(self.fixed.len() + self.yours.len()));
+        let mut end = self.fixed.len();
+        let mut breaks = vec![offset(end)];
+        for part in [&self.yours, &self.project] {
+            if !part.is_empty() {
+                end += part.len();
+                breaks.push(offset(end));
+            }
         }
         breaks
     }
@@ -306,19 +316,15 @@ impl SystemParts {
 
 /// The system prompt for `context`, in its parts.
 pub fn system_parts(context: &ChatContext) -> SystemParts {
-    let blocks = |blocks: Vec<String>| blocks.join("\n\n");
-    let (fixed, yours, chat) = (
-        blocks(fixed_blocks(context)),
-        blocks(yours_blocks(context)),
-        blocks(chat_blocks(context)),
-    );
+    let joined = |blocks: Vec<String>| match blocks.is_empty() {
+        true => String::new(),
+        false => format!("{}\n\n", blocks.join("\n\n")),
+    };
     SystemParts {
-        fixed: format!("{fixed}\n\n"),
-        yours: match yours.is_empty() {
-            true => yours,
-            false => format!("{yours}\n\n"),
-        },
-        chat,
+        fixed: joined(fixed_blocks(context)),
+        yours: joined(yours_blocks(context)),
+        project: joined(project_blocks(context)),
+        chat: chat_blocks(context).join("\n\n"),
     }
 }
 
@@ -450,8 +456,27 @@ pub fn machines_block(machines: &[MachineFacts]) -> (String, MachinesRef) {
     (text, told)
 }
 
-/// The chat's part: where it works and who hired it, its folders' instruction files, the team
-/// wiki's index, its skills and the types it can hire.
+/// The project's part: its folders' instruction files, and the skills and agent types read from
+/// them. Empty for a chat without folders, or whose folders have none of them.
+fn project_blocks(context: &ChatContext) -> Vec<String> {
+    let snapshot = &context.snapshot;
+    let mut blocks = Vec::new();
+    if !context.texts.is_empty() {
+        let mut block = "Project instructions, from the chat's folders. Follow them:".to_owned();
+        for (file, body) in snapshot.instructions.iter().zip(&context.texts) {
+            block.push('\n');
+            block.push_str(&instructions_block(&file.path, body));
+        }
+        blocks.push(block);
+    }
+    blocks.extend(skills_block(&snapshot.skills, false));
+    blocks.extend(types_block(&snapshot.agent_types, true));
+    blocks
+}
+
+/// The chat's part: where it works, who hired it and the date, the team wiki's index, and the
+/// team's skills and the types it can hire (the wiki's and the built-in ones, under names its
+/// folders' don't take).
 fn chat_blocks(context: &ChatContext) -> Vec<String> {
     let snapshot = &context.snapshot;
     let mut lines = vec![computer_line(snapshot), folders_line(snapshot)];
@@ -463,23 +488,11 @@ fn chat_blocks(context: &ChatContext) -> Vec<String> {
     }
     lines.push(date_line(snapshot));
     let mut blocks = vec![format!("This chat:\n{}", lines.join("\n"))];
-    if !context.texts.is_empty() {
-        let mut block = "Project instructions, from the chat's folders. Follow them:".to_owned();
-        for (file, body) in snapshot.instructions.iter().zip(&context.texts) {
-            block.push('\n');
-            block.push_str(&instructions_block(&file.path, body));
-        }
-        blocks.push(block);
-    }
     if let (Some(index), Some(sent)) = (&snapshot.wiki_index, &context.index) {
         blocks.push(index_block(index.revision, sent));
     }
-    if !snapshot.skills.is_empty() {
-        blocks.push(skills_block(&snapshot.skills));
-    }
-    if !snapshot.agent_types.is_empty() {
-        blocks.push(types_block(&snapshot.agent_types));
-    }
+    blocks.extend(skills_block(&snapshot.skills, true));
+    blocks.extend(types_block(&snapshot.agent_types, false));
     blocks
 }
 
@@ -627,21 +640,29 @@ fn notes_block(keeps: bool, notes: &[(&NoteRef, &String)]) -> String {
     text
 }
 
-fn skills_block(skills: &[Skill]) -> String {
-    let mut text = "Skills give instructions for one kind of task. When a task matches a skill's \
-                    description, read its file with files_read before you start."
-        .to_owned();
-    if skills.iter().any(|skill| skill.in_wiki) {
-        text.push_str(" One with a page instead is in the team's wiki: read it with wiki_read.");
-    }
-    for skill in skills {
-        let place = if skill.in_wiki { "page" } else { "path" };
+/// The skills from one place: the chat's folders', or with `in_wiki` the team wiki's; `None` when
+/// it has none from there.
+fn skills_block(skills: &[Skill], in_wiki: bool) -> Option<String> {
+    let mut listed = skills
+        .iter()
+        .filter(|skill| skill.in_wiki == in_wiki)
+        .peekable();
+    listed.peek()?;
+    let (from, read, place) = match in_wiki {
+        false => ("the chat's folders", "its file with files_read", "path"),
+        true => ("the team's wiki", "its page with wiki_read", "page"),
+    };
+    let mut text = format!(
+        "Skills from {from} give instructions for one kind of task. When a task matches a skill's \
+         description, read {read} before you start."
+    );
+    for skill in listed {
         text.push_str(&format!(
             "\n<skill name=\"{}\" {place}=\"{}\">{}</skill>",
             skill.name, skill.path, skill.description
         ));
     }
-    text
+    Some(text)
 }
 
 fn index_block(revision: i64, text: &str) -> String {
@@ -653,11 +674,24 @@ fn index_block(revision: i64, text: &str) -> String {
     )
 }
 
-fn types_block(types: &[TypeRef]) -> String {
-    let mut text = "Agent types you can hire, by agents_delegate's type: each says what the agent \
-                    is told, and may set its tools and model."
-        .to_owned();
-    for kind in types {
+/// The types the chat can hire from one place: with `in_folders` its folders'
+/// (`TypeRef::in_folders`), else the team wiki's and the built-in ones; `None` when it has none
+/// from there.
+fn types_block(types: &[TypeRef], in_folders: bool) -> Option<String> {
+    let mut listed = types
+        .iter()
+        .filter(|kind| kind.in_folders() == in_folders)
+        .peekable();
+    listed.peek()?;
+    let from = match in_folders {
+        true => "Agent types from the chat's folders, which you can hire",
+        false => "Agent types you can hire,",
+    };
+    let mut text = format!(
+        "{from} by agents_delegate's type: each says what the agent is told, and may set its tools \
+         and model."
+    );
+    for kind in listed {
         let role = match kind.role {
             Role::Manager => "manager",
             Role::Worker | Role::Foreman => "worker",
@@ -667,7 +701,7 @@ fn types_block(types: &[TypeRef]) -> String {
             kind.name, kind.description
         ));
     }
-    text
+    Some(text)
 }
 
 /// What a `system` or `context` entry describes: the chat's computer, folders, date, instruction
@@ -865,8 +899,11 @@ mod tests {
         }
     }
 
+    /// The skills and types read from the chat's folders are the project's part; the team wiki's
+    /// skills, whose names the folders' don't take, and its and the built-in types are the
+    /// chat's, its skills read with wiki_read.
     #[test]
-    fn the_team_wikis_skills_follow_the_folders_and_are_read_with_wiki_read() {
+    fn the_folders_skills_and_types_are_the_projects_and_the_teams_the_chats() {
         let folder = SkillRef {
             name: "release".into(),
             description: "Ours.".into(),
@@ -893,40 +930,67 @@ mod tests {
                 "wiki:skills/bad: the frontmatter has no description",
             ]
         );
+        let kind = |name: &str, source: &str| TypeRef {
+            name: name.into(),
+            description: format!("Does {name}."),
+            role: Role::Worker,
+            source: source.into(),
+        };
         let mut chat = context(&["C:\\w"], true);
+        chat.snapshot.role = Some(Role::Manager);
         chat.snapshot.skills = listed;
-        let prompt = system_text(&chat);
+        chat.snapshot.agent_types = vec![
+            kind("tester", "C:\\w\\.agents\\agents\\tester.md"),
+            kind("reviewer", "wiki:agents/reviewer"),
+            kind("worker", agent_types::BUILT_IN),
+        ];
+        let parts = system_parts(&chat);
+        assert_eq!(
+            parts.project,
+            "Skills from the chat's folders give instructions for one kind of task. When a task \
+             matches a skill's description, read its file with files_read before you start.\n\
+             <skill name=\"release\" path=\"C:\\w\\.agents\\skills\\release\\SKILL.md\">Ours.\
+             </skill>\n\n\
+             Agent types from the chat's folders, which you can hire by agents_delegate's type: \
+             each says what the agent is told, and may set its tools and model.\n\
+             <agent_type name=\"tester\" role=\"worker\">Does tester.</agent_type>\n\n"
+        );
         assert!(
-            prompt.ends_with(
-                "Skills give instructions for one kind of task. When a task matches a skill's \
-                 description, read its file with files_read before you start. One with a page \
-                 instead is in the team's wiki: read it with wiki_read.\n\
-                 <skill name=\"release\" path=\"C:\\w\\.agents\\skills\\release\\SKILL.md\">\
-                 Ours.</skill>\n\
-                 <skill name=\"triage\" page=\"skills/triage\">Sorts issues.</skill>"
+            parts.chat.ends_with(
+                "- Date: 2026-11-14\n\n\
+                 Skills from the team's wiki give instructions for one kind of task. When a task \
+                 matches a skill's description, read its page with wiki_read before you start.\n\
+                 <skill name=\"triage\" page=\"skills/triage\">Sorts issues.</skill>\n\n\
+                 Agent types you can hire, by agents_delegate's type: each says what the agent is \
+                 told, and may set its tools and model.\n\
+                 <agent_type name=\"reviewer\" role=\"worker\">Does reviewer.</agent_type>\n\
+                 <agent_type name=\"worker\" role=\"worker\">Does worker.</agent_type>"
             ),
-            "{prompt}"
+            "{}",
+            parts.chat
         );
     }
 
     #[test]
-    fn the_system_prompt_is_the_base_then_the_environment_files_and_skills() {
+    fn the_system_prompt_is_the_base_then_the_folders_files_and_skills_then_the_chat() {
         let mut both = context(&["C:\\w", "D:\\notes"], true);
         both.add_instructions("C:\\w\\AGENTS.md".into(), "Use tabs.".into(), false);
         both.snapshot.skills.push(skill("release"));
         assert_eq!(
             system_text(&both),
             format!(
-                "{BASE_PROMPT}\n\nThis chat:\n\
-                 - Computer: TOWER (windows)\n\
-                 - Folders: C:\\w (shell commands start here), D:\\notes\n\
-                 - Date: 2026-11-14\n\n\
+                "{BASE_PROMPT}\n\n\
                  Project instructions, from the chat's folders. Follow them:\n\
                  <instructions path=\"C:\\w\\AGENTS.md\">\nUse tabs.\n</instructions>\n\n\
-                 Skills give instructions for one kind of task. When a task matches a skill's \
-                 description, read its file with files_read before you start.\n\
+                 Skills from the chat's folders give instructions for one kind of task. When a \
+                 task matches a skill's description, read its file with files_read before you \
+                 start.\n\
                  <skill name=\"release\" path=\"C:\\w\\.agents\\skills\\release\\SKILL.md\">How \
-                 to release.</skill>"
+                 to release.</skill>\n\n\
+                 This chat:\n\
+                 - Computer: TOWER (windows)\n\
+                 - Folders: C:\\w (shell commands start here), D:\\notes\n\
+                 - Date: 2026-11-14"
             )
         );
         // No folder, no tool, no file: the environment says so and nothing else follows.
@@ -976,10 +1040,10 @@ mod tests {
     }
 
     /// A chat that keeps the notes is told them after its role, the agents note first, then the
-    /// others with how to keep them, all before the chat's own part, whose folders' files win over
-    /// the agents note. An empty note isn't told; a long one is cut.
+    /// others with how to keep them, all before the project's part, whose folders' files win over
+    /// the agents note, and the chat's. An empty note isn't told; a long one is cut.
     #[test]
-    fn notes_follow_the_role_the_agents_note_first_and_the_chats_part_after() {
+    fn notes_follow_the_role_the_agents_note_first_then_the_project_and_the_chat() {
         let mut chat = keeping_notes(context(&["C:\\w"], true));
         chat.snapshot.role = Some(Role::Foreman);
         chat.add_instructions("C:\\w\\AGENTS.md".into(), "Use tabs.".into(), false);
@@ -1004,8 +1068,8 @@ mod tests {
                 "y".repeat(MAX_NOTE_CHARS)
             ),
             "<note name=\"memory\" revision=\"2\">\nShips Fridays.\n</note>".to_owned(),
-            "This chat:".to_owned(),
             "Project instructions".to_owned(),
+            "This chat:".to_owned(),
         ];
         let at: Vec<usize> = order
             .iter()
@@ -1048,12 +1112,12 @@ mod tests {
         assert!(!system_text(&quiet).contains("note"));
     }
 
-    /// Director's part, then the account's, then the chat's, with the breaks where the second and
-    /// third begin. Two workers of one type, hired by different agents into different folders, get
-    /// the same first two parts byte for byte, so the second reads them from the cache; only the
-    /// chat's part says who hired each.
+    /// Director's part, then the account's, the project's and the chat's, with the breaks where
+    /// each after the first begins. Two workers of one type hired into one folder by different
+    /// agents get the same first three parts byte for byte, so the second reads them from the
+    /// cache; only the chat's part says who hired each. One in another folder shares two.
     #[test]
-    fn the_parts_go_from_most_to_least_shared_and_hires_of_a_type_share_the_first_two() {
+    fn the_parts_go_from_most_to_least_shared_and_hires_of_a_type_in_a_folder_share_three() {
         let committer = agent_types::built_ins().swap_remove(3);
         let hire = |hirer: i64, folder: &str| {
             let mut chat = context(&[folder], true);
@@ -1064,33 +1128,56 @@ mod tests {
                 (Note::Agents, page("Answer briefly.", 3)),
                 (Note::Environment, page("TOWER runs Windows.", 1)),
             ]);
+            let file = format!("{folder}\\AGENTS.md");
+            chat.add_instructions(file, format!("Work in {folder}."), false);
             chat
         };
-        let (mut first, second) = (hire(3, "C:\\a"), hire(7, "D:\\b"));
-        let (one, two) = (system_parts(&first), system_parts(&second));
-        assert_eq!((&one.fixed, &one.yours), (&two.fixed, &two.yours));
+        let (mut first, second, elsewhere) = (hire(3, "C:\\a"), hire(7, "C:\\a"), hire(3, "D:\\b"));
+        let (one, two, three) = (
+            system_parts(&first),
+            system_parts(&second),
+            system_parts(&elsewhere),
+        );
+        assert_eq!(
+            (&one.fixed, &one.yours, &one.project),
+            (&two.fixed, &two.yours, &two.project)
+        );
+        assert_eq!((&one.fixed, &one.yours), (&three.fixed, &three.yours));
+        assert_ne!(one.project, three.project);
         assert!(one.fixed.starts_with(BASE_PROMPT) && one.fixed.ends_with("\n\n"));
         assert!(one.yours.starts_with("The user's standing instructions"));
+        assert!(one.project.starts_with("Project instructions") && one.project.ends_with("\n\n"));
         assert!(
             one.chat
                 .starts_with("This chat:\n- Computer: TOWER (windows)\n- Folders: C:\\a")
         );
         assert!(one.chat.contains("- Hired by: agent #3") && two.chat.contains("agent #7"));
-        assert!(!one.fixed.contains("agent #") && !one.yours.contains("agent #"));
+        for part in [&one.fixed, &one.yours, &one.project] {
+            assert!(!part.contains("agent #"), "{part}");
+        }
 
         let text = first.freeze_prompt();
         assert_eq!(text, system_text(&first));
         let at = |offset: usize| u32::try_from(offset).unwrap();
+        let (fixed, yours, project) = (one.fixed.len(), one.yours.len(), one.project.len());
         assert_eq!(
             first.breaks,
-            [at(one.fixed.len()), at(one.fixed.len() + one.yours.len())]
+            [at(fixed), at(fixed + yours), at(fixed + yours + project)]
         );
-        assert!(text[first.breaks[1] as usize..].starts_with("This chat:"));
-        // With no notes, the account's part is empty, and begins nowhere.
+        assert!(text[first.breaks[2] as usize..].starts_with("This chat:"));
+        // With no notes and no files, the account's and the project's parts are empty, and begin
+        // nowhere; with files and no notes, the project's begins where the account's would.
         let mut plain = context(&["C:\\w"], true);
         let text = plain.freeze_prompt();
         assert_eq!(plain.breaks, [at(BASE_PROMPT.len() + 2)]);
         assert!(text[plain.breaks[0] as usize..].starts_with("This chat:"));
+        let mut files = context(&["C:\\w"], true);
+        files.add_instructions("C:\\w\\AGENTS.md".into(), "Use tabs.".into(), false);
+        let text = files.freeze_prompt();
+        let project = system_parts(&files).project.len();
+        let start = BASE_PROMPT.len() + 2;
+        assert_eq!(files.breaks, [at(start), at(start + project)]);
+        assert!(text[start..].starts_with("Project instructions"));
     }
 
     /// The most characters of Director's part of the Director's prompt (the base rules, its role

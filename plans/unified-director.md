@@ -479,4 +479,25 @@ change.
 
 ## Progress
 
-Nothing built.
+On branch `unified-director`, one commit per step:
+
+- **Steps 1-3 (Part 1)**: 5db5a5b, 1828cd1, 7b606b4. Prompt data is read only at a checkpoint (no
+  system entry yet; a role, computer or folder change; a newly offered tool; a compaction);
+  between checkpoints the branch's data is carried and only tools-off and the date are told. A
+  compaction reads it and names what changed ("Reloaded: …").
+- **Step 4**: fee53d7. Migration 57 rebuilds `chat_sessions` with the role rule; the runner turns
+  foreign keys off around migrations and checks `foreign_key_check` before the commit. Tested on a
+  synthetic database only; a copy of the box's snapshot waits for your OK.
+- **Step 5**: a62f654. `top_role` at create and on a folder change, migration 58, the started
+  manager's own lines (`STARTED_MANAGER_PROMPT`), allowance by `parent_id IS NULL`, the board's
+  account scope lists managers you started.
+- **Step 6**: 28c9951. The Director's prompt says it has no folder; the overview and board list
+  each agent's folders; the app tags a manager you started with its project in the list and the
+  top bar; the folder menu says a folder makes a chat a manager.
+- **Step 7 (Part 3)**: four parts. The project's holds the folders' instruction files and the
+  skills and types read from them (`Skill::in_wiki`, `TypeRef::in_folders`); the chat's keeps
+  its lines, the wiki's index and the team's skills and types. The providers already cached every
+  part but the last, so Claude now gets three system breakpoints plus the conversation's. Checked
+  on recorded request bodies: two reviewers hired into one folder send identical first three
+  blocks (fails on the old layout). The Prompt tab names the project's pieces; none for the
+  Director.

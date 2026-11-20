@@ -1074,9 +1074,9 @@ mod tests {
     use crate::chat::test_support::{
         Harness, SEARCH, SESSION, agent_budget, app, asks_go_to_the_user, brief_by_hand, call,
         calls_reply, delta, gated, give_folder, harness, hire, kinds, make_foreman, notice_text,
-        patch_tools, paused_of, read_prices_from_the_fake, read_prices_from_the_fake_limited,
-        results, retrying_after, set_director_tools, team_of, text_reply, until, usd,
-        vendor_model_prices,
+        patch_tools, paused_of, prices_of, read_prices_from_the_fake,
+        read_prices_from_the_fake_limited, results, retrying_after, set_director_tools, team_of,
+        text_reply, until, usd, vendor_model_prices,
     };
     use crate::chat_completions::fake::{FakeEndpoint, Reply};
     use crate::sessions::tests::insert_user;
@@ -2116,6 +2116,85 @@ mod tests {
         // The session says which type, for the Config tab.
         let shown = h.chat.state(h.user, tester, None).await.unwrap().session;
         assert_eq!(shown.agent_type.as_deref(), Some("tester"));
+    }
+
+    /// Two workers of one type hired into one folder send Claude the same bytes up to the end of
+    /// the project's part: four system parts, each but the last cached at its end, the third
+    /// their folder's AGENTS.md. So the second reads all three from the cache.
+    #[tokio::test]
+    async fn two_hires_of_a_type_in_one_folder_send_claude_the_same_cached_parts() {
+        const CLAUDE: &str = "anthropic/claude-x";
+        let brief = |text: &str| {
+            json!({ "brief": text, "type": "reviewer", "budget_usd": 0.01 }).to_string()
+        };
+        let (first, second) = (brief("Review a.rs."), brief("Review b.rs."));
+        let mut script = vec![
+            prices_of(&["vendor/model", CLAUDE]),
+            calls_reply(&[
+                ("d1", "agents_delegate", &first),
+                ("d2", "agents_delegate", &second),
+            ]),
+        ];
+        // After the hires, the manager's and the workers' calls race to the fake.
+        script.extend((0..8).map(|_| text_reply("Done.")));
+        let mut h = harness(script).await;
+        read_prices_from_the_fake(&mut h);
+        let ws = give_folder(&h).await;
+        std::fs::write(std::path::Path::new(&ws).join("AGENTS.md"), "Use tabs.").unwrap();
+        let user = h.user;
+        h.db.call(move |conn| {
+            // The agents note, so the account's part isn't empty.
+            let team = teams::personal(conn, user)?.expect("a personal team").id;
+            let (path, by) = (notes::Note::Agents.path(), wiki::Author::Person(user));
+            let limits = crate::storage::Limits::DEFAULT;
+            wiki::write(conn, limits, team, &path, Some("Be brief."), by, None)?.expect("written");
+            conn.execute(
+                "UPDATE chat_sessions SET role = 'manager', budget_nanos = 100000000,
+                     max_output_tokens = 800, model = ?1 WHERE id = ?2",
+                rusqlite::params![CLAUDE, SESSION],
+            )
+            .map(|_| ())
+        })
+        .await
+        .unwrap();
+        h.say("Review both.").await;
+        let workers = hired_by(&h, SESSION).await;
+        assert_eq!(workers.len(), 2, "two reviewers hired");
+        for &worker in &workers {
+            until(&h, worker, &["user", "assistant"]).await;
+        }
+        h.chat.wait_idle().await;
+
+        // Each worker's call: its system prompt, then its brief.
+        let systems: Vec<Vec<Value>> = h
+            .fake
+            .seen()
+            .iter()
+            .filter(|seen| {
+                let brief = seen.body["messages"][1]["content"].as_str();
+                brief.is_some_and(|text| text.starts_with("Brief from"))
+            })
+            .map(|seen| {
+                seen.body["messages"][0]["content"]
+                    .as_array()
+                    .unwrap()
+                    .clone()
+            })
+            .collect();
+        let [one, two] = &systems[..] else {
+            panic!("{systems:?}")
+        };
+        let cached: Vec<bool> = one
+            .iter()
+            .map(|block| block["cache_control"] == json!({ "type": "ephemeral" }))
+            .collect();
+        assert_eq!(cached, [true, true, true, false]);
+        let project = one[2]["text"].as_str().unwrap();
+        assert!(
+            project.starts_with("Project instructions") && project.contains("Use tabs."),
+            "{project}"
+        );
+        assert_eq!(one[..3], two[..3]);
     }
 
     /// End to end (`plans/superagent.md`, Phase 3): the foreman hires a committer into its git

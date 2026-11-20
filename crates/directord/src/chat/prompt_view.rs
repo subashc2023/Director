@@ -1,7 +1,7 @@
 //! What every agent of a kind is told, for the Prompt tab (`plans/prompt-layers.md`): the system
-//! prompt's three parts as a new chat of that kind would get them, built from the same context
+//! prompt's parts as a new chat of that kind would get them, built from the same context
 //! (`chat_context`, the notes, the machines) and by the same function (`context::system_parts`), with
-//! a placeholder in place of what each chat fills in.
+//! a placeholder in place of what each project and each chat fills in.
 
 use super::*;
 use crate::agent_types::{AgentType, TypeRef};
@@ -32,7 +32,8 @@ pub enum PieceSource {
     TypePage,
     /// The account's machines, with the About line each one's owner writes.
     Machines,
-    /// Filled in for each chat: not shown, as it differs per chat.
+    /// Filled in for each chat, from its folders or its settings: not shown, as it differs per
+    /// chat.
     PerChat,
 }
 
@@ -53,7 +54,7 @@ pub struct PromptPiece {
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
 pub struct PromptPart {
-    /// The part as sent; `null` for the chat's part, which differs per chat.
+    /// The part as sent; `null` for the project's and the chat's, which differ per chat.
     pub text: Option<String>,
     pub chars: u32,
     pub pieces: Vec<PromptPiece>,
@@ -77,6 +78,8 @@ pub struct PromptView {
     pub type_file: Option<String>,
     pub fixed: PromptPart,
     pub yours: PromptPart,
+    /// What its folders give; no pieces for the Director, which has no folder.
+    pub project: PromptPart,
     pub chat: PromptPart,
     /// Characters of the tools such a chat is offered (`tool_chars`), which every call sends
     /// before the prompt.
@@ -113,6 +116,15 @@ fn part(text: &str, pieces: Vec<PromptPiece>) -> PromptPart {
     PromptPart {
         text: Some(text.to_owned()),
         chars: chars(text),
+        pieces,
+    }
+}
+
+/// A part each chat fills in, by its pieces alone.
+fn filled_in(pieces: Vec<PromptPiece>) -> PromptPart {
+    PromptPart {
+        text: None,
+        chars: 0,
         pieces,
     }
 }
@@ -186,7 +198,6 @@ impl Chat {
                     .map(str::to_owned);
                 let fixed = fixed_pieces(role, kind.as_ref(), papercuts);
                 let yours = yours_pieces(told, &written, &context);
-                let chat = chat_pieces(wiki, hires);
                 Ok(Ok(PromptView {
                     kind: query.kind,
                     team,
@@ -195,11 +206,8 @@ impl Chat {
                     type_file,
                     fixed: part(&parts.fixed, fixed),
                     yours: part(&parts.yours, yours),
-                    chat: PromptPart {
-                        text: None,
-                        chars: 0,
-                        pieces: chat,
-                    },
+                    project: filled_in(project_pieces(role, hires)),
+                    chat: filled_in(chat_pieces(wiki, hires)),
                     tool_chars: u32::try_from(tool_chars).unwrap_or(u32::MAX),
                 }))
             })
@@ -284,21 +292,31 @@ fn yours_pieces(
     pieces
 }
 
+/// The project's part, as what each chat's folders fill in; nothing for the Director, which has
+/// no folder (`sessions::top_role`).
+fn project_pieces(role: Role, hires: bool) -> Vec<PromptPiece> {
+    if role == Role::Foreman {
+        return Vec::new();
+    }
+    let mut pieces = vec![per_chat("Folders' AGENTS.md"), per_chat("Folders' skills")];
+    if hires {
+        pieces.push(per_chat("Folders' types"));
+    }
+    pieces
+}
+
 /// The chat's part, as what each chat fills in.
 fn chat_pieces(wiki: bool, hires: bool) -> Vec<PromptPiece> {
-    let mut pieces = vec![
-        per_chat("Computer, folders, hirer, date"),
-        per_chat("Folders' AGENTS.md"),
-    ];
+    let mut pieces = vec![per_chat("Computer, folders, hirer, date")];
     if wiki {
         pieces.push(PromptPiece {
             cap: Some(u32::try_from(MAX_INDEX_CHARS).unwrap_or(u32::MAX)),
             ..per_chat("Wiki index")
         });
     }
-    pieces.push(per_chat("Skills"));
+    pieces.push(per_chat("Team's skills"));
     if hires {
-        pieces.push(per_chat("Types to hire"));
+        pieces.push(per_chat("Team's types"));
     }
     pieces
 }
@@ -358,6 +376,9 @@ mod tests {
         let segments = frozen.segments();
         assert_eq!(view["fixed"]["text"], segments[0]);
         assert_eq!(view["yours"]["text"], segments[1]);
+        // It has no folder, so no project's part.
+        assert_eq!(segments.len(), 3);
+        assert_eq!(view["project"]["pieces"], json!([]));
         assert_eq!(view["chat"]["text"], Value::Null);
         let pieces = |part: &str| -> Vec<(String, String)> {
             view[part]["pieces"]
@@ -393,6 +414,15 @@ mod tests {
                 ("user", "note"),
                 ("environment", "note"),
                 ("memory", "note"),
+            ])
+        );
+        assert_eq!(
+            pieces("chat"),
+            named(&[
+                ("Computer, folders, hirer, date", "per_chat"),
+                ("Wiki index", "per_chat"),
+                ("Team's skills", "per_chat"),
+                ("Team's types", "per_chat"),
             ])
         );
         let agents = &view["yours"]["pieces"][0];
@@ -436,13 +466,16 @@ mod tests {
                 &json!("agents/committer")
             )
         );
-        let labels: Vec<&str> = view["yours"]["pieces"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|piece| piece["label"].as_str().unwrap())
-            .collect();
-        assert_eq!(labels, ["agents", "Machines", "environment"]);
+        let labels = |part: &str| -> Vec<String> {
+            view[part]["pieces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|piece| piece["label"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(labels("yours"), ["agents", "Machines", "environment"]);
+        assert_eq!(labels("project"), ["Folders' AGENTS.md", "Folders' skills"]);
         // Its file whole, for a team page to start from: its tools and model carry over.
         let file = view["type_file"].as_str().unwrap();
         assert!(

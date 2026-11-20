@@ -18,9 +18,10 @@ import { useShell } from "../shell-state";
 const MAX_ABOUT_CHARS = 500;
 
 /**
- * What every agent of a kind is told (`GET /api/prompt`), in three parts: Director's, read-only;
- * yours, edited here (the notes as wiki pages, a type's text, each machine's About line); and what
- * each chat fills in. The kinds are listed in the left sidebar (`PromptList`).
+ * What every agent of a kind is told (`GET /api/prompt`), in four parts: Director's, read-only;
+ * yours, edited here (the notes as wiki pages, a type's text, each machine's About line); what each
+ * project's folders fill in; and what each chat fills in. The kinds are listed in the left sidebar
+ * (`PromptList`).
  */
 export const handle = { title: "Prompt" };
 
@@ -59,7 +60,7 @@ function PromptPage({ kind, team }: { kind: string; team: number }) {
       </>
     );
   }
-  const { fixed, yours, chat } = view.data;
+  const { fixed, yours, project, chat } = view.data;
   const typeText = view.data.fixed.pieces.find((piece) => piece.page?.startsWith("agents/"));
   return (
     <>
@@ -88,21 +89,35 @@ function PromptPage({ kind, team }: { kind: string; team: number }) {
         )}
       </section>
 
+      {project.pieces.length > 0 && (
+        <section aria-labelledby="prompt-project">
+          <h3 id="prompt-project">Each project's</h3>
+          <FilledIn pieces={project.pieces} />
+        </section>
+      )}
+
       <section aria-labelledby="prompt-chat">
         <h3 id="prompt-chat">Each chat's</h3>
-        <ul className="prompt-chat">
-          {chat.pieces.map((piece) => (
-            <li key={piece.label}>
-              {piece.label}
-              {piece.cap !== null && <span className="muted small"> · up to {piece.cap.toLocaleString("en-US")} characters</span>}
-            </li>
-          ))}
-        </ul>
+        <FilledIn pieces={chat.pieces} />
         <p className="muted small">A chat's Context tab shows its exact prompt.</p>
       </section>
 
       <p className="prompt-sizes muted">{sizeLine(view.data)}</p>
     </>
+  );
+}
+
+/** What each project or chat fills in, by name, with any cap. */
+function FilledIn({ pieces }: { pieces: PromptPiece[] }) {
+  return (
+    <ul className="prompt-chat">
+      {pieces.map((piece) => (
+        <li key={piece.label}>
+          {piece.label}
+          {piece.cap !== null && <span className="muted small"> · up to {piece.cap.toLocaleString("en-US")} characters</span>}
+        </li>
+      ))}
+    </ul>
   );
 }
 

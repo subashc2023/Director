@@ -90,6 +90,14 @@ pub struct TypeRef {
     pub source: String,
 }
 
+impl TypeRef {
+    /// Read from a file in the chat's folders (`available`'s `files`), not the team's wiki or
+    /// built in: the prompt lists it in the project's part.
+    pub fn in_folders(&self) -> bool {
+        self.source != BUILT_IN && !self.source.starts_with("wiki:")
+    }
+}
+
 impl AgentType {
     pub fn listed(&self) -> TypeRef {
         TypeRef {

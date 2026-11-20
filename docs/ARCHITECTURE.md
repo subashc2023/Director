@@ -410,15 +410,19 @@ turned on at the computer, so a stolen login or a compromised server can't open 
 - **Thinking.** A reply's reasoning text, when the provider returns one, is stored and shown
   with it; it is never sent back as text (the provider's own form is, see above).
 - **The system prompt is an entry** (`context.rs`, `plans/harness-core.md`). With a branch's
-  first message comes a `system` entry: three parts, most stable first
-  (`context::system_parts`, `plans/prompt-layers.md`). Director's: the base rules (held to a
-  size by a test), the role (a hire's type text, then Director's lines, which don't name the
-  hirer) and the papercuts line, the same for every chat of its kind. The account's: the
-  user's standing instructions (the agents note), their machines (the stored facts and each
-  one's About line, `context::machines_block`) and the other notes the chat is told. The
-  chat's: its computer, OS, folders, hirer and the date, the folders' instruction files, the
-  wiki's index, its skills and the types it can hire. The entry records where each part
-  begins (`breaks`), which the calls send apart (above). It also freezes the
+  first message comes a `system` entry: four parts, most stable first
+  (`context::system_parts`, `plans/prompt-layers.md`, `plans/unified-director.md`). Director's:
+  the base rules (held to a size by a test), the role (a hire's type text, then Director's
+  lines, which don't name the hirer) and the papercuts line, the same for every chat of its
+  kind. The account's: the user's standing instructions (the agents note), their machines (the
+  stored facts and each one's About line, `context::machines_block`) and the other notes the
+  chat is told. The project's: the folders' instruction files and the skills and types read
+  from them, so agents of one kind in one folder share it. The chat's: its computer, OS,
+  folders, hirer and the date, the wiki's index, and the team wiki's skills and the team's and
+  built-in types it can hire. An empty part is left out. The entry records where each part
+  begins (`breaks`), which the calls send apart (above): on Claude, each part but the last is
+  cached at its end, which with the conversation's makes the four breakpoints a request may
+  have. It also freezes the
   tools offered then, word for word. Every call sends both as they were written, so the request
   only grows: the provider's cached prefix holds, and so does Claude's thinking
   (`plans/append-only-requests.md`).
@@ -879,7 +883,8 @@ Config changes its own.
   differ. A changed note, or a machine's changed About line, comes with the chat's next
   checkpoint, found by its SHA-256 as an instruction file's change is. `GET /api/prompt?kind=&team=` shows what
   every new chat of a kind is told, built as its prompt is, for the web app's Prompt tab,
-  where the notes, the types' pages and the machines' About lines are edited.
+  where the notes, the types' pages and the machines' About lines are edited; the project's
+  part and the chat's are named by their pieces, as each chat fills them in.
 - **Briefs and reports** are user entries naming the agent that wrote them
   (`from_session_id`), and their text begins by naming it. When a manager's or a worker's
   turn ends and none of its own agents still works, its final answer, or how it stopped

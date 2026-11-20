@@ -3,6 +3,6 @@ import type { PromptPiece } from "./PromptPiece";
 
 export type PromptPart = { 
 /**
- * The part as sent; `null` for the chat's part, which differs per chat.
+ * The part as sent; `null` for the project's and the chat's, which differ per chat.
  */
 text: string | null, chars: number, pieces: Array<PromptPiece>, };

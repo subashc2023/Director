@@ -27,7 +27,11 @@ types: Array<TypeRef>,
  * starts from, so its tools and model carry over. `null` for the Director, and for a type its
  * team's page gives.
  */
-type_file: string | null, fixed: PromptPart, yours: PromptPart, chat: PromptPart, 
+type_file: string | null, fixed: PromptPart, yours: PromptPart, 
+/**
+ * What its folders give; no pieces for the Director, which has no folder.
+ */
+project: PromptPart, chat: PromptPart, 
 /**
  * Characters of the tools such a chat is offered (`tool_chars`), which every call sends
  * before the prompt.

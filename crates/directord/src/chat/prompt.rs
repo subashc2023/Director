@@ -793,10 +793,12 @@ mod tests {
             )),
             "{prompt}"
         );
+        // Both are the project's part, which the chat's own lines follow.
         let skill_md = skill.join("SKILL.md").display().to_string();
         assert!(
-            prompt.ends_with(&format!(
-                "<skill name=\"release\" path=\"{skill_md}\">How to cut a release.</skill>"
+            prompt.contains(&format!(
+                "<skill name=\"release\" path=\"{skill_md}\">How to cut a release.</skill>\n\n\
+                 This chat:\n"
             )),
             "{prompt}"
         );

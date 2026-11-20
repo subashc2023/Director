@@ -425,8 +425,9 @@ pub(crate) fn request_body(
     });
     // The system prompt's parts (`Message::System`), most stable first, as text blocks cached at
     // the end of each but the last: a new chat that sends the same tools and leading parts as one
-    // from the last few minutes reads them from the cache (`plans/prompt-layers.md`). With the
-    // top-level breakpoint, that's at most 3 of the 4 a request may have.
+    // from the last few minutes reads them from the cache (`plans/prompt-layers.md`). A prompt has
+    // at most four parts (`context::SystemParts`): with the top-level breakpoint, that's all 4 a
+    // request may have.
     match system.as_slice() {
         [] => {}
         [whole] => body["system"] = (*whole).into(),
@@ -655,6 +656,7 @@ mod tests {
         let parts = body(&[
             Message::System("Fixed.\n\n".into()),
             Message::System("Yours.\n\n".into()),
+            Message::System("Project.\n\n".into()),
             Message::System("Chat.".into()),
             user.clone(),
         ]);
@@ -664,6 +666,7 @@ mod tests {
             json!([
                 cached("Fixed.\n\n"),
                 cached("Yours.\n\n"),
+                cached("Project.\n\n"),
                 { "type": "text", "text": "Chat." },
             ])
         );

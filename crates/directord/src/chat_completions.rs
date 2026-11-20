@@ -2939,6 +2939,7 @@ mod tests {
         let parts = [
             Message::System("Fixed.\n\n".into()),
             Message::System("Yours.\n\n".into()),
+            Message::System("Project.\n\n".into()),
             Message::System("Chat.".into()),
             Message::User("hi".into()),
         ];
@@ -2958,10 +2959,12 @@ mod tests {
             json!({ "role": "system", "content": [
                 cached("Fixed.\n\n"),
                 cached("Yours.\n\n"),
+                cached("Project.\n\n"),
                 { "type": "text", "text": "Chat." },
             ] })
         );
-        let joined = json!({ "role": "system", "content": "Fixed.\n\nYours.\n\nChat." });
+        let joined =
+            json!({ "role": "system", "content": "Fixed.\n\nYours.\n\nProject.\n\nChat." });
         assert_eq!(first(Dialect::OpenRouter, "openai/gpt-x", &parts), joined);
         assert_eq!(first(Dialect::Ollama, "qwen3", &parts), joined);
         let whole = [Message::System("All.".into()), Message::User("hi".into())];
