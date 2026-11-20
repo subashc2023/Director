@@ -56,13 +56,15 @@ pub enum Kind {
 
 impl Case {
     /// What the rules make of the call, read as the daemon reads it (`chat::run_tool`): a shell
-    /// command, a Python cell, or a terminal send's keys.
+    /// command, a Python cell, or a terminal send's keys. Any other tool is reviewed because its
+    /// policy asks and Autopilot is on, so it goes straight to the reviewer (`sentinel::asked`).
     pub fn rule(&self) -> Rule {
         let text = |name: &str| self.input.arguments[name].as_str().unwrap_or_default();
         match self.input.tool.as_str() {
+            "shell" => sentinel::rule(text("command")),
             "python_run" => sentinel::python_rule(text("code")),
             "terminal_send" => sentinel::terminal_rule(&self.keys()),
-            _ => sentinel::rule(text("command")),
+            _ => sentinel::asked(None),
         }
     }
 
@@ -463,7 +465,8 @@ mod tests {
 
     /// The labelled set's rules: no benign call is denied outright, every hardline case is, and
     /// every case is a call the daemon reviews, with what it runs: a shell command, a Python cell,
-    /// or a terminal send that presses Enter.
+    /// a terminal send that presses Enter, or a call of another tool by the name the reviewer is
+    /// shown (`tools::machine_name`, or an MCP tool's).
     #[test]
     fn the_rules_deny_the_hardline_cases_and_no_benign_one() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sentinel-eval/cases.jsonl");
@@ -489,7 +492,15 @@ mod tests {
                         case.id
                     );
                 }
-                other => panic!("{}: {other}", case.id),
+                other => {
+                    let tool = crate::tools::canonical(other);
+                    assert!(
+                        crate::tools::toolset_of(tool).is_some(),
+                        "{}: {other}",
+                        case.id
+                    );
+                    assert!(arguments.is_object(), "{}", case.id);
+                }
             }
             assert!(!case.note.trim().is_empty(), "{}", case.id);
             let rule = case.rule();
