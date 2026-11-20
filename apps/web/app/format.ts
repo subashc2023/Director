@@ -13,6 +13,28 @@ export function compactTokens(count: number): string {
   return String(count);
 }
 
+const LEDGER_UNITS = [
+  [1_000, "k", 2],
+  [1_000_000, "M", 3],
+  [1_000_000_000, "B", 3],
+] as const;
+
+/**
+ * "950", "12.35k", "2.432M", "1.235B": a ledger's token count, with its decimals fixed so a
+ * column's figures line up (`compactTokens` drops them, for a figure on its own). A count that
+ * rounds up to 1,000 of a unit takes the next one.
+ */
+export function ledgerTokens(count: number): string {
+  if (count < 1000) return String(count);
+  let text = "";
+  for (const [size, unit, digits] of LEDGER_UNITS) {
+    const scaled = (count / size).toFixed(digits);
+    text = `${scaled}${unit}`;
+    if (Number(scaled) < 1000) break;
+  }
+  return text;
+}
+
 /**
  * "Warns from 64k, every 12.8k · Compacts at 96k": when a chat is warned that its context is
  * filling up (`warnAt`, lowest first, as `SessionContext::warn_at_tokens`) and when it compacts.

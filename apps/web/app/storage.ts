@@ -3,16 +3,19 @@ import type { Use } from "./bindings/Use";
 /** From this percentage of a limit the app warns: the account menu, and the bars turn red. */
 export const WARN_FROM = 80;
 
-/** "2.0 GB", "444.1 KB", "812 bytes": a size in decimal units, as the daemon writes it (`storage::size`). */
+/**
+ * "2.0 GB", "444.1 KB", "812 bytes": a size in decimal units, as the daemon writes it
+ * (`storage::size`), with a no-break space so a narrow column never splits number from unit.
+ */
 export function formatBytes(bytes: number): string {
   for (const [unit, name] of [
     [1_000_000_000, "GB"],
     [1_000_000, "MB"],
     [1_000, "KB"],
   ] as const) {
-    if (bytes >= unit) return `${(bytes / unit).toFixed(1)} ${name}`;
+    if (bytes >= unit) return `${(bytes / unit).toFixed(1)}\xa0${name}`;
   }
-  return `${bytes} bytes`;
+  return `${bytes}\xa0bytes`;
 }
 
 /** How full `use` is in whole percent, rounded down (past 100 once over), or null with no limit. */

@@ -10,7 +10,7 @@ import type { SupplyRow } from "./bindings/SupplyRow";
 import type { SupplySource } from "./bindings/SupplySource";
 import type { TeamSpend } from "./bindings/TeamSpend";
 import type { Use } from "./bindings/Use";
-import { timeAgo } from "./format";
+import { ledgerTokens, timeAgo } from "./format";
 import { deleteQuestion, tree } from "./left-sidebar";
 import { formatUsd } from "./money";
 import { useShell } from "./shell-state";
@@ -232,8 +232,25 @@ function sum<T>(rows: T[], value: (row: T) => number): number {
   return rows.reduce((total, row) => total + value(row), 0);
 }
 
-function tokens(count: number | null): string {
-  return count === null ? "–" : count.toLocaleString();
+/** A token count, short ("2.432M"), the exact count on hover; "–" when none was reported. */
+function TokenCell({ count }: { count: number | null }) {
+  if (count === null) return <td className="num">–</td>;
+  return (
+    <td className="num" title={count.toLocaleString()}>
+      {ledgerTokens(count)}
+    </td>
+  );
+}
+
+/** The input tokens read from the cache, with what share of the input that is under them. */
+function CachedCell({ cached, input }: { cached: number | null; input: number | null }) {
+  if (cached === null) return <td className="num">–</td>;
+  return (
+    <td className="num" title={cached.toLocaleString()}>
+      {ledgerTokens(cached)}
+      {input !== null && input > 0 && <div className="muted small">{Math.round((cached / input) * 100)}%</div>}
+    </td>
+  );
 }
 
 /** A cost, with how many calls it leaves out for coming without a price. */
@@ -265,8 +282,8 @@ function Supply({ rows }: { rows: SupplyRow[] }) {
               <th>Team</th>
               <th>Source</th>
               <th className="num">Calls</th>
-              <th className="num">Input tokens</th>
-              <th className="num">Output tokens</th>
+              <th className="num">Input</th>
+              <th className="num">Output</th>
               <th className="num">Cost</th>
             </tr>
           </thead>
@@ -276,8 +293,8 @@ function Supply({ rows }: { rows: SupplyRow[] }) {
                 <td>{row.team ?? <span className="muted">Deleted team</span>}</td>
                 <td>{sourceLabel(row.source)}</td>
                 <td className="num">{row.calls.toLocaleString()}</td>
-                <td className="num">{tokens(row.prompt_tokens)}</td>
-                <td className="num">{tokens(row.completion_tokens)}</td>
+                <TokenCell count={row.prompt_tokens} />
+                <TokenCell count={row.completion_tokens} />
                 <SourceCost row={row} />
               </tr>
             ))}
@@ -288,8 +305,8 @@ function Supply({ rows }: { rows: SupplyRow[] }) {
                 Total
               </th>
               <td className="num">{sum(rows, (row) => row.calls).toLocaleString()}</td>
-              <td className="num">{tokens(sum(rows, (row) => row.prompt_tokens ?? 0))}</td>
-              <td className="num">{tokens(sum(rows, (row) => row.completion_tokens ?? 0))}</td>
+              <TokenCell count={sum(rows, (row) => row.prompt_tokens ?? 0)} />
+              <TokenCell count={sum(rows, (row) => row.completion_tokens ?? 0)} />
               <CostCell cost={sum(rows, (row) => row.cost)} unpriced={sum(rows, (row) => row.unpriced_calls)} />
             </tr>
           </tfoot>
@@ -330,9 +347,9 @@ function Models({ rows }: { rows: ModelRow[] }) {
           <tr>
             <th>Model</th>
             <th className="num">Calls</th>
-            <th className="num">Input tokens</th>
-            <th className="num">Cached tokens</th>
-            <th className="num">Output tokens</th>
+            <th className="num">Input</th>
+            <th className="num">Cached</th>
+            <th className="num">Output</th>
             <th className="num">Cost</th>
           </tr>
         </thead>
@@ -344,9 +361,9 @@ function Models({ rows }: { rows: ModelRow[] }) {
                 {row.model !== null && <div className="muted small">{sourceLabel(row.source)}</div>}
               </td>
               <td className="num">{row.calls.toLocaleString()}</td>
-              <td className="num">{tokens(row.prompt_tokens)}</td>
-              <td className="num">{tokens(row.cached_tokens)}</td>
-              <td className="num">{tokens(row.completion_tokens)}</td>
+              <TokenCell count={row.prompt_tokens} />
+              <CachedCell cached={row.cached_tokens} input={row.prompt_tokens} />
+              <TokenCell count={row.completion_tokens} />
               <SourceCost row={row} />
             </tr>
           ))}
@@ -355,9 +372,12 @@ function Models({ rows }: { rows: ModelRow[] }) {
           <tr>
             <th scope="row">Total</th>
             <td className="num">{sum(rows, (row) => row.calls).toLocaleString()}</td>
-            <td className="num">{tokens(sum(rows, (row) => row.prompt_tokens ?? 0))}</td>
-            <td className="num">{tokens(sum(rows, (row) => row.cached_tokens ?? 0))}</td>
-            <td className="num">{tokens(sum(rows, (row) => row.completion_tokens ?? 0))}</td>
+            <TokenCell count={sum(rows, (row) => row.prompt_tokens ?? 0)} />
+            <CachedCell
+              cached={sum(rows, (row) => row.cached_tokens ?? 0)}
+              input={sum(rows, (row) => row.prompt_tokens ?? 0)}
+            />
+            <TokenCell count={sum(rows, (row) => row.completion_tokens ?? 0)} />
             <CostCell cost={sum(rows, (row) => row.cost)} unpriced={sum(rows, (row) => row.unpriced_calls)} />
           </tr>
         </tfoot>
