@@ -989,6 +989,164 @@ const MIGRATIONS: &[&str] = &[
     // of theirs with the machine's stored facts (`context::machines_block`). Only adds.
     "ALTER TABLE machines ADD COLUMN about TEXT NOT NULL DEFAULT ''
         CHECK (length(about) <= 500);",
+    // 54: what each account's chats and each team's wiki hold (`storage`,
+    // `plans/storage-limits.md`): a row's counted columns in UTF-8 bytes, plus 200 for an entry's
+    // or a review's row and indexes and 100 for a wiki page's or revision's. Triggers keep the
+    // counts in the statement of every write, cascades included, in two levels: entries and
+    // reviews into their chat's `stored_bytes`, which goes into its account's `chat_bytes`;
+    // revisions into their page's `revision_bytes`, and a page's own text with that into its
+    // team's `wiki_bytes` (an org's wiki is its teams' sum). Two levels so a cascade's order
+    // doesn't matter: a deleted chat or page takes its whole count from the level above, and a
+    // child's trigger that runs first only moves part of it there sooner. An account that signs
+    // up with the id of one deleted by hand takes on the chats it left (`teams::adopt_unclaimed`).
+    // The counts are filled from what's stored before the triggers start.
+    "ALTER TABLE chat_sessions ADD COLUMN stored_bytes INTEGER NOT NULL DEFAULT 0
+        CHECK (stored_bytes >= 0);
+    ALTER TABLE users ADD COLUMN chat_bytes INTEGER NOT NULL DEFAULT 0 CHECK (chat_bytes >= 0);
+    ALTER TABLE wiki_pages ADD COLUMN revision_bytes INTEGER NOT NULL DEFAULT 0
+        CHECK (revision_bytes >= 0);
+    ALTER TABLE teams ADD COLUMN wiki_bytes INTEGER NOT NULL DEFAULT 0 CHECK (wiki_bytes >= 0);
+    UPDATE chat_sessions SET stored_bytes =
+        (SELECT COALESCE(SUM(200 + COALESCE(octet_length(text), 0)
+                             + COALESCE(octet_length(tool_calls), 0)
+                             + COALESCE(octet_length(reasoning_details), 0)
+                             + COALESCE(octet_length(thinking), 0)
+                             + COALESCE(octet_length(context_json), 0)), 0)
+         FROM chat_entries WHERE session_id = chat_sessions.id)
+        + (SELECT COALESCE(SUM(200 + COALESCE(octet_length(arguments), 0)
+                               + COALESCE(octet_length(summary), 0)
+                               + COALESCE(octet_length(reason), 0)), 0)
+           FROM tool_reviews WHERE session_id = chat_sessions.id);
+    UPDATE users SET chat_bytes =
+        (SELECT COALESCE(SUM(stored_bytes), 0) FROM chat_sessions WHERE user_id = users.id);
+    UPDATE wiki_pages SET revision_bytes =
+        (SELECT COALESCE(SUM(100 + COALESCE(octet_length(text), 0)), 0)
+         FROM wiki_revisions WHERE page_id = wiki_pages.id);
+    UPDATE teams SET wiki_bytes =
+        (SELECT COALESCE(SUM(100 + COALESCE(octet_length(text), 0) + revision_bytes), 0)
+         FROM wiki_pages WHERE team_id = teams.id);
+    CREATE TRIGGER chat_entries_stored_insert AFTER INSERT ON chat_entries
+    BEGIN
+        UPDATE chat_sessions SET stored_bytes = stored_bytes + 200
+            + COALESCE(octet_length(NEW.text), 0) + COALESCE(octet_length(NEW.tool_calls), 0)
+            + COALESCE(octet_length(NEW.reasoning_details), 0)
+            + COALESCE(octet_length(NEW.thinking), 0) + COALESCE(octet_length(NEW.context_json), 0)
+            WHERE id = NEW.session_id;
+    END;
+    CREATE TRIGGER chat_entries_stored_update
+        AFTER UPDATE OF session_id, text, tool_calls, reasoning_details, thinking, context_json
+        ON chat_entries
+    BEGIN
+        UPDATE chat_sessions SET stored_bytes = stored_bytes - 200
+            - COALESCE(octet_length(OLD.text), 0) - COALESCE(octet_length(OLD.tool_calls), 0)
+            - COALESCE(octet_length(OLD.reasoning_details), 0)
+            - COALESCE(octet_length(OLD.thinking), 0) - COALESCE(octet_length(OLD.context_json), 0)
+            WHERE id = OLD.session_id;
+        UPDATE chat_sessions SET stored_bytes = stored_bytes + 200
+            + COALESCE(octet_length(NEW.text), 0) + COALESCE(octet_length(NEW.tool_calls), 0)
+            + COALESCE(octet_length(NEW.reasoning_details), 0)
+            + COALESCE(octet_length(NEW.thinking), 0) + COALESCE(octet_length(NEW.context_json), 0)
+            WHERE id = NEW.session_id;
+    END;
+    CREATE TRIGGER chat_entries_stored_delete AFTER DELETE ON chat_entries
+    BEGIN
+        UPDATE chat_sessions SET stored_bytes = stored_bytes - 200
+            - COALESCE(octet_length(OLD.text), 0) - COALESCE(octet_length(OLD.tool_calls), 0)
+            - COALESCE(octet_length(OLD.reasoning_details), 0)
+            - COALESCE(octet_length(OLD.thinking), 0) - COALESCE(octet_length(OLD.context_json), 0)
+            WHERE id = OLD.session_id;
+    END;
+    CREATE TRIGGER tool_reviews_stored_insert AFTER INSERT ON tool_reviews
+    BEGIN
+        UPDATE chat_sessions SET stored_bytes = stored_bytes + 200
+            + COALESCE(octet_length(NEW.arguments), 0) + COALESCE(octet_length(NEW.summary), 0)
+            + COALESCE(octet_length(NEW.reason), 0)
+            WHERE id = NEW.session_id;
+    END;
+    CREATE TRIGGER tool_reviews_stored_update
+        AFTER UPDATE OF session_id, arguments, summary, reason ON tool_reviews
+    BEGIN
+        UPDATE chat_sessions SET stored_bytes = stored_bytes - 200
+            - COALESCE(octet_length(OLD.arguments), 0) - COALESCE(octet_length(OLD.summary), 0)
+            - COALESCE(octet_length(OLD.reason), 0)
+            WHERE id = OLD.session_id;
+        UPDATE chat_sessions SET stored_bytes = stored_bytes + 200
+            + COALESCE(octet_length(NEW.arguments), 0) + COALESCE(octet_length(NEW.summary), 0)
+            + COALESCE(octet_length(NEW.reason), 0)
+            WHERE id = NEW.session_id;
+    END;
+    CREATE TRIGGER tool_reviews_stored_delete AFTER DELETE ON tool_reviews
+    BEGIN
+        UPDATE chat_sessions SET stored_bytes = stored_bytes - 200
+            - COALESCE(octet_length(OLD.arguments), 0) - COALESCE(octet_length(OLD.summary), 0)
+            - COALESCE(octet_length(OLD.reason), 0)
+            WHERE id = OLD.session_id;
+    END;
+    CREATE TRIGGER chat_sessions_stored_change AFTER UPDATE OF stored_bytes ON chat_sessions
+        WHEN OLD.user_id IS NEW.user_id
+    BEGIN
+        UPDATE users SET chat_bytes = chat_bytes + NEW.stored_bytes - OLD.stored_bytes
+            WHERE id = NEW.user_id;
+    END;
+    CREATE TRIGGER chat_sessions_stored_moved AFTER UPDATE OF user_id ON chat_sessions
+        WHEN OLD.user_id IS NOT NEW.user_id
+    BEGIN
+        UPDATE users SET chat_bytes = chat_bytes - OLD.stored_bytes WHERE id = OLD.user_id;
+        UPDATE users SET chat_bytes = chat_bytes + NEW.stored_bytes WHERE id = NEW.user_id;
+    END;
+    CREATE TRIGGER chat_sessions_stored_delete AFTER DELETE ON chat_sessions
+    BEGIN
+        UPDATE users SET chat_bytes = chat_bytes - OLD.stored_bytes WHERE id = OLD.user_id;
+    END;
+    CREATE TRIGGER users_stored_insert AFTER INSERT ON users
+    BEGIN
+        UPDATE users SET chat_bytes = chat_bytes
+            + (SELECT COALESCE(SUM(stored_bytes), 0) FROM chat_sessions WHERE user_id = NEW.id)
+            WHERE id = NEW.id;
+    END;
+    CREATE TRIGGER wiki_revisions_stored_insert AFTER INSERT ON wiki_revisions
+    BEGIN
+        UPDATE wiki_pages SET revision_bytes = revision_bytes + 100
+            + COALESCE(octet_length(NEW.text), 0)
+            WHERE id = NEW.page_id;
+    END;
+    CREATE TRIGGER wiki_revisions_stored_update AFTER UPDATE OF page_id, text ON wiki_revisions
+    BEGIN
+        UPDATE wiki_pages SET revision_bytes = revision_bytes - 100
+            - COALESCE(octet_length(OLD.text), 0)
+            WHERE id = OLD.page_id;
+        UPDATE wiki_pages SET revision_bytes = revision_bytes + 100
+            + COALESCE(octet_length(NEW.text), 0)
+            WHERE id = NEW.page_id;
+    END;
+    CREATE TRIGGER wiki_revisions_stored_delete AFTER DELETE ON wiki_revisions
+    BEGIN
+        UPDATE wiki_pages SET revision_bytes = revision_bytes - 100
+            - COALESCE(octet_length(OLD.text), 0)
+            WHERE id = OLD.page_id;
+    END;
+    CREATE TRIGGER wiki_pages_stored_insert AFTER INSERT ON wiki_pages
+    BEGIN
+        UPDATE teams SET wiki_bytes = wiki_bytes + 100 + COALESCE(octet_length(NEW.text), 0)
+            + NEW.revision_bytes
+            WHERE id = NEW.team_id;
+    END;
+    CREATE TRIGGER wiki_pages_stored_update AFTER UPDATE OF team_id, text, revision_bytes
+        ON wiki_pages
+    BEGIN
+        UPDATE teams SET wiki_bytes = wiki_bytes - 100 - COALESCE(octet_length(OLD.text), 0)
+            - OLD.revision_bytes
+            WHERE id = OLD.team_id;
+        UPDATE teams SET wiki_bytes = wiki_bytes + 100 + COALESCE(octet_length(NEW.text), 0)
+            + NEW.revision_bytes
+            WHERE id = NEW.team_id;
+    END;
+    CREATE TRIGGER wiki_pages_stored_delete AFTER DELETE ON wiki_pages
+    BEGIN
+        UPDATE teams SET wiki_bytes = wiki_bytes - 100 - COALESCE(octet_length(OLD.text), 0)
+            - OLD.revision_bytes
+            WHERE id = OLD.team_id;
+    END;",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -2778,7 +2936,10 @@ mod tests {
                 "chat_entries_become_head",
                 "chat_entries_by_parent",
                 "chat_entries_by_session",
-                "chat_entries_by_team"
+                "chat_entries_by_team",
+                "chat_entries_stored_delete",
+                "chat_entries_stored_insert",
+                "chat_entries_stored_update"
             ]
         );
         // The rename pointed the table's references to itself at its new name.
@@ -3246,6 +3407,75 @@ mod tests {
         };
         assert!(set("fast").is_ok() && set("cached").is_ok());
         assert!(set("Fast").is_err() && set("cheap").is_err());
+    }
+
+    #[test]
+    fn migration_54_counts_what_every_chat_and_wiki_already_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for sql in &MIGRATIONS[..53] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 53).unwrap();
+        conn.execute_batch(
+            r#"INSERT INTO users (id, email, name, password_hash)
+                   VALUES (1, 'a@x', 'A', 'x'), (2, 'b@x', 'B', 'x');
+               INSERT INTO orgs (id, name, personal_of) VALUES (1, 'P', 1), (2, 'P', 2);
+               INSERT INTO teams (id, org_id, name) VALUES (1, 1, 'P'), (2, 2, 'P'), (3, 2, 'Ops');
+               INSERT INTO chat_sessions (id, user_id, team_id, title, model, role, budget_nanos,
+                                          parent_id)
+                   VALUES (1, 1, 1, 'Chat', 'a/b', 'foreman', 1, NULL),
+                          (2, 1, 1, 'Hire', 'a/b', 'worker', 1, 1),
+                          (3, 2, 2, 'Empty', 'a/b', 'foreman', 1, NULL),
+                          (4, NULL, NULL, 'Earlier', 'a/b', NULL, NULL, NULL);
+               INSERT INTO chat_entries (id, session_id, kind, text, context_json) VALUES
+                   (1, 1, 'system', 'You are Director — ✓',
+                    '{"breaks":[100,400],"tool_specs":[{"name":"wiki_read"}],"machines":"TOWER"}');
+               INSERT INTO chat_entries (id, session_id, kind, text) VALUES
+                   (2, 1, 'user', 'héllo 👋'), (3, 2, 'user', 'Brief'), (4, 4, 'user', 'Old');
+               INSERT INTO chat_entries (id, session_id, kind, text, tool_calls, reasoning_details,
+                                         thinking, model)
+                   VALUES (5, 1, 'assistant', 'Sure', '[{"id":"c1"}]', '[{"t":"ä"}]', 'Hmm 🤔',
+                           'a/b');
+               INSERT INTO chat_entries (id, session_id, kind, text, tool_call_id, tool_name,
+                                         is_error)
+                   VALUES (6, 1, 'tool_result', 'Pägé', 'c1', 'wiki_read', 0);
+               INSERT INTO chat_entries (id, session_id, kind, text, model, first_kept_id,
+                                         tokens_before)
+                   VALUES (7, 1, 'compaction', 'Summary ✓', 'a/b', 5, 9000);
+               INSERT INTO chat_entries (id, session_id, kind, text, context_json)
+                   VALUES (8, 1, 'system', 'Fresh', '{"breaks":[10]}');
+               INSERT INTO tool_reviews (session_id, call_id, tool_name, arguments, stage, verdict,
+                                         summary, reason, ms)
+                   VALUES (2, 'c', 'shell_run', '{"command":"ls"}', 'review', 'allow', 'Lists',
+                           'Häs no effect', 1);
+               INSERT INTO wiki_pages (id, team_id, path, text, revision)
+                   VALUES (1, 1, 'index', 'Ïndex', 2), (2, 3, 'gone', NULL, 2),
+                          (3, 2, 'notes/x', 'X', 1);
+               INSERT INTO wiki_revisions (page_id, revision, text, user_id)
+                   VALUES (1, 1, 'First', 1), (1, 2, 'Ïndex', 1), (2, 1, 'Was here', 2),
+                          (2, 2, NULL, 2), (3, 1, 'X', 2);"#,
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+        db.call_now(|conn| {
+            let counters = crate::storage::tests::recount(conn)?;
+            let wrong: Vec<_> = counters.iter().filter(|(_, (s, r))| s != r).collect();
+            assert!(wrong.is_empty(), "{wrong:?}");
+            // Each kind was counted, its text in UTF-8 bytes, and the empty chat holds nothing.
+            let chat = |id| counters[&("chat", id)].0;
+            // The hire's brief (5 bytes) and its review (16 + 5 + 14), each with its 200.
+            assert_eq!((chat(2), chat(3), chat(4)), (205 + 235, 0, 203));
+            assert_eq!(counters[&("account", 1)].0, chat(1) + chat(2));
+            // The deleted page's history counts, in the second team of its org.
+            assert_eq!(counters[&("team", 3)].0, 100 + 108 + 100);
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

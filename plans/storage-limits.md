@@ -548,6 +548,39 @@ Approved 2026-11-20 with the first pick of each open question: 2 GB of chats per
 128 MB of wiki per org; only the owner's own account and personal org are exempt; a team's
 managers purge; retention is a plan of its own; the snapshot measurement runs.
 
+**Step 1, counting (migration 54).** Built as planned, with three changes found while testing:
+
+- No insert trigger on `chat_sessions`: a new chat can't start with a count.
+- `users_stored_insert`: an account that signs up with the id of one deleted by hand takes on the
+  chats it left (`teams::adopt_unclaimed` already adopts them); without it, deleting one would
+  take its count below 0 and the CHECK would refuse the delete.
+- The update triggers subtract from the old parent row and add to the new one, so a row moved to
+  another chat, page or team (by hand) moves its count too.
+- `storage.rs`'s reads came with step 2 rather than step 1, since nothing outside tests read them
+  before (and the crate allows no dead code).
+
+Tests: `every_counter_equals_a_recount_after_every_write` (every write path, the cascades, and the
+changes only a repair by hand makes), 2,000 random steps with a fixed seed, UTF-8 bytes, and
+`each_trigger_is_what_keeps_its_counter`: with each of the 16 triggers dropped in turn, some path's
+recount or CHECK fails. Migration 54's backfill equals a recount on a database at 53.
+
+Measured (release build, this PC, WAL with `synchronous` FULL):
+
+| What | 53 | 54 |
+|---|---|---|
+| An entry insert in one transaction (3 KB text) | 120-140 µs | 168-178 µs |
+| An entry insert committed on its own, as turns write | 750-780 µs | 790-820 µs (+5%) |
+| Counted ÷ `dbstat`, a scripted chat (12,420 rows) | | 1.01 (181 bytes a row beyond its text) |
+| Counted ÷ `dbstat`, a scripted wiki (2,200 rows) | | 0.99 (166 bytes a row beyond its text) |
+| Counted ÷ `dbstat`, 20,000 two-word messages | | 1.93 (the 200 over-counts tiny rows) |
+
+The plan's bar was an insert 10% slower: the committed insert is 5%. Folding the bytes into the
+existing head trigger (one update of the chat per insert, not two) measured within the noise, so
+the triggers stay as planned. The 200 and 100 stay: both mixes are within 2% of `dbstat`.
+
+The snapshot (19 Nov 10:00 UTC, schema 49, a copy on TOWER): migration 54 took 5.5 ms over 227
+entries; one account's chats hold 444 KB; two teams' wikis 14 KB and 0.
+
 Refreshed 2026-11-19 against 9e7a0aa (the draft was written before migrations 51 to 53):
 
 - Migration number 51 is now 54 (schema 53 today), in the interfaces, tests, steps and rollback.
