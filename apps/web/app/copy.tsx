@@ -66,7 +66,7 @@ export function CopyButton({ text }: { text: string }) {
   return (
     <button
       type="button"
-      className="icon-button"
+      className="icon-btn"
       aria-label={COPY_LABEL[state]}
       title={COPY_LABEL[state]}
       onClick={() => copy(text)}

@@ -107,7 +107,7 @@ export function Composer({
               </span>
               <button
                 type="button"
-                className="icon-button"
+                className="icon-btn"
                 aria-label="Cancel timer"
                 title="Cancel timer"
                 onClick={onCancelTimer}
@@ -130,7 +130,7 @@ export function Composer({
                 </span>
                 <button
                   type="button"
-                  className="icon-button"
+                  className="icon-btn"
                   aria-label="Stop job"
                   title="Stop job"
                   onClick={() => onStopJob(job.id)}
@@ -149,7 +149,7 @@ export function Composer({
                 <span className="queued-text">{message.text}</span>
                 <button
                   type="button"
-                  className="icon-button"
+                  className="icon-btn"
                   aria-label="Take back"
                   title="Take back"
                   onClick={() => onUnqueue(message.id)}
@@ -237,7 +237,7 @@ function ConfigLine({
       : machines.data.machines.find((m) => m.id === view.machineId);
   const locked = machine !== undefined && machine.online && machine.lock.state === "locked";
   const stop = (
-    <button type="button" className="send" onClick={onStop} disabled={stopping}>
+    <button type="button" className="send danger" onClick={onStop} disabled={stopping}>
       <Square size={ICON_SIZE.inline} aria-hidden="true" />
       {stopping ? "Stopping…" : stopLabel}
     </button>
@@ -258,7 +258,7 @@ function ConfigLine({
           ) : noKey ? (
             <NoKeyNote view={view} className="key-note muted small" />
           ) : (
-            <button type="submit" form={FORM_ID} className="send" disabled={!canSend}>
+            <button type="submit" form={FORM_ID} className="send primary" disabled={!canSend}>
               <ArrowUp size={ICON_SIZE.inline} aria-hidden="true" />
               Send
             </button>

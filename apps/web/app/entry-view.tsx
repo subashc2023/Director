@@ -286,7 +286,7 @@ function ToolRow({
         {(clipped || multiline) && !asking && (
           <button
             type="button"
-            className="icon-button call-toggle"
+            className="icon-btn call-toggle"
             aria-expanded={open}
             aria-label={open ? "Show less" : "Show all"}
             title={open ? "Show less" : "Show all"}

@@ -118,7 +118,7 @@ export function UserMessage({ entry, actions }: { entry: UserEntry; actions: Mes
         <CopyButton text={entry.text} />
         <button
           type="button"
-          className="icon-button"
+          className="icon-btn"
           aria-label="Edit"
           disabled={resendBlocked !== null}
           title={resendBlocked ?? "Edit"}
@@ -128,7 +128,7 @@ export function UserMessage({ entry, actions }: { entry: UserEntry; actions: Mes
         </button>
         <button
           type="button"
-          className="icon-button"
+          className="icon-btn"
           aria-label="Retry"
           disabled={resendBlocked !== null}
           title={resendBlocked ?? "Retry"}
@@ -335,7 +335,7 @@ function CopyMenu({ answer, all }: { answer: string | null; all: string }) {
     <span className="split-button">
       <button
         type="button"
-        className="icon-button"
+        className="icon-btn"
         aria-label={COPY_LABEL[state]}
         disabled={answer === null}
         title={answer === null ? "This reply has no answer text" : COPY_LABEL[state]}

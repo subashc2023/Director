@@ -132,9 +132,9 @@ function PolicyPicker({
   onChange: (policy: Policy) => void;
 }) {
   return (
-    <div className="segmented compact" role="radiogroup" aria-label={`${label}: when the model calls it`}>
+    <div className="segmented compact policy" role="radiogroup" aria-label={`${label}: when the model calls it`}>
       {POLICIES.map((policy) => (
-        <label key={policy.id}>
+        <label key={policy.id} data-policy={policy.id}>
           <input type="radio" name={name} checked={value === policy.id} onChange={() => onChange(policy.id)} />
           {policy.label}
         </label>
