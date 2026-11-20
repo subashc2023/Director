@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 /// Schema migrations, applied in order; `PRAGMA user_version` counts how many have run.
 /// Append only: never edit or reorder an entry once it has shipped.
@@ -1173,6 +1173,121 @@ const MIGRATIONS: &[&str] = &[
     // `unattended_turns` is; a hire's stays 0. Only adds.
     "ALTER TABLE chat_sessions ADD COLUMN autopilot INTEGER NOT NULL DEFAULT 0
         CHECK (autopilot IN (0, 1) AND (autopilot = 0 OR parent_id IS NULL));",
+    // 57: a chat the user starts may be a manager (`plans/unified-director.md`): the Director has
+    // no folder, and one with folders is its project's manager, at the top of its own tree. The
+    // role rule becomes: `foreman` only at the top, `worker` only hired, `manager` either. SQLite
+    // can't alter migration 30's CHECK, so the table is rebuilt (SQLite's documented procedure,
+    // which `migrate` runs with foreign keys off: with them on, dropping the old table would delete
+    // every row that refers to it). Every other column is as it was, in the same order, word for
+    // word, so `SELECT *` copies the rows; the indexes and the triggers on it go with the old
+    // table and are made again as they were. No trigger fires on the copy, so the accounts' stored
+    // bytes stay. The rename runs in legacy mode: the triggers on other tables that name
+    // `chat_sessions` can't be parsed while it is gone, and need no rewrite.
+    "CREATE TABLE chat_sessions_new (
+        id                INTEGER PRIMARY KEY,
+        user_id           INTEGER REFERENCES users(id) ON DELETE CASCADE,
+        title             TEXT NOT NULL,
+        model             TEXT NOT NULL,
+        created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        updated_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        hidden_toolsets   TEXT NOT NULL DEFAULT '[]',
+        tool_policies     TEXT NOT NULL DEFAULT '{}',
+        awaiting_call_id  TEXT,
+        provider          TEXT NOT NULL DEFAULT 'openrouter',
+        head_id           INTEGER REFERENCES chat_entries(id),
+        effort            TEXT
+            CHECK (effort IN ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')),
+        max_output_tokens INTEGER
+            CHECK (max_output_tokens BETWEEN 1 AND 4294967295),
+        folders           TEXT NOT NULL DEFAULT '[]'
+            CHECK (json_valid(folders) AND json_type(folders) = 'array'),
+        running_call_id   TEXT,
+        machine_id        INTEGER REFERENCES machines(id),
+        team_id           INTEGER REFERENCES teams(id),
+        turn              TEXT CHECK (turn IN ('messages', 'compaction')),
+        model_machine_id  INTEGER REFERENCES machines(id)
+            CHECK (model_machine_id IS NULL OR provider = 'machine'),
+        role              TEXT
+            CHECK (role IN ('foreman', 'manager', 'worker')),
+        budget_nanos      INTEGER
+            CHECK ((budget_nanos IS NULL) = (role IS NULL) AND budget_nanos > 0),
+        reserved_nanos    INTEGER NOT NULL DEFAULT 0
+            CHECK (reserved_nanos >= 0),
+        parent_id         INTEGER
+            REFERENCES chat_sessions(id) ON DELETE CASCADE
+            CHECK (CASE role WHEN 'manager' THEN 1 WHEN 'worker' THEN parent_id IS NOT NULL
+                   ELSE parent_id IS NULL END),
+        paused            TEXT
+            CHECK (paused IS NULL
+                   OR (paused IN ('stopped', 'unattended', 'budget') AND role IS NOT NULL)),
+        unattended_turns  INTEGER NOT NULL DEFAULT 0
+            CHECK (unattended_turns >= 0),
+        agent_type        TEXT
+            CHECK (agent_type IS NULL OR (json_valid(agent_type) AND role IN ('manager', 'worker'))),
+        starred_at        TEXT
+            CHECK (starred_at IS NULL OR parent_id IS NULL),
+        archived_at       TEXT
+            CHECK (archived_at IS NULL OR parent_id IS NULL),
+        harness_session   TEXT
+            CHECK (harness_session IS NULL OR length(harness_session) BETWEEN 1 AND 100),
+        awaiting_with     INTEGER
+            REFERENCES chat_sessions(id) ON DELETE SET NULL,
+        stored_bytes      INTEGER NOT NULL DEFAULT 0
+            CHECK (stored_bytes >= 0),
+        autopilot         INTEGER NOT NULL DEFAULT 0
+            CHECK (autopilot IN (0, 1) AND (autopilot = 0 OR parent_id IS NULL))
+    ) STRICT;
+    INSERT INTO chat_sessions_new SELECT * FROM chat_sessions ORDER BY id;
+    DROP TABLE chat_sessions;
+    PRAGMA legacy_alter_table = ON;
+    ALTER TABLE chat_sessions_new RENAME TO chat_sessions;
+    PRAGMA legacy_alter_table = OFF;
+    CREATE INDEX chat_sessions_by_awaiting ON chat_sessions (awaiting_with)
+        WHERE awaiting_with IS NOT NULL;
+    CREATE INDEX chat_sessions_by_head ON chat_sessions (head_id) WHERE head_id IS NOT NULL;
+    CREATE INDEX chat_sessions_by_machine ON chat_sessions(machine_id);
+    CREATE INDEX chat_sessions_by_parent ON chat_sessions (parent_id);
+    CREATE INDEX chat_sessions_by_team ON chat_sessions(team_id);
+    CREATE INDEX chat_sessions_by_user ON chat_sessions(user_id, updated_at);
+    CREATE TRIGGER chat_sessions_hired_in_the_account BEFORE INSERT ON chat_sessions
+        WHEN NEW.parent_id IS NOT NULL
+         AND NEW.user_id IS NOT (SELECT user_id FROM chat_sessions WHERE id = NEW.parent_id)
+    BEGIN
+        SELECT RAISE(ABORT, 'an agent is in the account of the agent that hired it');
+    END;
+    CREATE TRIGGER chat_sessions_new_in_a_team BEFORE INSERT ON chat_sessions
+        WHEN NEW.user_id IS NOT NULL AND NEW.team_id IS NULL
+    BEGIN
+        SELECT RAISE(ABORT, 'a chat with an account needs a team');
+    END;
+    CREATE TRIGGER chat_sessions_stay_in_a_team BEFORE UPDATE OF user_id, team_id ON chat_sessions
+        WHEN NEW.user_id IS NOT NULL AND NEW.team_id IS NULL
+    BEGIN
+        SELECT RAISE(ABORT, 'a chat with an account needs a team');
+    END;
+    CREATE TRIGGER chat_sessions_stay_in_the_account BEFORE UPDATE OF parent_id, user_id
+        ON chat_sessions
+        WHEN NEW.parent_id IS NOT NULL
+         AND NEW.user_id IS NOT (SELECT user_id FROM chat_sessions WHERE id = NEW.parent_id)
+    BEGIN
+        SELECT RAISE(ABORT, 'an agent is in the account of the agent that hired it');
+    END;
+    CREATE TRIGGER chat_sessions_stored_change AFTER UPDATE OF stored_bytes ON chat_sessions
+        WHEN OLD.user_id IS NEW.user_id
+    BEGIN
+        UPDATE users SET chat_bytes = chat_bytes + NEW.stored_bytes - OLD.stored_bytes
+            WHERE id = NEW.user_id;
+    END;
+    CREATE TRIGGER chat_sessions_stored_delete AFTER DELETE ON chat_sessions
+    BEGIN
+        UPDATE users SET chat_bytes = chat_bytes - OLD.stored_bytes WHERE id = OLD.user_id;
+    END;
+    CREATE TRIGGER chat_sessions_stored_moved AFTER UPDATE OF user_id ON chat_sessions
+        WHEN OLD.user_id IS NOT NEW.user_id
+    BEGIN
+        UPDATE users SET chat_bytes = chat_bytes - OLD.stored_bytes WHERE id = OLD.user_id;
+        UPDATE users SET chat_bytes = chat_bytes + NEW.stored_bytes WHERE id = NEW.user_id;
+    END;",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -1198,7 +1313,6 @@ pub(crate) fn load_json<T: serde::de::DeserializeOwned>(
     column: &str,
     user_id: i64,
 ) -> rusqlite::Result<Option<T>> {
-    use rusqlite::OptionalExtension;
     let stored: Option<String> = conn
         .query_row(
             &format!("SELECT {column} FROM {table} WHERE user_id = ?1"),
@@ -1319,8 +1433,8 @@ impl Db {
 
     fn init(mut conn: Connection) -> Result<Self, Box<dyn Error + Send + Sync>> {
         conn.busy_timeout(Duration::from_secs(5))?;
-        conn.pragma_update(None, "foreign_keys", true)?;
         migrate(&mut conn)?;
+        conn.pragma_update(None, "foreign_keys", true)?;
         // The note each running step's first tool result ends with, and a context note's level
         // (`chat_store::set_step_note`). A temporary table is this connection's own and never on
         // disk, so a crash leaves no note behind, and no migration is needed.
@@ -1371,7 +1485,14 @@ impl Db {
     }
 }
 
+/// Applies the pending migrations in one transaction, with foreign keys off, as SQLite's
+/// procedure for rebuilding a table requires (migration 57): with them on, dropping a table
+/// deletes every row that refers to it. So nothing checks the references meanwhile, and
+/// `PRAGMA foreign_key_check` must find none broken before the commit. The caller turns foreign
+/// keys on after.
 fn migrate(conn: &mut Connection) -> Result<(), Box<dyn Error + Send + Sync>> {
+    // A no-op inside a transaction, so before it.
+    conn.pragma_update(None, "foreign_keys", false)?;
     let tx = conn.transaction()?;
     let applied: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if applied > SCHEMA_VERSION {
@@ -1381,11 +1502,26 @@ fn migrate(conn: &mut Connection) -> Result<(), Box<dyn Error + Send + Sync>> {
         )
         .into());
     }
+    if applied == SCHEMA_VERSION {
+        return Ok(());
+    }
     for (version, sql) in (1..=SCHEMA_VERSION).zip(MIGRATIONS) {
         if version > applied {
             tx.execute_batch(sql)?;
             tx.pragma_update(None, "user_version", version)?;
         }
+    }
+    let broken: Option<(String, Option<i64>, String)> = tx
+        .query_row("PRAGMA foreign_key_check", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .optional()?;
+    if let Some((table, row, parent)) = broken {
+        return Err(format!(
+            "migrating to version {SCHEMA_VERSION} left a row of {table} (rowid {row:?}) \
+             referring to a missing row of {parent}; nothing was changed"
+        )
+        .into());
     }
     tx.commit()?;
     Ok(())
@@ -3503,6 +3639,160 @@ mod tests {
             assert_eq!(counters[&("account", 1)].0, chat(1) + chat(2));
             // The deleted page's history counts, in the second team of its org.
             assert_eq!(counters[&("team", 3)].0, 100 + 108 + 100);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// What `sqlite_master` holds for `table` (itself, its indexes and its triggers), each as
+    /// "type name: sql" without whitespace or double quotes, so a rebuild compares with what it
+    /// replaced whatever its layout.
+    fn schema_of(conn: &Connection, table: &str) -> Vec<String> {
+        conn.prepare(
+            "SELECT type || ' ' || name, sql FROM sqlite_master
+             WHERE tbl_name = ?1 AND sql IS NOT NULL ORDER BY type, name",
+        )
+        .unwrap()
+        .query_map([table], |row| {
+            let sql: String = row.get(1)?;
+            let sql: String = sql
+                .chars()
+                .filter(|c| !c.is_whitespace() && *c != '"')
+                .collect();
+            Ok(format!("{}: {sql}", row.get::<_, String>(0)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    /// Every table's row count, by name.
+    fn row_counts(conn: &Connection) -> Vec<(String, i64)> {
+        let tables: Vec<String> = conn
+            .prepare(
+                "SELECT name FROM sqlite_master
+                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        tables
+            .into_iter()
+            .map(|table| {
+                let count = conn
+                    .query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                (table, count)
+            })
+            .collect()
+    }
+
+    /// Migration 57 rebuilds `chat_sessions` with the new role rule and nothing else changed: every
+    /// row of every table stays, the references hold (and still cascade), and the columns,
+    /// indexes and triggers are as they were, the one CHECK aside.
+    #[test]
+    fn migration_57_lets_a_chat_at_the_top_be_a_manager_and_keeps_everything_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for sql in &MIGRATIONS[..56] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 56).unwrap();
+        conn.execute_batch(
+            r#"INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');
+               INSERT INTO orgs (id, name, personal_of) VALUES (1, 'P', 1);
+               INSERT INTO teams (id, org_id, name) VALUES (1, 1, 'P');
+               INSERT INTO chat_sessions (id, user_id, team_id, title, model, role, budget_nanos,
+                                          parent_id, folders, starred_at)
+                   VALUES (1, 1, 1, 'Project', 'a/b', 'foreman', 1, NULL, '["/w"]', 'x'),
+                          (2, 1, 1, 'Hire', 'a/b', 'worker', 1, 1, '[]', NULL),
+                          (3, 1, 1, 'Talk', 'a/b', 'foreman', 1, NULL, '[]', NULL),
+                          (4, NULL, NULL, 'Earlier', 'a/b', NULL, NULL, NULL, '[]', NULL);
+               INSERT INTO chat_entries (id, session_id, kind, text)
+                   VALUES (1, 1, 'user', 'Fix it'), (2, 2, 'user', 'Brief');
+               INSERT INTO chat_entries (id, session_id, kind, text, from_session_id)
+                   VALUES (3, 1, 'user', 'Report', 2);
+               INSERT INTO chat_queue (session_id, text, from_session_id) VALUES (1, 'More', 2);
+               INSERT INTO chat_timers (session_id, due_at, note, set_at)
+                   VALUES (2, 'x', 'Check', 'x');"#,
+        )
+        .unwrap();
+        let (before, counts) = (schema_of(&conn, "chat_sessions"), row_counts(&conn));
+        let bytes = |conn: &Connection| -> (i64, i64) {
+            conn.query_row(
+                "SELECT chat_bytes, (SELECT SUM(stored_bytes) FROM chat_sessions WHERE user_id = 1)
+                 FROM users WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        let stored = bytes(&conn);
+        assert!(stored.0 > 0 && stored.0 == stored.1, "{stored:?}");
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+        db.call_now(|conn| {
+            assert_eq!(row_counts(conn), counts);
+            assert_eq!(bytes(conn), stored);
+            let broken: Vec<String> = conn
+                .prepare("PRAGMA foreign_key_check")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert!(broken.is_empty(), "{broken:?}");
+            let integrity: String =
+                conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+            assert_eq!(integrity, "ok");
+            let on: bool = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+            assert!(on, "foreign keys are on again");
+
+            let strip = |sql: &str| -> String { sql.split_whitespace().collect() };
+            let rule = strip("CHECK ((parent_id IS NULL) = (role IS NULL OR role = 'foreman'))");
+            let new_rule = strip(
+                "CHECK (CASE role WHEN 'manager' THEN 1 WHEN 'worker' THEN parent_id IS NOT NULL
+                        ELSE parent_id IS NULL END)",
+            );
+            let expected: Vec<String> = before
+                .iter()
+                .map(|entry| entry.replace(&rule, &new_rule))
+                .collect();
+            assert_ne!(expected, before, "the old rule was found");
+            assert_eq!(schema_of(conn, "chat_sessions"), expected);
+
+            // The rule: a manager at the top or hired; the Director only at the top; a worker
+            // only hired.
+            let insert = |id: i64, role: &str, parent: Option<i64>| {
+                conn.execute(
+                    "INSERT INTO chat_sessions (id, user_id, team_id, title, model, role,
+                                                budget_nanos, parent_id)
+                     VALUES (?1, 1, 1, 't', 'a/b', ?2, 1, ?3)",
+                    rusqlite::params![id, role, parent],
+                )
+            };
+            assert!(insert(10, "manager", None).is_ok());
+            assert!(insert(11, "manager", Some(10)).is_ok());
+            assert!(insert(12, "foreman", Some(10)).is_err());
+            assert!(insert(13, "worker", None).is_err());
+            assert!(insert(14, "worker", Some(10)).is_ok());
+
+            // Deleting a chat still takes what refers to it, and its account's count.
+            conn.execute("DELETE FROM chat_sessions WHERE id = 1", [])?;
+            let left: i64 = conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM chat_entries) + (SELECT COUNT(*) FROM chat_queue)
+                        + (SELECT COUNT(*) FROM chat_timers)
+                        + (SELECT COUNT(*) FROM chat_sessions WHERE id IN (1, 2))",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(left, 0);
+            let (counted, held) = bytes(conn);
+            assert_eq!(counted, held);
             Ok(())
         })
         .unwrap();
