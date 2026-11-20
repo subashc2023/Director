@@ -1,4 +1,4 @@
-import { Brain, BrainOff, PanelRightClose, PanelRightOpen, SlidersHorizontal, Wrench, WrenchOff } from "lucide-react";
+import { Brain, BrainOff, PanelRightClose, PanelRightOpen, Plane, SlidersHorizontal, Wrench, WrenchOff } from "lucide-react";
 import { useId } from "react";
 import { openRight, setPrefs, usePrefs, type RightTab } from "./prefs";
 import { useShell, type ChatView } from "./shell-state";
@@ -86,9 +86,10 @@ function RightPanel({ tab }: { tab: RightTab }) {
 }
 
 /**
- * The bottom-right corner: what the open chat can reach, its memory and its tools, as two
- * switches; nothing without a chat. Collapsed, the corner is one square whose glyphs show both,
- * and which opens the switches above it, as the account corner opens its menu on the left.
+ * The bottom-right corner: what the open chat can reach, its memory and its tools, and who answers
+ * its asks (Autopilot), as three switches; nothing without a chat. Collapsed, the corner is one
+ * square whose glyphs show all three, and which opens the switches above it, as the account corner
+ * opens its menu on the left.
  */
 export function RightBottomCorner() {
   const { view } = useShell();
@@ -97,11 +98,15 @@ export function RightBottomCorner() {
   return rightOpen ? <ReachSwitches view={view} /> : <ReachButton view={view} />;
 }
 
-/** Memory: a draft's to set; a chat keeps the one it started with. Tools: show or hide them all. */
+/**
+ * Memory: a draft's to set; a chat keeps the one it started with. Tools: show or hide them all.
+ * Autopilot: a draft's or a chat's to set; a hire has its chat's.
+ */
 function ReachSwitches({ view }: { view: ChatView }) {
   const toolsets = useToolsets(view);
   const ready = toolsets.status === "ready" ? toolsets.data : null;
   const setMemory = view.setMemory;
+  const setAutopilot = view.setAutopilot;
   return (
     <div className="reach">
       <Switch
@@ -120,6 +125,14 @@ function ReachSwitches({ view }: { view: ChatView }) {
       >
         Tools
       </Switch>
+      <Switch
+        checked={view.autopilot}
+        disabled={setAutopilot === null}
+        onChange={(on) => setAutopilot?.(on)}
+        title={setAutopilot === null ? "Set in its chat" : "The sentinel answers asks"}
+      >
+        Autopilot
+      </Switch>
     </div>
   );
 }
@@ -128,16 +141,19 @@ function ReachButton({ view }: { view: ChatView }) {
   const id = useId();
   const toolsets = useToolsets(view);
   const tools = toolsets.status === "ready" && allShown(view, toolsets.data);
-  const label = `Memory ${view.memory ? "on" : "off"}, tools ${tools ? "on" : "off"}`;
+  const label = `Memory ${view.memory ? "on" : "off"}, tools ${tools ? "on" : "off"}, autopilot ${view.autopilot ? "on" : "off"}`;
   const MemoryGlyph = view.memory ? Brain : BrainOff;
   const ToolsGlyph = tools ? Wrench : WrenchOff;
   return (
     <>
       <button type="button" className="square reach-button" popoverTarget={id} aria-label={label} title={label}>
-        <MemoryGlyph size={ICON_SIZE.menu} aria-hidden="true" data-off={view.memory ? undefined : ""} />
-        <ToolsGlyph size={ICON_SIZE.menu} aria-hidden="true" data-off={tools ? undefined : ""} />
+        {/* Three menu-size glyphs would fill the square to its edges, so these are the inline size. */}
+        <MemoryGlyph size={ICON_SIZE.inline} aria-hidden="true" data-off={view.memory ? undefined : ""} />
+        <ToolsGlyph size={ICON_SIZE.inline} aria-hidden="true" data-off={tools ? undefined : ""} />
+        {/* No crossed-out plane in the icon set: off, it is only dimmed. */}
+        <Plane size={ICON_SIZE.inline} aria-hidden="true" data-off={view.autopilot ? undefined : ""} />
       </button>
-      <div id={id} popover="auto" className="menu reach-menu" aria-label="Memory and tools">
+      <div id={id} popover="auto" className="menu reach-menu" aria-label="Memory, tools and autopilot">
         <ReachSwitches view={view} />
       </div>
     </>

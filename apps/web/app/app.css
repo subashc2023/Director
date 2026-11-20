@@ -418,16 +418,24 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
   border-top: 1px solid var(--line);
 }
 
-/* The bottom-right corner (right-sidebar.tsx): what the open chat can reach, Memory and Tools. */
+/* The bottom-right corner (right-sidebar.tsx): what the open chat can reach, Memory and Tools, and
+   Autopilot. Small enough for the three to share a row down to a 375px phone's panel; narrower,
+   two rows still fit the phone's 3rem bar. */
 .reach {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-4) var(--space-8);
-  padding: 0 var(--space-7);
+  gap: var(--space-2) var(--space-6);
+  padding: 0 var(--space-4);
+  font-size: var(--text-sm);
 }
 
-/* Collapsed, one square: a glyph for each, side by side, dimmed and struck through while off. */
+.reach .switch {
+  gap: var(--space-4);
+}
+
+/* Collapsed, one square: a glyph for each, side by side, dimmed (and struck through where the icon
+   set has a struck one) while off. A phone shows the switches only in the open panel. */
 .square.reach-button {
   display: flex;
   align-items: center;

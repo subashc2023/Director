@@ -63,6 +63,10 @@ export interface ChatView {
   memory: boolean;
   /** Sets a draft's memory; null once the chat exists, which keeps the memory it started with. */
   setMemory: ((on: boolean) => void) | null;
+  /** Whether the sentinel answers the asks of the chat's tree (`Session.autopilot`). A draft's is its switch. */
+  autopilot: boolean;
+  /** Sets a draft's or a chat's Autopilot; null for a hire, which has its chat's. */
+  setAutopilot: ((on: boolean) => void) | null;
   /** Toolsets it never has, whatever the settings say: a No memory chat's (`MEMORY`). */
   lockedToolsets: string[];
   /** The folders its file tools work in; on a draft, the ones picked so far. */

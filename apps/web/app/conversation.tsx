@@ -134,6 +134,8 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const sessionId = session?.id ?? null;
   /** A draft's Memory switch (in the bottom-right corner); off, its chat starts without past chats or the wiki. */
   const [draftMemory, setDraftMemory] = useState(true);
+  /** A draft's Autopilot switch; a new chat starts with it off. */
+  const [draftAutopilot, setDraftAutopilot] = useState(false);
   // A chat with the Director (one nobody hired), or a draft of one, has the Director's tool
   // settings; a hire has its own copy.
   const sharedTools = session === null || (session.role !== null && session.parent_id === null);
@@ -153,6 +155,8 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const paused = listedSession?.paused ?? session?.paused ?? null;
   const timer = listedSession !== undefined ? listedSession.timer : (session?.timer ?? null);
   const jobs = listedSession !== undefined ? listedSession.jobs : (session?.jobs ?? []);
+  // A hire's is its chat's, which the list has fresh when it changes there.
+  const autopilot = listedSession?.autopilot ?? session?.autopilot ?? draftAutopilot;
 
   useEffect(() => {
     lastId.current = entries.at(-1)?.id ?? 0;
@@ -306,6 +310,25 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
     [sessionId, sharedTools, saveDirector],
   );
   const setConfigQuietly = useCallback((patch: ConfigPatch) => void setConfig(patch), [setConfig]);
+  const hired = session?.parent_id != null;
+  const setAutopilot = useCallback(
+    async (on: boolean) => {
+      if (sessionId === null) {
+        setDraftAutopilot(on);
+        return;
+      }
+      setConfigError(null);
+      const update: SessionUpdate = { model: null, hidden_toolsets: null, tool_policies: null, provider: null, autopilot: on };
+      try {
+        setSession(await api<Session>(`/sessions/${sessionId}`, json("PATCH", update)));
+        refreshSessions();
+      } catch (cause) {
+        setConfigError(errorText(cause));
+      }
+    },
+    [sessionId, refreshSessions],
+  );
+  const setAutopilotQuietly = useCallback((on: boolean) => void setAutopilot(on), [setAutopilot]);
   const compact = useCallback(() => {
     if (sessionId === null) return;
     setError(null);
@@ -351,6 +374,8 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       sharedTools,
       memory,
       setMemory: session === null ? setDraftMemory : null,
+      autopilot,
+      setAutopilot: hired ? null : setAutopilotQuietly,
       lockedToolsets,
       folders,
       machineId,
@@ -371,6 +396,9 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
       toolPolicies,
       sharedTools,
       memory,
+      autopilot,
+      hired,
+      setAutopilotQuietly,
       lockedToolsets,
       folders,
       machineId,
@@ -433,6 +461,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
           effort: draft.effort ?? null,
           max_output_tokens: draft.maxOutputTokens ?? listed?.max_output_tokens ?? null,
           memory: draftMemory,
+          autopilot: draftAutopilot,
           folders: draft.folders ?? [],
           machine_id: draft.machineId ?? null,
           team_id: teamId,
