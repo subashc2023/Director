@@ -2,7 +2,7 @@
 
 Status: approved 2026-11-20 ("begin on storage limits", with the first pick of each open
 question); built and checked end to end on branch `storage-limits`, not merged, pushed or
-deployed. Migration 55 (indexes, found while building) waits for your OK. Progress at the end.
+deployed. Migration 55 (indexes, found while building) kept 2026-11-20. Progress at the end.
 
 ## Goal
 
@@ -541,7 +541,10 @@ Each step leaves `pnpm check` green and is about 200 lines with its tests.
   - running `web_fetch` on the chat's machine when it has one, so tenants' fetches leave from
     their own address;
   - pushing a session's changes to its events stream instead of the 1 s and 5 s reads
-    (`chat.rs:184`, `:195`).
+    (`chat.rs:184`, `:195`);
+  - purging a page that's already deleted from the UI: the purge route takes one, but a deleted
+    page 404s in the wiki, so a manager can't reach its history. Agents' `wiki_delete` leaves
+    pages like that. A list of deleted pages with history, for managers, would do it.
 
 ## Progress
 
@@ -582,7 +585,7 @@ the triggers stay as planned. The 200 and 100 stay: both mixes are within 2% of 
 The snapshot (19 Nov 10:00 UTC, schema 49, a copy on TOWER): migration 54 took 5.5 ms over 227
 entries; one account's chats hold 444 KB; two teams' wikis 14 KB and 0.
 
-**Found: deleting a chat was quadratic, before this plan (migration 55, needs your OK).** Each
+**Found: deleting a chat was quadratic, before this plan (migration 55, kept).** Each
 row a delete removes makes SQLite look for rows referring to it, and with no index led by the
 referring column, that is a scan of the table per row. Deleting a chat took 1 s at 1,000 entries,
 6 s at 2,000 and 94-107 s at 8,000, at schema 53 as at 54, holding the one connection, so the
@@ -591,7 +594,8 @@ whole server waited. Its entries refer to each other (`parent_id`, `first_kept_i
 entries (`from_session_id`, `review_id`) and revisions. With indexes on the first three the 8,000
 took 0.25 s. At this plan's 2 GB a chat can hold ~500,000 entries, so "delete chats to make room"
 couldn't work without it. Migration 55 adds a partial index for each of the nine references
-(non-NULL rows only), as its own commit, which can be dropped if you'd rather not;
+(non-NULL rows only), as its own commit; asked whether to keep it, you left it to me on
+2026-11-20, and it stays, since deleting to make room needs it.
 `every_reference_a_chats_delete_looks_up_has_an_index` fails if a reference to a row a chat's
 delete removes has none.
 
