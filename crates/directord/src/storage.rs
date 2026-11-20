@@ -10,10 +10,15 @@
 //! next model call (`chat`). The server's owner (the first account) is measured but never
 //! limited: it is their disk.
 
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
+use serde::Serialize;
+use ts_rs::TS;
 
 use crate::auth::UserId;
 use crate::db::column_error;
+
+/// Most chats `GET /api/me/storage` lists.
+const BIGGEST: i64 = 20;
 
 /// The limits the server's owner set, in bytes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -61,10 +66,18 @@ fn megabytes(name: &str, raw: &str, least: u32, default: u64) -> Result<u64, Str
     }
 }
 
-/// What part of a limit is used. `limit` is `None` for the server's owner.
-#[derive(Clone, Copy, Debug, PartialEq)]
+impl Default for Limits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// What part of a limit is used, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, TS)]
+#[ts(export)]
 pub struct Use {
     pub bytes: u64,
+    /// `None` for the server's owner, who is never limited.
     pub limit: Option<u64>,
 }
 
@@ -129,14 +142,132 @@ pub fn wiki_refused(used: Use, text: &str) -> Option<String> {
 
 /// A row of bytes and whether its owner is exempt, against `limit`.
 fn use_of(row: &rusqlite::Row, limit: u64) -> rusqlite::Result<Use> {
-    let bytes: i64 = row.get(0)?;
     let exempt: bool = row.get(1)?;
     Ok(Use {
-        // Never below 0, by the columns' CHECKs.
-        bytes: u64::try_from(bytes)
-            .map_err(|err| column_error(0, rusqlite::types::Type::Integer, err))?,
+        bytes: bytes_at(row, 0)?,
         limit: (!exempt).then_some(limit),
     })
+}
+
+/// What an account's chats and wikis hold (`GET /api/me/storage`).
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct Storage {
+    /// The account's chats, hires' included.
+    pub chats: Use,
+    /// The `BIGGEST` chats holding the most, each with its hires, biggest first.
+    pub biggest: Vec<ChatSize>,
+    /// Each org the account is in, personal first.
+    pub wikis: Vec<OrgWiki>,
+}
+
+/// A chat nobody hired, with what it and its hires hold.
+#[derive(Debug, PartialEq, Serialize, TS)]
+#[ts(export)]
+pub struct ChatSize {
+    pub session_id: i64,
+    pub title: String,
+    pub bytes: u64,
+    pub updated_at: String,
+    pub archived: bool,
+}
+
+/// An org's wiki: its teams' pages with their history, against its limit.
+#[derive(Debug, PartialEq, Serialize, TS)]
+#[ts(export)]
+pub struct OrgWiki {
+    pub org_id: i64,
+    pub name: String,
+    /// The account's own org, which every account has.
+    pub personal: bool,
+    pub wiki: Use,
+    /// Each of its teams, biggest first.
+    pub teams: Vec<TeamWiki>,
+}
+
+#[derive(Debug, PartialEq, Serialize, TS)]
+#[ts(export)]
+pub struct TeamWiki {
+    pub team_id: i64,
+    pub name: String,
+    pub bytes: u64,
+}
+
+/// What `user`'s chats and wikis hold, against `limits`. Its walk of the account's chat trees
+/// runs only when someone looks (Settings, Usage).
+pub fn storage(conn: &Connection, limits: Limits, user: UserId) -> rusqlite::Result<Storage> {
+    let biggest = conn
+        .prepare(
+            "WITH RECURSIVE tree(root, id) AS (
+                 SELECT id, id FROM chat_sessions WHERE user_id = ?1 AND parent_id IS NULL
+                 UNION ALL
+                 SELECT tree.root, s.id FROM chat_sessions s JOIN tree ON s.parent_id = tree.id
+             )
+             SELECT r.id, r.title, SUM(s.stored_bytes) AS bytes, r.updated_at,
+                    r.archived_at IS NOT NULL
+             FROM tree JOIN chat_sessions s ON s.id = tree.id
+                       JOIN chat_sessions r ON r.id = tree.root
+             GROUP BY tree.root ORDER BY bytes DESC, r.id LIMIT ?2",
+        )?
+        .query_map(params![user.0, BIGGEST], |row| {
+            Ok(ChatSize {
+                session_id: row.get(0)?,
+                title: row.get(1)?,
+                bytes: bytes_at(row, 2)?,
+                updated_at: row.get(3)?,
+                archived: row.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let orgs: Vec<(i64, String, bool)> = conn
+        .prepare(
+            "SELECT o.id, o.name, o.personal_of IS NOT NULL FROM orgs o
+             JOIN org_members m ON m.org_id = o.id AND m.user_id = ?1
+             ORDER BY o.personal_of IS NULL, o.name, o.id",
+        )?
+        .query_map([user.0], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut wikis = Vec::with_capacity(orgs.len());
+    for (org_id, name, personal) in orgs {
+        let teams: Vec<TeamWiki> = conn
+            .prepare(
+                "SELECT id, name, wiki_bytes FROM teams WHERE org_id = ?1
+                 ORDER BY wiki_bytes DESC, name",
+            )?
+            .query_map([org_id], |row| {
+                Ok(TeamWiki {
+                    team_id: row.get(0)?,
+                    name: row.get(1)?,
+                    bytes: bytes_at(row, 2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let operator: bool =
+            conn.query_row("SELECT operator FROM orgs WHERE id = ?1", [org_id], |row| {
+                row.get(0)
+            })?;
+        wikis.push(OrgWiki {
+            org_id,
+            name,
+            personal,
+            wiki: Use {
+                bytes: teams.iter().map(|team| team.bytes).sum(),
+                limit: (!operator).then_some(limits.wiki),
+            },
+            teams,
+        });
+    }
+    Ok(Storage {
+        chats: chats(conn, limits, user)?,
+        biggest,
+        wikis,
+    })
+}
+
+/// Column `i` of `row`, a count of bytes, never below 0 by its CHECK.
+fn bytes_at(row: &rusqlite::Row, i: usize) -> rusqlite::Result<u64> {
+    let bytes: i64 = row.get(i)?;
+    u64::try_from(bytes).map_err(|err| column_error(i, rusqlite::types::Type::Integer, err))
 }
 
 /// Why something the user starts in their chats is refused, while those are full.
@@ -798,6 +929,96 @@ pub(crate) mod tests {
                 [],
             )?;
             assert_eq!(chats_of(conn, limits, 90)?, used(0, None));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn storage_lists_the_biggest_chats_with_their_hires_and_each_orgs_wiki_personal_first() {
+        let db = Db::open_in_memory().unwrap();
+        db.call_now(|conn| {
+            let limits = Limits {
+                chats: 10_000_000,
+                wiki: 1_000_000,
+            };
+            insert_user(conn, "owner@example.com");
+            let bob = insert_user(conn, "bob@example.com");
+            // 22 chats of growing size; the 22nd's hire holds more than any chat alone.
+            let mut ids = Vec::new();
+            for n in 1..=22 {
+                let chat = new_chat(conn, bob, None)?;
+                chat_store::insert_user(conn, chat, &"x".repeat(n * 10), None)?;
+                ids.push(chat);
+            }
+            let hire = new_chat(conn, bob, Some(ids[21]))?;
+            chat_store::insert_user(conn, hire, &"y".repeat(1_000), None)?;
+            conn.execute(
+                "UPDATE chat_sessions SET archived_at = updated_at WHERE id = ?1",
+                [ids[20]],
+            )?;
+            // An org of Bob's whose two teams hold pages.
+            conn.execute_batch(
+                "INSERT INTO orgs (id, name) VALUES (50, 'Acme');
+                 INSERT INTO teams (id, org_id, name) VALUES (60, 50, 'One'), (61, 50, 'Two');",
+            )?;
+            conn.execute(
+                "INSERT INTO org_members (org_id, user_id, role) VALUES (50, ?1, 'owner')",
+                [bob.0],
+            )?;
+            wiki::write(
+                conn,
+                limits,
+                61,
+                "p",
+                Some("abc"),
+                Author::Person(bob),
+                None,
+            )?
+            .unwrap();
+
+            let got = storage(conn, limits, bob)?;
+            assert_eq!(got.chats, chats(conn, limits, bob)?);
+            assert_eq!(got.chats.limit, Some(10_000_000));
+            assert_eq!(got.biggest.len(), 20);
+            let first = &got.biggest[0];
+            assert_eq!(
+                (first.session_id, first.bytes),
+                (ids[21], 200 + 220 + 200 + 1_000)
+            );
+            assert_eq!(
+                (got.biggest[1].session_id, got.biggest[1].archived),
+                (ids[20], true)
+            );
+            assert!(got.biggest.windows(2).all(|w| w[0].bytes >= w[1].bytes));
+            let orgs: Vec<(&str, bool, u64, Option<u64>)> = got
+                .wikis
+                .iter()
+                .map(|org| {
+                    (
+                        org.name.as_str(),
+                        org.personal,
+                        org.wiki.bytes,
+                        org.wiki.limit,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                orgs,
+                [
+                    ("Personal", true, 0, Some(1_000_000)),
+                    ("Acme", false, 206, Some(1_000_000))
+                ]
+            );
+            let teams: Vec<(&str, u64)> = got.wikis[1]
+                .teams
+                .iter()
+                .map(|team| (team.name.as_str(), team.bytes))
+                .collect();
+            assert_eq!(teams, [("Two", 206), ("One", 0)]);
+            // The server's owner sees theirs with no limit.
+            let owner = storage(conn, limits, UserId(1))?;
+            assert_eq!((owner.chats.limit, owner.wikis[0].wiki.limit), (None, None));
             Ok(())
         })
         .unwrap();

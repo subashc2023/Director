@@ -782,6 +782,7 @@ mod tests {
         let accounts = auth::Config {
             secure_cookies: public_url.is_some(),
             sign_up,
+            storage: crate::storage::Limits::DEFAULT,
         };
         AppState {
             chat: Arc::new(Chat::new(
@@ -1143,7 +1144,7 @@ mod tests {
         assert_eq!(
             json_of(&body),
             json!({ "needs_setup": true, "sign_up_open": true, "user": null, "server_owner": false,
-                    "passkeys": "localhost" })
+                    "passkeys": "localhost", "storage": null })
         );
 
         let (status, headers, body) = send_with(
@@ -1181,7 +1182,7 @@ mod tests {
         assert_eq!(
             json_of(&body),
             json!({ "needs_setup": false, "sign_up_open": false, "user": null, "server_owner": false,
-                    "passkeys": "localhost" })
+                    "passkeys": "localhost", "storage": null })
         );
 
         let (status, _, body) = send_with(
@@ -1209,7 +1210,7 @@ mod tests {
         assert_eq!(
             json_of(&body),
             json!({ "needs_setup": false, "sign_up_open": true, "user": null, "server_owner": false,
-                    "passkeys": "localhost" })
+                    "passkeys": "localhost", "storage": null })
         );
         let bob = sign_up_as(&app, "bob@example.com").await;
         let (status, _, body) = send_with(
@@ -2386,10 +2387,32 @@ mod tests {
             .map(|account| account["email"].clone())
             .collect();
         assert_eq!(emails, [json!(EMAIL), json!("bob@example.com")]);
+        // Each with what its chats hold.
+        assert_eq!(json_of(&body)[1]["chat_bytes"], 0);
         let (_, _, body) = call(&owner, Method::GET, "/api/auth").await;
         assert_eq!(json_of(&body)["server_owner"], true);
+        assert_eq!(
+            json_of(&body)["storage"],
+            json!({ "bytes": 0, "limit": null }),
+            "the owner has no limit"
+        );
         let (_, _, body) = call(&bob, Method::GET, "/api/auth").await;
         assert_eq!(json_of(&body)["server_owner"], false);
+        assert_eq!(
+            json_of(&body)["storage"],
+            json!({ "bytes": 0, "limit": crate::storage::Limits::DEFAULT.chats })
+        );
+        let (_, _, body) = send_with(&app, Method::GET, "/api/auth", HOST, &[], None).await;
+        assert_eq!(json_of(&body)["storage"], Value::Null, "signed out");
+        let (status, _, body) = call(&bob, Method::GET, "/api/me/storage").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (
+                &json_of(&body)["biggest"],
+                &json_of(&body)["wikis"][0]["personal"]
+            ),
+            (&json!([]), &json!(true))
+        );
         for (cookie, uri, refused) in [
             (&bob, "/api/accounts", StatusCode::FORBIDDEN),
             (&bob, "/api/accounts/1/reset-link", StatusCode::FORBIDDEN),

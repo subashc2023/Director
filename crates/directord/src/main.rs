@@ -272,6 +272,7 @@ async fn run() -> Result<(), BoxError> {
     let accounts = auth::Config {
         secure_cookies: public_url.is_some(),
         sign_up,
+        storage,
     };
     let requests = Arc::new(load::Requests::default());
     let load = load::Sources {
@@ -760,6 +761,7 @@ mod tests {
         let accounts = auth::Config {
             secure_cookies: false,
             sign_up: auth::SignUpRule::Closed,
+            storage: crate::storage::Limits::DEFAULT,
         };
         let state = http::AppState {
             auth: Arc::new(auth::Auth::new(

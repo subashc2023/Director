@@ -30,6 +30,7 @@ use crate::keys::Keys;
 use crate::machines;
 use crate::orgs;
 use crate::passkeys::{self, Passkeys};
+use crate::storage;
 use crate::teams::{self, Team};
 
 const COOKIE_NAME: &str = "director_login";
@@ -97,6 +98,19 @@ pub struct AuthState {
     /// The domain passkeys are made for, where the server offers them (`passkeys`): they work
     /// only on a page at that domain.
     pub passkeys: Option<String>,
+    /// What the signed-in account's chats hold, against its limit: the app warns from 80%.
+    pub storage: Option<storage::Use>,
+}
+
+/// An account as the server's owner sees it (`GET /api/accounts`): its user's fields, and more.
+#[derive(Serialize, TS)]
+#[ts(export)]
+pub struct Account {
+    #[serde(flatten)]
+    #[ts(flatten)]
+    pub user: User,
+    /// What its chats hold, hires' included.
+    pub chat_bytes: u64,
 }
 
 #[derive(Serialize, TS)]
@@ -234,6 +248,8 @@ pub struct Config {
     /// has a public URL, which is https.
     pub secure_cookies: bool,
     pub sign_up: SignUpRule,
+    /// What an account's chats may hold (`storage`), for `AuthState`.
+    pub storage: storage::Limits,
 }
 
 /// Who may make an account without an invite (`DIRECTOR_SIGNUP`). An invite makes one either way.
@@ -519,17 +535,19 @@ async fn auth_state(
     Extension(Caller(caller)): Extension<Caller>,
 ) -> Result<Json<AuthState>, ApiError> {
     let open = auth.config.sign_up == SignUpRule::Open;
+    let limits = auth.config.storage;
     let state = auth
         .db
         .call(move |conn| {
             let needs_setup =
                 conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM users)", [], |r| r.get(0))?;
-            let (user, server_owner) = match caller {
+            let (user, server_owner, storage) = match caller {
                 Some(login) => (
                     user_by_id(conn, login.user_id)?,
                     teams::is_operator(conn, UserId(login.user_id))?,
+                    Some(storage::chats(conn, limits, UserId(login.user_id))?),
                 ),
-                None => (None, false),
+                None => (None, false, None),
             };
             Ok(AuthState {
                 needs_setup,
@@ -537,6 +555,7 @@ async fn auth_state(
                 user,
                 server_owner,
                 passkeys: None,
+                storage,
             })
         })
         .await?;
@@ -1056,17 +1075,26 @@ async fn require_server_owner(db: &Db, user: UserId) -> Result<(), ApiError> {
     }
 }
 
-/// Every account on the server, oldest first: the server owner's alone to see.
+/// Every account on the server, oldest first, with what its chats hold: the server owner's alone
+/// to see.
 async fn list_accounts(
     State(auth): State<Arc<Auth>>,
     Extension(user_id): Extension<UserId>,
-) -> Result<Json<Vec<User>>, ApiError> {
+) -> Result<Json<Vec<Account>>, ApiError> {
     require_server_owner(&auth.db, user_id).await?;
     let accounts = auth
         .db
         .call(|conn| {
-            conn.prepare("SELECT id, email, name, created_at FROM users ORDER BY id")?
-                .query_map([], user_from_row)?
+            conn.prepare("SELECT id, email, name, created_at, chat_bytes FROM users ORDER BY id")?
+                .query_map([], |row| {
+                    let chat_bytes: i64 = row.get(4)?;
+                    Ok(Account {
+                        user: user_from_row(row)?,
+                        chat_bytes: u64::try_from(chat_bytes).map_err(|err| {
+                            crate::db::column_error(4, rusqlite::types::Type::Integer, err)
+                        })?,
+                    })
+                })?
                 .collect()
         })
         .await?;

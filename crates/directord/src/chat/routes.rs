@@ -23,6 +23,7 @@ pub fn routes() -> Router<Arc<Chat>> {
         .route("/sessions/{id}/request", get(next_request))
         .route("/sessions/{id}/export", get(export))
         .route("/me/export", get(export_account))
+        .route("/me/storage", get(my_storage))
         .route("/sessions/{id}/context", get(context))
         .route("/sessions/{id}/events", get(events))
         .route("/tools", get(list_tools))
@@ -234,6 +235,19 @@ async fn export_account(
         ),
     ];
     Ok((headers, lines).into_response())
+}
+
+/// What the account's chats and wikis hold, against this server's limits.
+async fn my_storage(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+) -> Result<Json<storage::Storage>, ApiError> {
+    let limits = chat.storage;
+    Ok(Json(
+        chat.db
+            .call(move |conn| storage::storage(conn, limits, user))
+            .await?,
+    ))
 }
 
 /// 204 once job `job` is told to stop: its end comes as a message, as any job's does. 404 for a

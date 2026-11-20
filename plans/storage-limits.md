@@ -620,6 +620,14 @@ Personal orgs don't count toward the 5. Test: the 6th org and a 6th ownership ar
 21st team is refused, an org already past 20 renames and deletes its teams but adds none, and the
 server's owner makes orgs and teams past both.
 
+**Step 5, the API.** As planned. `GET /api/me/storage` lists orgs personal first, then by name,
+and each org's teams biggest first. The biggest chats count each top-level chat with its hires,
+archived ones included and marked. `AuthState.storage` is the chats' `Use` (`limit: null` for the
+server's owner). `GET /api/accounts` returns `Account` rows: the user's fields flattened, plus
+`chat_bytes`. Tests: `storage_lists_the_biggest_chats_with_their_hires_and_each_orgs_wiki_personal_first`,
+and the accounts test checks the three fields. Three tests that compare the whole `AuthState`
+gained `"storage": null` (an agreed change of shape).
+
 Refreshed 2026-11-19 against 9e7a0aa (the draft was written before migrations 51 to 53):
 
 - Migration number 51 is now 54 (schema 53 today), in the interfaces, tests, steps and rollback.
