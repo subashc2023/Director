@@ -532,12 +532,13 @@ mod tests {
 
     /// The kernel goes into the binary as it is, so a checkout with CRLF line ends would put
     /// carriage returns in its source. `.gitattributes` checks it out with LF; a checkout made
-    /// before that keeps CRLF until it's checked out again.
+    /// before that keeps CRLF until the file is deleted and checked out again.
     #[test]
     fn the_kernel_source_has_lf_line_ends() {
         assert!(
             !KERNEL.contains('\r'),
-            "kernel.py has CR in it: check it out again (git checkout -- \
+            "kernel.py has CR in it: delete crates/director-machine/src/kernel.py (keep a copy \
+             of any local edits first) and check it out again (git checkout -- \
              crates/director-machine/src/kernel.py)"
         );
     }
