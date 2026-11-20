@@ -369,8 +369,9 @@ async fn daemon_tool(
                 skip(db, session, call, &format!("not run: {NOT_IN_TEAM}")).await?;
                 return Ok(CallStep::Answered);
             };
+            let limits = chat.storage;
             store_run(db, session, call, move |tx| {
-                wiki::run(tx, team.id, session, &wiki)
+                wiki::run(tx, limits, team.id, session, &wiki)
             })
             .await?;
             Ok(CallStep::Answered)
@@ -381,9 +382,10 @@ async fn daemon_tool(
                 skip(db, session, call, "not run: this chat has no account").await?;
                 return Ok(CallStep::Answered);
             };
+            let limits = chat.storage;
             store_run(db, session, call, move |tx| {
                 Ok(match teams::personal(tx, user)? {
-                    Some(personal) => notes::run(tx, personal.id, session, &notes)?,
+                    Some(personal) => notes::run(tx, limits, personal.id, session, &notes)?,
                     None => Outcome::error("not run: the account has no personal team"),
                 })
             })
@@ -1384,6 +1386,7 @@ mod tests {
             ] {
                 wiki::write(
                     conn,
+                    crate::storage::Limits::DEFAULT,
                     team,
                     path,
                     Some(text),

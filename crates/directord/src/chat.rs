@@ -280,6 +280,11 @@ impl Chat {
         })
     }
 
+    /// What an account's chats and an org's wiki may hold on this server.
+    pub fn storage_limits(&self) -> storage::Limits {
+        self.storage
+    }
+
     /// Events streams of either kind open now.
     pub fn streams_open(&self) -> usize {
         self.streams.load(Ordering::Relaxed)

@@ -120,7 +120,10 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> io::Result<Router> {
         .merge(pins::routes().with_state(state.db.clone()))
         .merge(tiers::routes().with_state(state.db.clone()))
         .merge(director::routes().with_state(state.db.clone()))
-        .merge(wiki::routes().with_state(state.db.clone()))
+        .merge(wiki::routes().with_state(wiki::Wiki {
+            db: state.db.clone(),
+            limits: state.chat.storage_limits(),
+        }))
         .merge(ledger::routes().with_state(state.db))
         .merge(machines::routes().with_state(state.machines))
         .merge(orgs::routes().with_state(state.orgs))

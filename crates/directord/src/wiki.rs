@@ -19,6 +19,7 @@ use crate::auth::UserId;
 use crate::db::Db;
 use crate::http::ApiError;
 use crate::notes;
+use crate::storage::{self, Limits};
 use crate::teams;
 
 /// Longest page, in characters.
@@ -232,9 +233,12 @@ pub fn library(conn: &Connection, team: i64, prefix: &str) -> rusqlite::Result<L
 /// Makes `text` (`None`: deleted) page `path` of team `team`, by `author`, as a new revision; the
 /// newest `MAX_REVISIONS` are kept. `from`: the revision the change was made from, when the caller
 /// edited one (a person's editor; 0 for a page that didn't exist): another one now is `Stale`.
-/// Run inside the caller's transaction, so the page and its revision land together.
+/// Run inside the caller's transaction, so the page and its revision land together. Text
+/// that would take the team's org past its wiki limit (`limits`) is refused; a delete always
+/// goes through.
 pub fn write(
     conn: &Connection,
+    limits: Limits,
     team: i64,
     path: &str,
     text: Option<&str>,
@@ -288,6 +292,11 @@ pub fn write(
             ))));
         }
     }
+    if let Some(text) = text
+        && let Some(why) = storage::wiki_refused(storage::wiki_of(conn, limits, team)?, text)
+    {
+        return Ok(Err(Refused::Invalid(why)));
+    }
     let (id, revision): (i64, i64) = conn.query_row(
         "INSERT INTO wiki_pages (team_id, path, text, revision) VALUES (?1, ?2, ?3, 1)
          ON CONFLICT (team_id, path) DO UPDATE
@@ -321,6 +330,36 @@ pub fn write(
         revision,
         updated_at,
     }))
+}
+
+/// Removes page `path` of team `team` with every revision, freeing what it held (`storage`):
+/// Delete with history. `from`: the revision the change was made from, which must be the page's
+/// newest (its deletion's, for a page already deleted), else it is `Stale`. `None` when the team
+/// has no such page, which is so for the manual's. Run inside the caller's transaction.
+pub fn purge(
+    conn: &Connection,
+    team: i64,
+    path: &str,
+    from: i64,
+) -> rusqlite::Result<Option<Result<(), Refused>>> {
+    let now: Option<i64> = conn
+        .query_row(
+            "SELECT revision FROM wiki_pages WHERE team_id = ?1 AND path = ?2",
+            params![team, path],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(now) = now else {
+        return Ok(None);
+    };
+    if now != from {
+        return Ok(Some(Err(Refused::Stale { now })));
+    }
+    conn.execute(
+        "DELETE FROM wiki_pages WHERE team_id = ?1 AND path = ?2",
+        params![team, path],
+    )?;
+    Ok(Some(Ok(())))
 }
 
 /// One of a page's revisions: its number, its text (`None`: the page was deleted), who made it
@@ -447,9 +486,19 @@ struct PathQuery {
     path: String,
     /// For a delete: the revision it was made from.
     revision: Option<i64>,
+    /// For a delete: remove the page with its history (`purge`), for the team's managers.
+    #[serde(default)]
+    purge: bool,
 }
 
-pub fn routes() -> Router<Db> {
+/// What the wiki's routes need: the database, and the limits writes are held to.
+#[derive(Clone)]
+pub struct Wiki {
+    pub db: Db,
+    pub limits: Limits,
+}
+
+pub fn routes() -> Router<Wiki> {
     Router::new()
         .route("/teams/{id}/wiki", get(list_pages))
         .route(
@@ -481,7 +530,7 @@ async fn as_member<T: Send + 'static>(
 
 /// The team's pages, under `prefix` when one is given.
 async fn list_pages(
-    State(db): State<Db>,
+    State(Wiki { db, .. }): State<Wiki>,
     Extension(user): Extension<UserId>,
     UrlPath(team): UrlPath<i64>,
     Query(query): Query<PrefixQuery>,
@@ -501,7 +550,7 @@ async fn list_pages(
 }
 
 async fn get_page(
-    State(db): State<Db>,
+    State(Wiki { db, .. }): State<Wiki>,
     Extension(user): Extension<UserId>,
     UrlPath(team): UrlPath<i64>,
     Query(query): Query<PathQuery>,
@@ -514,7 +563,7 @@ async fn get_page(
 /// Writes a page as `user` made it. 400 for a path or text it can't have, 409 when the page is
 /// at another revision than the one the change was made from.
 async fn put_page(
-    State(db): State<Db>,
+    State(Wiki { db, limits }): State<Wiki>,
     Extension(user): Extension<UserId>,
     UrlPath(team): UrlPath<i64>,
     Query(query): Query<PathQuery>,
@@ -527,6 +576,7 @@ async fn put_page(
         let tx = conn.transaction()?;
         let written = write(
             &tx,
+            limits,
             team,
             &path,
             Some(&input.text),
@@ -541,8 +591,10 @@ async fn put_page(
 }
 
 /// Deletes a page as of the revision named; its history stays. 404 for none, 409 as `put_page`.
+/// With `purge`, the page goes with its history (`purge`), freeing what it held: the team's
+/// managers' alone (403 for anyone else), and also for a page already deleted.
 async fn delete_page(
-    State(db): State<Db>,
+    State(Wiki { db, limits }): State<Wiki>,
     Extension(user): Extension<UserId>,
     UrlPath(team): UrlPath<i64>,
     Query(query): Query<PathQuery>,
@@ -553,12 +605,43 @@ async fn delete_page(
         ));
     };
     let path = query.path.clone();
+    if query.purge {
+        let done = db
+            .call(move |conn| {
+                let Some(found) = teams::usable(conn, user, team)? else {
+                    return Ok(Err(ApiError::new(StatusCode::NOT_FOUND, "no such team")));
+                };
+                if !found.manages {
+                    return Ok(Err(ApiError::new(
+                        StatusCode::FORBIDDEN,
+                        "only the team's managers can delete a page with its history",
+                    )));
+                }
+                let tx = conn.transaction()?;
+                let purged = purge(&tx, team, &path, from)?;
+                tx.commit()?;
+                Ok(Ok(purged))
+            })
+            .await??;
+        return match done {
+            None => Err(no_page(&query.path)),
+            Some(purged) => purged.map(|()| StatusCode::NO_CONTENT).map_err(refusal),
+        };
+    }
     let done = as_member(&db, user, team, move |conn| {
         let tx = conn.transaction()?;
         if read(&tx, team, &path)?.is_none() {
             return Ok(None);
         }
-        let written = write(&tx, team, &path, None, Author::Person(user), Some(from))?;
+        let written = write(
+            &tx,
+            limits,
+            team,
+            &path,
+            None,
+            Author::Person(user),
+            Some(from),
+        )?;
         tx.commit()?;
         Ok(Some(written))
     })
@@ -570,7 +653,7 @@ async fn delete_page(
 }
 
 async fn page_revisions(
-    State(db): State<Db>,
+    State(Wiki { db, .. }): State<Wiki>,
     Extension(user): Extension<UserId>,
     UrlPath(team): UrlPath<i64>,
     Query(query): Query<PathQuery>,
@@ -654,9 +737,11 @@ impl WikiCall {
     }
 }
 
-/// Runs `call` on team `team`'s wiki for agent `session`, in the caller's transaction.
+/// Runs `call` on team `team`'s wiki for agent `session`, in the caller's transaction, its
+/// writes held to `limits`.
 pub fn run(
     conn: &Connection,
+    limits: Limits,
     team: i64,
     session: i64,
     call: &WikiCall,
@@ -732,7 +817,7 @@ pub fn run(
             }
         }
         WikiCall::Write { path, content } => {
-            match write(conn, team, path, Some(content), author, None)? {
+            match write(conn, limits, team, path, Some(content), author, None)? {
                 Ok(page) => Outcome::ok(format!("wrote {path}: revision {}", page.revision)),
                 Err(refused) => Outcome::error(refused_text(refused)),
             }
@@ -754,7 +839,15 @@ pub fn run(
             match replaced {
                 Err(why) => Outcome::error(why),
                 Ok((text, done)) => {
-                    match write(conn, team, path, Some(&text), author, Some(page.revision))? {
+                    match write(
+                        conn,
+                        limits,
+                        team,
+                        path,
+                        Some(&text),
+                        author,
+                        Some(page.revision),
+                    )? {
                         Ok(page) => Outcome::ok(format!(
                             "edited {path}: {done}; revision {}",
                             page.revision
@@ -770,7 +863,7 @@ pub fn run(
             let Some(page) = read(conn, team, path)? else {
                 return Ok(Outcome::error(missing(path)));
             };
-            match write(conn, team, path, None, author, Some(page.revision))? {
+            match write(conn, limits, team, path, None, author, Some(page.revision))? {
                 Ok(_) => Outcome::ok(format!(
                     "deleted {path}; its history keeps revision {}",
                     page.revision
@@ -879,8 +972,14 @@ mod tests {
             })
             .await
             .unwrap();
-        let as_ann = routes().layer(Extension(ann)).with_state(db.clone());
-        let as_bob = routes().layer(Extension(bob)).with_state(db.clone());
+        let as_ann = routes().layer(Extension(ann)).with_state(Wiki {
+            db: db.clone(),
+            limits: Limits::DEFAULT,
+        });
+        let as_bob = routes().layer(Extension(bob)).with_state(Wiki {
+            db: db.clone(),
+            limits: Limits::DEFAULT,
+        });
         let uri = format!("/teams/{team}/wiki/page?path=how/build");
 
         let new = json!({ "text": "One.", "revision": null });
@@ -890,6 +989,7 @@ mod tests {
         db.call(move |conn| {
             write(
                 conn,
+                Limits::DEFAULT,
                 team,
                 "how/build",
                 Some("Two."),
@@ -1017,6 +1117,7 @@ mod tests {
             let (team, ann) = page(conn)?;
             let first = write(
                 conn,
+                Limits::DEFAULT,
                 team,
                 "notes/build",
                 Some("one"),
@@ -1026,6 +1127,7 @@ mod tests {
             assert_eq!(first.as_ref().map(|p| p.revision), Ok(1));
             write(
                 conn,
+                Limits::DEFAULT,
                 team,
                 "notes/build",
                 Some("two"),
@@ -1037,6 +1139,7 @@ mod tests {
             assert_eq!(
                 write(
                     conn,
+                    Limits::DEFAULT,
                     team,
                     "notes/build",
                     Some("x"),
@@ -1047,6 +1150,7 @@ mod tests {
             );
             write(
                 conn,
+                Limits::DEFAULT,
                 team,
                 "notes/build",
                 None,
@@ -1071,6 +1175,7 @@ mod tests {
             // Written again after a delete, it goes on from its last revision.
             let again = write(
                 conn,
+                Limits::DEFAULT,
                 team,
                 "notes/build",
                 Some("back"),
@@ -1100,17 +1205,28 @@ mod tests {
                 "a b",
                 &"a".repeat(201),
             ] {
-                let refused = write(conn, team, bad, Some("x"), by, None)?;
+                let refused = write(conn, Limits::DEFAULT, team, bad, Some("x"), by, None)?;
                 assert!(matches!(refused, Err(Refused::Invalid(_))), "{bad:?}");
             }
-            assert!(write(conn, team, "ok/a-b_c.d/9", Some("x"), by, None)?.is_ok());
+            assert!(
+                write(
+                    conn,
+                    Limits::DEFAULT,
+                    team,
+                    "ok/a-b_c.d/9",
+                    Some("x"),
+                    by,
+                    None
+                )?
+                .is_ok()
+            );
             let long = "é".repeat(MAX_PAGE_CHARS + 1);
             assert!(matches!(
-                write(conn, team, "big", Some(&long), by, None)?,
+                write(conn, Limits::DEFAULT, team, "big", Some(&long), by, None)?,
                 Err(Refused::Invalid(_))
             ));
             for _ in 0..MAX_REVISIONS + 5 {
-                write(conn, team, "busy", Some("x"), by, None)?.unwrap();
+                write(conn, Limits::DEFAULT, team, "busy", Some("x"), by, None)?.unwrap();
             }
             let kept = revisions(conn, team, "busy")?;
             assert_eq!(kept.len() as i64, MAX_REVISIONS);
@@ -1123,11 +1239,11 @@ mod tests {
                 params![team, MAX_PAGES - 2],
             )?;
             assert!(matches!(
-                write(conn, team, "one-more", Some("x"), by, None)?,
+                write(conn, Limits::DEFAULT, team, "one-more", Some("x"), by, None)?,
                 Err(Refused::Invalid(_))
             ));
             assert!(
-                write(conn, team, "busy", Some("still"), by, None)?.is_ok(),
+                write(conn, Limits::DEFAULT, team, "busy", Some("still"), by, None)?.is_ok(),
                 "an edit isn't a new page"
             );
             Ok(())
@@ -1141,7 +1257,9 @@ mod tests {
         let db = crate::db::Db::open_in_memory().unwrap();
         db.call(|conn| {
             let (team, _) = page(conn)?;
-            let call = |call: WikiCall| run(conn, team, 7, &call).map(|o| (o.output, o.is_error));
+            let call = |call: WikiCall| {
+                run(conn, Limits::DEFAULT, team, 7, &call).map(|o| (o.output, o.is_error))
+            };
             let written = call(WikiCall::Write {
                 path: "how/build".into(),
                 content: "Build with pnpm check.\r\nIt takes 2 minutes.\r\n".into(),
@@ -1228,6 +1346,7 @@ mod tests {
             let (team, ann) = page(conn)?;
             write(
                 conn,
+                Limits::DEFAULT,
                 team,
                 "papercuts/x",
                 Some("Slow."),
@@ -1235,7 +1354,9 @@ mod tests {
                 None,
             )?
             .unwrap();
-            let call = |call: WikiCall| run(conn, team, 7, &call).map(|o| (o.output, o.is_error));
+            let call = |call: WikiCall| {
+                run(conn, Limits::DEFAULT, team, 7, &call).map(|o| (o.output, o.is_error))
+            };
             let delete = |path: &str| WikiCall::Delete {
                 path: path.to_owned(),
             };
@@ -1283,7 +1404,9 @@ mod tests {
         let db = crate::db::Db::open_in_memory().unwrap();
         let (team, ann) = db.call(|conn| page(conn)).await.unwrap();
         db.call(move |conn| {
-            let call = |call: WikiCall| run(conn, team, 7, &call).map(|o| (o.output, o.is_error));
+            let call = |call: WikiCall| {
+                run(conn, Limits::DEFAULT, team, 7, &call).map(|o| (o.output, o.is_error))
+            };
             let listed = call(WikiCall::List {
                 prefix: MANUAL.into(),
             })?;
@@ -1340,7 +1463,10 @@ mod tests {
         .await
         .unwrap();
 
-        let as_ann = routes().layer(Extension(ann)).with_state(db.clone());
+        let as_ann = routes().layer(Extension(ann)).with_state(Wiki {
+            db: db.clone(),
+            limits: Limits::DEFAULT,
+        });
         let uri = format!("/teams/{team}/wiki/page?path=director/tools");
         let (status, body) = send(&as_ann, Method::GET, &uri, None).await;
         assert_eq!((status, &body["read_only"]), (StatusCode::OK, &json!(true)));
@@ -1697,5 +1823,157 @@ mod tests {
         ] {
             assert!(page(path).contains(&says), "{path} doesn't say {says:?}");
         }
+    }
+
+    /// What a write is refused with at a 1 MB wiki limit, whose org holds `held`.
+    fn wiki_full(held: &str) -> String {
+        format!(
+            "This organization's wiki holds {held}; this server's limit for an organization is \
+             1.0 MB. Delete pages with their history in the Wiki page to make room."
+        )
+    }
+
+    #[tokio::test]
+    async fn an_orgs_teams_share_its_wiki_limit_and_a_manager_purges_a_page_to_make_room() {
+        use axum::http::Method;
+        use serde_json::json;
+        let limits = Limits {
+            wiki: 1_000_000,
+            ..Limits::DEFAULT
+        };
+        let db = Db::open_in_memory().unwrap();
+        // Ann owns the server. Bob owns Acme, with teams One and Two; Cat is a member of One.
+        let (bob, cat) = db
+            .call(|conn| {
+                insert_user(conn, "ann@example.com");
+                let bob = insert_user(conn, "bob@example.com");
+                let cat = insert_user(conn, "cat@example.com");
+                conn.execute_batch(
+                    "INSERT INTO orgs (id, name) VALUES (50, 'Acme');
+                     INSERT INTO teams (id, org_id, name) VALUES (60, 50, 'One'), (61, 50, 'Two');",
+                )?;
+                conn.execute(
+                    "INSERT INTO org_members (org_id, user_id, role)
+                     VALUES (50, ?1, 'owner'), (50, ?2, 'member')",
+                    params![bob.0, cat.0],
+                )?;
+                conn.execute(
+                    "INSERT INTO team_members (team_id, user_id) VALUES (60, ?1), (61, ?1), (60, ?2)",
+                    params![bob.0, cat.0],
+                )?;
+                conn.execute(
+                    "INSERT INTO chat_sessions (id, user_id, team_id, title, model)
+                     VALUES (7, ?1, 61, 'a', 'm')",
+                    [bob.0],
+                )?;
+                Ok((bob, cat))
+            })
+            .await
+            .unwrap();
+        let state = Wiki {
+            db: db.clone(),
+            limits,
+        };
+        let as_bob = routes().layer(Extension(bob)).with_state(state.clone());
+        let as_cat = routes().layer(Extension(cat)).with_state(state);
+        // 240,000 bytes a page, twice with its revision: two pages of One fill most of Acme's.
+        let big = json!({ "text": "👋".repeat(60_000), "revision": null });
+        let page = |team: i64, path: &str| format!("/teams/{team}/wiki/page?path={path}");
+        for path in ["a", "b"] {
+            let (status, _) = send(&as_bob, Method::PUT, &page(60, path), Some(big.clone())).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+
+        // Team Two shares the limit: a person's write is a 400, a model's an error result.
+        let (status, body) = send(&as_bob, Method::PUT, &page(61, "c"), Some(big.clone())).await;
+        assert_eq!(
+            (status, body["error"].as_str().unwrap()),
+            (StatusCode::BAD_REQUEST, wiki_full("960.4 KB").as_str())
+        );
+        let content = "👋".repeat(60_000);
+        let by_model = db
+            .call(move |conn| {
+                run(
+                    conn,
+                    limits,
+                    61,
+                    7,
+                    &WikiCall::Write {
+                        path: "c".into(),
+                        content,
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            (by_model.output.as_str(), by_model.is_error),
+            (wiki_full("960.4 KB").as_str(), true)
+        );
+        // A delete always goes through, but its history keeps what it held.
+        let (status, _) = send(
+            &as_bob,
+            Method::DELETE,
+            &format!("{}&revision=1", page(60, "b")),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = send(&as_bob, Method::PUT, &page(61, "c"), Some(big.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Delete with history: for the team's managers, from the page's newest revision.
+        let purge = |revision: i64| format!("{}&revision={revision}&purge=true", page(60, "b"));
+        let (status, body) = send(&as_cat, Method::DELETE, &purge(2), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, _) = send(&as_bob, Method::DELETE, &purge(1), None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "the delete made revision 2");
+        let (status, _) = send(&as_bob, Method::DELETE, &purge(2), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = send(&as_bob, Method::DELETE, &purge(2), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "nothing of it is left");
+        let (status, _) = send(&as_bob, Method::PUT, &page(61, "c"), Some(big)).await;
+        assert_eq!(status, StatusCode::OK, "the purge made room");
+        db.call(|conn| {
+            crate::storage::tests::assert_counted(conn, "a purge");
+            let left: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM wiki_revisions r JOIN wiki_pages p ON p.id = r.page_id
+                 WHERE p.path = 'b'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(left, 0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_server_owners_own_wiki_is_never_held_to_the_limit() {
+        let limits = Limits {
+            wiki: 1_000_000,
+            ..Limits::DEFAULT
+        };
+        let db = Db::open_in_memory().unwrap();
+        db.call(move |conn| {
+            let (team, ann) = page(conn)?;
+            let text = "👋".repeat(60_000);
+            for path in ["a", "b", "c", "d"] {
+                let written = write(
+                    conn,
+                    limits,
+                    team,
+                    path,
+                    Some(&text),
+                    Author::Person(ann),
+                    None,
+                )?;
+                assert!(written.is_ok(), "{path}");
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 }

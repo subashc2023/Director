@@ -321,7 +321,18 @@ mod tests {
             let team = teams::personal(conn, user)?.expect("a personal team").id;
             let by = wiki::Author::Person(user);
             let path = Note::Agents.path();
-            assert!(wiki::write(conn, team, &path, Some("Be brief."), by, None)?.is_ok());
+            assert!(
+                wiki::write(
+                    conn,
+                    crate::storage::Limits::DEFAULT,
+                    team,
+                    &path,
+                    Some("Be brief."),
+                    by,
+                    None
+                )?
+                .is_ok()
+            );
             conn.execute(
                 "INSERT INTO machines (user_id, name, os, token_hash, about)
                  VALUES (?1, 'TOWER', 'windows', 'h', 'Builds.')",
@@ -449,7 +460,18 @@ mod tests {
                 let team = teams::personal(conn, user)?.expect("a personal team").id;
                 let page = "---\nname: committer\ndescription: Ours.\n---\nCommit with care.";
                 let by = wiki::Author::Person(user);
-                assert!(wiki::write(conn, team, "agents/committer", Some(page), by, None)?.is_ok());
+                assert!(
+                    wiki::write(
+                        conn,
+                        crate::storage::Limits::DEFAULT,
+                        team,
+                        "agents/committer",
+                        Some(page),
+                        by,
+                        None
+                    )?
+                    .is_ok()
+                );
                 let other = insert_user(conn, "b@x");
                 Ok((team, teams::ensure_personal(conn, other, false)?.id))
             })

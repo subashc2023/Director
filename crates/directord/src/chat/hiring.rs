@@ -2074,7 +2074,16 @@ mod tests {
                 ),
             ] {
                 let by = wiki::Author::Person(user);
-                wiki::write(conn, team, path, Some(text), by, None)?.expect("written");
+                wiki::write(
+                    conn,
+                    crate::storage::Limits::DEFAULT,
+                    team,
+                    path,
+                    Some(text),
+                    by,
+                    None,
+                )?
+                .expect("written");
             }
             Ok(())
         })

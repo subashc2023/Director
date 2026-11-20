@@ -605,6 +605,14 @@ tier) and a woken agent's first call stop with the notice and nothing left runni
 agent's report wakes its hirer, which stops the same way; a harness worker's CLI never starts;
 the owner is never refused.
 
+**Step 3, the wiki at the limit.** As planned; the wiki's routes take `wiki::Wiki { db, limits }`,
+the limits coming from `Chat::storage_limits`. A purge also removes a page already deleted (its
+history is all it holds), from the page's newest revision. Tests: two teams of one org share the
+limit; a person's write is a 400 and a model's an error result, with the same text; a delete goes
+through and frees only the page's own copy; a member's purge is a 403, a stale one a 409, a
+manager's frees the page and its history, and the counters still equal a recount; the owner's
+own wiki is never refused.
+
 Refreshed 2026-11-19 against 9e7a0aa (the draft was written before migrations 51 to 53):
 
 - Migration number 51 is now 54 (schema 53 today), in the interfaces, tests, steps and rollback.

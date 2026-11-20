@@ -99,6 +99,34 @@ pub fn chats_of(conn: &Connection, limits: Limits, session: i64) -> rusqlite::Re
     )
 }
 
+/// The wiki of `team`'s org against `limits`: the sum of its teams' bytes. The server owner's
+/// personal org has no limit.
+pub fn wiki_of(conn: &Connection, limits: Limits, team: i64) -> rusqlite::Result<Use> {
+    conn.query_row(
+        "SELECT (SELECT COALESCE(SUM(t.wiki_bytes), 0) FROM teams t WHERE t.org_id = o.id),
+                o.operator
+         FROM teams x JOIN orgs o ON o.id = x.org_id WHERE x.id = ?1",
+        [team],
+        |row| use_of(row, limits.wiki),
+    )
+}
+
+/// Why a wiki write of `text` is refused: the org's wiki would pass its limit with the text's
+/// two copies, the page's and its revision's (`storage::wiki_of`). A delete adds no text and
+/// always goes through.
+pub fn wiki_refused(used: Use, text: &str) -> Option<String> {
+    let limit = used.limit?;
+    let adds = 2 * (100 + text.len() as u64);
+    (used.bytes + adds > limit).then(|| {
+        format!(
+            "This organization's wiki holds {}; this server's limit for an organization is {}. \
+             Delete pages with their history in the Wiki page to make room.",
+            size(used.bytes),
+            size(limit)
+        )
+    })
+}
+
 /// A row of bytes and whether its owner is exempt, against `limit`.
 fn use_of(row: &rusqlite::Row, limit: u64) -> rusqlite::Result<Use> {
     let bytes: i64 = row.get(0)?;
@@ -377,7 +405,8 @@ pub(crate) mod tests {
         // The wiki.
         let bobs = teams::personal(conn, bob)?.unwrap().id;
         let write = |path: &str, text: Option<&str>, by: Author| {
-            wiki::write(conn, bobs, path, text, by, None).map(|written| written.unwrap())
+            wiki::write(conn, Limits::DEFAULT, bobs, path, text, by, None)
+                .map(|written| written.unwrap())
         };
         write("notes/e", Some("Fïrst"), Author::Person(bob))?;
         check(conn, "a page written");
@@ -444,6 +473,7 @@ pub(crate) mod tests {
         for team in [60, 61] {
             wiki::write(
                 conn,
+                Limits::DEFAULT,
                 team,
                 "index",
                 Some("Ïndex"),
@@ -462,6 +492,7 @@ pub(crate) mod tests {
         check(conn, "an org's pages and chat");
         wiki::write(
             conn,
+            Limits::DEFAULT,
             60,
             "moved",
             Some("Mövë me"),
@@ -530,7 +561,16 @@ pub(crate) mod tests {
             )?;
             assert_eq!((stored, account), (207, 207));
             let team = teams::personal(conn, ann)?.unwrap().id;
-            wiki::write(conn, team, "p", Some("aé"), Author::Person(ann), None)?.unwrap();
+            wiki::write(
+                conn,
+                Limits::DEFAULT,
+                team,
+                "p",
+                Some("aé"),
+                Author::Person(ann),
+                None,
+            )?
+            .unwrap();
             // The page's text and its one revision, 3 bytes and 100 each.
             let wiki: i64 = conn.query_row(
                 "SELECT wiki_bytes FROM teams WHERE id = ?1",
@@ -610,12 +650,28 @@ pub(crate) mod tests {
                         "a chat deleted"
                     }
                     (6 | 7, _) => {
-                        wiki::write(conn, team, &path, Some(text), Author::Person(user), None)?
-                            .unwrap();
+                        wiki::write(
+                            conn,
+                            Limits::DEFAULT,
+                            team,
+                            &path,
+                            Some(text),
+                            Author::Person(user),
+                            None,
+                        )?
+                        .unwrap();
                         "a page written"
                     }
                     (8, _) => {
-                        let _ = wiki::write(conn, team, &path, None, Author::Person(user), None)?;
+                        let _ = wiki::write(
+                            conn,
+                            Limits::DEFAULT,
+                            team,
+                            &path,
+                            None,
+                            Author::Person(user),
+                            None,
+                        )?;
                         "a page deleted, or not there"
                     }
                     (_, Some((_, chat))) => {

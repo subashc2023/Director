@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::sessions::Role;
+use crate::storage;
 use crate::wiki::{self, Author, Page};
 
 /// Where the notes are in the personal team's wiki: page `notes/<name>` is one.
@@ -201,6 +202,7 @@ impl NotesCall {
 /// `session`, in the caller's transaction.
 pub fn run(
     conn: &Connection,
+    limits: storage::Limits,
     team: i64,
     session: i64,
     call: &NotesCall,
@@ -215,7 +217,7 @@ pub fn run(
             )));
         }
         Ok(
-            match wiki::write(conn, team, &note.path(), Some(text), author, from)? {
+            match wiki::write(conn, limits, team, &note.path(), Some(text), author, from)? {
                 Ok(page) => Outcome::ok(format!(
                     "{} note saved: revision {}",
                     note.name(),
@@ -347,7 +349,7 @@ mod tests {
                     ("notes_read", r#"{"name":"memory"}"#.to_owned()),
                 ] {
                     let call = NotesCall::parse(tool, &arguments).unwrap();
-                    let outcome = run(conn, team, 7, &call)?;
+                    let outcome = run(conn, storage::Limits::DEFAULT, team, 7, &call)?;
                     outcomes.push((outcome.is_error, outcome.output));
                 }
                 Ok((team, outcomes, wiki::revisions(conn, team, "notes/memory")?))

@@ -1062,7 +1062,16 @@ mod tests {
                 (notes::Note::Memory, "Not for workers."),
             ] {
                 assert!(
-                    crate::wiki::write(conn, team, &note.path(), Some(text), by(), None)?.is_ok()
+                    crate::wiki::write(
+                        conn,
+                        crate::storage::Limits::DEFAULT,
+                        team,
+                        &note.path(),
+                        Some(text),
+                        by(),
+                        None
+                    )?
+                    .is_ok()
                 );
             }
             conn.execute("UPDATE machines SET about = 'Builds.'", [])

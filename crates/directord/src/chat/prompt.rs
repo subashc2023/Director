@@ -817,7 +817,16 @@ mod tests {
         let index = move |text: &'static str| {
             let by = wiki::Author::Person(user);
             move |conn: &mut rusqlite::Connection| {
-                wiki::write(conn, team, wiki::INDEX, Some(text), by, None).map(|_| ())
+                wiki::write(
+                    conn,
+                    crate::storage::Limits::DEFAULT,
+                    team,
+                    wiki::INDEX,
+                    Some(text),
+                    by,
+                    None,
+                )
+                .map(|_| ())
             }
         };
         h.db.call(index("- how/build: building")).await.unwrap();
@@ -862,7 +871,16 @@ mod tests {
         h.db.call(move |conn| {
             let team = teams::personal(conn, user)?.expect("a personal team").id;
             let by = wiki::Author::Person(user);
-            wiki::write(conn, team, &note.path(), Some(text), by, None).map(|_| ())
+            wiki::write(
+                conn,
+                crate::storage::Limits::DEFAULT,
+                team,
+                &note.path(),
+                Some(text),
+                by,
+                None,
+            )
+            .map(|_| ())
         })
         .await
         .unwrap();
