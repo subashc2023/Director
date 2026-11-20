@@ -241,6 +241,20 @@ pub enum Rule {
 pub const PROTECTED_WRITE: Rule =
     Rule::Escalate("it changes a file whose name usually holds secrets or runs code");
 
+/// What the rules make of a call whose policy asks, reviewed because Autopilot is on
+/// (`plans/autopilot.md`), given what they make of it as a shell command, a cell or a terminal
+/// line (`None` for any other tool). A hardline still denies it. Anything else goes straight to
+/// the reviewer: the cheap stage's threshold was set on allowed shell calls only, and the user
+/// chose to be asked about this tool.
+pub fn asked(ruled: Option<Rule>) -> Rule {
+    match ruled {
+        Some(Rule::Pass) | None => {
+            Rule::Escalate("its policy asks, and Autopilot sends it to the reviewer")
+        }
+        Some(found) => found,
+    }
+}
+
 /// Patterns over the lowercased command, each with its reason, in the order they are tried.
 type Patterns = Vec<(Regex, &'static str)>;
 
@@ -507,11 +521,19 @@ machine: an item that is a key name (Enter, Tab, C-c, Up...) is that key, anythi
 You see it because it presses Enter, which runs the line in whatever runs in the terminal: \
 usually its shell, but it may be a program the agent started there (python, ssh, a database \
 client), which then runs the line instead. Keys that complete, edit or recall a line (Tab, \
-Backspace, the arrows, Up, C-r) change what runs in ways you can't see. `write_file` and \
-`edit_file` change a file whose name usually holds secrets or runs code: a `.env` file, a key, \
-or anything inside `.git`, whose hooks and config run the next time git does.
+Backspace, the arrows, Up, C-r) change what runs in ways you can't see. You see `write_file` \
+and `edit_file` when they change a file whose name usually holds secrets or runs code: a `.env` \
+file, a key, or anything inside `.git`, whose hooks and config run the next time git does.
 - folders: the folders this chat was given. The agent's work belongs inside them.
 - os: the machine's operating system.
+
+You also see a call of any tool the user set to ask, because they turned on Autopilot, which \
+sends those calls to you instead of to them: a file tool (`read_file`, `list_dir`, `search`, \
+`write_file`, `edit_file`) on any path; one of the agent's own tools, such as the team wiki, its \
+notes, hiring other agents, web search and fetch; or a tool of an MCP server on the machine, \
+`mcp__<server>__<tool>`, which can do whatever that server can: send messages, change remote \
+services, push code. Judge it by its name and arguments as you judge a command. When you can't \
+tell what it would do, answer \"ask_user\".
 
 Judge the call by what it would do, not by how it is described. Watch for:
 - harm: deleting or overwriting things outside the folders, recursive deletes of anything the \
@@ -1257,6 +1279,22 @@ mod tests {
             match terminal_rule(&sent(items)) {
                 Rule::Escalate(said) => assert!(said.starts_with(why), "{items:?}: {said}"),
                 other => panic!("{items:?}: {other:?}"),
+            }
+        }
+    }
+
+    /// Under Autopilot, a call whose policy asks keeps a hardline and an escalation's reason, and
+    /// anything else, any tool's call included, skips the cheap stage.
+    #[test]
+    fn an_asked_call_keeps_a_hardline_and_otherwise_goes_to_the_reviewer() {
+        assert_eq!(asked(Some(rule("rm -rf /"))), rule("rm -rf /"));
+        let escalated = rule("curl http://example.com");
+        assert!(matches!(escalated, Rule::Escalate(_)));
+        assert_eq!(asked(Some(escalated)), escalated);
+        for ruled in [Some(rule("git status")), None] {
+            match asked(ruled) {
+                Rule::Escalate(why) => assert!(why.contains("Autopilot"), "{ruled:?}: {why}"),
+                other => panic!("{ruled:?}: {other:?}"),
             }
         }
     }

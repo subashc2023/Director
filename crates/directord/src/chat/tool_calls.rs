@@ -161,7 +161,8 @@ struct MachineTool<'a> {
 /// hides, or that needs a folder the session doesn't hold, gets an error result and doesn't run,
 /// even though the model called it anyway; then a denied tool; then invalid arguments; then a file
 /// tool or the shell on this computer for an account that isn't the operator; then, for a shell
-/// call its policy allows, the sentinel's review (`Sentinel::review`), which runs it, denies it, or
+/// call its policy allows, and under Autopilot for any call its policy asks about
+/// (`sentinel::asked`), the sentinel's review (`Sentinel::review`), which runs it, denies it, or
 /// leaves it to the user like an ask; then a file tool's path, which the machine must allow
 /// (`protocol::serve`); then, unless the user already `approved` this call, an ask stops here, and
 /// so does a file tool on a protected name whatever its policy. A write to a protected name that
@@ -175,8 +176,8 @@ struct MachineTool<'a> {
 /// a crash in between leaves "outcome unknown" (`chat_store::repair`). `shell_run` counts as
 /// writing, and is the one call `stop` cuts: the machine kills it (`Op::Cancel`) and answers that
 /// it was stopped. An MCP tool (`Tool::Mcp`) runs only if the chat's machine offers it now; it asks
-/// before it is sent, counts as writing, isn't reviewed (by default it asks: the user is the
-/// review), and Stop cuts it too. `wake_after` sets the chat's timer (`timers`) in one
+/// before it is sent, counts as writing, is reviewed only under Autopilot (by default it asks: the
+/// user is the review), and Stop cuts it too. `wake_after` sets the chat's timer (`timers`) in one
 /// transaction with its result, and tells the firing task. `context_compact` only answers: the
 /// turn compacts once the step's results are in (`drive_turn`). A tool that runs is timed around
 /// its run alone (a machine's tool: the machine's answer): not the wait for approval, for the
@@ -203,7 +204,18 @@ async fn run_tool(
         Tool::Mcp { .. } => (true, machines::MCP_TIMEOUT, true),
         Tool::Python(python) => (true, python.timeout + machines::SHELL_MARGIN, true),
         Tool::Terminal(sent) => (true, sent.wait + machines::TERMINAL_MARGIN, true),
-        _ => return daemon_tool(chat, session, settings, call, tool, approved, stop).await,
+        _ => {
+            return reviewed_daemon_tool(
+                chat,
+                session,
+                settings,
+                call,
+                (policy, tool),
+                approved,
+                stop,
+            )
+            .await;
+        }
     };
     let machine = MachineTool {
         name,
@@ -214,6 +226,90 @@ async fn run_tool(
         stoppable,
     };
     machine_tool(chat, session, settings, call, machine, approved, stop).await
+}
+
+/// The sentinel's review of a call `gate` passed, given what its rules make of it: the review,
+/// when it allows the call; else the step the call ends at, denied or left to the user. Stopped
+/// while the review ran, which can take seconds, the call doesn't run, though the review counts
+/// in the spend.
+async fn review_first(
+    chat: &Arc<Chat>,
+    session: i64,
+    settings: &sessions::Settings,
+    call: &ToolCall,
+    rule: sentinel::Rule,
+    stop: &watch::Receiver<Option<StopReason>>,
+) -> rusqlite::Result<Result<sentinel::Reviewed, CallStep>> {
+    let Chat { db, env, .. } = &**chat;
+    let reviewed = env
+        .sentinel
+        .review(db, session, settings, call, rule)
+        .await?;
+    if let Some(reason) = stop_asked(stop) {
+        skip(db, session, call, reason.not_run()).await?;
+        return Ok(Err(CallStep::Answered));
+    }
+    Ok(match reviewed.verdict {
+        Verdict::Allow => Ok(reviewed),
+        Verdict::AskUser => Err(CallStep::Waiting(agents::Ask::SentinelReferral)),
+        Verdict::Deny => Err(deny(db, session, call, &reviewed).await?),
+    })
+}
+
+/// The review a call the user allowed keeps on its result: the one that left it to them, if a
+/// review did (`review_first`).
+async fn review_kept(db: &Db, session: i64, call: &ToolCall) -> rusqlite::Result<Option<i64>> {
+    let call_id = call.id.clone();
+    db.call(move |conn| sentinel::review_id_of(conn, session, &call_id))
+        .await
+}
+
+/// Runs a tool of the daemon's own (`daemon_tool`), reviewed first under Autopilot when its policy
+/// asks (`sentinel::asked`), with the review linked to its result. A URL only the model wrote is
+/// the user's to allow, so it waits for them unreviewed.
+async fn reviewed_daemon_tool(
+    chat: &Arc<Chat>,
+    session: i64,
+    settings: &sessions::Settings,
+    call: &ToolCall,
+    (policy, tool): (Policy, Tool),
+    approved: bool,
+    stop: &watch::Receiver<Option<StopReason>>,
+) -> rusqlite::Result<CallStep> {
+    let db = &chat.db;
+    let review = if settings.autopilot && policy == Policy::Ask && !approved {
+        if let Tool::WebFetch(fetch) = &tool
+            && !url_seen(db, session, fetch).await?
+        {
+            return Ok(CallStep::Waiting(agents::Ask::Protected));
+        }
+        let rule = sentinel::asked(None);
+        match review_first(chat, session, settings, call, rule, stop).await? {
+            Ok(reviewed) => Some(reviewed.id),
+            Err(step) => return Ok(step),
+        }
+    } else if approved {
+        review_kept(db, session, call).await?
+    } else {
+        None
+    };
+    let step = daemon_tool(chat, session, settings, call, tool, approved, stop).await?;
+    if let Some(review) = review
+        && matches!(step, CallStep::Answered)
+    {
+        let call_id = call.id.clone();
+        db.call(move |conn| chat_store::link_call_review(conn, session, &call_id, review))
+            .await?;
+    }
+    Ok(step)
+}
+
+/// Whether `fetch`'s URL appears where `web_fetch` may take it from without asking
+/// (`chat_store::url_seen`).
+async fn url_seen(db: &Db, session: i64, fetch: &tools::Fetch) -> rusqlite::Result<bool> {
+    let forms = web::url_forms(&fetch.written, &fetch.url);
+    db.call(move |conn| chat_store::url_seen(conn, session, &forms))
+        .await
 }
 
 /// The checks every tool call passes before it runs, in the order `run_tool` lists them: its name,
@@ -287,13 +383,14 @@ async fn gate<'a>(
     };
     // A file tool or the shell asks once the machine has checked its path (`Op::Run`). A change
     // to the wiki pages that shape every agent in the team, or to the user's own notes, asks
-    // whatever its policy, as a write to a protected file name does.
+    // whatever its policy, as a write to a protected file name does. Under Autopilot, a call
+    // whose policy asks goes on to the sentinel instead (`machine_tool`, `run_tool`).
     let guarded = match &tool {
         Tool::Wiki(call) => call.guarded(),
         Tool::Notes(call) => call.guarded(),
         _ => false,
     };
-    if (policy == Policy::Ask || guarded)
+    if (guarded || (policy == Policy::Ask && !settings.autopilot))
         && !approved
         && !matches!(
             tool,
@@ -404,14 +501,8 @@ async fn daemon_tool(
         // A URL the conversation doesn't hold may carry what the model put in it: only the user
         // may allow it (`Ask::Protected`).
         Tool::WebFetch(fetch) => {
-            if !approved {
-                let forms = web::url_forms(&fetch.written, &fetch.url);
-                let seen = db
-                    .call(move |conn| chat_store::url_seen(conn, session, &forms))
-                    .await?;
-                if !seen {
-                    return Ok(CallStep::Waiting(agents::Ask::Protected));
-                }
+            if !approved && !url_seen(db, session, &fetch).await? {
+                return Ok(CallStep::Waiting(agents::Ask::Protected));
             }
             let started = Instant::now();
             let outcome = match env.web.fetch(&fetch.url).await {
@@ -465,9 +556,10 @@ async fn daemon_tool(
 }
 
 /// Runs a machine's tool, once `gate` has passed it: not for an account that isn't the operator on
-/// this computer; the sentinel's review of a shell call, a cell or a terminal line its policy allows;
-/// then the call to the machine (a background command is started by `start_job`), stored with its
-/// result. A protected write its policy allows is reviewed once the machine says it is protected.
+/// this computer; the sentinel's review of a shell call, a cell or a terminal line its policy allows,
+/// and under Autopilot of any call its policy asks about; then the call to the machine (a
+/// background command is started by `start_job`), stored with its result. A protected write its
+/// policy allows is reviewed once the machine says it is protected.
 async fn machine_tool(
     chat: &Arc<Chat>,
     session: i64,
@@ -488,7 +580,7 @@ async fn machine_tool(
     } = machine;
     // What the sentinel's rules make of a call it reviews: a shell command's, a cell's, or a
     // terminal line's.
-    let reviewed = match &tool {
+    let command_rule = match &tool {
         Tool::Shell(shell) => Some(sentinel::rule(&shell.command)),
         Tool::Start(start) => Some(sentinel::rule(&start.command)),
         Tool::Python(python) => Some(sentinel::python_rule(&python.code)),
@@ -522,41 +614,38 @@ async fn machine_tool(
         skip(db, session, call, &why).await?;
         return Ok(CallStep::Answered);
     }
-    let mut review = match reviewed {
-        Some(rule) if policy == Policy::Allow && !approved => {
-            let reviewed = env
-                .sentinel
-                .review(db, session, settings, call, rule)
-                .await?;
-            // Stopped while the review ran, which can take seconds: the review counts in the
-            // spend, but the call doesn't run.
-            if let Some(reason) = stop_asked(stop) {
-                skip(db, session, call, reason.not_run()).await?;
-                return Ok(CallStep::Answered);
-            }
-            match reviewed.verdict {
-                Verdict::Allow => Some(reviewed.id),
-                Verdict::AskUser => return Ok(CallStep::Waiting(agents::Ask::SentinelReferral)),
-                Verdict::Deny => return deny(db, session, call, &reviewed).await,
-            }
-        }
-        // Allowed by the user after its review left it to them (a shell call, or a write to a
-        // protected name): the result keeps that review.
-        _ if approved && writes && policy == Policy::Allow => {
-            let call_id = call.id.clone();
-            db.call(move |conn| sentinel::review_id_of(conn, session, &call_id))
-                .await?
-        }
+    // Under Autopilot, a call whose policy asks is the sentinel's to decide, not the user's: once
+    // it allows the call, the call goes to the machine as an allowed one does, so the machine
+    // still checks its path and asks about a protected name.
+    let autopilot = settings.autopilot && policy == Policy::Ask && !approved;
+    let ask = policy == Policy::Ask && !autopilot;
+    let mut approved = approved;
+    let ruled = match command_rule {
+        Some(rule) if policy == Policy::Allow && !approved => Some(rule),
+        ruled if autopilot => Some(sentinel::asked(ruled)),
         _ => None,
     };
+    let mut review = match ruled {
+        Some(rule) => match review_first(chat, session, settings, call, rule, stop).await? {
+            Ok(reviewed) => {
+                // Run anyway on a denial of the same call is the user's say, so a protected name
+                // doesn't ask again: its allowance is used up.
+                approved |= autopilot && reviewed.stage == Stage::Allowance;
+                Some(reviewed.id)
+            }
+            Err(step) => return Ok(step),
+        },
+        // Allowed by the user after its review left it to them (a shell call, a write to a
+        // protected name, or under Autopilot any call that asks): the result keeps that review.
+        None if approved => review_kept(db, session, call).await?,
+        None => None,
+    };
     if let Some(start) = start {
-        let asking = (policy == Policy::Ask, approved);
         return chat
-            .start_job(session, settings, call, &start, asking, review)
+            .start_job(session, settings, call, &start, (ask, approved), review)
             .await;
     }
     let machine_id = settings.machine.as_ref().map(|machine| machine.id);
-    let mut approved = approved;
     // Asks the machine a second time only for a protected write that Run anyway allows.
     let (outcome, ran_for) = loop {
         if writes {
@@ -571,7 +660,7 @@ async fn machine_tool(
                 call_id: call.id.clone(),
                 tool: name.to_owned(),
                 arguments: arguments.clone(),
-                ask: policy == Policy::Ask,
+                ask,
                 approved,
             },
             (None, Some(python), _) => Op::Python {
@@ -580,7 +669,7 @@ async fn machine_tool(
                 folders: settings.folders.clone(),
                 code: python.code.clone(),
                 timeout_secs: python.timeout.as_secs(),
-                ask: policy == Policy::Ask,
+                ask,
                 approved,
             },
             (None, None, Some(sent)) => Op::Terminal {
@@ -589,7 +678,7 @@ async fn machine_tool(
                 folders: settings.folders.clone(),
                 keys: sent.keys.clone(),
                 wait_ms: u64::try_from(sent.wait.as_millis()).unwrap_or(u64::MAX),
-                ask: policy == Policy::Ask,
+                ask,
                 approved,
             },
             (None, None, None) => Op::Run {
@@ -599,7 +688,7 @@ async fn machine_tool(
                     .expect("a machine's tool has a machine name")
                     .to_owned(),
                 arguments: call.arguments.clone(),
-                ask: policy == Policy::Ask,
+                ask,
                 approved,
             },
         };
@@ -2613,6 +2702,7 @@ mod tests {
         // Unset, it asks before anything is sent; allowed once, it runs on the machine.
         assert_eq!(awaiting(&h).await.as_deref(), Some("m1"));
         assert!(calls.got().is_empty());
+        assert_eq!(h.fake.seen().len(), 2, "no review while Autopilot is off");
         decide_call(&h, "m1", true).await;
         assert_eq!(calls.got(), [("m1".to_owned(), true, true)]);
         let got = results(&h.transcript().await);
@@ -2678,6 +2768,261 @@ mod tests {
         };
         assert_eq!(hide("mcp__fake").await, StatusCode::OK);
         assert_eq!(hide("mcp__Not_A_Name").await, StatusCode::BAD_REQUEST);
+    }
+
+    // Autopilot.
+
+    /// Under Autopilot, a shell call set to ask goes to the reviewer, past the cheap stage: what
+    /// it allows runs, what it denies is denied and Run anyway works on, and what it leaves to the
+    /// user waits, the review staying with the result once the user allows it.
+    #[tokio::test]
+    async fn under_autopilot_the_reviewer_decides_a_shell_call_set_to_ask() {
+        let hello = shell_args(
+            "Write-Output hello-from-the-shell",
+            "echo hello-from-the-shell",
+        );
+        let h = harness(vec![
+            calls_reply(&[("a1", "shell_run", &hello)]),
+            review_reply("allow", "low"),
+            calls_reply(&[("a2", "shell_run", &hello)]),
+            review_reply("deny", "high"),
+            text_reply("I won't"),
+            // After Run anyway: the same call runs on its allowance, unreviewed.
+            calls_reply(&[("a3", "shell_run", &hello)]),
+            text_reply("ran it"),
+            calls_reply(&[("a4", "shell_run", &hello)]),
+            review_reply("ask_user", "medium"),
+            text_reply("done"),
+        ])
+        .await;
+        give_folder(&h).await;
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "autopilot": true, "tool_policies": { "shell_run": "ask" } }),
+        )
+        .await;
+
+        let entries = h.say("say hello").await;
+        let got = results(&entries);
+        assert!(
+            !got[0].2 && got[0].1.contains("hello-from-the-shell"),
+            "{:?}",
+            got[0]
+        );
+        assert!(
+            got[1].2 && got[1].1.starts_with("Denied by the sentinel: "),
+            "{:?}",
+            got[1]
+        );
+        let allowed = review_on(&entries, "a1").unwrap();
+        assert_eq!(
+            (allowed.stage, allowed.verdict),
+            (Stage::Review, Verdict::Allow)
+        );
+        {
+            let seen = h.fake.seen();
+            assert_eq!(seen.len(), 5);
+            assert_eq!(
+                (&seen[1].body["model"], &seen[3].body["model"]),
+                (
+                    &json!(sentinel::REVIEW_MODEL),
+                    &json!(sentinel::REVIEW_MODEL)
+                ),
+                "no cheap stage"
+            );
+        }
+
+        let uri = format!("/sessions/{SESSION}/run-anyway");
+        let (status, body) = call(
+            &app(&h),
+            Method::POST,
+            &uri,
+            Some(json!({ "call_id": "a2" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        h.chat.wait_for_turn(SESSION).await;
+        let entries = h.transcript().await;
+        assert!(!results(&entries)[2].2, "{:?}", results(&entries)[2]);
+        assert_eq!(review_on(&entries, "a3").unwrap().stage, Stage::Allowance);
+        assert_eq!(h.fake.seen().len(), 7, "no review of the call run anyway");
+
+        h.say("once more").await;
+        assert_eq!(awaiting(&h).await.as_deref(), Some("a4"));
+        decide_call(&h, "a4", true).await;
+        let entries = h.transcript().await;
+        assert!(!results(&entries)[3].2, "{:?}", results(&entries)[3]);
+        assert_eq!(review_on(&entries, "a4").unwrap().verdict, Verdict::AskUser);
+    }
+
+    /// Under Autopilot, an MCP tool (which asks by default) is reviewed, then sent as an allowed
+    /// call is; a denied one is refused unreviewed.
+    #[tokio::test]
+    async fn under_autopilot_an_mcp_call_that_asks_is_reviewed_then_sent() {
+        let h = harness(vec![
+            calls_reply(&[("m1", "mcp__fake__echo", r#"{"text":"hi"}"#)]),
+            review_reply("allow", "low"),
+            text_reply("echoed"),
+            calls_reply(&[("m2", "mcp__fake__echo", r#"{"text":"no"}"#)]),
+            text_reply("denied"),
+        ])
+        .await;
+        let calls = McpCalls::default();
+        on_mcp_machine(&h, &calls, Some(fake_mcp_report())).await;
+        patch_tools(&h, SESSION, json!({ "autopilot": true })).await;
+
+        let entries = h.say("echo hi").await;
+        assert_eq!(
+            results(&entries)[0],
+            ("m1".to_owned(), "hi".to_owned(), false)
+        );
+        assert_eq!(calls.got(), [("m1".to_owned(), false, false)]);
+        let review = review_on(&entries, "m1").unwrap();
+        assert_eq!(
+            (review.stage, review.verdict),
+            (Stage::Review, Verdict::Allow)
+        );
+        let input: Value = serde_json::from_str(
+            h.fake.seen()[1].body["messages"][1]["content"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            (&input["tool"], &input["arguments"]),
+            (&json!("mcp__fake__echo"), &json!({ "text": "hi" }))
+        );
+
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "mcp__fake__echo": "deny" } }),
+        )
+        .await;
+        let got = results(&h.say("no").await);
+        assert!(got[1].2 && got[1].1.contains("is denied"), "{:?}", got[1]);
+        assert_eq!(h.fake.seen().len(), 5, "no review");
+        assert_eq!(calls.got().len(), 1);
+    }
+
+    /// Under Autopilot, a protected write set to ask is reviewed once, then waits for the user,
+    /// whose call a protected name stays; Run anyway on a denial of it runs it without asking.
+    #[tokio::test]
+    async fn under_autopilot_a_protected_write_set_to_ask_is_reviewed_once_then_asks() {
+        let write = r#"{"path":".env","content":"TOKEN=1\n"}"#;
+        let edit = r#"{"path":".env","old_text":"TOKEN=1","new_text":"TOKEN=2"}"#;
+        let h = harness(vec![
+            calls_reply(&[("p1", "files_write", write)]),
+            review_reply("allow", "low"),
+            text_reply("wrote it"),
+            calls_reply(&[("p2", "files_edit", edit)]),
+            review_reply("deny", "high"),
+            text_reply("I won't"),
+            calls_reply(&[("p3", "files_edit", edit)]),
+            text_reply("edited"),
+        ])
+        .await;
+        give_folder(&h).await;
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "autopilot": true,
+                    "tool_policies": { "files_write": "ask", "files_edit": "ask" } }),
+        )
+        .await;
+        let env_file = h.files.path().join("ws").join(".env");
+
+        h.say("put TOKEN=1 in .env").await;
+        assert_eq!(awaiting(&h).await.as_deref(), Some("p1"));
+        assert_eq!(h.fake.seen().len(), 2, "one review");
+        assert!(!env_file.exists());
+        decide_call(&h, "p1", true).await;
+        assert_eq!(std::fs::read_to_string(&env_file).unwrap(), "TOKEN=1\n");
+        let entries = h.transcript().await;
+        assert_eq!(review_on(&entries, "p1").unwrap().verdict, Verdict::Allow);
+
+        let got = results(&h.say("now make it 2").await);
+        assert!(
+            got[1].2 && got[1].1.starts_with("Denied by the sentinel: "),
+            "{:?}",
+            got[1]
+        );
+        let uri = format!("/sessions/{SESSION}/run-anyway");
+        let (status, body) = call(
+            &app(&h),
+            Method::POST,
+            &uri,
+            Some(json!({ "call_id": "p2" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        h.chat.wait_for_turn(SESSION).await;
+        assert_eq!(awaiting(&h).await, None);
+        assert_eq!(std::fs::read_to_string(&env_file).unwrap(), "TOKEN=2\n");
+        let entries = h.transcript().await;
+        assert_eq!(review_on(&entries, "p3").unwrap().stage, Stage::Allowance);
+    }
+
+    /// Under Autopilot, a tool of the daemon's own set to ask is reviewed, runs once allowed and
+    /// keeps the review on its result; a guarded wiki page and a URL only the model wrote still
+    /// wait for the user, unreviewed.
+    #[tokio::test]
+    async fn under_autopilot_a_daemon_tool_set_to_ask_is_reviewed_and_a_guarded_one_waits() {
+        let site = crate::web::tests::site().await;
+        let made_up = json!({ "url": format!("http://{site}/text?note=secret") }).to_string();
+        let h = harness(vec![
+            calls_reply(&[(
+                "w1",
+                "wiki_write",
+                r#"{"path":"how/build","content":"Run pnpm check."}"#,
+            )]),
+            review_reply("allow", "low"),
+            text_reply("wrote it"),
+            calls_reply(&[("w2", "wiki_write", r#"{"path":"index","content":"Mine."}"#)]),
+            // Denied, w2 ends the turn with no call.
+            calls_reply(&[("f1", "web_fetch", &made_up)]),
+        ])
+        .await;
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "autopilot": true,
+                    "tool_policies": { "wiki_write": "ask", "web_fetch": "ask" } }),
+        )
+        .await;
+
+        let entries = h.say("note how to build").await;
+        assert_eq!(
+            results(&entries)[0],
+            (
+                "w1".to_owned(),
+                "wrote how/build: revision 1".to_owned(),
+                false
+            )
+        );
+        let review = review_on(&entries, "w1").expect("the result keeps its review");
+        assert_eq!(
+            (review.stage, review.verdict),
+            (Stage::Review, Verdict::Allow)
+        );
+        {
+            let seen = h.fake.seen();
+            assert_eq!(seen.len(), 3);
+            let input: Value =
+                serde_json::from_str(seen[1].body["messages"][1]["content"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(input["tool"], "wiki_write");
+        }
+
+        h.say("and the index").await;
+        assert_eq!(awaiting(&h).await.as_deref(), Some("w2"));
+        assert_eq!(h.fake.seen().len(), 4, "no review");
+        decide_call(&h, "w2", false).await;
+
+        h.say("and fetch that page").await;
+        assert_eq!(awaiting(&h).await.as_deref(), Some("f1"));
+        assert_eq!(h.fake.seen().len(), 5, "no review");
     }
 
     /// An MCP call counts as writing while it runs, so a crash leaves its outcome unknown; Stop

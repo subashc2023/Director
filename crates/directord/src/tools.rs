@@ -884,7 +884,8 @@ fn is_mcp_toolset(id: &str) -> bool {
 }
 
 /// Tool `name`'s policy until a session sets another: an MCP tool asks, since it may do anything
-/// its server can and the sentinel doesn't review it; every other tool has `DEFAULT_POLICY`.
+/// its server can and the sentinel reviews it only under Autopilot (`sentinel::asked`); every
+/// other tool has `DEFAULT_POLICY`.
 pub fn default_policy(name: &str) -> Policy {
     if name.starts_with(MCP_PREFIX) {
         Policy::Ask

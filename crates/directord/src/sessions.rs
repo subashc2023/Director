@@ -527,6 +527,9 @@ pub struct Settings {
     pub context: ContextLimits,
     /// How it compacts: its account's (`director::compactor`), or from the cache.
     pub compactor: Compactor,
+    /// Its tree's `Session::autopilot`: a call whose policy asks goes to the sentinel, not to
+    /// the user.
+    pub autopilot: bool,
 }
 
 /// The context limits of a session owned by `user`.
@@ -1251,12 +1254,15 @@ pub fn touch(conn: &Connection, id: i64) -> rusqlite::Result<()> {
 /// model call, which is how a change applies from the next call.
 pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
     let (settings, user, team_id, model_machine_id) = conn.query_row(
-        "SELECT s.model, s.hidden_toolsets, s.tool_policies, s.provider, s.effort,
-                s.max_output_tokens, s.folders, s.machine_id, m.name AS machine_name,
-                m.os AS machine_os, s.model_machine_id, s.user_id, s.team_id, s.role,
-                s.budget_nanos, s.parent_id, s.agent_type
-         FROM chat_sessions s LEFT JOIN machines m ON m.id = s.machine_id
-         WHERE s.id = ?1",
+        &format!(
+            "SELECT s.model, s.hidden_toolsets, s.tool_policies, s.provider, s.effort,
+                    s.max_output_tokens, s.folders, s.machine_id, m.name AS machine_name,
+                    m.os AS machine_os, s.model_machine_id, s.user_id, s.team_id, s.role,
+                    s.budget_nanos, s.parent_id, s.agent_type,
+                    (SELECT autopilot FROM chat_sessions WHERE id = {ROOT}) AS autopilot
+             FROM chat_sessions s LEFT JOIN machines m ON m.id = s.machine_id
+             WHERE s.id = ?1"
+        ),
         [id],
         |row| {
             let machine = row
@@ -1294,6 +1300,7 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                     .transpose()?,
                 context: ContextLimits::DEFAULT,
                 compactor: Compactor::default(),
+                autopilot: row.get("autopilot")?,
             };
             Ok((
                 settings,

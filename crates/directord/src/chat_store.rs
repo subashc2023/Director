@@ -738,6 +738,23 @@ pub fn link_review(conn: &Connection, entry: i64, review: i64) -> rusqlite::Resu
     Ok(())
 }
 
+/// Points the newest result of call `call_id` in the session at `review`, as `link_review` does:
+/// for a tool of the daemon's own, whose result is stored where the tool runs.
+pub fn link_call_review(
+    conn: &Connection,
+    session: i64,
+    call_id: &str,
+    review: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE chat_entries SET review_id = ?3
+         WHERE id = (SELECT max(id) FROM chat_entries
+                     WHERE session_id = ?1 AND kind = 'tool_result' AND tool_call_id = ?2)",
+        params![session, call_id, review],
+    )?;
+    Ok(())
+}
+
 /// The transcript's entries with `id > after`, oldest first, at most `PAGE_LIMIT`. Without
 /// `after`, the newest `PAGE_LIMIT`, still oldest first.
 pub fn entries(

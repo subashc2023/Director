@@ -273,3 +273,16 @@ Then the paid checks, if you approve them.
   and archive (so it doesn't move the chat in the list). The column's CHECK refuses it on a hire,
   as migration 43's do for star and archive. `Settings.autopilot` moves to step 3, its first
   reader, since clippy refuses a field nothing reads.
+- **Steps 2-4, one commit.** `sentinel::asked`, the `POLICY` paragraph, and the machine and
+  daemon tools under Autopilot. They went together because an MCP ask waits in `gate`, not on
+  the machine as the plan said: `gate` now lets a call that asks through under Autopilot (a
+  guarded wiki or notes change still waits), `machine_tool` reviews it (MCP included), and
+  `reviewed_daemon_tool` reviews a daemon tool and links the review to its result
+  (`chat_store::link_call_review`, since daemon tools store results along many paths). An unseen
+  URL waits for the user before any review. A call the user allows now keeps the review that
+  left it to them whatever its policy (`review_kept`). Tests: shell, MCP, protected write and
+  daemon tool under Autopilot; the existing MCP test asserts no review with Autopilot off.
+  Reverting the condition in `machine_tool` and `reviewed_daemon_tool` fails all four. 943
+  server tests pass, clippy clean.
+  - A test hung for 10 minutes: mine, holding `FakeEndpoint::seen()`'s `MutexGuard` across the
+    next model call, which blocked the runtime thread. Scoped it, as the other tests do.
