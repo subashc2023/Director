@@ -1,8 +1,8 @@
 # Hire asks: a manager's notes without asking, asks worded for the hirer, work that goes on after a deny
 
 Status: approved 2026-11-21 with its picks (managers only; the user's deny of a hire goes on
-too); steps 1-3 built on branch `hire-asks` and the free end-to-end check passed; the paid
-re-run waits for your OK (Progress).
+too); steps 1-3 built on branch `hire-asks`; the free end-to-end check passed; the paid re-run
+(2026-11-21) showed problems 1 and 2 fixed, and one ask from another cause (Progress).
 
 ## Goal
 
@@ -266,5 +266,23 @@ Pushing and deploying wait for your OK, as always.
   - The worker's turn goes on to an answer and one report. The manager's result reads "Denied:
     worker #2 (List the files) has your note as the call's error and goes on; its report comes
     back as usual."
-- **Left:** the paid re-run of run 2 (`unified/paid.mjs`, about $0.01 on Haiku), with your OK;
-  then merging, pushing and deploying, each with your OK.
+- **Step 4, paid re-run** (2026-11-21, with your OK): run 2 of `unified/paid.mjs` with three
+  more checks (scratchpad `hire-asks/paid.mjs`, log `hire-asks/paid.log`). Claude Haiku 5.5, a
+  QA daemon on 7797 with no OpenRouter key, the QA machine qa-desk. $0.0051 over 10 calls.
+  10 checks passed, 1 failed:
+  - Problem 1, fixed: manager #2 was told "Your notes, .director/notes.md in your first folder,
+    weren't read: .director/notes.md does not exist." and made no call to read them.
+  - Problem 2, fixed: its one ask read "Why it asks: the call is reviewed before it runs, and no
+    review could be made." The Director allowed it: "Read-only recursive listing of the
+    notes-app folder, which your brief asks you to survey before writing README.md."
+  - Problem 3 wasn't exercised (nothing was denied); the tests and the free walk cover it.
+  - **Failed, "nothing asks":** the ask came from another call. In its first turn, beside
+    `files_list {"path":"."}`, the manager called `shell_run {"command":"dir /s /b"}`, cmd's
+    recursive listing, though `shell_run`'s description says PowerShell on Windows and the
+    prompt lists qa-desk as windows. With no OpenRouter key the call couldn't be reviewed, so it
+    asked; once allowed, PowerShell refused it ("Cannot find path 'C:\s'"). The manager went on
+    with `files_read` and wrote README.md, and the Director answered.
+  - Not fixed here: `files_list` lists one directory, so a model that wants the whole tree
+    reaches for the shell. On a team with an OpenRouter key the sentinel reviews such a call
+    instead of asking.
+- **Left:** merging, pushing and deploying, each with your OK.
