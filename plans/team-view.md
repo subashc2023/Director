@@ -1,7 +1,8 @@
 # Team view: chats by machine and project, the team on a timeline, agents as roles, task lists
 
-Status: approved 2026-11-21 with one change: no one-manager-per-project rule (Decisions). Building
-on branch `team-view`.
+Status: approved 2026-11-21 with one change: no one-manager-per-project rule (Decisions). Built
+on branch `team-view`; the checks and the paid check passed; merged into `direct-providers`
+2026-11-21, not pushed or deployed (Progress).
 
 ## Goal
 
@@ -609,3 +610,6 @@ different agents. It's all up to the director, which I will try to keep as a fro
   1512 and 375 px (`paid/shots.mjs`), passed. The models, not the code: the nano manager
   re-reported run 1's test results without running them again (they were still right), and the
   Haiku Director left its own list at 0/4.
+- **Merged** (2026-11-21, with your OK): `direct-providers` fast-forwarded from 6671417 to
+  ef5bb4f, the tree all of the above passed on, plus this note. Not pushed or deployed; before a
+  deploy, re-run the migration check on a fresh box snapshot.
