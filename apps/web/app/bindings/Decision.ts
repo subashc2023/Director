@@ -9,6 +9,7 @@ export type Decision = {
  */
 call_id: string, 
 /**
- * Run the call and carry on (true), or answer it with an error and end the turn (false).
+ * Run the call and carry on (true), or answer it with an error (false): a hire's turn goes
+ * on from it, and the user's own chat's ends.
  */
 allow: boolean, };

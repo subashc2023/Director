@@ -399,7 +399,8 @@ impl Drop for Reservation {
 /// What a turn begins with.
 #[derive(Debug)]
 pub(super) enum Start {
-    /// A message just stored: call the model.
+    /// A message, or a denial's results (`Chat::decide`, `agents_decide`), just stored: call the
+    /// model.
     Message,
     /// Messages agents queued, just delivered (`Chat::wake`): call the model, once the turn has
     /// an agent slot (`Slots`).

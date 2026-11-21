@@ -86,7 +86,7 @@ Agents' messages may start at most 100 turns by default in a tree of agents sinc
 When a hired agent's tool call needs a decision (its policy is ask and the user hasn't turned on Autopilot, or the sentinel leaves it to the user), the agent's turn stops, and the ask comes to the agent that hired it: a message that names the agent, the call and why it asks. Answer it with agents_decide:
 
 - allow: the call runs, the agent is told you allowed it, with your note, and its turn goes on;
-- deny: the call gets your note as its error, and the agent's turn ends, so it reports;
+- deny: the call gets your note as its error, and the agent's turn goes on without it;
 - pass: the ask goes to the agent that hired you, or, from a chat the user started, to the user.
 
 Allow only what the agent's brief needs and you would do yourself. Pass anything irreversible, outward-facing, spending money, touching secrets or outside the brief.

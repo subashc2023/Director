@@ -236,14 +236,15 @@ mod tests {
     use crate::chat_completions::fake::{FakeEndpoint, Reply};
     use crate::sessions::tests::insert_user;
 
-    /// A worker that stopped to ask about a tool call reports once the user denies the call, and
-    /// its report wakes the agent that hired it, as the end of any turn of its would: a denial
-    /// runs no turn, so without this the foreman would wait on the worker for good.
+    /// A worker that stopped to ask about a tool call goes on once the user denies the call, as
+    /// after an agent's denial: whoever denied it isn't in its chat to say what next. The call and
+    /// the reply's later ones get errors, and the turn's report wakes the agent that hired it.
     #[tokio::test]
     async fn a_worker_whose_waiting_call_is_denied_reports_and_wakes_its_foreman() {
         let mut h = harness(vec![
             vendor_model_prices(),
-            calls_reply(&[("a", "history_search", SEARCH)]),
+            calls_reply(&[("a", "history_search", SEARCH), ("b", "wiki_list", "{}")]),
+            text_reply("Searched another way."),
             text_reply("Noted."),
         ])
         .await;
@@ -268,6 +269,34 @@ mod tests {
         h.chat.decide(h.user, worker, deny).await.unwrap();
         until(&h, SESSION, &["user", "assistant"]).await;
         h.chat.wait_idle().await;
+        let worked = h.transcript_of(worker).await;
+        assert_eq!(
+            kinds(&worked),
+            [
+                "user",
+                "assistant",
+                "tool_result",
+                "tool_result",
+                "assistant"
+            ]
+        );
+        assert_eq!(
+            results(&worked),
+            [
+                (
+                    "a".into(),
+                    "Denied by the user. Don't work around this: take another approach, or say \
+                     why in your report."
+                        .into(),
+                    true
+                ),
+                (
+                    "b".into(),
+                    "not run: an earlier call was denied".into(),
+                    true
+                ),
+            ]
+        );
         let entries = h.transcript().await;
         let ChatEntry::User { text, from, .. } = &entries[0] else {
             panic!("{entries:?}")
@@ -275,10 +304,7 @@ mod tests {
         assert_eq!(
             (text.as_str(), *from),
             (
-                &*format!(
-                    "Worker #{worker} (hired) stopped without a final answer: Stopped: a tool \
-                     call was denied."
-                ),
+                &*format!("Report from worker #{worker} (hired):\n\nSearched another way."),
                 Some(worker)
             )
         );

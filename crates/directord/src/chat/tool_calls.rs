@@ -929,6 +929,19 @@ pub(super) fn denial(reviewed: &sentinel::Reviewed) -> String {
     )
 }
 
+/// The result a hire's call gets when `by` denies its ask (`Chat::decide`, `agents_decide`), with
+/// `note`: the hire's turn goes on from it, as from the sentinel's denial, since whoever denied it
+/// isn't in its chat to say what next.
+pub(super) fn denied(by: &str, note: Option<&str>) -> String {
+    let said = note.map_or(String::new(), |note| {
+        format!(": {}", note.trim().trim_end_matches('.'))
+    });
+    format!(
+        "Denied by {by}{said}. Don't work around this: take another approach, or say why in your \
+         report."
+    )
+}
+
 /// Gives `call` an error result without running it.
 pub(super) async fn skip(
     db: &Db,

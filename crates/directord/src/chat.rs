@@ -10,8 +10,9 @@
 //!
 //! A tool whose policy is `ask` ends the turn instead: the session stores the call's id
 //! (`awaiting_call_id`) and nothing waits in memory. `POST /api/sessions/:id/decision` then
-//! resumes the turn at that call (allow) or answers it with an error and ends it (deny); a new
-//! message instead answers the waiting calls with "not run" (`chat_store::repair`).
+//! resumes the turn at that call (allow) or answers it with an error and ends it (deny; a hire's
+//! turn goes on from the error instead); a new message instead answers the waiting calls with "not
+//! run" (`chat_store::repair`).
 //!
 //! A `shell_run` call whose policy is allow is reviewed first (`sentinel`): it runs, waits for the
 //! user as an ask does, or is denied with the reason, which the model sees. Three denials in a

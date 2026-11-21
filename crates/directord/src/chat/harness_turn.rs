@@ -4,8 +4,9 @@
 //! stores what it streams as the chat's entries, and decides what it asks the way Director decides
 //! its own tools' calls (a command as `shell_run`, a file change as `files_write`). When the user
 //! or an agent above must decide, the CLI is told no and its turn ends; allowing the call starts a
-//! turn that tells it who allowed it and lets it make that call again, once (`Start::Approved`).
-//! Stop interrupts it, then ends it.
+//! turn that tells it who allowed it and lets it make that call again, once (`Start::Approved`),
+//! and denying a hire's starts one that tells it who denied it and why (`unseen`). Stop
+//! interrupts it, then ends it.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -18,8 +19,8 @@ use serde_json::json;
 use tokio::sync::watch;
 
 use super::{
-    Chat, DENIED_BY_USER, Live, NEXT_CALL, NO_HARNESS_MACHINE, NOT_IN_TEAM, Start, StopReason,
-    TurnStats, notice, stop_asked,
+    Chat, Live, NEXT_CALL, NO_HARNESS_MACHINE, NOT_IN_TEAM, Start, StopReason, TurnStats, notice,
+    stop_asked,
 };
 use crate::agent_types::HiredAs;
 use crate::chat_completions::{Completion, FinishReason, ToolCall};
@@ -723,8 +724,8 @@ fn said(call: &ToolCall, asked: Option<&Asked>, working: &str) -> String {
 }
 
 /// What a harness chat's CLI hasn't seen: after its last stored reply, the user's messages and
-/// the results Director wrote (a denial, a "not run"), oldest first, as its next input. A chat on
-/// a harness has no branches, so its entries are its one line.
+/// the results Director wrote (a denial by the user or an agent, a "not run"), oldest first, as
+/// its next input. A chat on a harness has no branches, so its entries are its one line.
 fn unseen(conn: &rusqlite::Connection, session: i64, provider: &str) -> rusqlite::Result<String> {
     let mut parts = Vec::new();
     let mut rows = conn.prepare(
@@ -741,11 +742,11 @@ fn unseen(conn: &rusqlite::Connection, session: i64, provider: &str) -> rusqlite
         let text = text.unwrap_or_default();
         match kind.as_str() {
             "user" => parts.push(text),
-            // Only Director writes these: a CLI's own results never read so.
-            _ if text == DENIED_BY_USER || text.starts_with("not run") => parts.push(format!(
-                "Your call {} wasn't made: {text}",
-                tool.unwrap_or_default()
-            )),
+            // Only Director writes these (`DENIED_BY_USER`, `denied`): a CLI's own results never
+            // read so.
+            _ if text.starts_with("Denied by ") || text.starts_with("not run") => parts.push(
+                format!("Your call {} wasn't made: {text}", tool.unwrap_or_default()),
+            ),
             _ => {}
         }
     }
@@ -758,7 +759,7 @@ mod tests {
     use serde_json::Value;
 
     use super::super::*;
-    use super::{fit_prompt, instructions};
+    use super::{fit_prompt, instructions, unseen};
     use crate::chat::test_support::{
         Harness, SESSION, assert_valid, brief_by_hand, harness, harness_with_storage, kinds,
         notice_text, review_reply, screen_reply,
@@ -953,6 +954,59 @@ mod tests {
         let fitted = fit_prompt(&long);
         assert_eq!(fitted.chars().count(), MAX_PROMPT_CHARS);
         assert!(fitted.ends_with("\n[cut: longer than Claude Code's appended prompt can be]"));
+    }
+
+    /// A CLI's next input passes on what Director answered its calls with since its last reply, a
+    /// denial (here an agent's) and a "not run", and none of the CLI's own results.
+    #[tokio::test]
+    async fn a_cli_is_told_the_denials_and_not_runs_since_its_last_reply() {
+        let h = harness(vec![]).await;
+        let (session, _) = harness_worker(&h, "claude-code", "ask").await;
+        let told =
+            h.db.call(move |conn| {
+                let call = |id: &str, name: &str| ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments: "{}".into(),
+                };
+                let (ran, denied, skipped) =
+                    (call("a", "Bash"), call("b", "Edit"), call("c", "Read"));
+                let reply = Completion {
+                    text: None,
+                    thinking: None,
+                    tool_calls: vec![ran.clone(), denied.clone(), skipped.clone()],
+                    native: None,
+                    model: "haiku".into(),
+                    cost: None,
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    cached_tokens: None,
+                    cache_write_tokens: None,
+                    finish_reason: FinishReason::ToolCalls,
+                };
+                chat_store::insert_assistant(conn, session, None, "claude-code", None, &reply)?;
+                let denial = "Denied by manager #2 (hired): No. Don't work around this: take \
+                              another approach, or say why in your report.";
+                for (call, outcome) in [
+                    (ran, Outcome::ok("It ran.".to_owned())),
+                    (denied, Outcome::error(denial)),
+                    (
+                        skipped,
+                        Outcome::error("not run: an earlier call was denied"),
+                    ),
+                ] {
+                    chat_store::insert_tool_result(conn, session, &call, &outcome, None)?;
+                }
+                unseen(conn, session, "claude-code")
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            told,
+            "Your call Edit wasn't made: Denied by manager #2 (hired): No. Don't work around this: \
+             take another approach, or say why in your report.\n\nYour call Read wasn't made: not \
+             run: an earlier call was denied"
+        );
     }
 
     /// A Claude Code conversation the fake one no longer has.

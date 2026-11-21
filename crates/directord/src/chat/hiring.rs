@@ -632,48 +632,88 @@ impl Chat {
                 Ok(())
             }
             tools::Ruling::Deny => {
+                // Its turn goes on from the denial, in the slot claimed here.
+                let Ok(reservation) = self.reserve(agent) else {
+                    let why = format!("{asker} is busy; decide once its turn ends");
+                    return store_result(&self.db, session, &call, Outcome::error(why), None).await;
+                };
                 let waited = call_id.clone();
                 let stored = call.clone();
-                let denied = self
+                let goes_on = self
                     .db
                     .call(move |conn| {
                         let tx = conn.transaction()?;
                         if !agents::decided(&tx, session, agent, &waited)? {
-                            return Ok(false);
+                            return Ok(None);
                         }
                         for (_, pending) in chat_store::unanswered_calls(&tx, agent)? {
                             let why = match pending.id == waited {
-                                true => format!("denied by {decider}{said}"),
+                                true => denied(&decider.to_string(), note.as_deref()),
                                 false => "not run: an earlier call was denied".to_owned(),
                             };
                             let outcome = Outcome::error(why);
                             chat_store::insert_tool_result(&tx, agent, &pending, &outcome, None)?;
                         }
-                        chat_store::insert_notice(
-                            &tx,
-                            agent,
-                            &format!("Stopped: a tool call was denied by {decider}."),
-                        )?;
-                        sessions::touch(&tx, agent)?;
-                        let result = format!(
-                            "Denied: {asker}'s call has your note as its error, and its turn \
-                             ended; its report comes back as usual."
-                        );
+                        // Not while the user holds it paused, nor once agents in its tree have
+                        // run their turns without the user: then it ends, as an ask passed to the
+                        // user would wait.
+                        let ended = match sessions::paused(&tx, agent)? {
+                            Some(_) => Some(format!("{asker} is paused")),
+                            None => sessions::count_unattended(&tx, agent)?.err().map(|turns| {
+                                format!(
+                                    "agents below the user's chat have run {turns} turns since \
+                                     they last wrote"
+                                )
+                            }),
+                        };
+                        let result = match &ended {
+                            None => {
+                                chat_store::insert_notice(
+                                    &tx,
+                                    agent,
+                                    &format!("Denied by {decider}{said}"),
+                                )?;
+                                chat_store::begin_turn(&tx, agent, TurnKind::Messages)?;
+                                format!(
+                                    "Denied: {asker} has your note as the call's error and goes \
+                                     on; its report comes back as usual."
+                                )
+                            }
+                            Some(why) => {
+                                chat_store::insert_notice(
+                                    &tx,
+                                    agent,
+                                    &format!("Stopped: a tool call was denied by {decider}."),
+                                )?;
+                                sessions::touch(&tx, agent)?;
+                                format!(
+                                    "Denied: {asker}'s call has your note as its error, and its \
+                                     turn ended, since {why}; its report comes back as usual."
+                                )
+                            }
+                        };
                         let outcome = Outcome::ok(result);
                         let ran_for = Some(started.elapsed());
                         chat_store::insert_tool_result(&tx, session, &stored, &outcome, ran_for)?;
                         tx.commit()?;
-                        Ok(true)
+                        Ok(Some(ended.is_none()))
                     })
                     .await?;
-                if !denied {
-                    return store_result(&self.db, session, &call, Outcome::error(stale()), None)
-                        .await;
-                }
-                // A denial runs no turn, and an agent reports when a turn of its ends: this is
-                // where its turn ended.
-                if let Some(hirer) = self.report(agent).await? {
-                    self.wake(hirer).await?;
+                match goes_on {
+                    Some(true) => self.launch(reservation, agent, Start::Message),
+                    Some(false) => {
+                        drop(reservation);
+                        // A denial that runs no turn: an agent reports when a turn of its ends,
+                        // and this is where its turn ended.
+                        if let Some(hirer) = self.report(agent).await? {
+                            self.wake(hirer).await?;
+                        }
+                    }
+                    None => {
+                        drop(reservation);
+                        let why = stale();
+                        store_result(&self.db, session, &call, Outcome::error(why), None).await?;
+                    }
                 }
                 Ok(())
             }
@@ -1597,11 +1637,24 @@ mod tests {
         assert!(!ws.join("notes.txt").exists() && !ws.join(".env").exists());
     }
 
-    /// The holder of an ask denies it with a note, which the worker's call gets as its error; an
-    /// answer naming a call the agent doesn't wait on, or an agent that doesn't ask, changes
-    /// nothing.
+    /// The Director's reports, in order.
+    fn reports(entries: &[ChatEntry]) -> Vec<&str> {
+        entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::User { text, .. } if text.starts_with("Report from ") => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The holder of an ask denies it with a note, which the worker's call gets as its error, and
+    /// the worker's turn goes on from it to one report; an answer naming a call the agent doesn't
+    /// wait on, or an agent that doesn't ask, changes nothing.
     #[tokio::test]
-    async fn a_hirer_denies_an_ask_and_a_stale_answer_is_refused() {
+    async fn a_hirer_denies_an_ask_the_worker_goes_on_and_a_stale_answer_is_refused() {
         let decide = |agent: i64, call: &str, decision: &str| {
             json!({ "agent": agent, "call": call, "decision": decision, "note": "Not now." })
                 .to_string()
@@ -1614,11 +1667,11 @@ mod tests {
                 ("d2", "agents_decide", &decide(99, "a", "allow")),
                 ("d3", "agents_decide", &decide(2, "a", "deny")),
             ]),
-            text_reply("Denied."),
+            text_reply("Searched another way."),
             text_reply("Noted."),
         ])
         .await;
-        read_prices_from_the_fake(&mut h);
+        read_prices_from_the_fake_limited(&mut h, one_call_a_turn());
         make_foreman(&h, SESSION, 100_000_000).await;
         let worker = hire(&h, SESSION, "worker", 10_000_000).await;
         assert_eq!(worker, 2, "the script names this id");
@@ -1630,7 +1683,21 @@ mod tests {
         .await;
 
         brief_by_hand(&h, worker, SESSION).await;
-        until(&h, worker, &["user", "assistant", "tool_result", "notice"]).await;
+        until(
+            &h,
+            SESSION,
+            &[
+                "user",
+                "assistant",
+                "tool_result",
+                "tool_result",
+                "tool_result",
+                "notice",
+                "user",
+                "assistant",
+            ],
+        )
+        .await;
         h.chat.wait_idle().await;
         let got = results(&h.transcript().await);
         let stale = |agent: i64, call: &str| {
@@ -1646,8 +1713,8 @@ mod tests {
                 ("d2".to_owned(), stale(99, "a"), true),
                 (
                     "d3".to_owned(),
-                    "Denied: worker #2 (hired)'s call has your note as its error, and its turn \
-                     ended; its report comes back as usual."
+                    "Denied: worker #2 (hired) has your note as the call's error and goes on; its \
+                     report comes back as usual."
                         .to_owned(),
                     false
                 ),
@@ -1655,16 +1722,108 @@ mod tests {
         );
         let worked = h.transcript_of(worker).await;
         assert_eq!(
+            kinds(&worked),
+            ["user", "assistant", "tool_result", "notice", "assistant"]
+        );
+        assert_eq!(
             results(&worked),
             [(
                 "a".to_owned(),
-                "denied by director #1 (test): Not now.".to_owned(),
+                "Denied by director #1 (test): Not now. Don't work around this: take another \
+                 approach, or say why in your report."
+                    .to_owned(),
                 true
             )]
         );
         assert_eq!(
             notice_text(&worked[3]),
+            "Denied by director #1 (test): Not now."
+        );
+        assert_eq!(
+            reports(&h.transcript().await),
+            ["Report from worker #2 (hired):\n\nSearched another way."]
+        );
+    }
+
+    /// A paused hire's denied call ends its turn, as an ask passed to the user would wait, and it
+    /// reports.
+    #[tokio::test]
+    async fn a_paused_hire_s_denied_call_ends_its_turn() {
+        let deny = json!({ "agent": 2, "call": "a", "decision": "deny", "note": "No." });
+        let decide = gated(vec![calls_reply(&[(
+            "d",
+            "agents_decide",
+            &deny.to_string(),
+        )])]);
+        let mut script = vec![
+            vendor_model_prices(),
+            calls_reply(&[("a", "history_search", SEARCH)]),
+        ];
+        script.extend(decide.replies);
+        script.push(text_reply("Noted."));
+        let mut h = harness(script).await;
+        read_prices_from_the_fake_limited(&mut h, one_call_a_turn());
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        assert_eq!(worker, 2, "the script names this id");
+        patch_tools(
+            &h,
+            worker,
+            json!({ "tool_policies": { "history_search": "ask" } }),
+        )
+        .await;
+
+        brief_by_hand(&h, worker, SESSION).await;
+        decide.arrived.wait(0).await;
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET paused = 'budget' WHERE id = ?1",
+                [worker],
+            )
+        })
+        .await
+        .unwrap();
+        decide.gates[0].notify_one();
+        until(
+            &h,
+            SESSION,
+            &[
+                "user",
+                "assistant",
+                "tool_result",
+                "notice",
+                "user",
+                "assistant",
+            ],
+        )
+        .await;
+        h.chat.wait_idle().await;
+        assert_eq!(
+            results(&h.transcript().await)[0].1,
+            "Denied: worker #2 (hired)'s call has your note as its error, and its turn ended, \
+             since worker #2 (hired) is paused; its report comes back as usual."
+        );
+        let worked = h.transcript_of(worker).await;
+        assert_eq!(
+            kinds(&worked),
+            ["user", "assistant", "tool_result", "notice"]
+        );
+        assert_eq!(
+            notice_text(&worked[3]),
             "Stopped: a tool call was denied by director #1 (test)."
+        );
+        let ChatEntry::User { text, .. } = &h.transcript().await[4] else {
+            panic!("the report after the Director's turn")
+        };
+        assert_eq!(
+            text,
+            "Worker #2 (hired) stopped without a final answer: Stopped: a tool call was denied by \
+             director #1 (test)."
+        );
+        assert_eq!(
+            h.fake.seen().len(),
+            4,
+            "the paused worker made no model call"
         );
     }
 

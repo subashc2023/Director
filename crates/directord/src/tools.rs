@@ -303,7 +303,8 @@ pub struct AskDecision {
 pub enum Ruling {
     /// The call runs, and the agent's turn goes on.
     Allow,
-    /// The call gets an error result naming the decider, and the agent's turn ends.
+    /// The call gets an error result naming the decider, and the agent's turn goes on from it,
+    /// unless the agent is paused or its tree has run its turns without the user.
     Deny,
     /// The ask goes to the decider's own hirer, or to the user above a chat with the Director.
     Pass,
@@ -1478,7 +1479,7 @@ fn agents_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "agents_decide".into(),
-            description: "Answer an ask: an agent below you waits for a decision on a tool call it may not run alone, and the ask came to you as a message naming the agent and the call. allow runs the call and tells the agent your note, and its turn goes on; deny gives the call an error result with your note, and its turn ends; pass sends the ask up to the agent that hired you, or to the user if nobody did. Pass anything irreversible, outward-facing, spending money, touching secrets or outside the brief. The user may decide first: then this says so.".into(),
+            description: "Answer an ask: an agent below you waits for a decision on a tool call it may not run alone, and the ask came to you as a message naming the agent and the call. allow runs the call and tells the agent your note, and its turn goes on; deny gives the call an error result with your note, and its turn goes on from it; pass sends the ask up to the agent that hired you, or to the user if nobody did. Pass anything irreversible, outward-facing, spending money, touching secrets or outside the brief. The user may decide first: then this says so.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

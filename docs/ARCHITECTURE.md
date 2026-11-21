@@ -684,13 +684,16 @@ description that passes it raises the number in the same change, with the reason
   - **Ask** ends the turn and stores the waiting call on the session. Nothing waits in memory.
     Under Autopilot the sentinel decides it first (The sentinel, below).
   - The user's decision goes to `POST /api/sessions/:id/decision`. Allow resumes the turn with
-    that call. Deny answers it and ends the turn. A new message instead answers it "not run".
+    that call. Deny answers it, and ends the turn in a chat the user started; a hire's turn goes
+    on from the denial, as after an agent's. A new message instead answers it "not run".
   - **Asks go up** (`plans/the-company.md`, migration 48). A hired agent's ask goes first to the
     nearest hirer above it that may decide (offered `agents_decide`, not denied it: `agents::wait`
     and `decider_from`), held in `awaiting_with` (NULL is the user), and is queued in that hirer's
     chat as a message naming the call and why it asks, which wakes it. The hirer answers with
-    `agents_decide`: allow runs the call in the agent's turn, deny gives it the note as its error,
-    pass moves the ask up, from a chat with the Director to the user. Each answer is a
+    `agents_decide`: allow runs the call in the agent's turn; deny gives it the note as its error
+    and starts the agent's turn again from it (`tool_calls::denied`; a CLI is told by
+    `harness_turn::unseen`), or ends it while the agent is paused or its tree is past its
+    unattended turns; pass moves the ask up, from a chat with the Director to the user. Each answer is a
     compare-and-set on the waiting call and its holder, so a stale or second answer changes nothing,
     and the user may answer any ask first. A hirer whose hire's ask is held above it reports nothing
     meanwhile (`agents::waits_above`). The reason a call waits is named (`agents::Ask`): a protected

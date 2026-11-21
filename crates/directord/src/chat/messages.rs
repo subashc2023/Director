@@ -48,7 +48,8 @@ pub struct CompactRequest {
 pub struct Decision {
     /// The session's `awaiting_approval`.
     pub call_id: String,
-    /// Run the call and carry on (true), or answer it with an error and end the turn (false).
+    /// Run the call and carry on (true), or answer it with an error (false): a hire's turn goes
+    /// on from it, and the user's own chat's ends.
     pub allow: bool,
 }
 
@@ -170,9 +171,10 @@ impl Chat {
     /// The user's answer to the tool call the session's stopped turn waits on.
     ///
     /// Allow reserves a turn slot like `send` and starts a turn that runs the call first, then
-    /// the reply's later calls, then goes on with the model. Deny stores the error results and
-    /// ends it: no model call. Either way the wait ends in one transaction, so of two answers to
-    /// the same call only one counts.
+    /// the reply's later calls, then goes on with the model. Deny stores the error results; in a
+    /// hire's chat a turn then goes on from them, and in the user's own it ends with no model
+    /// call. Either way the wait ends in one transaction, so of two answers to the same call only
+    /// one counts.
     pub async fn decide(
         self: &Arc<Self>,
         user: UserId,
@@ -187,11 +189,13 @@ impl Chat {
 
         if !decision.allow {
             // A turn sets the wait just before it ends; until it has ended, the answer must wait.
-            if self.lock().is_busy(id) {
-                return Err(SessionError::Busy);
-            }
+            // A hire's turn goes on from the denial (`denied`), in the slot claimed here, as
+            // after an agent's; the user's own chat's ends, since the user is there to say what
+            // next.
+            let reservation = self.reserve(id)?;
+            let hired = session.parent_id.is_some();
             let waiting = call_id.clone();
-            let denied = self
+            let answered = self
                 .db
                 .call(move |conn| {
                     let tx = conn.transaction()?;
@@ -199,29 +203,31 @@ impl Chat {
                         return Ok(false);
                     }
                     for (_, call) in chat_store::unanswered_calls(&tx, id)? {
-                        let why = if call.id == waiting {
-                            DENIED_BY_USER
-                        } else {
-                            "not run: an earlier call was denied"
+                        let why = match (call.id == waiting, hired) {
+                            (true, true) => denied("the user", None),
+                            (true, false) => DENIED_BY_USER.to_owned(),
+                            (false, _) => "not run: an earlier call was denied".to_owned(),
                         };
                         chat_store::insert_tool_result(&tx, id, &call, &Outcome::error(why), None)?;
                     }
-                    // Like "Stopped.": a transcript that ends in a tool result looks like an
-                    // interrupted turn, and the next message would say so.
-                    chat_store::insert_notice(&tx, id, "Stopped: a tool call was denied.")?;
+                    if hired {
+                        chat_store::begin_turn(&tx, id, TurnKind::Messages)?;
+                    } else {
+                        // Like "Stopped.": a transcript that ends in a tool result looks like an
+                        // interrupted turn, and the next message would say so.
+                        chat_store::insert_notice(&tx, id, "Stopped: a tool call was denied.")?;
+                    }
                     sessions::touch(&tx, id)?;
                     sessions::attended(&tx, id)?;
                     tx.commit()?;
                     Ok(true)
                 })
                 .await?;
-            if !denied {
+            if !answered {
                 return Err(SessionError::NotWaiting);
             }
-            // A denial runs no turn, and an agent reports when a turn of its ends: this is where
-            // its turn ended, on the denial, so its report goes to the agent that hired it now.
-            if let Some(hirer) = self.report(id).await? {
-                self.wake(hirer).await?;
+            if hired {
+                self.launch(reservation, id, Start::Message);
             }
             return Ok(());
         }
