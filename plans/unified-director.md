@@ -487,7 +487,7 @@ On branch `unified-director`, one commit per step:
   compaction reads it and names what changed ("Reloaded: …").
 - **Step 4**: fee53d7. Migration 57 rebuilds `chat_sessions` with the role rule; the runner turns
   foreign keys off around migrations and checks `foreign_key_check` before the commit. Tested on a
-  synthetic database only; a copy of the box's snapshot waits for your OK.
+  synthetic database, then on a copy of the box's snapshot (below).
 - **Step 5**: a62f654. `top_role` at create and on a folder change, migration 58, the started
   manager's own lines (`STARTED_MANAGER_PROMPT`), allowance by `parent_id IS NULL`, the board's
   account scope lists managers you started.
@@ -525,5 +525,50 @@ On branch `unified-director`, one commit per step:
   errors. Ollama lists no window, so the context bar was drawn with a window added to the page's
   own fetch. A compaction needs more than it keeps, so the walk sends a long answer first. Found
   and fixed: the report's list margin made a fourth line (zeroed inside cards).
-- **Not done**: the paid check, the snapshot run of migrations 57 and 58, Part 5's measurement;
-  each waits for your OK.
+- **Snapshot run of migrations 57 and 58** (your OK, 2026-11-21): a scratch test (deleted after)
+  on a copy of `director-20261120T100002Z.db`, TOWER's pull of the box's 10:00 UTC snapshot at
+  schema 55, brought to 56 first as the box is. 21 chats and 474 entries. Every table's row count
+  is equal. `foreign_key_check` finds nothing and `integrity_check` says ok; foreign keys are on
+  after. Every other table, index and trigger is unchanged, and so is `chat_sessions` but its
+  CHECK. Every chat's columns are equal except the role of the 4 converted chats (7, 9, 10 and 11,
+  Director chats with folders, now managers). The account's stored bytes stay at 1,181,460. It
+  took 13 ms. The snapshot predates the afternoon's Autopilot deploy and runs, so the box now has
+  a few more chats.
+- **Part 5, measured** (your OK, 2026-11-21) on another copy of the same snapshot, a week of
+  calls (2026-11-13 to 11-20); scratchpad `unified/snap/cache_gaps.py`. A call starts when the
+  entry it answers was written (`duration_ms` is empty on every call), and gaps run start to
+  start.
+  - Chats you started: 70 Claude calls in 8 chats. 56 gaps are under 5 minutes, 6 are 5 to 60
+    minutes (all in one Haiku chat), and none is longer. Those 6 re-wrote 101,174 tokens the
+    1-hour lifetime would have read: it saves $0.0116, and costs $0.1052 more on the other writes
+    (Opus $0.0822, Sonnet $0.0184, Haiku $0.0046).
+  - Hires: 97 calls, one 7-minute gap: it saves $0.0036 and costs $0.0122.
+  - Prices from the claude-api reference: input $4 (Opus 5.5), $2 (Sonnet 5.5), $0.10 (Haiku 5.5);
+    reads at 0.05×, 0.05× and 0.1× of input; writes at 1.25× (5 minutes) and 2× (1 hour).
+  - **Decision: neither.** The 1-hour lifetime costs about nine times what it saves. There are
+    no Fable calls, so no keep-alive. The week is mostly test runs; measure again after a month
+    of real use.
+- **Paid check** (your OK, 2026-11-21; $0.009 in all), scratchpad `unified/paid.mjs`. A QA
+  directord on 7797 with only `ANTHROPIC_API_KEY` and its workspace id. A QA director-machine,
+  qa-desk, shares one scratch folder. The allowance is $0.20 a message, on Claude Haiku 5.5.
+  - Attempt 0: refused before any spend, because the script left out `ANTHROPIC_WORKSPACE_ID`.
+  - Run 1 ($0.0032) asked "The notes-app project on my machine qa-desk needs a README.md … Please
+    get it done." The Director hired a worker on qa-desk, titled, in the share's root (the
+    overview lists no folder below a share), with a brief to find notes-app. The prompt gives
+    one job to a worker, so the check expected the wrong role for that ask.
+  - Run 2 ($0.0058) asked it to take on the project in a named folder from now on, and every
+    check passed.
+    - The Director hired a manager on qa-desk in the notes-app folder ("notes-app project owner",
+      $0.10).
+    - The manager was told the folder's AGENTS.md in the project's part.
+    - The Director decided the manager's one ask itself with `agents_decide`.
+    - The README was written and the report came back.
+    - The Director's first call read 7,454 of its 8,070 prompt tokens from the cache. Run 1's
+      Director wrote them 90 seconds earlier: the parts every chat shares.
+  - Seen, outside this plan:
+    - The manager reached for `.director\notes.md` with `shell_run`, which asked: with no
+      OpenRouter key, nothing could review it.
+    - The ask's reason ("this chat's team has no OpenRouter key, which the sentinel needs") led
+      the Director to take the file for a key file and deny the call.
+    - A denial ends the hire's turn, so the Director re-briefed it.
+- **Left**: pushing and deploying, each with your OK.
