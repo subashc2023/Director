@@ -418,8 +418,9 @@ turned on at the computer, so a stolen login or a compromised server can't open 
   stored facts and each one's About line, `context::machines_block`) and the other notes the
   chat is told. The project's: the folders' instruction files and the skills and types read
   from them, so agents of one kind in one folder share it. The chat's: its computer, OS,
-  folders, hirer and the date, the wiki's index, and the team wiki's skills and the team's and
-  built-in types it can hire. An empty part is left out. The entry records where each part
+  folders, hirer and the date, a manager's notes (`.director/notes.md` in its first folder, read
+  with `Op::ReadText`, or why they couldn't be read), the wiki's index, and the team wiki's
+  skills and the team's and built-in types it can hire. An empty part is left out. The entry records where each part
   begins (`breaks`), which the calls send apart (above): on Claude, each part but the last is
   cached at its end, which with the conversation's makes the four breakpoints a request may
   have. It also freezes the
@@ -427,7 +428,8 @@ turned on at the computer, so a stolen login or a compromised server can't open 
   only grows: the provider's cached prefix holds, and so does Claude's thinking
   (`plans/append-only-requests.md`).
 - **Checkpoints** (`chat_store::is_checkpoint`, `plans/unified-director.md`). The prompt data
-  (instruction files, skills, types, the notes, the wiki's index and the machines) is read only
+  (instruction files, skills, types, the notes, a manager's notes, the wiki's index and the
+  machines) is read only
   at a checkpoint, which writes a fresh system entry: a branch's first message, a compaction,
   or a change the user made to the chat's role, computer or folders, or a tool offered that the
   system entry didn't freeze (a toolset shown again, a tool no longer denied, a tool a new build

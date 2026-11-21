@@ -241,6 +241,42 @@ impl Chat {
         }
     }
 
+    /// A manager's notes, `context::MANAGER_NOTES` in the first of `folders`, as the computer
+    /// holding them reads them (`Op::ReadText`, which every machine has), or why they can't be
+    /// read: none written yet among the reasons. `this_computer` as for `load_folders`.
+    pub(super) async fn read_manager_notes(
+        &self,
+        machine: Option<&OnMachine>,
+        folders: &[String],
+        this_computer: bool,
+    ) -> Result<String, String> {
+        let name = machine.map_or("this computer", |machine| &machine.name);
+        if machine.is_none() && !this_computer {
+            return Err(teams::NOT_THE_OPERATOR.to_owned());
+        }
+        let op = Op::ReadText {
+            folders: folders.to_vec(),
+            path: context::MANAGER_NOTES.to_owned(),
+        };
+        let answer = self
+            .env
+            .machines
+            .ask(
+                machine.map(|machine| machine.id),
+                op,
+                machines::FOLDER_TIMEOUT,
+            )
+            .await;
+        match answer {
+            Ok(Answer::Ran(read)) if !read.is_error => Ok(read.output),
+            Ok(Answer::Ran(read)) => Err(read.output),
+            Ok(Answer::Refused(why)) => Err(why),
+            Ok(Answer::NeedsUnlock) => Err(format!("{name} is locked")),
+            Ok(_) => Err(format!("{name} answered something else")),
+            Err(err) => Err(machines::unavailable(name, &err)),
+        }
+    }
+
     /// Creates `user`'s session, in the team it names or their personal team, from its first
     /// message and starts that message's turn.
     pub async fn create(

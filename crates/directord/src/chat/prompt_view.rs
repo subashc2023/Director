@@ -207,7 +207,7 @@ impl Chat {
                     fixed: part(&parts.fixed, fixed),
                     yours: part(&parts.yours, yours),
                     project: filled_in(project_pieces(role, hires)),
-                    chat: filled_in(chat_pieces(wiki, hires)),
+                    chat: filled_in(chat_pieces(role, wiki, hires)),
                     tool_chars: u32::try_from(tool_chars).unwrap_or(u32::MAX),
                 }))
             })
@@ -305,9 +305,15 @@ fn project_pieces(role: Role, hires: bool) -> Vec<PromptPiece> {
     pieces
 }
 
-/// The chat's part, as what each chat fills in.
-fn chat_pieces(wiki: bool, hires: bool) -> Vec<PromptPiece> {
+/// The chat's part, as what each chat fills in: a manager's notes among it.
+fn chat_pieces(role: Role, wiki: bool, hires: bool) -> Vec<PromptPiece> {
     let mut pieces = vec![per_chat("Computer, folders, hirer, date")];
+    if role == Role::Manager {
+        pieces.push(PromptPiece {
+            cap: Some(u32::try_from(MAX_NOTE_CHARS).unwrap_or(u32::MAX)),
+            ..per_chat(context::MANAGER_NOTES)
+        });
+    }
     if wiki {
         pieces.push(PromptPiece {
             cap: Some(u32::try_from(MAX_INDEX_CHARS).unwrap_or(u32::MAX)),

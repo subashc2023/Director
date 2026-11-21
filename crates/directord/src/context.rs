@@ -5,12 +5,12 @@
 //! A system prompt is four parts, most stable first (`system_parts`): Director's (`BASE_PROMPT`
 //! and the role), the account's (the Director's notes and the machines), the project's (its
 //! folders' instruction files, skills and types), and the chat's own: where it works, who hired
-//! it, the wiki's index and the team's skills and types. Its prompt data (the files, notes, the
-//! wiki's index, the machines, skills and types) is read only at a checkpoint, which writes a
-//! fresh prompt (`chat_store::is_checkpoint`, a compaction), naming what it reloaded
-//! (`reloaded`). Between checkpoints only the date and the tools turned off change, each told as
-//! a line with the user message it follows (`change_text`). The tools are frozen with the prompt
-//! (`ChatContext::tool_specs`): a tool turned on that they lack is a checkpoint.
+//! it, a manager's notes, the wiki's index and the team's skills and types. Its prompt data (the
+//! files, notes, the wiki's index, the machines, skills and types) is read only at a checkpoint,
+//! which writes a fresh prompt (`chat_store::is_checkpoint`, a compaction), naming what it
+//! reloaded (`reloaded`). Between checkpoints only the date and the tools turned off change, each
+//! told as a line with the user message it follows (`change_text`). The tools are frozen with the
+//! prompt (`ChatContext::tool_specs`): a tool turned on that they lack is a checkpoint.
 
 use director_machine::context::{SkillRef, frontmatter_name_and_description};
 use serde::{Deserialize, Serialize};
@@ -143,6 +143,10 @@ pub struct ChatContext {
     /// The account's machines as sent (`machines_block`, `snapshot.machines`).
     #[serde(default)]
     pub machines_text: Option<String>,
+    /// A manager's notes as sent (`snapshot.manager_notes`), cut at `notes::MAX_NOTE_CHARS`;
+    /// `None` when they weren't read.
+    #[serde(default)]
+    pub manager_notes_text: Option<String>,
     /// On a system entry: where each part of its text after the first begins
     /// (`SystemParts::breaks`), as byte offsets, so its calls can cache each part apart. Empty on a
     /// context entry, and on a system entry from before parts: its calls send it as one.
@@ -152,6 +156,23 @@ pub struct ChatContext {
 
 /// Longest the team wiki's index is told, in characters; the rest is cut, with a marker.
 pub const MAX_INDEX_CHARS: usize = 8_000;
+/// Where a manager keeps its notes, in its first folder (`agent_types/manager.md`), which it is
+/// told at each checkpoint (`ChatContext::set_manager_notes`).
+pub const MANAGER_NOTES: &str = ".director/notes.md";
+
+/// `text` as a note is told: whole, or cut at `MAX_NOTE_CHARS` with a marker; and whether it was.
+fn told_note(text: &str) -> (String, bool) {
+    match text.char_indices().nth(MAX_NOTE_CHARS) {
+        Some((end, _)) => (
+            format!(
+                "{}\n[cut: the note is longer than {MAX_NOTE_CHARS} characters]",
+                &text[..end]
+            ),
+            true,
+        ),
+        None => (text.to_owned(), false),
+    }
+}
 
 impl ChatContext {
     /// Tells the chat the team wiki's index, at `revision`, whose text is `text`.
@@ -183,16 +204,7 @@ impl ChatContext {
             if page.text.trim().is_empty() {
                 continue;
             }
-            let (sent, cut) = match page.text.char_indices().nth(MAX_NOTE_CHARS) {
-                Some((end, _)) => (
-                    format!(
-                        "{}\n[cut: the note is longer than {MAX_NOTE_CHARS} characters]",
-                        &page.text[..end]
-                    ),
-                    true,
-                ),
-                None => (page.text.clone(), false),
-            };
+            let (sent, cut) = told_note(&page.text);
             self.snapshot.notes.push(NoteRef {
                 name: note,
                 revision: page.revision,
@@ -202,6 +214,26 @@ impl ChatContext {
             });
             self.note_texts.push(sent);
         }
+    }
+
+    /// Tells a manager its notes (`MANAGER_NOTES` in its first folder): their text as its machine
+    /// read it, or why they couldn't be read (none written yet among the reasons). Longer than
+    /// `notes::MAX_NOTE_CHARS`, they're cut there, with a marker.
+    pub fn set_manager_notes(&mut self, read: Result<String, String>) {
+        let (told, text) = match read {
+            Ok(text) => {
+                let (sent, cut) = told_note(&text);
+                let told = ManagerNotes::Read {
+                    chars: u32::try_from(text.chars().count()).unwrap_or(u32::MAX),
+                    sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
+                    cut,
+                };
+                (told, Some(sent))
+            }
+            Err(why) => (ManagerNotes::Unread { why }, None),
+        };
+        self.snapshot.manager_notes = Some(told);
+        self.manager_notes_text = text;
     }
 
     /// Tells the chat the account's machines (`machines_block`); none, nothing.
@@ -225,14 +257,16 @@ impl ChatContext {
         self.texts.push(text);
     }
 
-    /// Takes `earlier`'s instruction files, skills and agent types in place of this one's, which
-    /// couldn't be read; `why` joins the problems, so a failed read never looks like files
-    /// removed. The team wiki's skills and types are among them, as they were then: until the
-    /// folders are read again, the lists stay whole. An entry from before types lists none: then
-    /// this one's (the team's and the built-in ones) stay.
+    /// Takes `earlier`'s instruction files, a manager's notes, skills and agent types in place of
+    /// this one's, which couldn't be read; `why` joins the problems, so a failed read never looks
+    /// like files removed. The team wiki's skills and types are among them, as they were then:
+    /// until the folders are read again, the lists stay whole. An entry from before types lists
+    /// none: then this one's (the team's and the built-in ones) stay.
     pub fn keep_files_of(&mut self, earlier: ChatContext, why: String) {
         self.snapshot.instructions = earlier.snapshot.instructions;
         self.texts = earlier.texts;
+        self.snapshot.manager_notes = earlier.snapshot.manager_notes;
+        self.manager_notes_text = earlier.manager_notes_text;
         self.snapshot.skills = earlier.snapshot.skills;
         if !earlier.snapshot.agent_types.is_empty() {
             self.snapshot.agent_types = earlier.snapshot.agent_types;
@@ -241,9 +275,9 @@ impl ChatContext {
     }
 
     /// Takes `earlier`'s prompt data in place of this one's, which wasn't read: its instruction
-    /// files, notes, the wiki's index, the machines, skills, agent types and what of them couldn't
-    /// be read. Between checkpoints (`chat_store::is_checkpoint`) only the settings this one was
-    /// made from reach the model.
+    /// files, notes, a manager's notes, the wiki's index, the machines, skills, agent types and
+    /// what of them couldn't be read. Between checkpoints (`chat_store::is_checkpoint`) only the
+    /// settings this one was made from reach the model.
     pub fn carry_from(&mut self, earlier: ChatContext) {
         let ChatContext {
             snapshot,
@@ -251,9 +285,12 @@ impl ChatContext {
             index,
             note_texts,
             machines_text,
+            manager_notes_text,
             ..
         } = earlier;
         self.snapshot.instructions = snapshot.instructions;
+        self.snapshot.manager_notes = snapshot.manager_notes;
+        self.manager_notes_text = manager_notes_text;
         self.snapshot.skills = snapshot.skills;
         self.snapshot.agent_types = snapshot.agent_types;
         self.snapshot.wiki_index = snapshot.wiki_index;
@@ -474,9 +511,9 @@ fn project_blocks(context: &ChatContext) -> Vec<String> {
     blocks
 }
 
-/// The chat's part: where it works, who hired it and the date, the team wiki's index, and the
-/// team's skills and the types it can hire (the wiki's and the built-in ones, under names its
-/// folders' don't take).
+/// The chat's part: where it works, who hired it and the date, a manager's notes, the team wiki's
+/// index, and the team's skills and the types it can hire (the wiki's and the built-in ones, under
+/// names its folders' don't take).
 fn chat_blocks(context: &ChatContext) -> Vec<String> {
     let snapshot = &context.snapshot;
     let mut lines = vec![computer_line(snapshot), folders_line(snapshot)];
@@ -488,6 +525,12 @@ fn chat_blocks(context: &ChatContext) -> Vec<String> {
     }
     lines.push(date_line(snapshot));
     let mut blocks = vec![format!("This chat:\n{}", lines.join("\n"))];
+    if let Some(notes) = &snapshot.manager_notes {
+        blocks.push(manager_notes_block(
+            notes,
+            context.manager_notes_text.as_deref(),
+        ));
+    }
     if let (Some(index), Some(sent)) = (&snapshot.wiki_index, &context.index) {
         blocks.push(index_block(index.revision, sent));
     }
@@ -520,7 +563,8 @@ pub fn change_text(before: &ContextSnapshot, now: &ContextSnapshot) -> Option<St
 
 /// What `now`'s prompt data has that `before`'s didn't, by name, for the transcript
 /// (`ContextSnapshot::reloaded`): each instruction file that is new, changed or gone, each note
-/// written or emptied, the machines, the wiki's index, the skills and the agent types.
+/// written or emptied, a manager's notes, the machines, the wiki's index, the skills and the agent
+/// types.
 pub fn reloaded(before: &ContextSnapshot, now: &ContextSnapshot) -> Vec<String> {
     let mut names = Vec::new();
     for file in &now.instructions {
@@ -545,6 +589,9 @@ pub fn reloaded(before: &ContextSnapshot, now: &ContextSnapshot) -> Vec<String> 
         if sha(before) != sha(now) {
             names.push(format!("the {} note", note.name()));
         }
+    }
+    if before.manager_notes != now.manager_notes {
+        names.push(format!("the notes in {MANAGER_NOTES}"));
     }
     let sha = |machines: &Option<MachinesRef>| machines.as_ref().map(|told| told.sha256.clone());
     if sha(&before.machines) != sha(&now.machines) {
@@ -616,6 +663,22 @@ fn note_block(note: &NoteRef, body: &str) -> String {
         note.name.name(),
         note.revision
     )
+}
+
+/// What a manager is told of its notes (`MANAGER_NOTES`): their text as of the prompt (`text`, as
+/// sent), or why they weren't read.
+fn manager_notes_block(notes: &ManagerNotes, text: Option<&str>) -> String {
+    let notes_are = format!("Your notes, {MANAGER_NOTES} in your first folder,");
+    match (notes, text) {
+        (ManagerNotes::Unread { why }, _) => {
+            format!("{notes_are} weren't read: {}.", why.trim_end_matches('.'))
+        }
+        (ManagerNotes::Read { .. }, Some(text)) if !text.trim().is_empty() => format!(
+            "{notes_are} as they were when this chat started or was last compacted:\n\
+             <notes path=\"{MANAGER_NOTES}\">\n{text}\n</notes>"
+        ),
+        (ManagerNotes::Read { .. }, _) => format!("{notes_are} are empty so far."),
+    }
 }
 
 /// The notes other than the agents note: for a chat that keeps them (`keeps`), with how to keep
@@ -739,6 +802,10 @@ pub struct ContextSnapshot {
     /// account without any, and on entries from before they were told.
     #[serde(default)]
     pub machines: Option<MachinesRef>,
+    /// A manager's notes as it was told them (`ChatContext::set_manager_notes`); `null` for any
+    /// other chat, and on entries from before managers were told them.
+    #[serde(default)]
+    pub manager_notes: Option<ManagerNotes>,
     /// Where the chat's tools run: a machine's name, or the server (`THIS_COMPUTER`).
     pub computer: String,
     /// That computer's OS, as Rust names it (`windows`, `linux`, `macos`).
@@ -790,6 +857,24 @@ pub struct MachinesRef {
     /// The hex SHA-256 of the block, which tells a change.
     pub sha256: String,
     pub cut: bool,
+}
+
+/// A manager's notes (`MANAGER_NOTES` in its first folder) as it was told them, without their
+/// text (the entry has it).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ManagerNotes {
+    /// Read: their length in characters, the hex SHA-256 of their text (which tells a change), and
+    /// whether they were longer than `notes::MAX_NOTE_CHARS`, so the rest wasn't told.
+    Read {
+        chars: u32,
+        sha256: String,
+        cut: bool,
+    },
+    /// Not read, and why, which the prompt says: none written yet, a binary file, the machine's
+    /// refusal.
+    Unread { why: String },
 }
 
 /// One of the Director's notes as a chat was told it, without its text (the entry has it).

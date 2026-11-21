@@ -45,6 +45,7 @@ pub(super) fn chat_context(
         index: None,
         note_texts: Vec::new(),
         machines_text: None,
+        manager_notes_text: None,
         breaks: Vec::new(),
     }
 }
@@ -154,8 +155,9 @@ impl Chat {
     /// personal team; its folders' instruction files, as the computer holding them reads them
     /// (`load_folders`); its skills, the folders' then the team wiki's (a chat offered the wiki);
     /// and for an agent that hires, its agent types, the folders' then the team wiki's then the
-    /// built-in ones. When the folders can't be read, the second value says why, and the branch
-    /// keeps the files, skills and types it had (`chat_store::refresh_context`).
+    /// built-in ones; and for a manager, its notes (`read_manager_notes`). When the folders can't
+    /// be read, the second value says why, and the branch keeps the files, notes, skills and types
+    /// it had (`chat_store::refresh_context`).
     pub(super) async fn read_context(
         &self,
         (who, team, user): (Who, Option<i64>, Option<UserId>),
@@ -164,6 +166,7 @@ impl Chat {
         offered: Vec<ToolSpec>,
         this_computer: bool,
     ) -> rusqlite::Result<(ChatContext, Option<String>)> {
+        let manager = who.0 == Some(Role::Manager);
         let hires = agents::hires(who.0);
         let wiki = offered.iter().any(|tool| tool.name == "wiki_read");
         let told = notes::told(who.0, offered.iter().any(|tool| tool.name == "notes_read"));
@@ -221,6 +224,10 @@ impl Chat {
                     }
                     context.snapshot.problems.extend(loaded.skipped);
                     (folder_types, folder_skills) = (loaded.agent_types, loaded.skills);
+                    if manager {
+                        let notes = self.read_manager_notes(machine, folders, this_computer);
+                        context.set_manager_notes(notes.await);
+                    }
                 }
                 Err(why) => unread = Some(format!("The folders' instructions weren't read: {why}")),
             }
@@ -827,6 +834,107 @@ mod tests {
             "{text}"
         );
         assert_eq!(snapshot.reloaded, [format!("AGENTS.md in {ws}")]);
+    }
+
+    /// Makes `SESSION` a manager the user started, as a chat with folders is, with an allowance
+    /// of $1 per message, as `make_foreman` makes a foreman.
+    async fn make_manager(h: &Harness) {
+        h.db.call(|conn| {
+            conn.execute(
+                "UPDATE chat_sessions
+                     SET role = 'manager', budget_nanos = 1000000000, max_output_tokens = 800
+                     WHERE id = ?1",
+                [SESSION],
+            )
+        })
+        .await
+        .unwrap();
+    }
+
+    /// What a manager is told of its notes when they hold `text`.
+    fn told_notes(text: &str) -> String {
+        format!(
+            "Your notes, .director/notes.md in your first folder, as they were when this chat \
+             started or was last compacted:\n<notes path=\".director/notes.md\">\n{text}\n</notes>"
+        )
+    }
+
+    /// A manager is told its notes, `.director/notes.md` in its first folder, in the chat's part;
+    /// an edit waits for a checkpoint, and a compaction reloads them, naming them.
+    #[tokio::test]
+    async fn a_manager_is_told_its_notes_and_an_edit_waits_for_a_compaction() {
+        let long = "a".repeat(100_000);
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            text_reply(&long),
+            text_reply("two"),
+            text_reply("Summary."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        let ws = give_folder(&h).await;
+        make_manager(&h).await;
+        let notes = std::path::Path::new(&ws).join(".director");
+        std::fs::create_dir_all(&notes).unwrap();
+        let notes = notes.join("notes.md");
+        std::fs::write(&notes, "Tests: pnpm test.").unwrap();
+        h.say("first").await;
+
+        let prompt = h.system_prompt().await.unwrap();
+        let told = prompt.find(&told_notes("Tests: pnpm test."));
+        let chat = prompt.find("\n\nThis chat:\n");
+        assert!(
+            told.is_some() && chat < told,
+            "the chat's part tells them: {prompt}"
+        );
+
+        std::fs::write(&notes, "Tests: cargo test.").unwrap();
+        h.say("second").await;
+        assert_eq!(h.request_messages(1)[0]["content"], prompt.as_str());
+
+        h.chat.compact(h.user, SESSION, None).await.unwrap();
+        h.chat.wait_for_turn(SESSION).await;
+        let Some(ChatEntry::System { text, snapshot, .. }) =
+            h.full_transcript_of(SESSION).await.pop()
+        else {
+            panic!("a fresh system entry follows the compaction");
+        };
+        assert!(text.contains(&told_notes("Tests: cargo test.")), "{text}");
+        assert_eq!(snapshot.reloaded, ["the notes in .director/notes.md"]);
+    }
+
+    /// A manager whose notes can't be read (none are written yet) is told why, and a worker in
+    /// the same folder isn't told the manager's notes.
+    #[tokio::test]
+    async fn a_manager_without_notes_is_told_why_and_a_worker_in_its_folder_isnt_told_them() {
+        let h = harness(vec![]).await;
+        let ws = give_folder(&h).await;
+        make_manager(&h).await;
+        let (manager, _) = h.chat.session_context(SESSION).await.unwrap();
+        assert_eq!(
+            context::system_parts(&manager).chat.split("\n\n").nth(1),
+            Some(
+                "Your notes, .director/notes.md in your first folder, weren't read: \
+                 .director/notes.md does not exist."
+            )
+        );
+
+        let notes = std::path::Path::new(&ws).join(".director");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("notes.md"), "Tests: pnpm test.").unwrap();
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        let folders = json!([ws]).to_string();
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET folders = ?1 WHERE id = ?2",
+                rusqlite::params![folders, worker],
+            )
+        })
+        .await
+        .unwrap();
+        let (hired, _) = h.chat.session_context(worker).await.unwrap();
+        assert_eq!(hired.snapshot.manager_notes, None);
+        assert!(!context::system_parts(&hired).concat().contains("pnpm test"));
     }
 
     /// A compaction reloads the notes, the wiki's index and the machines' About lines, which
