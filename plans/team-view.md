@@ -2,7 +2,8 @@
 
 Status: approved 2026-11-21 with one change: no one-manager-per-project rule (Decisions). Built
 on branch `team-view`; the checks and the paid check passed; merged, pushed and deployed
-2026-11-21 04:33 UTC as director-0.1.0-521085334a (Progress).
+2026-11-21 04:33 UTC as director-0.1.0-521085334a (Progress). Then, at the user's sketch, the team
+view moved to a page of its own, `/team/:id` (Decisions, "Pick 4 reversed").
 
 ## Goal
 
@@ -545,6 +546,22 @@ Picks 1, 2, 4, 5 and 6 approved, the paid check included. Pick 3 replaced: no on
 all. The user: "sometimes 2 subteams might need to work on the same project, managed by two
 different agents. It's all up to the director, which I will try to keep as a frontier model."
 
+**Pick 4 reversed after the deploy** (2026-11-21, the user's sketch: waterfall on top; below, the
+agent list over a chat, then Tasks, then Events). The user: "I don't think these things should be
+in the chat screen." So option A:
+
+- The team view is a page of its own, `/team/:id`: the tree `:id` is in, from its root, with `:id`
+  chosen, the chosen agent's chat as the mini chat bottom left. Tasks and Events are columns of
+  their own instead of two tabs.
+- The Agents page's cards and their hire rows open it.
+- A chat is a chat again. Its top bar links to its team while the tree has a hire ("Team"), and
+  the team page links back to the chosen agent's chat ("Chat"). That replaces the Team toggle and
+  its pref.
+- Read from "add a third tab on the right for the task list": the chat's right sidebar gets a
+  Tasks tab after Config and Tools, the chat's own list nested down its hires'.
+- Read from "even from a director, to all its managers and workers": every agent's team page shows
+  the whole tree from its root, not the subtree below the agent.
+
 ## Open questions as asked (my pick first)
 
 1. **The sidebar's levels.** I read "Machine → Project → Dir" as machine → project folder → the
@@ -625,3 +642,13 @@ different agents. It's all up to the director, which I will try to keep as a fro
   web build's chat page served. Rollback: point `/opt/director/current` at
   director-0.1.0-008e447889 first, then `restore.sh` with that snapshot; anything written after
   the upgrade is lost.
+- 2026-11-21: the team page ("Pick 4 reversed" in Decisions) built on branch `team-page`
+  (0d4638a, web and docs only: no migration, no API change). `pnpm check` passed (Rust 997 +
+  152 + 22 + 1, web 116, clippy, build). The walk (scratchpad `team-page/shots.mjs`, headless
+  Edge on the e2e's QA data at 7797, light and dark): 47 checks passed. They cover the Agents
+  page's links to `/team/:id`, the three columns at 1512 px and Tasks over Events at 1100 px, the
+  manager's tasks matching the team API, choosing a worker with the stream kept, Back, the chat
+  page with no team parts and its Team link, the Tasks tab on a manager's and the Director's chat,
+  the lit chat in the list, the phone's four panels, no sideways scroll and no page errors. On the
+  code before this change the walk fails at its first check (the cards link to `/chat/1` and
+  `/chat/2`).
