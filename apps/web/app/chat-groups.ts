@@ -1,7 +1,7 @@
 import type { Machine } from "./bindings/Machine";
 import type { Session } from "./bindings/Session";
 import { folderName, folderParent } from "./folder-picker.ts";
-import { hirersOf, waitsForYou } from "./needs-you.ts";
+import { archivedIn, hirersOf, waitsForYou } from "./needs-you.ts";
 import { type Dot, NEEDS_YOU, sessionDot } from "./status.ts";
 
 /**
@@ -100,10 +100,15 @@ export function chatGroups(sessions: readonly Session[], machines: readonly Pick
     if (session.parent_id !== null) children.set(session.parent_id, [...(children.get(session.parent_id) ?? []), session]);
   }
   const hirers = hirersOf(sessions);
+  const archived = archivedIn(sessions);
   const titles = new Map(sessions.map((session) => [session.id, session.title]));
+  // An archived agent was stopped: it adds nothing to its chat's dot.
   const chats = sessions
     .filter((session) => session.parent_id === null)
-    .map((session): Chat => ({ session, dot: treeDot(treeOf(session, children), hirers, titles) }))
+    .map((session): Chat => ({
+      session,
+      dot: treeDot(treeOf(session, children).filter((member) => !archived.has(member.id)), hirers, titles),
+    }))
     .sort(newestFirst);
 
   const groups: ChatGroups = { starred: [], director: [], machines: [], archived: [] };

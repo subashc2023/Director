@@ -6,11 +6,12 @@ import type { BoardAgent } from "../bindings/BoardAgent";
 import type { Decision } from "../bindings/Decision";
 import type { HeldAsk } from "../bindings/HeldAsk";
 import type { WikiPages } from "../bindings/WikiPages";
+import { ChatMenu } from "../chat-menu";
 import { folderName } from "../folder-picker";
 import { reviewLabel, ROLE_NAMES } from "../labels";
 import { compactTokens, timeAgo } from "../format";
 import { Markdown } from "../markdown-view";
-import { type Card, cards, projectHue, share } from "../projects";
+import { archivedIds, type Card, cards, projectHue, share } from "../projects";
 import { boardDot, PAUSED } from "../status";
 import { StatusDot } from "../status-dot";
 import { Loaded, useAction, useLoad } from "../load";
@@ -50,7 +51,20 @@ export default function Agents() {
   if (page.status !== "ready") return <Loaded what="the agents" state={page} retry={reload} />;
   const { board, asks } = page.data;
   const titles = new Map(board.agents.map((agent) => [agent.id, agent.title]));
-  const paused = board.agents.flatMap((agent) => (agent.state.kind === "paused" ? [{ agent, why: agent.state.why }] : []));
+  const archived = archivedIds(board.agents);
+  const paused = board.agents.flatMap((agent) =>
+    agent.state.kind === "paused" && !archived.has(agent.id) ? [{ agent, why: agent.state.why }] : [],
+  );
+  const listed = cards(board.agents);
+  const active = listed.filter((card) => !card.archived);
+  const gone = listed.filter((card) => card.archived);
+  const grid = (shown: Card[]) => (
+    <div className="agent-grid">
+      {shown.map((card) => (
+        <AgentCard key={card.agent.id} card={card} all={board.agents} titles={titles} />
+      ))}
+    </div>
+  );
   return (
     <div className="agents-page">
       <section>
@@ -77,11 +91,15 @@ export default function Agents() {
         {board.agents.length === 0 ? (
           <p className="muted">No agents yet. The Director hires them as it works.</p>
         ) : (
-          <div className="agent-grid">
-            {cards(board.agents).map((card) => (
-              <AgentCard key={card.agent.id} card={card} all={board.agents} titles={titles} />
-            ))}
-          </div>
+          <>
+            {grid(active)}
+            {gone.length > 0 && (
+              <details className="archived-cards">
+                <summary>Archived ({gone.length})</summary>
+                {grid(gone)}
+              </details>
+            )}
+          </>
         )}
         {board.idle_left_out > 0 && <p className="muted small">{board.idle_left_out} idle for a week, not listed.</p>}
         {board.past_the_cap > 0 && <p className="muted small">{board.past_the_cap} more past the first 200.</p>}
@@ -181,7 +199,10 @@ function AskCard({ ask, decided }: { ask: HeldAsk; decided: () => void }) {
  * it was last active.
  */
 function AgentCard({ card, all, titles }: { card: Card; all: BoardAgent[]; titles: Map<number, string> }) {
+  const { sessions } = useShell();
   const { agent, hires, project } = card;
+  const chats = sessions.status === "ready" ? sessions.data : [];
+  const chat = chats.find((session) => session.id === agent.id);
   const dot = boardDot(agent.state, titles);
   const kind = agent.agent_type ?? ROLE_NAMES[agent.role];
   const name = project !== null ? folderName(project) : agent.role === "foreman" ? "Director" : kind;
@@ -193,9 +214,10 @@ function AgentCard({ card, all, titles }: { card: Card; all: BoardAgent[]; title
       <div className="card-head">
         <span className="card-name">{name}</span>
         <span className="card-state small">
-          {dot !== null && <StatusDot dot={dot} />}
-          {dot?.label ?? "Idle"}
+          {!card.archived && dot !== null && <StatusDot dot={dot} />}
+          {card.archived ? "Archived" : (dot?.label ?? "Idle")}
         </span>
+        {chat !== undefined && <ChatMenu chat={chat} all={chats} />}
       </div>
       {place.length > 0 && <div className="card-path muted small">{place.join(" · ")}</div>}
       <Link className="card-title" to={`/chat/${agent.id}`}>

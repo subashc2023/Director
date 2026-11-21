@@ -13,7 +13,7 @@ import type { SupplySource } from "./bindings/SupplySource";
 import type { TeamSpend } from "./bindings/TeamSpend";
 import type { Use } from "./bindings/Use";
 import { ledgerTokens, timeAgo } from "./format";
-import { deleteQuestion, tree } from "./left-sidebar";
+import { deleteQuestion, tree } from "./chat-menu";
 import { formatUsd } from "./money";
 import { useShell } from "./shell-state";
 import { Loaded, useAction, useLoad } from "./load";

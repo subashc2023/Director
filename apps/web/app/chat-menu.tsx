@@ -1,0 +1,117 @@
+import { Archive, Ellipsis, Star, StarOff, Trash } from "lucide-react";
+import { useEffect, useId, useRef, useState } from "react";
+import { useLocation, useNavigate } from "react-router";
+import { api, json } from "./api";
+import type { Session } from "./bindings/Session";
+import type { SessionUpdate } from "./bindings/SessionUpdate";
+import { ICON_SIZE } from "./icons";
+import { errorText } from "./load";
+import { useShell } from "./shell-state";
+
+/** A chat and how deep it is under the chat nobody hired at its tree's top. */
+type Row = { session: Session; depth: number };
+
+/** `chat` and its tree: depth first, with each agent's agents in the order hired. */
+export function tree(sessions: Session[], chat: Session): Row[] {
+  const rows: Row[] = [];
+  const add = (session: Session, depth: number) => {
+    rows.push({ session, depth });
+    sessions
+      .filter((s) => s.parent_id === session.id)
+      .sort((a, b) => a.id - b.id)
+      .forEach((child) => add(child, depth + 1));
+  };
+  add(chat, 0);
+  return rows;
+}
+
+/** What deleting `chat` asks first, naming the agents it hired, which go with it. */
+export function deleteQuestion(chat: Session, all: Session[]): string {
+  const hires = tree(all, chat).length - 1;
+  const also = hires === 0 ? "" : hires === 1 ? " and the agent it hired" : ` and the ${hires} agents it hired`;
+  return `Delete "${chat.title}"${also}? This can't be undone.`;
+}
+
+/**
+ * The menu of a chat or an agent, in the chat list and on the Agents page and team view's cards:
+ * Archive or Unarchive for any, which stops it and what is below it; Star and Delete only for a
+ * chat you started, whose hires go with it. Delete asks first.
+ */
+export function ChatMenu({ chat, all }: { chat: Session; all: Session[] }) {
+  const { refreshSessions } = useShell();
+  const navigate = useNavigate();
+  const { pathname } = useLocation();
+  const id = useId();
+  const button = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  const [error, setError] = useState<string | null>(null);
+  const yours = chat.parent_id === null;
+
+  // The menu opens in the top layer, so it is placed under its button when it opens.
+  useEffect(() => {
+    const element = menu.current;
+    if (element === null) return;
+    const place = (event: Event) => {
+      if ((event as ToggleEvent).newState !== "open" || button.current === null) return;
+      const box = button.current.getBoundingClientRect();
+      element.style.top = `${box.bottom + 4}px`;
+      element.style.left = `${box.left}px`;
+    };
+    element.addEventListener("beforetoggle", place);
+    return () => element.removeEventListener("beforetoggle", place);
+  }, []);
+
+  async function act(change: () => Promise<unknown>) {
+    setError(null);
+    try {
+      await change();
+      menu.current?.hidePopover();
+      refreshSessions();
+    } catch (cause) {
+      setError(errorText(cause));
+    }
+  }
+  const mark = (fields: Pick<SessionUpdate, "starred" | "archived">) => {
+    const update: SessionUpdate = { model: null, hidden_toolsets: null, tool_policies: null, provider: null, ...fields };
+    return act(() => api<Session>(`/sessions/${chat.id}`, json("PATCH", update)));
+  };
+  const remove = () => {
+    if (!window.confirm(deleteQuestion(chat, all))) return;
+    void act(async () => {
+      await api<void>(`/sessions/${chat.id}`, { method: "DELETE" });
+      // The open chat went with it: show a new one instead.
+      if (tree(all, chat).some(({ session }) => pathname === `/chat/${session.id}`)) void navigate("/chat");
+    });
+  };
+
+  return (
+    <>
+      <button type="button" ref={button} className="nav-more" popoverTarget={id} aria-label={`${chat.title}: menu`}>
+        <Ellipsis size={ICON_SIZE.menu} aria-hidden="true" />
+      </button>
+      <div id={id} popover="auto" ref={menu} className="menu anchored" aria-label="Chat menu">
+        {yours && (
+          <button type="button" onClick={() => void mark({ starred: !chat.starred })}>
+            {chat.starred ? <StarOff size={ICON_SIZE.menu} aria-hidden="true" /> : <Star size={ICON_SIZE.menu} aria-hidden="true" />}
+            {chat.starred ? "Unstar" : "Star"}
+          </button>
+        )}
+        <button type="button" onClick={() => void mark({ archived: !chat.archived })}>
+          <Archive size={ICON_SIZE.menu} aria-hidden="true" />
+          {chat.archived ? "Unarchive" : "Archive"}
+        </button>
+        {yours && (
+          <button type="button" onClick={remove}>
+            <Trash size={ICON_SIZE.menu} aria-hidden="true" />
+            Delete
+          </button>
+        )}
+        {error && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
+      </div>
+    </>
+  );
+}

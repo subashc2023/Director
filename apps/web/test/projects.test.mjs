@@ -1,7 +1,7 @@
 // Tests for the Agents page's cards (app/projects.ts).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { cards, projectHue, share } from "../app/projects.ts";
+import { archivedIds, cards, projectHue, share } from "../app/projects.ts";
 
 /** An agent as the board lists it, idle and hired by nobody unless told otherwise. */
 const agent = (id, fields) => ({
@@ -16,6 +16,7 @@ const agent = (id, fields) => ({
   machine: null,
   folders: [],
   state: { kind: "idle" },
+  archived: false,
   budget: null,
   spent: null,
   last_active: "2026-11-20T09:00:00.000Z",
@@ -55,6 +56,23 @@ test("a card for each Director chat and manager, its hires as rows; what needs y
   assert.equal(cards(held)[0].needsYou, false);
   const paused = [agent(1, { role: "foreman", state: { kind: "paused", why: "budget" } })];
   assert.equal(cards(paused)[0].needsYou, true);
+});
+
+test("archived agents fold to the end and need nothing, with what is below them", () => {
+  const board = [
+    agent(1, { role: "foreman" }),
+    agent(2, { role: "manager", hired_by: 1, level: 1, archived: true, state: { kind: "paused", why: "stopped" } }),
+    // Below an archived manager, so archived with it though not marked.
+    agent(3, { hired_by: 2, level: 2, state: { kind: "asking", call_id: "c", held_by: null } }),
+    agent(4, { role: "manager", folders: ["C:\\p"], state: { kind: "paused", why: "budget" } }),
+  ];
+  assert.deepEqual([...archivedIds(board)], [2, 3]);
+  const shown = cards(board).map((card) => [card.agent.id, card.needsYou, card.archived]);
+  assert.deepEqual(shown, [
+    [4, true, false],
+    [1, false, false],
+    [2, false, true],
+  ]);
 });
 
 test("a meter's share is clamped, and none without a whole", () => {

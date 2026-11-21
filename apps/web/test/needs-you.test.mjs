@@ -13,6 +13,7 @@ const session = (fields) => ({
   awaiting_approval: null,
   awaiting_with: null,
   running: false,
+  archived: false,
   ...fields,
 });
 
@@ -35,6 +36,17 @@ test("a paused agent counts, unless a turn runs in it or an ask waits in it", ()
   assert.equal(needsYou([boss, worker({ running: true })]), 0);
   // One chat, one count: its ask, not its pause.
   assert.equal(needsYou([boss, worker({ awaiting_approval: "call-1" })]), 1);
+});
+
+test("an archived agent, and everything below it, waits for nothing", () => {
+  const boss = session({});
+  const manager = session({ role: "manager", parent_id: boss.id, archived: true, paused: "stopped" });
+  const worker = session({ role: "worker", parent_id: manager.id, awaiting_approval: "call-1" });
+  assert.equal(needsYou([boss, manager, worker]), 0);
+  assert.equal(needsYou([boss, { ...manager, archived: false }, worker]), 2);
+  // A chat you started that is archived, with the ask of a hire under it.
+  const old = session({ archived: true });
+  assert.equal(needsYou([old, session({ role: "worker", parent_id: old.id, awaiting_approval: "call-2" })]), 0);
 });
 
 test("a chat with the Director counts as paused only once it has hired someone", () => {

@@ -7,11 +7,28 @@ import type { Session } from "./bindings/Session";
  *
  * An ask is yours while no agent holds it (`awaiting_with`). A paused agent counts when no turn
  * runs in it and no ask waits in it, and when the board lists it: a chat with the Director that
- * hired no one is just a chat, so it is left out.
+ * hired no one is just a chat, so it is left out. An archived agent, and everything below it, was
+ * stopped and waits for nothing.
  */
 export function needsYou(sessions: Session[]): number {
   const hirers = hirersOf(sessions);
-  return sessions.filter((session) => waitsForYou(session, hirers)).length;
+  const archived = archivedIn(sessions);
+  return sessions.filter((session) => !archived.has(session.id) && waitsForYou(session, hirers)).length;
+}
+
+/** The ids of the sessions the user archived and of every session below one (`Session.archived`, up the hirers). */
+export function archivedIn(sessions: readonly Session[]): Set<number> {
+  const byId = new Map(sessions.map((session) => [session.id, session]));
+  const archived = new Set<number>();
+  for (const session of sessions) {
+    for (let at: Session | undefined = session; at !== undefined; at = at.parent_id === null ? undefined : byId.get(at.parent_id)) {
+      if (at.archived) {
+        archived.add(session.id);
+        break;
+      }
+    }
+  }
+  return archived;
 }
 
 /** The ids of the chats that hired someone. */

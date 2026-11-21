@@ -31,8 +31,10 @@ export interface Card {
   hires: BoardAgent[];
   /** Its project, a manager's first folder; null for the Director and a worker. */
   project: string | null;
-  /** It or one of its hires waits for you: an ask you hold, or a pause. */
+  /** It or one of its hires waits for you: an ask you hold, or a pause. Never for an archived card. */
   needsYou: boolean;
+  /** The user archived it, or an agent above it: it was stopped. */
+  archived: boolean;
 }
 
 /** Waits for the user: an ask nobody below them holds, or a pause, which a message ends. */
@@ -41,25 +43,44 @@ function waitsForYou(agent: BoardAgent): boolean {
 }
 
 /**
+ * The ids of the agents the user archived and of every agent below them. `BoardAgent::archived`
+ * marks only the one archived, so the rest are found through their hirers (`agents` is depth first).
+ */
+export function archivedIds(agents: readonly BoardAgent[]): Set<number> {
+  const archived = new Set<number>();
+  for (const agent of agents) {
+    if (agent.archived || (agent.hired_by !== null && archived.has(agent.hired_by))) archived.add(agent.id);
+  }
+  return archived;
+}
+
+/**
  * The board's agents as cards: one for each chat with the Director and each manager, yours or
  * hired; a worker is a row in its hirer's card, or has a card of its own when its hirer isn't
  * listed. Cards that need you come first, the rest in the board's order (the most recently active
- * tree first).
+ * tree first), and the archived ones last.
  */
 export function cards(agents: readonly BoardAgent[]): Card[] {
   const listed = new Set(agents.map((agent) => agent.id));
+  const archived = archivedIds(agents);
   const all = agents
     .filter((agent) => agent.role !== "worker" || agent.hired_by === null || !listed.has(agent.hired_by))
     .map((agent): Card => {
       const hires = agents.filter((other) => other.hired_by === agent.id);
+      const gone = archived.has(agent.id);
       return {
         agent,
         hires,
         project: agent.role === "manager" ? (agent.folders[0] ?? null) : null,
-        needsYou: [agent, ...hires].some(waitsForYou),
+        needsYou: !gone && [agent, ...hires].some((member) => !archived.has(member.id) && waitsForYou(member)),
+        archived: gone,
       };
     });
-  return [...all.filter((card) => card.needsYou), ...all.filter((card) => !card.needsYou)];
+  return [
+    ...all.filter((card) => card.needsYou),
+    ...all.filter((card) => !card.needsYou && !card.archived),
+    ...all.filter((card) => card.archived),
+  ];
 }
 
 /** `part` of `whole`, from 0 to 1, for a meter; null without a whole to measure against. */

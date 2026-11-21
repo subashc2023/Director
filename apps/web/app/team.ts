@@ -8,6 +8,7 @@ import type { TeamWhat } from "./bindings/TeamWhat";
 import { compactTokens, formatDuration } from "./format.ts";
 import { ROLE_NAMES } from "./labels.ts";
 import { formatCost } from "./money.ts";
+import { archivedIds } from "./projects.ts";
 
 /**
  * The team view's data work (`plans/team-view.md`, Part 2): a tree's agents as timeline rows, its
@@ -52,15 +53,6 @@ export function mergeTeam(prev: Team | null, next: Team, fresh: boolean): Team {
 }
 
 // ---- Agents ----
-
-/** The ids of the agents the user archived and of every agent below them (`agents` is depth first). */
-export function archivedIds(agents: readonly BoardAgent[]): Set<number> {
-  const archived = new Set<number>();
-  for (const agent of agents) {
-    if (agent.archived || (agent.hired_by !== null && archived.has(agent.hired_by))) archived.add(agent.id);
-  }
-  return archived;
-}
 
 /** What an agent is: its type, else its role. */
 export function kindOf(agent: Pick<BoardAgent, "agent_type" | "role">): string {

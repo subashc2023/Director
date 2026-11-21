@@ -1194,8 +1194,30 @@ main[data-fill] {
   opacity: 0;
 }
 
-.nav-row:is(:hover, :focus-within, :has(:popover-open)) .nav-more {
+.nav-row:is(:hover, :focus-within, :has(:popover-open)) .nav-more,
+.agent-card:is(:hover, :focus-within, :has(:popover-open)) .nav-more {
   opacity: 1;
+}
+
+/* On a card the button sits over the title's stretched link, in the card's head. */
+.agent-card .nav-more {
+  position: relative;
+  margin: calc(-1 * var(--space-2)) calc(-1 * var(--space-3)) calc(-1 * var(--space-2)) 0;
+}
+
+.card-head .card-state {
+  margin-left: auto;
+}
+
+/* The Agents page's archived cards, folded under their count. */
+.archived-cards {
+  margin-top: var(--space-7);
+}
+
+.archived-cards > summary {
+  margin-bottom: var(--space-6);
+  color: var(--fg-muted);
+  cursor: pointer;
 }
 
 .nav-more:hover {
