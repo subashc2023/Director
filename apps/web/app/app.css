@@ -3492,41 +3492,69 @@ dialog.sheet::backdrop {
 }
 
 /*
- * The team view (team-view.tsx, routes/chat-session.tsx). Without a team the page's wrappers
- * vanish, so the chat is laid out as it always was. With one: the timeline on top, then the agents
- * and the chosen agent's chat on the left and Tasks and Events on the right.
+ * The team page (team-view.tsx, routes/team.tsx): the timeline on top; below, the agents as cards
+ * over the chosen agent's chat, then Tasks, then Events, a column each. A narrow page puts Tasks
+ * over Events.
  */
 
-.chat-page,
-.chat-page .team-lower,
-.chat-page .team-chat {
-  display: contents;
-}
-
-.chat-page[data-team] {
+.team-page {
   display: flex;
   flex: 1;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  container-type: inline-size;
 }
 
-.chat-page[data-team] .team-lower {
+.team-lower {
   display: grid;
   flex: 1;
-  grid-template-columns: minmax(0, 1fr) minmax(18rem, 28rem);
+  grid-template-columns: minmax(0, 5fr) minmax(0, 3fr) minmax(0, 4fr);
   min-height: 0;
 }
 
-.chat-page[data-team] .team-chat {
+.team-chat,
+.team-column {
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+}
+
+.team-chat,
+.team-tasks {
   border-right: 1px solid var(--line);
 }
 
-.team-toggle {
+.team-column {
+  background: var(--surface);
+}
+
+@container (width < 64rem) {
+  .team-lower {
+    grid-template-columns: minmax(0, 1fr) minmax(16rem, 24rem);
+    grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+  }
+
+  .team-chat {
+    grid-row: 1 / -1;
+  }
+
+  .team-tasks {
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+}
+
+.team-wait {
+  flex: none;
+  margin: 0;
+  padding: var(--space-3) var(--space-6);
+  border-bottom: 1px solid var(--line);
+}
+
+/* The top bar's way between a chat and its team. */
+.team-link {
   display: inline-flex;
   flex: none;
   align-items: center;
@@ -3536,12 +3564,8 @@ dialog.sheet::backdrop {
   font-size: var(--text-sm);
 }
 
-.team-toggle[aria-pressed="true"] {
-  border-color: var(--accent);
-}
-
 /* The phone's panel picker; the wide layout shows every panel. */
-.chat-page > .segmented {
+.team-page > .segmented {
   display: none;
 }
 
@@ -3857,14 +3881,6 @@ dialog.sheet::backdrop {
   gap: var(--space-3);
 }
 
-.team-side {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-  background: var(--surface);
-}
-
 .team-list {
   display: flex;
   flex: 1;
@@ -3989,7 +4005,7 @@ dialog.sheet::backdrop {
 }
 
 @media (max-width: 719.98px) {
-  .chat-page[data-team] > .segmented {
+  .team-page > .segmented {
     display: flex;
     flex: none;
     padding: var(--space-3) var(--space-6);
@@ -3997,32 +4013,34 @@ dialog.sheet::backdrop {
     border-bottom: 1px solid var(--line);
   }
 
-  .chat-page[data-team] > .segmented label {
+  .team-page > .segmented label {
     flex: 1;
     text-align: center;
   }
 
-  .chat-page[data-team] .team-lower {
+  .team-lower {
     display: flex;
     flex-direction: column;
   }
 
-  .chat-page[data-team] .team-chat {
+  .team-chat,
+  .team-column {
     flex: 1;
     border-right: 0;
   }
 
-  .chat-page[data-team][data-panel="chat"] :is(.team-timeline, .team-cards, .team-side),
-  .chat-page[data-team][data-panel="team"] :is(.chat, .team-side),
-  .chat-page[data-team][data-panel="log"] :is(.team-timeline, .team-chat) {
+  .team-page[data-panel="team"] :is(.chat, .team-column),
+  .team-page[data-panel="chat"] :is(.team-timeline, .team-cards, .team-column),
+  .team-page[data-panel="tasks"] :is(.team-timeline, .team-chat, .team-events),
+  .team-page[data-panel="events"] :is(.team-timeline, .team-chat, .team-tasks) {
     display: none;
   }
 
-  .chat-page[data-team][data-panel="team"] .team-timeline {
+  .team-page[data-panel="team"] .team-timeline {
     max-height: none;
   }
 
-  .chat-page[data-team][data-panel="team"] :is(.team-lower, .team-chat) {
+  .team-page[data-panel="team"] :is(.team-lower, .team-chat) {
     flex: none;
   }
 

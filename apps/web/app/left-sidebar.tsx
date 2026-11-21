@@ -99,8 +99,8 @@ export function LeftSidebar() {
 /**
  * The chats you started, in groups (`chat-groups.ts`): starred, the Director's, a machine's with a
  * group for each project in it, then archived. Hires aren't listed: the chat they belong to is
- * lit while one is open, and its dot sums up its tree. Each group folds; the folded ones are in
- * the prefs.
+ * lit while one or its team page is open, and its dot sums up its tree. Each group folds; the
+ * folded ones are in the prefs.
  */
 function ChatList() {
   const { sessions, refreshSessions, machines, reloadMachines } = useShell();
@@ -118,7 +118,7 @@ function ChatList() {
   if (sessions.status === "ready" && machines.status !== "loading") {
     const all = sessions.data;
     const groups = chatGroups(all, machines.status === "ready" ? machines.data.machines : []);
-    const open = rootOf(all, Number(/^\/chat\/(\d+)/.exec(pathname)?.[1]))?.id;
+    const open = rootOf(all, Number(/^\/(?:chat|team)\/(\d+)/.exec(pathname)?.[1]))?.id;
     // In a flat list (starred, archived) a manager's project is named, as nothing else says it.
     const list = (chats: Chat[], flat: boolean) => (
       <ul className="nav-list">

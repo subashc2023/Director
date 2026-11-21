@@ -196,7 +196,7 @@ function AskCard({ ask, decided }: { ask: HeldAsk; decided: () => void }) {
  * A chat with the Director or a manager: its project (the left edge in the project's colour) and
  * machine, its state, title, kind, model and who started it, its spend against its budget, how full
  * and how cached its context is, the asks it holds, the agents it hired, its last report and when
- * it was last active.
+ * it was last active. Its title opens its team (`routes/team.tsx`), with it chosen.
  */
 function AgentCard({ card, all, titles }: { card: Card; all: BoardAgent[]; titles: Map<number, string> }) {
   const { sessions } = useShell();
@@ -220,7 +220,7 @@ function AgentCard({ card, all, titles }: { card: Card; all: BoardAgent[]; title
         {chat !== undefined && <ChatMenu chat={chat} all={chats} />}
       </div>
       {place.length > 0 && <div className="card-path muted small">{place.join(" · ")}</div>}
-      <Link className="card-title" to={`/chat/${agent.id}`}>
+      <Link className="card-title" to={`/team/${agent.id}`}>
         {agent.title}
       </Link>
       <div className="card-meta muted small">{[kind, agent.model, who].join(" · ")}</div>
@@ -285,14 +285,14 @@ function ContextLine({ agent }: { agent: BoardAgent }) {
   );
 }
 
-/** One of a card's hires: its state, type or role, title (a link to its chat) and spend. */
+/** One of a card's hires: its state, type or role, title (a link to its team, with it chosen) and spend. */
 function HireRow({ agent, titles }: { agent: BoardAgent; titles: Map<number, string> }) {
   const dot = boardDot(agent.state, titles);
   return (
     <li>
       <span className="hire-dot">{dot !== null && <StatusDot dot={dot} />}</span>
       <span className="tag">{agent.agent_type ?? ROLE_NAMES[agent.role]}</span>
-      <Link to={`/chat/${agent.id}`} title={agent.title}>
+      <Link to={`/team/${agent.id}`} title={agent.title}>
         {agent.title}
       </Link>
       <span className="muted">{agent.spent === null ? "" : formatUsd(agent.spent)}</span>

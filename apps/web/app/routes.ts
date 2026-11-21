@@ -10,6 +10,7 @@ export default [
     index("routes/home.tsx"),
     route("chat", "routes/chat.tsx"),
     route("chat/:id", "routes/chat-session.tsx"),
+    route("team/:id", "routes/team.tsx"),
     route("wiki", "routes/wiki.tsx"),
     route("agents", "routes/agents.tsx"),
     route("prompt", "routes/prompt.tsx"),

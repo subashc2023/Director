@@ -1,6 +1,6 @@
-import { Users } from "lucide-react";
+import { MessageSquare, Users } from "lucide-react";
 import { useEffect, type KeyboardEvent, type PointerEvent } from "react";
-import { Link, Outlet, redirect, useMatches } from "react-router";
+import { Link, Outlet, redirect, useLocation, useMatches } from "react-router";
 import { api } from "../api";
 import { Backdrop } from "../backdrop";
 import type { AuthState } from "../bindings/AuthState";
@@ -114,9 +114,11 @@ function Grid({
   passkeys,
   storage,
 }: Pick<Route.ComponentProps["loaderData"], "user" | "serverOwner" | "passkeys" | "storage">) {
-  const { leftOpen, rightOpen, team } = usePrefs();
+  const { leftOpen, rightOpen } = usePrefs();
   const { view, sessions, setBottomSlot, settings, setSettings, waiting } = useShell();
-  // The Team button shows while the open chat's tree has a hire (`routes/chat-session.tsx`).
+  // The team page (`routes/team.tsx`) links to the chosen agent's chat; a chat links to its team
+  // while its tree has a hire.
+  const onTeam = useLocation().pathname.startsWith("/team/");
   const hasTeam =
     sessions.status === "ready" && view?.session != null && teamRootOf(sessions.data, view.session.id) !== undefined;
   const matches = useMatches();
@@ -152,11 +154,15 @@ function Grid({
             Created {timeAgo(view.session.created_at)}
           </time>
         )}
-        {hasTeam && (
-          <button type="button" className="team-toggle" aria-pressed={team} onClick={() => setPrefs({ team: !team })}>
-            <Users size={ICON_SIZE.inline} aria-hidden="true" />
-            Team
-          </button>
+        {view?.session && (onTeam || hasTeam) && (
+          <Link className="button team-link" to={`/${onTeam ? "chat" : "team"}/${view.session.id}`}>
+            {onTeam ? (
+              <MessageSquare size={ICON_SIZE.inline} aria-hidden="true" />
+            ) : (
+              <Users size={ICON_SIZE.inline} aria-hidden="true" />
+            )}
+            {onTeam ? "Chat" : "Team"}
+          </Link>
         )}
       </div>
       <div className="corner tr">

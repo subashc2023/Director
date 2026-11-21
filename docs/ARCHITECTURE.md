@@ -1009,6 +1009,8 @@ Config changes its own.
   (`conversation.tsx`, `composer.tsx`). The Config tab shows a chat's allowance per message
   (editable) and what's spent since your message, or a hire's role, hirer and budget, and the agents
   it hired; its Tools are the Director's in a chat with it, for every chat (`right-sidebar.tsx`).
+  The Tasks tab shows the chat's task list, each task handed to a hire opening into the hire's own,
+  from its tree's team stream (`tasks-tab.tsx`).
   Settings → Director sets the allowance, who answers asks, the turns without you, the context
   limits and what compacts (Compaction, in The chat), and lists the notes, each opening in the wiki's editor. An
   open chat starts following its events when the list says a turn started there.
@@ -1025,13 +1027,15 @@ Config changes its own.
   budget or allowance, context against its model's window and the cache share, the asks it holds,
   its last report (three lines, as markdown) and when it was last active. Its left edge is its
   project's colour, one of the `glow-*` tokens by a hash of the folder's path; the Director's is a
-  plain line. A card's title opens its agent's chat, and its menu archives or unarchives any agent
+  plain line. A card's title and its hire rows open the team view with that agent chosen
+  (`/team/:id`), and a card's menu archives or unarchives any agent
   and stars or deletes a chat you started; archived cards fold under "Archived (n)" at the end. A
   chat you started with a folder is tagged with its project in the chat list and its top bar
   (`labels.ts` `projectName`).
-- **The team view** (`routes/chat-session.tsx`, `team-view.tsx`, `team.ts`, `team-stream.ts`,
-  `plans/team-view.md`): any chat whose tree has a hire opens in it, one view whichever agent of
-  the tree is open; the Team button in the top bar turns it off (a per-device pref). It follows
+- **The team view** (`routes/team.tsx`, `team-view.tsx`, `team.ts`, `team-stream.ts`,
+  `plans/team-view.md`): a page of its own, `/team/:id`, showing the tree agent `:id` is in from
+  its root, with `:id` chosen. The Agents page's cards open it; a chat whose tree has a hire links
+  to it from the top bar ("Team"), and it links back to the chosen agent's chat ("Chat"). It follows
   the tree's team stream (Agents: the team API), the whole window first and then only new events.
   At the top, the timeline: a row per agent, depth first, the archived folded into one, with its
   model calls (from `call_ms`; a call before migration 59 is "about"), reviews coloured by who
@@ -1040,13 +1044,13 @@ Config changes its own.
   briefs and reports that join its row to theirs show the hand-off. Idle gaps over two minutes
   are cut from the axis. "This run" starts at the newest message you sent; "All" is the tree's
   history. Below, on the left, the agents as cards (kind, project, state, model, tasks done and
-  the one being worked on, spend), over the chosen agent's chat; choosing a row, card or event
-  opens that agent's `/chat/:id` with the team parts kept. On the right, Tasks (the root's list,
-  each task handed to an agent opening into that agent's own) and Events: the window's spend
+  the one being worked on, spend), over the chosen agent's chat; choosing a row, card, task or
+  event opens that agent's `/team/:id` with the stream kept. Then a column each: Tasks (the root's
+  list, each task handed to an agent opening into that agent's own) and Events: the window's spend
   (models; Jev's screens; the reviews Jev passed on), then the events newest first, a tool call
   and its review in one row ("Jev 0.62 → reviewer … · medium risk · allowed", Jev's cost and the
-  reviewer's apart), filtered by kind or to the chosen agent. Under 720 px one of Chat, Team, and
-  Tasks and events shows at a time.
+  reviewer's apart), filtered by kind or to the chosen agent. A page under 64 rem puts Tasks over
+  Events; under 720 px one of Team, Chat, Tasks and Events shows at a time.
 
 ## Not built
 

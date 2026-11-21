@@ -1,15 +1,27 @@
-import { Brain, BrainOff, PanelRightClose, PanelRightOpen, Plane, SlidersHorizontal, Wrench, WrenchOff } from "lucide-react";
+import {
+  Brain,
+  BrainOff,
+  ListChecks,
+  PanelRightClose,
+  PanelRightOpen,
+  Plane,
+  SlidersHorizontal,
+  Wrench,
+  WrenchOff,
+} from "lucide-react";
 import { useId } from "react";
 import { openRight, setPrefs, usePrefs, type RightTab } from "./prefs";
 import { useShell, type ChatView } from "./shell-state";
 import { ConfigTab } from "./config-tab";
 import { Switch } from "./switch";
+import { TasksTab } from "./tasks-tab";
 import { allShown, setAllToolsets, ToolsTab, useToolsets } from "./tools-tab";
 import { ICON_SIZE } from "./icons";
 
 const TABS: { id: RightTab; label: string; icon: typeof Wrench }[] = [
   { id: "config", label: "Config", icon: SlidersHorizontal },
   { id: "tools", label: "Tools", icon: Wrench },
+  { id: "tasks", label: "Tasks", icon: ListChecks },
 ];
 
 /**
@@ -81,6 +93,7 @@ function RightPanel({ tab }: { tab: RightTab }) {
     >
       {tab === "config" && <ConfigTab view={view} />}
       {tab === "tools" && <ToolsTab view={view} />}
+      {tab === "tasks" && <TasksTab view={view} />}
     </div>
   );
 }

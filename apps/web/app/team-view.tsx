@@ -3,6 +3,7 @@ import { memo, useEffect, useId, useMemo, useRef, useState, type MouseEvent, typ
 import { Link } from "react-router";
 import type { BoardAgent } from "./bindings/BoardAgent";
 import type { TaskStatus } from "./bindings/TaskStatus";
+import type { Team } from "./bindings/Team";
 import { ChatMenu } from "./chat-menu";
 import { folderName } from "./folder-picker";
 import { formatDuration } from "./format";
@@ -336,8 +337,8 @@ const Chart = memo(function Chart({
 
 /**
  * The agents as cards in a strip, the chosen one lit: its role or type and project first, its
- * title, state, model (a rented attribute, so one quiet line), progress and spend. A card opens
- * its chat, and has the chat menu (Archive, and Star and Delete on a chat you started).
+ * title, state, model (a rented attribute, so one quiet line), progress and spend. A card chooses
+ * its agent, and has the chat menu (Archive, and Star and Delete on a chat you started).
  */
 export function TeamCards({ state, chosen }: { state: TeamState; chosen: number }) {
   const { sessions } = useShell();
@@ -368,7 +369,7 @@ export function TeamCards({ state, chosen }: { state: TeamState; chosen: number 
               </span>
               {chat !== undefined && <ChatMenu chat={chat} all={chats} />}
             </div>
-            <Link className="card-title" to={`/chat/${agent.id}`} aria-current={agent.id === chosen ? "true" : undefined}>
+            <Link className="card-title" to={`/team/${agent.id}`} aria-current={agent.id === chosen ? "true" : undefined}>
               {agent.title}
             </Link>
             <div className="card-state small">
@@ -385,21 +386,26 @@ export function TeamCards({ state, chosen }: { state: TeamState; chosen: number 
   );
 }
 
-type SideTab = "tasks" | "events";
-const SIDE_TABS: readonly { id: SideTab; text: string }[] = [
-  { id: "tasks", text: "Tasks" },
-  { id: "events", text: "Events" },
-];
-
-/** Tasks and Events, the team's lists, one at a time. */
-export function TeamSide({ state, chosen, onChoose }: { state: TeamState; chosen: number; onChoose: (id: number) => void }) {
-  const [tab, setTab] = useState<SideTab>("tasks");
+/** The team's task list, a column of its own: the root's list, nested down the tree. */
+export function TeamTasks({ state }: { state: TeamState }) {
   return (
-    <section className="team-side" aria-label="Tasks and events">
+    <section className="team-column team-tasks" aria-label="Tasks">
       <header className="tl-head">
-        <Segmented label="Show" options={SIDE_TABS} value={tab} onChange={setTab} />
+        <h2>Tasks</h2>
       </header>
-      {tab === "tasks" ? <Tasks state={state} /> : <Events state={state} chosen={chosen} onChoose={onChoose} />}
+      <TaskTree team={state.team} from={state.team.root} />
+    </section>
+  );
+}
+
+/** The team's events, a column of its own. */
+export function TeamEvents({ state, chosen, onChoose }: { state: TeamState; chosen: number; onChoose: (id: number) => void }) {
+  return (
+    <section className="team-column team-events" aria-label="Events">
+      <header className="tl-head">
+        <h2>Events</h2>
+      </header>
+      <Events state={state} chosen={chosen} onChoose={onChoose} />
     </section>
   );
 }
@@ -407,10 +413,12 @@ export function TeamSide({ state, chosen, onChoose }: { state: TeamState; chosen
 const TASK_ICONS: Record<TaskStatus, typeof Circle> = { pending: Circle, working: LoaderCircle, done: CircleCheck, dropped: Ban };
 const TASK_WORDS: Record<TaskStatus, string> = { pending: "To do", working: "Working", done: "Done", dropped: "Dropped" };
 
-/** The root's task list, each task handed to an agent opening into that agent's own list. */
-function Tasks({ state }: { state: TeamState }) {
-  const agents = agentsOf(state.team.agents);
-  const branch = useMemo(() => taskTree(agents, state.team.root), [state.team.agents, state.team.root]);
+/**
+ * Agent `from`'s task list, each task handed to an agent opening into that agent's own list: the
+ * team page's Tasks column (from the root) and a chat's Tasks tab (from its agent).
+ */
+export function TaskTree({ team, from }: { team: Team; from: number }) {
+  const branch = useMemo(() => taskTree(agentsOf(team.agents), from), [team.agents, from]);
   if (branch === null) return null;
   const empty = branch.items.length === 0 && branch.others.length === 0;
   return (
@@ -429,7 +437,7 @@ function TaskList({ branch, top = false }: { branch: TaskBranch; top?: boolean }
     <>
       {!top && (
         <div className="task-agent small">
-          <Link to={`/chat/${agent.id}`}>{tagOf(agent)}</Link>
+          <Link to={`/team/${agent.id}`}>{tagOf(agent)}</Link>
           {steps !== null ? <span>{steps}</span> : <span className="muted">{[dot?.label ?? "Idle", agent.title].join(" · ")}</span>}
         </div>
       )}
