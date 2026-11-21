@@ -21,9 +21,10 @@ that runs on each computer, wired together end to end. They support these featur
   thinking too); editing or retrying a message keeps the earlier versions, with arrows to switch
   between them. A message can carry images, PDFs and text files (attached, pasted or dropped; 10
   files, 25 MB), which go to the model in its own API's form, refused before sending when the model
-  can't read them; Claude Code and Codex chats take text only. Every chat is a chat with your one Director: they share its tool settings, the notes
-  it keeps (your standing instructions, what it knows of you and your setup, what it has learned)
-  and the team wiki. It hires managers and workers that report back to it, and each of your messages
+  can't read them; Claude Code and Codex chats take text only. Every chat is a chat with your one
+  Director: they share its tool settings, the notes it keeps (your standing instructions, what it
+  knows of you and your setup, what it has learned) and the team wiki. It hires managers and
+  workers that report back to it, and each of your messages
   lets a chat and its agents spend up to its allowance ($5 by default, Settings → Director) before
   it pauses for your next one. Managers hire managers and workers, down to six levels below the
   Director. An agent's tool call that needs a decision goes to the agent that hired it, which allows

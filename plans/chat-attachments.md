@@ -597,3 +597,14 @@ are each over the 200-line guide, which is why this is a plan.
   first file (the walk showed an empty title). Step 6 (ce1239b): backup.sh takes a lock, since
   the timer's run and upgrade.sh's can meet and one's pruning could remove another's new copies.
   Step 7: the docs.
+- 2026-11-21: step 8.
+  - `pnpm check` passed (directord 1027 tests, director-machine 175, web 122, the build).
+  - The free walk (headless Edge, QA daemon on 7797, a fake Ollama-dialect model): 24 checks,
+    then a restart removed exactly the deleted chat's 3 files. Its second run found that a send
+    cleared files attached while it was on its way; fixed in 40368bf, and the walk now holds a
+    send's answer back to check it (it fails on the build before the fix).
+  - Backups: 16 checks in a Debian container; pull-backup.ps1, 9 checks under PowerShell 7 and
+    Windows PowerShell 5.1 against a container standing in for the server.
+  - The paid check passed for $0.00206: z-ai/glm-5.3-flash on OpenRouter, Claude Haiku 5.5 and
+    GPT-5 nano each read the number in a picture (4817) and the heading on a PDF's page 2. No
+    machine with an Ollama vision model was tried.

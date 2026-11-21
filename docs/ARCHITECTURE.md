@@ -496,8 +496,9 @@ turned on at the computer, so a stolen login or a compromised server can't open 
   provider's (Anthropic's list, OpenRouter's catalog, the catalog entry OpenAI's model is priced
   as), else assumed to be 128,000 tokens; Ollama cuts long prompts itself at its own `num_ctx`,
   unseen. The estimate is the newest call's reported tokens since the last compaction plus
-  characters ÷ 4 of what came after and its files' estimates (Files, below). Every call a compaction makes counts in the spend and is held
-  against the budget first: the summary call on the entry, the calls before it as a tool's paid
+  characters ÷ 4 of what came after and its files' estimates (Files, below). Every call a
+  compaction makes counts in the spend and is held against the budget first: the summary call on
+  the entry, the calls before it as a tool's paid
   work (`tool_spend`, `compaction-<first kept>`); a summary call that writes no summary is stored
   as an empty reply, which no request sends, so it counts too.
 - **Recall after compaction** (`tools.rs`, `chat_store.rs`). Compaction removes nothing from
@@ -545,9 +546,9 @@ turned on at the computer, so a stolen login or a compromised server can't open 
   - **In every call.** `history` names a branch's files; each call reads them off the database's
     connection (`turn_call::with_files`), the newest first up to 100 files and 32 MB, and sends an
     older one as a line (`[a.pdf: not sent, past the 32.0 MB a call carries]`), as it does a file
-    of a kind the chat's model, changed since, is known not to read (a new one is refused). The context
-    estimate counts an image as 1,600 tokens, a PDF its bytes ÷ 25 (at least 4,000) and text its
-    characters ÷ 4. The compaction's transcript and the history tools name a message's files
+    of a kind the chat's model, changed since, is known not to read (a new one is refused). The
+    context estimate counts an image as 1,600 tokens, a PDF its bytes ÷ 25 (at least 4,000) and
+    text its characters ÷ 4. The compaction's transcript and the history tools name a message's files
     (`Attached: a.png, b.pdf`); a hire is told none of them, so a brief must carry what it needs.
 - **Star, archive and delete** (migration 43; migration 60 for archiving a hire). Starring and
   delete are for a chat nobody hired, whose hires go with it (400 on a hire, whose spend counts
