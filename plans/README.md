@@ -52,6 +52,7 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [subscription-workers](subscription-workers.md) | done | ARCHITECTURE: Machines (harnesses); docs/machines.md (Claude Code and Codex) |
 | [summaries](summaries.md) | deferred: proposed, never approved | none; nothing is built |
 | [superagent](superagent.md) | done | ARCHITECTURE: Agents, Tools and approvals, The chat (recall) |
+| [team-view](team-view.md) | active: built on branch `team-view`, not merged or deployed | ARCHITECTURE: Agents (the team API, re-briefing with a model), The chat (archive any agent, `call_ms`), Tools and approvals (`tasks`, `screen_nanos`), The web app |
 | [the-company](the-company.md) | done | ARCHITECTURE: Tools and approvals (asks go up), Agents |
 | [thinking-levels](thinking-levels.md) | done | ARCHITECTURE: Providers and models |
 | [tool-call-duration](tool-call-duration.md) | done | The code (`duration_ms` on a tool result, migration 14) and the plan |

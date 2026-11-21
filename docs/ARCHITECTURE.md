@@ -989,10 +989,13 @@ Config changes its own.
 
 ## The web app
 
-- **In the web app,** the chat list comes from the session list stream: starred chats, then the
-  rest, then Archived, folded, each with its tree below it and a dot for each agent working, asking,
-  paused or waiting (a timer or a background command), in the words the Agents page uses
-  (`status.ts`), and a menu to star, archive or delete it (`left-sidebar.tsx`). The bottom-right
+- **In the web app,** the left strip is Chat, Agents, Prompt and Wiki. The chat list comes from
+  the session list stream and holds only the chats you started, in groups that fold: Starred, the
+  Director's (no folder), a group for each machine with one for each project in it, and Archived
+  (`chat-groups.ts`). Hires aren't listed; a chat's dot stands for its whole tree, working,
+  asking, paused or waiting (a timer or a background command), in the words the Agents page uses
+  (`status.ts`), and an archived agent adds nothing to it. Its menu stars, archives or deletes it
+  (`chat-menu.tsx`, the same menu as the cards'). The bottom-right
   corner holds the open chat's Memory and Tools switches: a draft's Memory is its own to set and a
   chat keeps the one it started with; Tools shows or hides every toolset (`right-sidebar.tsx`). Replies, stored
   and streaming, and what a brief or a report says, render as markdown: `markdown.ts` parses with
@@ -1011,7 +1014,7 @@ Config changes its own.
   open chat starts following its events when the list says a turn started there.
 - **Needs you.** The count of asks the user holds (`awaiting_approval` with `awaiting_with` null)
   plus paused chats, computed in the browser from the session list stream with no request of its
-  own (`needsYou(sessions)`). It shows on the Agents item in the left strip, in the tab's title
+  own (`needsYou(sessions)`); an archived agent and everything below it count for nothing. It shows on the Agents item in the left strip, in the tab's title
   ("(2) Director") and, where the browser has it, as the installed app's badge
   (`navigator.setAppBadge`).
 - **The Agents page** (`routes/agents.tsx`, `projects.ts`, `plans/unified-director.md`): what
@@ -1022,8 +1025,28 @@ Config changes its own.
   budget or allowance, context against its model's window and the cache share, the asks it holds,
   its last report (three lines, as markdown) and when it was last active. Its left edge is its
   project's colour, one of the `glow-*` tokens by a hash of the folder's path; the Director's is a
-  plain line. A chat you started with a folder is tagged with its project in the chat list and
-  its top bar (`labels.ts` `projectName`).
+  plain line. A card's title opens its agent's chat, and its menu archives or unarchives any agent
+  and stars or deletes a chat you started; archived cards fold under "Archived (n)" at the end. A
+  chat you started with a folder is tagged with its project in the chat list and its top bar
+  (`labels.ts` `projectName`).
+- **The team view** (`routes/chat-session.tsx`, `team-view.tsx`, `team.ts`, `team-stream.ts`,
+  `plans/team-view.md`): any chat whose tree has a hire opens in it, one view whichever agent of
+  the tree is open; the Team button in the top bar turns it off (a per-device pref). It follows
+  the tree's team stream (Agents: the team API), the whole window first and then only new events.
+  At the top, the timeline: a row per agent, depth first, the archived folded into one, with its
+  model calls (from `call_ms`; a call before migration 59 is "about"), reviews coloured by who
+  decided (rules, Jev, Jev then the reviewer, not reviewed), tool runs, waits for a decision, and
+  a running turn growing on the daemon's clock. An agent waiting for its hires draws nothing: the
+  briefs and reports that join its row to theirs show the hand-off. Idle gaps over two minutes
+  are cut from the axis. "This run" starts at the newest message you sent; "All" is the tree's
+  history. Below, on the left, the agents as cards (kind, project, state, model, tasks done and
+  the one being worked on, spend), over the chosen agent's chat; choosing a row, card or event
+  opens that agent's `/chat/:id` with the team parts kept. On the right, Tasks (the root's list,
+  each task handed to an agent opening into that agent's own) and Events: the window's spend
+  (models; Jev's screens; the reviews Jev passed on), then the events newest first, a tool call
+  and its review in one row ("Jev 0.62 → reviewer … · medium risk · allowed", Jev's cost and the
+  reviewer's apart), filtered by kind or to the chosen agent. Under 720 px one of Chat, Team, and
+  Tasks and events shows at a time.
 
 ## Not built
 
