@@ -608,3 +608,6 @@ are each over the 200-line guide, which is why this is a plan.
   - The paid check passed for $0.00206: z-ai/glm-5.3-flash on OpenRouter, Claude Haiku 5.5 and
     GPT-5 nano each read the number in a picture (4817) and the heading on a PDF's page 2. No
     machine with an Ollama vision model was tried.
+- 2026-11-21: on a touch screen a message's buttons show only by holding its text, so a message of
+  files alone had no Edit or Retry. Its buttons now stay, without Copy (nothing to copy); checked
+  with touch emulated in headless Edge, failing on the build before.

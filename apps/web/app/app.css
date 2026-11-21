@@ -2798,8 +2798,9 @@ svg.lucide {
     user-select: none;
   }
 
-  /* The .visually-hidden rule, until focused. */
-  .user-message .msg-actions .icon-btn:not(:focus-visible),
+  /* The .visually-hidden rule, until focused. A message of files alone has no text to hold, so
+     its buttons stay. */
+  .user-message:not(.files-only) .msg-actions .icon-btn:not(:focus-visible),
   .reply-actions:not(:focus-within) {
     position: absolute;
     width: 1px;

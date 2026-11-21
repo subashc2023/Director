@@ -124,7 +124,7 @@ export function UserMessage({
   }
 
   return (
-    <div className="user-message">
+    <div className={entry.text === "" ? "user-message files-only" : "user-message"}>
       {entry.text !== "" && (
         <div className="msg user" {...hold}>
           {entry.text}
@@ -155,7 +155,7 @@ export function UserMessage({
             </button>
           </span>
         )}
-        <CopyButton text={entry.text} />
+        {entry.text !== "" && <CopyButton text={entry.text} />}
         <button
           type="button"
           className="icon-btn"
