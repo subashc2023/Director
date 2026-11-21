@@ -40,6 +40,13 @@ pub(super) struct Attaching {
     new: Vec<files::Checked>,
 }
 
+impl Attaching {
+    /// The first new file's name, as it's stored.
+    pub(super) fn first_name(&self) -> Option<&str> {
+        self.new.first().map(|file| file.name.as_str())
+    }
+}
+
 /// A message's files on their way to being stored with it (`Chat::send_message`).
 enum Files {
     Checked(Attaching),

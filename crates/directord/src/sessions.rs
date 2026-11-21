@@ -750,7 +750,8 @@ pub fn policies_patch(policies: &BTreeMap<String, Policy>) -> String {
 }
 
 /// The title of a session that starts with `text`: its first non-blank line, trimmed, cut to
-/// 80 characters with "…" after the cut. (`text` isn't blank: the daemon refuses blank messages.)
+/// 80 characters with "…" after the cut. (A first message of files alone is titled by its first
+/// file's name instead.)
 pub fn title_from(text: &str) -> String {
     let line = text
         .lines()

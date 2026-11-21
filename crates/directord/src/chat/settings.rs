@@ -388,7 +388,11 @@ impl Chat {
             )
             .await?;
 
-        let title = sessions::title_from(&input.text);
+        // A first message of files alone is titled by its first file.
+        let title = match attaching.first_name() {
+            Some(name) if input.text.trim().is_empty() => sessions::title_from(name),
+            _ => sessions::title_from(&input.text),
+        };
         let text = input.text;
         let autopilot = input.autopilot;
         let options = CallOptions {
@@ -834,6 +838,25 @@ mod tests {
         .await;
         assert_eq!(reply["session"]["model"], "vendor/model");
         assert_eq!(reply["session"]["title"], "short");
+
+        // A first message of files alone is titled by its first file, as it's stored.
+        let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "# Plan");
+        let file = json!({ "name": "C:\\notes\\plan.md", "data": data });
+        let (status, reply) = call(
+            &app,
+            Method::POST,
+            "/sessions",
+            Some(json!({ "text": " ", "files": [file] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(
+            (
+                &reply["session"]["title"],
+                &reply["entry"]["files"][0]["name"]
+            ),
+            (&json!("plan.md"), &json!("plan.md"))
+        );
         h.chat.wait_idle().await;
     }
 
