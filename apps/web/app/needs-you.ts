@@ -10,19 +10,22 @@ import type { Session } from "./bindings/Session";
  * hired no one is just a chat, so it is left out.
  */
 export function needsYou(sessions: Session[]): number {
-  const hirers = new Set(sessions.flatMap((session) => (session.parent_id === null ? [] : [session.parent_id])));
-  let waiting = 0;
-  for (const session of sessions) {
-    if (session.awaiting_approval !== null) {
-      if (session.awaiting_with === null) waiting += 1;
-    } else if (
-      session.paused !== null &&
-      !session.running &&
-      session.role !== null &&
-      (session.parent_id !== null || hirers.has(session.id))
-    ) {
-      waiting += 1;
-    }
-  }
-  return waiting;
+  const hirers = hirersOf(sessions);
+  return sessions.filter((session) => waitsForYou(session, hirers)).length;
+}
+
+/** The ids of the chats that hired someone. */
+export function hirersOf(sessions: readonly Session[]): Set<number> {
+  return new Set(sessions.flatMap((session) => (session.parent_id === null ? [] : [session.parent_id])));
+}
+
+/** Whether `session` counts in `needsYou`: `hirers` is `hirersOf` the account's sessions. */
+export function waitsForYou(session: Session, hirers: ReadonlySet<number>): boolean {
+  if (session.awaiting_approval !== null) return session.awaiting_with === null;
+  return (
+    session.paused !== null &&
+    !session.running &&
+    session.role !== null &&
+    (session.parent_id !== null || hirers.has(session.id))
+  );
 }

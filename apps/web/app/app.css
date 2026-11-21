@@ -1209,17 +1209,57 @@ main[data-fill] {
   }
 }
 
-/* Starred, and the folded Archived. */
-.nav-group,
-.nav-archived > summary {
-  margin: var(--space-6) var(--space-4) 0;
+/* A group of chats (chat-groups.ts): a machine holds its projects, one step in. */
+.nav-section {
+  margin-top: var(--space-4);
+}
+
+.nav-section[data-level="1"] {
+  margin-left: var(--space-4);
+}
+
+.nav-section .nav-list {
+  margin-top: 0;
+}
+
+.nav-fold {
+  margin: 0;
   font-size: var(--text-xs);
   font-weight: 600;
   color: var(--fg-muted);
 }
 
-.nav-archived > summary {
-  cursor: pointer;
+.nav-fold button {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  padding: var(--space-2) var(--space-4);
+  font: inherit;
+  color: inherit;
+  text-align: start;
+  background: none;
+  border: 0;
+}
+
+.nav-fold button:hover {
+  color: var(--fg);
+}
+
+.nav-fold button > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The disclosure arrow points right and turns down while its group is open. */
+.nav-fold .chevron {
+  flex: none;
+}
+
+.nav-fold button[aria-expanded="true"] .chevron {
+  transform: rotate(90deg);
 }
 
 .nav-meta {

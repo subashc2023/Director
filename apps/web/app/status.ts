@@ -23,7 +23,7 @@ export interface Dot {
 export const PAUSED: Record<Paused, string> = { stopped: "Stopped", unattended: "Out of turns", budget: "Out of budget" };
 
 const WORKING: Dot = { tone: "info", shape: "pulse", label: "Working" };
-const NEEDS_YOU: Dot = { tone: "accent", shape: "solid", label: "Needs you" };
+export const NEEDS_YOU: Dot = { tone: "accent", shape: "solid", label: "Needs you" };
 const WAITING: Dot = { tone: "muted", shape: "ring", label: "Waiting" };
 const paused = (why: Paused): Dot => ({ tone: "muted", shape: "solid", label: PAUSED[why] });
 /** An ask an agent holds for one of its hires, named by the holder's title. */

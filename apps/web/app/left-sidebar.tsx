@@ -2,6 +2,7 @@ import {
   Archive,
   BookOpen,
   ChartColumn,
+  ChevronRight,
   ChevronUp,
   Ellipsis,
   LogOut,
@@ -16,20 +17,20 @@ import {
   StarOff,
   Trash,
 } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { Link, NavLink, useLocation, useNavigate } from "react-router";
 import { api, json } from "./api";
 import type { Session } from "./bindings/Session";
 import type { SessionUpdate } from "./bindings/SessionUpdate";
 import type { Use } from "./bindings/Use";
 import type { User } from "./bindings/User";
+import { type Chat, chatGroups, rootOf } from "./chat-groups";
 import { timeAgo } from "./format";
 import { projectName } from "./labels";
 import { errorText, Loaded } from "./load";
 import { openLeft, setPrefs, usePrefs } from "./prefs";
 import type { SettingsTab } from "./settings-dialog";
 import { storageWarning } from "./storage";
-import { sessionDot } from "./status";
 import { StatusDot } from "./status-dot";
 import { PromptList } from "./prompt-list";
 import { WikiList } from "./wiki-list";
@@ -100,7 +101,7 @@ export function LeftSidebar() {
   );
 }
 
-/** A chat in the list, and how deep it is under the chat nobody hired at its tree's top. */
+/** A chat and how deep it is under the chat nobody hired at its tree's top. */
 type Row = { session: Session; depth: number };
 
 /** `chat` and its tree: depth first, with each agent's agents in the order hired. */
@@ -125,49 +126,54 @@ export function deleteQuestion(chat: Session, all: Session[]): string {
 }
 
 /**
- * Your chats with the Director, as the daemon orders them (newest first), each followed by its
- * tree: starred ones, then the rest, then archived ones, folded.
+ * The chats you started, in groups (`chat-groups.ts`): starred, the Director's, a machine's with a
+ * group for each project in it, then archived. Hires aren't listed: the chat they belong to is
+ * lit while one is open, and its dot sums up its tree. Each group folds; the folded ones are in
+ * the prefs.
  */
 function ChatList() {
-  const { sessions, refreshSessions } = useShell();
-  const list = (all: Session[], titles: Map<number, string>, chats: Session[]) => (
-    <ul className="nav-list">
-      {chats
-        .flatMap((chat) => tree(all, chat))
-        .map((row) => (
-          <ChatRow key={row.session.id} row={row} all={all} titles={titles} />
-        ))}
-    </ul>
+  const { sessions, refreshSessions, machines, reloadMachines } = useShell();
+  const { pathname } = useLocation();
+  const { collapsed } = usePrefs();
+  const fold = (key: string) =>
+    setPrefs({ collapsed: collapsed.includes(key) ? collapsed.filter((k) => k !== key) : [...collapsed, key] });
+  const group = (key: string, label: string, level: 0 | 1, body: ReactNode, path?: string) => (
+    <Group key={key} label={label} title={path} level={level} folded={collapsed.includes(key)} onFold={() => fold(key)}>
+      {body}
+    </Group>
   );
   let shown = null;
-  if (sessions.status === "ready") {
+  // The machines' names come with the chats: a group shouldn't be named for its id and then renamed.
+  if (sessions.status === "ready" && machines.status !== "loading") {
     const all = sessions.data;
-    const titles = new Map(all.map((s) => [s.id, s.title]));
-    const chats = all.filter((s) => s.parent_id === null);
-    const starred = chats.filter((s) => s.starred && !s.archived);
-    const archived = chats.filter((s) => s.archived);
+    const groups = chatGroups(all, machines.status === "ready" ? machines.data.machines : []);
+    const open = rootOf(all, Number(/^\/chat\/(\d+)/.exec(pathname)?.[1]))?.id;
+    // In a flat list (starred, archived) a manager's project is named, as nothing else says it.
+    const list = (chats: Chat[], flat: boolean) => (
+      <ul className="nav-list">
+        {chats.map((chat) => (
+          <ChatRow key={chat.session.id} chat={chat} all={all} flat={flat} open={chat.session.id === open} />
+        ))}
+      </ul>
+    );
     shown =
-      chats.length === 0 ? (
+      all.every((s) => s.parent_id !== null) ? (
         <p className="muted">No chats yet.</p>
       ) : (
         <>
-          {starred.length > 0 && (
-            <>
-              <h3 className="nav-group">Starred</h3>
-              {list(all, titles, starred)}
-            </>
+          {groups.starred.length > 0 && group("starred", "Starred", 0, list(groups.starred, true))}
+          {groups.director.length > 0 && group("director", "Director", 0, list(groups.director, false))}
+          {groups.machines.map((machine) =>
+            group(
+              machine.key,
+              machine.name,
+              0,
+              machine.projects.map((project) =>
+                group(project.key, project.label, 1, list(project.chats, false), project.path),
+              ),
+            ),
           )}
-          {list(
-            all,
-            titles,
-            chats.filter((s) => !s.starred && !s.archived),
-          )}
-          {archived.length > 0 && (
-            <details className="nav-archived">
-              <summary>Archived</summary>
-              {list(all, titles, archived)}
-            </details>
-          )}
+          {groups.archived.length > 0 && group("archived", "Archived", 0, list(groups.archived, true))}
         </>
       );
   }
@@ -178,18 +184,51 @@ function ChatList() {
         New chat
       </Link>
       <Loaded what="chats" state={sessions} retry={refreshSessions} />
+      <Loaded what="the machines" state={machines} retry={reloadMachines} />
       {shown}
     </>
   );
 }
 
-/** One chat in the list; a chat nobody hired has its menu beside it. */
-function ChatRow({ row: { session, depth }, all, titles }: { row: Row; all: Session[]; titles: Map<number, string> }) {
-  const dot = sessionDot(session, titles);
-  const project = projectName(session);
+/** A group's heading, a button that folds what is under it. */
+function Group({
+  label,
+  title,
+  level,
+  folded,
+  onFold,
+  children,
+}: {
+  label: string;
+  /** Shown on hover: a project's full path. */
+  title: string | undefined;
+  level: 0 | 1;
+  folded: boolean;
+  onFold: () => void;
+  children: ReactNode;
+}) {
+  const body = useId();
   return (
-    <li className="nav-row" style={{ paddingInlineStart: `${depth * 14}px` }}>
-      <NavLink to={`/chat/${session.id}`}>
+    <section className="nav-section" data-level={level}>
+      <h3 className="nav-fold">
+        <button type="button" aria-expanded={!folded} aria-controls={body} title={title} onClick={onFold}>
+          <ChevronRight className="chevron" size={ICON_SIZE.inline} aria-hidden="true" />
+          <span>{label}</span>
+        </button>
+      </h3>
+      <div id={body} hidden={folded}>
+        {children}
+      </div>
+    </section>
+  );
+}
+
+/** One chat you started: its dot sums up its tree; its menu is beside it. `open`: it, or an agent under it, is open. */
+function ChatRow({ chat: { session, dot }, all, flat, open }: { chat: Chat; all: Session[]; flat: boolean; open: boolean }) {
+  const project = flat ? projectName(session) : null;
+  return (
+    <li className="nav-row">
+      <NavLink to={`/chat/${session.id}`} className={({ isActive }) => (isActive || open ? "active" : "")}>
         <span className="nav-title">{session.title}</span>
         <span className="nav-meta muted">
           {project !== null && (
@@ -201,12 +240,12 @@ function ChatRow({ row: { session, depth }, all, titles }: { row: Row; all: Sess
           <time dateTime={session.updated_at}>{timeAgo(session.updated_at)}</time>
         </span>
       </NavLink>
-      {session.parent_id === null && <ChatMenu chat={session} all={all} />}
+      <ChatMenu chat={session} all={all} />
     </li>
   );
 }
 
-/** Star, archive or delete a chat nobody hired; its hires go with it. */
+/** Star, archive or delete a chat you started; its hires go with it. */
 function ChatMenu({ chat, all }: { chat: Session; all: Session[] }) {
   const { refreshSessions } = useShell();
   const navigate = useNavigate();

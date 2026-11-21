@@ -11,8 +11,8 @@ import {
 
 /**
  * Per-device preferences, kept in localStorage: the theme, how tool calls and the user's own
- * messages show, the chat width, which sidebars are open, how wide, and which right-hand tab is
- * showing.
+ * messages show, the chat width, which sidebars are open, how wide, which right-hand tab is
+ * showing, and which chat groups are folded.
  * Storage can be blocked or hold junk, so every read and write is guarded and falls back to the
  * defaults.
  */
@@ -45,6 +45,8 @@ export interface Prefs {
   leftWidth: number;
   rightWidth: number;
   rightTab: RightTab;
+  /** The keys of the chat list's folded groups (`chat-groups.ts`). */
+  collapsed: string[];
 }
 
 export const CHAT_WIDTH = { min: 36, max: 96, step: 4 } as const;
@@ -71,6 +73,7 @@ const DEFAULTS: Prefs = {
   leftWidth: 18,
   rightWidth: 24,
   rightTab: "config",
+  collapsed: ["archived"],
 };
 
 const STORAGE_KEY = "director.prefs";
@@ -96,6 +99,10 @@ function isToolStyle(value: unknown): value is ToolStyle {
 
 function isUserStyle(value: unknown): value is UserStyle {
   return USER_STYLES.some((style) => style === value);
+}
+
+function isKeys(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((key) => typeof key === "string");
 }
 
 function isPalette(mode: ThemeMode, value: unknown): value is string {
@@ -132,6 +139,7 @@ function parse(text: string | null): Prefs {
     leftWidth,
     rightWidth,
     rightTab,
+    collapsed,
   } = stored;
   return {
     theme: isTheme(theme) ? theme : DEFAULTS.theme,
@@ -149,6 +157,7 @@ function parse(text: string | null): Prefs {
     leftWidth: isSidebarWidth("left", leftWidth) ? leftWidth : DEFAULTS.leftWidth,
     rightWidth: isSidebarWidth("right", rightWidth) ? rightWidth : DEFAULTS.rightWidth,
     rightTab: isRightTab(rightTab) ? rightTab : DEFAULTS.rightTab,
+    collapsed: isKeys(collapsed) ? collapsed : DEFAULTS.collapsed,
   };
 }
 
