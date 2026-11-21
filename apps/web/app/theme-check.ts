@@ -11,7 +11,10 @@ const SURFACES: readonly TokenName[] = ["bg", "surface", "surface-2", "raised", 
 const SEGMENTS: readonly TokenName[] = ["seg-system", "seg-tools", "seg-messages"];
 /** A tool call's background when it is filled (running, ok or failed); its text and controls sit on it. */
 const TINTS: readonly TokenName[] = ["success-tint", "danger-tint", "info-tint"];
-/** The stops of the gradient that "Thinking" is written in: each one is text. */
+/**
+ * The stops of the gradient that "Thinking" is written in, each one text, and the projects'
+ * colours on the Agents page's cards (projects.ts), a mark that needs 3:1.
+ */
 const GLOWS: readonly TokenName[] = ["glow-1", "glow-2", "glow-3", "glow-4"];
 
 interface ContrastRule {

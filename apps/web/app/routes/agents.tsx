@@ -6,8 +6,11 @@ import type { BoardAgent } from "../bindings/BoardAgent";
 import type { Decision } from "../bindings/Decision";
 import type { HeldAsk } from "../bindings/HeldAsk";
 import type { WikiPages } from "../bindings/WikiPages";
+import { folderName } from "../folder-picker";
 import { reviewLabel, ROLE_NAMES } from "../labels";
-import { timeAgo } from "../format";
+import { compactTokens, timeAgo } from "../format";
+import { Markdown } from "../markdown-view";
+import { type Card, cards, projectHue, share } from "../projects";
 import { boardDot, PAUSED } from "../status";
 import { StatusDot } from "../status-dot";
 import { Loaded, useAction, useLoad } from "../load";
@@ -16,11 +19,14 @@ import { useShell } from "../shell-state";
 import type { UsableTeam } from "../teams";
 import { wikiHref } from "../wiki-list";
 
+/** Most hires a card lists; it counts the rest. */
+const CARD_HIRES = 8;
+
 /**
  * The swarm view (`GET /api/agents`): what needs you, the asks you hold with Allow and Deny and
- * the paused agents; then every agent of the account, one indented tree per chat with the
- * Director. It reads the page again whenever the session list stream sends a list, which it does
- * as turns start and end and asks are answered.
+ * the paused agents; then every agent of the account as cards (`projects.ts`), one for each chat
+ * with the Director and each manager, what needs you first. It reads the page again whenever the
+ * session list stream sends a list, which it does as turns start and end and asks are answered.
  */
 export const handle = { title: "Agents" };
 
@@ -71,11 +77,11 @@ export default function Agents() {
         {board.agents.length === 0 ? (
           <p className="muted">No agents yet. The Director hires them as it works.</p>
         ) : (
-          <ul className="board">
-            {board.agents.map((agent) => (
-              <AgentRow key={agent.id} agent={agent} all={board.agents} titles={titles} />
+          <div className="agent-grid">
+            {cards(board.agents).map((card) => (
+              <AgentCard key={card.agent.id} card={card} all={board.agents} titles={titles} />
             ))}
-          </ul>
+          </div>
         )}
         {board.idle_left_out > 0 && <p className="muted small">{board.idle_left_out} idle for a week, not listed.</p>}
         {board.past_the_cap > 0 && <p className="muted small">{board.past_the_cap} more past the first 200.</p>}
@@ -169,30 +175,105 @@ function AskCard({ ask, decided }: { ask: HeldAsk; decided: () => void }) {
 }
 
 /**
- * One agent, indented by its level: its title (a link to its chat), type or role, state, model and
- * machine, spent of its budget, when it was last active, the asks it holds, and its last report.
+ * A chat with the Director or a manager: its project (the left edge in the project's colour) and
+ * machine, its state, title, kind, model and who started it, its spend against its budget, how full
+ * and how cached its context is, the asks it holds, the agents it hired, its last report and when
+ * it was last active.
  */
-function AgentRow({ agent, all, titles }: { agent: BoardAgent; all: BoardAgent[]; titles: Map<number, string> }) {
+function AgentCard({ card, all, titles }: { card: Card; all: BoardAgent[]; titles: Map<number, string> }) {
+  const { agent, hires, project } = card;
   const dot = boardDot(agent.state, titles);
+  const kind = agent.agent_type ?? ROLE_NAMES[agent.role];
+  const name = project !== null ? folderName(project) : agent.role === "foreman" ? "Director" : kind;
+  const place = [project, agent.machine].filter((part) => part !== null);
+  const who = agent.hired_by === null ? "yours" : `hired by ${titles.get(agent.hired_by) ?? `#${agent.hired_by}`}`;
   const held = all.filter((other) => other.state.kind === "asking" && other.state.held_by === agent.id);
-  const money =
-    agent.spent === null ? null : agent.budget === null ? formatUsd(agent.spent) : `${formatUsd(agent.spent)} of ${formatUsd(agent.budget)}`;
-  const meta = [
-    dot?.label ?? "Idle",
-    agent.machine === null ? agent.model : `${agent.model} on ${agent.machine}`,
-    money,
-    timeAgo(agent.last_active),
-  ].filter((part) => part !== null);
   return (
-    <li className="board-row" style={{ paddingInlineStart: `${agent.level * 16}px` }}>
-      <div className="board-title">
-        {dot !== null && <StatusDot dot={dot} />}
-        <Link to={`/chat/${agent.id}`}>{agent.title}</Link>
-        <span className="tag">{agent.agent_type ?? ROLE_NAMES[agent.role]}</span>
+    <article className="agent-card" data-hue={project === null ? undefined : projectHue(project)} aria-label={agent.title}>
+      <div className="card-head">
+        <span className="card-name">{name}</span>
+        <span className="card-state small">
+          {dot !== null && <StatusDot dot={dot} />}
+          {dot?.label ?? "Idle"}
+        </span>
       </div>
-      <div className="muted small">{meta.join(" · ")}</div>
+      {place.length > 0 && <div className="card-path muted small">{place.join(" · ")}</div>}
+      <Link className="card-title" to={`/chat/${agent.id}`}>
+        {agent.title}
+      </Link>
+      <div className="card-meta muted small">{[kind, agent.model, who].join(" · ")}</div>
+      <BudgetLine agent={agent} />
+      <ContextLine agent={agent} />
       {held.length > 0 && <div className="small">Holds asks from {held.map((other) => other.title).join(", ")}</div>}
-      {agent.last_report !== null && <div className="board-report muted small">{agent.last_report}</div>}
+      {hires.length > 0 && (
+        <>
+          <div className="card-rule muted small">{hires.length === 1 ? "1 agent" : `${hires.length} agents`}</div>
+          <ul className="card-hires small">
+            {hires.slice(0, CARD_HIRES).map((hire) => (
+              <HireRow key={hire.id} agent={hire} titles={titles} />
+            ))}
+          </ul>
+          {hires.length > CARD_HIRES && <div className="muted small">{hires.length - CARD_HIRES} more</div>}
+        </>
+      )}
+      {agent.last_report !== null && (
+        <div className="card-report md small">
+          <Markdown text={agent.last_report} />
+        </div>
+      )}
+      <time className="muted small" dateTime={agent.last_active}>
+        {timeAgo(agent.last_active)}
+      </time>
+    </article>
+  );
+}
+
+/** An agent's spend, against its budget (a chat you started: its allowance per message) when it has one. */
+function BudgetLine({ agent }: { agent: BoardAgent }) {
+  if (agent.spent === null) return null;
+  const used = share(agent.spent, agent.budget);
+  const label = agent.budget === null ? formatUsd(agent.spent) : `${formatUsd(agent.spent)} of ${formatUsd(agent.budget)}`;
+  return (
+    <div className="card-meter small" title={agent.hired_by === null ? "Allowance per message" : "Budget"}>
+      <span>{label}</span>
+      {used !== null && (
+        <span className="bar" aria-hidden="true">
+          <span className={used >= 1 ? "fill spent" : "fill"} style={{ width: `${used * 100}%` }} />
+        </span>
+      )}
+    </div>
+  );
+}
+
+/** How full an agent's context is, against its model's window when that is known, and its cache share. */
+function ContextLine({ agent }: { agent: BoardAgent }) {
+  const { context, cache_percent: cache } = agent;
+  if (context === null && cache === null) return null;
+  const used = context === null ? null : share(context.tokens, context.window);
+  return (
+    <div className="card-meter small">
+      {context !== null && <span>context {used === null ? compactTokens(context.tokens) : `${Math.round(used * 100)}%`}</span>}
+      {used !== null && (
+        <span className="bar context" aria-hidden="true">
+          <span className="fill" style={{ width: `${used * 100}%` }} />
+        </span>
+      )}
+      {cache !== null && <span className="muted">cache {cache}%</span>}
+    </div>
+  );
+}
+
+/** One of a card's hires: its state, type or role, title (a link to its chat) and spend. */
+function HireRow({ agent, titles }: { agent: BoardAgent; titles: Map<number, string> }) {
+  const dot = boardDot(agent.state, titles);
+  return (
+    <li>
+      <span className="hire-dot">{dot !== null && <StatusDot dot={dot} />}</span>
+      <span className="tag">{agent.agent_type ?? ROLE_NAMES[agent.role]}</span>
+      <Link to={`/chat/${agent.id}`} title={agent.title}>
+        {agent.title}
+      </Link>
+      <span className="muted">{agent.spent === null ? "" : formatUsd(agent.spent)}</span>
     </li>
   );
 }

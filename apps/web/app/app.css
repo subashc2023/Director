@@ -724,29 +724,162 @@ pre.wiki-text {
   padding-left: var(--space-7);
 }
 
-.board {
+/* The Agents page fills the width: cards in as many columns as fit, one on a phone. */
+main > .agents-page {
+  max-width: none;
+}
+
+.agent-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 24rem), 1fr));
+  gap: var(--space-7);
+}
+
+/* A card (projects.ts): its left edge in its project's colour; the Director's, a plain line. */
+.agent-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-6) var(--space-7);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--line-strong);
+}
+
+.agent-card[data-hue="1"] {
+  border-left-color: var(--glow-1);
+}
+
+.agent-card[data-hue="2"] {
+  border-left-color: var(--glow-2);
+}
+
+.agent-card[data-hue="3"] {
+  border-left-color: var(--glow-3);
+}
+
+.agent-card[data-hue="4"] {
+  border-left-color: var(--glow-4);
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+}
+
+.card-name {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.card-state {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-3);
+  white-space: nowrap;
+}
+
+.card-path,
+.card-meta {
+  overflow-wrap: anywhere;
+}
+
+/* A title ends after two lines; a report after three. */
+.card-title {
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+.card-report {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+}
+
+/* Its blocks line under line, so three lines are three lines of text. */
+.card-report.md * + :is(p, ul, ol, blockquote, hr, .code-block, .table-scroll) {
+  margin-top: 0;
+}
+
+.card-meter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+}
+
+.card-meter .bar {
+  flex: 1;
+  min-width: 6rem;
+  height: 6px;
+  background: var(--surface-2);
+}
+
+.card-meter .fill {
+  display: block;
+  height: 100%;
+  background: var(--success);
+}
+
+.card-meter .fill.spent {
+  background: var(--danger);
+}
+
+.card-meter .context .fill {
+  background: var(--seg-messages);
+}
+
+/* "3 agents", then a rule to the card's edge. */
+.card-rule {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  margin-top: var(--space-3);
+}
+
+.card-rule::after {
+  flex: 1;
+  border-top: 1px solid var(--line);
+  content: "";
+}
+
+.card-hires {
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
-.board-row {
-  padding-block: var(--space-3);
-  border-bottom: 1px solid var(--line);
-  overflow-wrap: anywhere;
-}
-
-.board-title {
-  display: flex;
+/* A hire on one line: its dot, its type, its title cut to fit, its spend. */
+.card-hires li {
+  display: grid;
+  grid-template-columns: 10px auto minmax(0, 1fr) auto;
   align-items: center;
-  gap: var(--space-3);
+  gap: var(--space-4);
 }
 
-.board-title .tag {
+.card-hires a {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.agent-card .tag {
+  flex: none;
+  max-width: 12rem;
   margin-left: 0;
-}
-
-.board-report {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
