@@ -549,6 +549,9 @@ turned on at the computer, so a stolen login or a compromised server can't open 
   out before the next call replaces its live copy; a read every second covers the rest (tool
   results, notices, the queue). It ends after the turn, and a reconnect resumes from
   `Last-Event-ID`, the newest entry sent (`plans/host-load-and-tenancy.md`).
+  A reply and a compaction's summary keep how long their call took (`chat_entries.call_ms`, from
+  its first attempt to the reply, retries and their waits included, the wait for a slot not; a
+  harness turn's and older ones' are NULL), which the team view's timeline draws.
   `GET /api/sessions/events` streams the session list the same
   way, for agents that start and stop with nobody on their page: a `sessions` event (the
   whole list, as `GET /api/sessions`) at once, and again only when it changes. It reads the
@@ -723,7 +726,9 @@ description that passes it raises the number in the same change, with the reason
   stage failed on go to the reviewer. The reviewer allows the call, denies it (the model gets the
   reason; the user can Run anyway, once), or leaves it to the user. No key, a failed review and a
   critical risk all leave it to the user, and three denials in a row end the turn. Each review is a
-  row (`tool_reviews`) counted in the spend. `directord sentinel-eval` measures both models on a
+  row (`tool_reviews`) counted in the spend, with Jev's share of its cost kept apart
+  (`screen_nanos`, NULL where unknown: older rows, a screen that failed or went unpriced, or none
+  made). `directord sentinel-eval` measures both models on a
   labelled set (`plans/workspaces-and-tools.md`, step 9; cells and sends since
   `plans/robust-tools.md`). A write to a protected name (a `.env` file, a key, anything inside
   `.git`) always asks the user. The machine says so when asked to run it, and the reviewer then sees

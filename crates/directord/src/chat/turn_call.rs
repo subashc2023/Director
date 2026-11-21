@@ -91,7 +91,8 @@ pub(super) enum Compacted {
 impl Turn<'_> {
     /// Makes `call` on `route`, trying again after a failure that passes (`retry_wait`) with a
     /// notice each time. Each attempt has its own call number, so a client drops what a failed one
-    /// streamed.
+    /// streamed. The reply's `call_ms` runs from the first attempt, so a slot waited for before
+    /// the call isn't in it, and the retries and their waits are.
     pub(super) async fn call_model(
         &self,
         route: &Route,
@@ -103,6 +104,7 @@ impl Turn<'_> {
                 ..Live::default()
             })
         };
+        let started = Instant::now();
         let mut attempt = 1;
         loop {
             next_call();
@@ -111,7 +113,11 @@ impl Turn<'_> {
                 .complete(route, call, stopped(self.stop).map(drop))
                 .await;
             let err = match ended {
-                Ok(Ended::Replied(reply)) => return Ok(Called::Replied(reply)),
+                Ok(Ended::Replied(mut reply)) => {
+                    let took = started.elapsed().as_millis();
+                    reply.call_ms = Some(u32::try_from(took).unwrap_or(u32::MAX));
+                    return Ok(Called::Replied(reply));
+                }
                 Ok(Ended::Stopped { cost }) => return Ok(Called::Cut { cost }),
                 Err(err) => err,
             };
@@ -920,6 +926,7 @@ pub(super) fn cut_reply(live: &Live, model: &str, cost: Option<UsdNanos>) -> Com
         cached_tokens: None,
         cache_write_tokens: None,
         finish_reason: FinishReason::Other,
+        call_ms: None,
     }
 }
 
@@ -1456,6 +1463,59 @@ mod tests {
             .collect();
         // Newest first: the reply, the summary, the first reply.
         assert_eq!(summaries, [&json!(false), &json!(true), &json!(false)]);
+        // Every call, the summary's included, has its time.
+        let times = call_times(&h).await;
+        assert_eq!(times.len(), 3, "{times:?}");
+        assert!(times.iter().all(|(_, ms)| ms.is_some()), "{times:?}");
+    }
+
+    /// The kind and `call_ms` of every reply and compaction stored, oldest first.
+    async fn call_times(h: &Harness) -> Vec<(String, Option<i64>)> {
+        h.db.call(|conn| {
+            conn.prepare(
+                "SELECT kind, call_ms FROM chat_entries
+                 WHERE kind IN ('assistant', 'compaction') ORDER BY id",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_reply_stores_how_long_its_call_took() {
+        let g = gated(vec![text_reply("done")]);
+        let h = harness(g.replies).await;
+        h.chat
+            .send(h.user, SESSION, "go".into(), None)
+            .await
+            .unwrap();
+        // Held at the fake for 200 ms.
+        g.arrived.wait(0).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        g.gates[0].notify_one();
+        h.ended(SESSION).await;
+
+        let times = call_times(&h).await;
+        assert_eq!(times.len(), 1);
+        let ms = times[0].1.expect("the call's time is stored");
+        assert!(ms >= 200, "{ms}");
+    }
+
+    #[tokio::test]
+    async fn a_retried_calls_time_includes_the_failed_attempt_and_the_wait() {
+        let h = harness_limited(
+            vec![failure(500, "down"), text_reply("back")],
+            retrying_after(Duration::from_millis(300)),
+        )
+        .await;
+        h.say("go").await;
+
+        let times = call_times(&h).await;
+        assert_eq!(times.len(), 1);
+        let ms = times[0].1.expect("the call's time is stored");
+        assert!(ms >= 300, "{ms}");
     }
 
     /// A summary call that writes nothing still counts in the spend: its empty reply is stored,

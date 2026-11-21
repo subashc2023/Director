@@ -1498,6 +1498,7 @@ mod tests {
             cached_tokens: None,
             cache_write_tokens: None,
             finish_reason: FinishReason::Stop,
+            call_ms: None,
         }
     }
 

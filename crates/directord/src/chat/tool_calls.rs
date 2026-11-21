@@ -2575,6 +2575,26 @@ mod tests {
             ratings,
             [Some(0.1), Some(sentinel::SCREEN_THRESHOLD), None, None]
         );
+        // Jev's part of each review's cost: all of the first, 20,000 of the second's 270,000,
+        // and none known where its call failed (the review's 250,000 is the reviewer's) or
+        // was skipped.
+        let costs =
+            h.db.call(|conn| {
+                conn.prepare("SELECT screen_nanos, cost_nanos FROM tool_reviews ORDER BY id")?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<(Option<i64>, i64)>>>()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            costs,
+            [
+                (Some(20_000), 20_000),
+                (Some(20_000), 270_000),
+                (None, 250_000),
+                (None, 250_000)
+            ]
+        );
         let spend = h.chat.context(h.user, SESSION).await.unwrap().spend;
         assert_eq!(
             (spend.total.nanos(), spend.model_calls, spend.unpriced_calls),

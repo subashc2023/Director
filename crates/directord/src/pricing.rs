@@ -295,6 +295,7 @@ mod tests {
             cached_tokens: cached,
             cache_write_tokens: written,
             finish_reason: FinishReason::Stop,
+            call_ms: None,
         }
     }
 

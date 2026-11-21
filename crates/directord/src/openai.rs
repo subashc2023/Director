@@ -466,6 +466,7 @@ fn response_from(response: WireResponse, requested_model: &str) -> Result<Comple
         cached_tokens: tokens(details.and_then(|details| details.cached_tokens)),
         cache_write_tokens: tokens(details.and_then(|details| details.cache_write_tokens)),
         finish_reason,
+        call_ms: None,
     })
 }
 

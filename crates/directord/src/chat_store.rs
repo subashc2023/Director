@@ -581,9 +581,9 @@ pub fn insert_assistant(
             "INSERT INTO chat_entries
                  (session_id, kind, text, tool_calls, reasoning_details, model, cost_nanos,
                   prompt_tokens, completion_tokens, cached_tokens, cache_write_tokens, provider,
-                  thinking, team_id, model_machine_id, parent_id)
+                  thinking, team_id, model_machine_id, call_ms, parent_id)
              VALUES (?1, 'assistant', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                     {HEAD})"
+                     ?15, {HEAD})"
         ),
         params![
             session,
@@ -600,6 +600,7 @@ pub fn insert_assistant(
             completion.thinking,
             team,
             machine,
+            completion.call_ms,
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -1522,8 +1523,9 @@ pub fn insert_compaction(
             "INSERT INTO chat_entries
                  (session_id, kind, text, first_kept_id, tokens_before, model, provider,
                   cost_nanos, prompt_tokens, completion_tokens, cached_tokens,
-                  cache_write_tokens, team_id, model_machine_id, parent_id)
-             VALUES (?1, 'compaction', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, {HEAD})"
+                  cache_write_tokens, team_id, model_machine_id, call_ms, parent_id)
+             VALUES (?1, 'compaction', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                     {HEAD})"
         ),
         params![
             session,
@@ -1539,6 +1541,7 @@ pub fn insert_compaction(
             completion.cache_write_tokens,
             team,
             machine,
+            completion.call_ms,
         ],
     )?;
     let id = conn.last_insert_rowid();
@@ -1705,6 +1708,7 @@ mod tests {
             cached_tokens: Some(6),
             cache_write_tokens: None,
             finish_reason: crate::chat_completions::FinishReason::Stop,
+            call_ms: None,
         }
     }
 

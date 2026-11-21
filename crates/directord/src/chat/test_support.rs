@@ -523,6 +523,7 @@ pub(super) fn dangling_call() -> crate::chat_completions::Completion {
         cached_tokens: None,
         cache_write_tokens: None,
         finish_reason: FinishReason::ToolCalls,
+        call_ms: None,
     }
 }
 

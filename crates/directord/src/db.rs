@@ -1293,6 +1293,17 @@ const MIGRATIONS: &[&str] = &[
     // writes it a manager's prompt, without the notes tools or the memory notes.
     "UPDATE chat_sessions SET role = 'manager'
         WHERE role = 'foreman' AND parent_id IS NULL AND json_array_length(folders) > 0;",
+    // 59: what the team view's timeline and its Jev split need (`plans/team-view.md`). `call_ms`:
+    // how long a model call took, from its first attempt to its reply, retries and their waits
+    // included and the wait for a slot not; kept for an API call's reply and a compaction's
+    // summary call, NULL for older ones and a harness turn's. `screen_nanos`: Jev's part of a
+    // review's `cost_nanos` (the cheap stage; the rest is the reviewer's); NULL where unknown:
+    // older rows, a screen that failed or cost nothing known, and a call that skipped the screen.
+    "ALTER TABLE chat_entries ADD COLUMN call_ms INTEGER
+        CHECK (call_ms IS NULL OR (kind IN ('assistant', 'compaction')
+                                   AND call_ms BETWEEN 0 AND 4294967295));
+    ALTER TABLE tool_reviews ADD COLUMN screen_nanos INTEGER
+        CHECK (screen_nanos IS NULL OR screen_nanos BETWEEN 0 AND cost_nanos);",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -3872,6 +3883,51 @@ mod tests {
             })
             .unwrap();
         assert!(unindexed.is_empty(), "{unindexed:#?}");
+    }
+
+    #[test]
+    fn migration_59_adds_call_times_and_the_screens_share_and_checks_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("director.db")).unwrap();
+        db.call_now(|conn| {
+            conn.execute_batch(
+                "INSERT INTO chat_sessions (id, title, model) VALUES (1, 't', 'a/b');
+                 INSERT INTO chat_entries (id, session_id, kind, text) VALUES (1, 1, 'user', 'hi');
+                 INSERT INTO chat_entries (id, session_id, kind, model, tool_calls)
+                     VALUES (2, 1, 'assistant', 'a/b', '[]');
+                 INSERT INTO chat_entries (id, session_id, kind, text, model, first_kept_id,
+                                           tokens_before)
+                     VALUES (3, 1, 'compaction', 's', 'a/b', 2, 10);
+                 INSERT INTO tool_reviews (id, session_id, call_id, tool_name, arguments, stage,
+                                           verdict, reason, cost_nanos, ms)
+                     VALUES (1, 1, 'c', 'shell_run', '{}', 'screen', 'allow', 'r', 100, 1);",
+            )?;
+            let call_ms = |id: i64, ms: i64| {
+                conn.execute(
+                    "UPDATE chat_entries SET call_ms = ?2 WHERE id = ?1",
+                    [id, ms],
+                )
+            };
+            // A call's time fits a `u32`, on a reply or a compaction and nowhere else.
+            assert!(call_ms(2, 0).is_ok());
+            assert!(call_ms(3, 4_294_967_295).is_ok());
+            assert!(call_ms(2, -1).is_err());
+            assert!(call_ms(2, 4_294_967_296).is_err());
+            assert!(call_ms(1, 5).is_err(), "a user entry has no call");
+            let screen = |nanos: i64| {
+                conn.execute(
+                    "UPDATE tool_reviews SET screen_nanos = ?1 WHERE id = 1",
+                    [nanos],
+                )
+            };
+            // Jev's share is part of the review's cost.
+            assert!(screen(0).is_ok());
+            assert!(screen(100).is_ok());
+            assert!(screen(101).is_err());
+            assert!(screen(-1).is_err());
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

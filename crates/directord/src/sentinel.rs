@@ -805,6 +805,9 @@ struct NewReview {
     spent: Spent,
     /// The cheap stage's rating, when it gave one.
     screen_p: Option<f64>,
+    /// What the cheap stage's call cost, of `spent`: `None` when there was no call, it failed, or
+    /// its cost isn't known. Stored as `tool_reviews.screen_nanos`.
+    screen_cost: Option<UsdNanos>,
 }
 
 impl NewReview {
@@ -818,6 +821,7 @@ impl NewReview {
             model: None,
             spent: Spent::default(),
             screen_p: None,
+            screen_cost: None,
         }
     }
 }
@@ -921,7 +925,7 @@ impl Sentinel {
             headers: Vec::new(),
         };
         // The cheap stage, unless the rules send the call straight to the reviewer.
-        let (mut screen, mut screen_p) = (Spent::default(), None);
+        let (mut screen, mut screen_p, mut screen_cost) = (Spent::default(), None, None);
         if ruled == Rule::Pass {
             match screen_with_jev(&self.http, &endpoint, &input)
                 .await
@@ -941,11 +945,13 @@ impl Sentinel {
                         model: Some(JEV_MODEL.to_owned()),
                         spent: Spent::call(screened.cost),
                         screen_p: Some(screened.p_risky),
+                        screen_cost: screened.cost,
                     });
                 }
                 Ok(screened) => {
                     screen = Spent::call(screened.cost);
                     screen_p = Some(screened.p_risky);
+                    screen_cost = screened.cost;
                 }
                 // The reviewer decides instead. Sent, so it may have been billed: one call,
                 // unpriced.
@@ -975,6 +981,7 @@ impl Sentinel {
                 review.spent = screen.and(Spent::call(None));
                 review.model = Some(REVIEW_MODEL.to_owned());
                 review.screen_p = screen_p;
+                review.screen_cost = screen_cost;
                 return Ok(review);
             }
         };
@@ -996,12 +1003,14 @@ impl Sentinel {
                     model,
                     spent,
                     screen_p,
+                    screen_cost,
                 }
             }
             Err(why) => NewReview {
                 spent,
                 model,
                 screen_p,
+                screen_cost,
                 ..NewReview::decided(
                     Stage::Unreviewed,
                     Verdict::AskUser,
@@ -1099,8 +1108,8 @@ fn insert(
     conn.query_row(
         "INSERT INTO tool_reviews
              (session_id, call_id, tool_name, arguments, team_id, stage, verdict, risk, summary,
-              reason, screen_p, model, cost_nanos, model_calls, unpriced_calls, ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+              reason, screen_p, model, cost_nanos, model_calls, unpriced_calls, ms, screen_nanos)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
          RETURNING id",
         params![
             session,
@@ -1119,6 +1128,7 @@ fn insert(
             review.spent.calls,
             review.spent.unpriced,
             ms,
+            review.screen_cost.map(UsdNanos::nanos),
         ],
         |row| row.get(0),
     )
@@ -1364,6 +1374,7 @@ mod tests {
             cached_tokens: None,
             cache_write_tokens: None,
             finish_reason: FinishReason::Other,
+            call_ms: None,
         }
     }
 

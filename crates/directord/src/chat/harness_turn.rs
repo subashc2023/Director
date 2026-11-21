@@ -464,6 +464,7 @@ impl Turn<'_> {
                     cached_tokens: None,
                     cache_write_tokens: None,
                     finish_reason: FinishReason::Stop,
+                    call_ms: None,
                 };
                 let (team, provider) = (
                     self.settings.team.map(|team| team.id),
@@ -983,6 +984,7 @@ mod tests {
                     cached_tokens: None,
                     cache_write_tokens: None,
                     finish_reason: FinishReason::ToolCalls,
+                    call_ms: None,
                 };
                 chat_store::insert_assistant(conn, session, None, "claude-code", None, &reply)?;
                 let denial = "Denied by manager #2 (hired): No. Don't work around this: take \

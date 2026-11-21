@@ -611,6 +611,7 @@ fn message_from(message: WireMessage, requested_model: &str) -> Result<Completio
         cached_tokens: tokens(cache_read),
         cache_write_tokens: tokens(cache_write),
         finish_reason,
+        call_ms: None,
     })
 }
 

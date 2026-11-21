@@ -319,6 +319,10 @@ pub struct Completion {
     /// Prompt tokens written to the cache (models with explicit caching only).
     pub cache_write_tokens: Option<u32>,
     pub finish_reason: FinishReason,
+    /// How long the call took in milliseconds, from its first attempt to the reply, its retries
+    /// and their waits included. Set by `Turn::call_model`, not by a provider; `None` for a reply
+    /// no turn's call made (a harness's, a cut or empty one). Stored as `chat_entries.call_ms`.
+    pub call_ms: Option<u32>,
 }
 
 /// Why a call produced no usable reply. `Display` is written for the person reading the
@@ -1307,6 +1311,7 @@ fn completion_from(
         cached_tokens: tokens(details.and_then(|d| d.cached_tokens)),
         cache_write_tokens: tokens(details.and_then(|d| d.cache_write_tokens)),
         finish_reason,
+        call_ms: None,
     })
 }
 
