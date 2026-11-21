@@ -2,7 +2,8 @@
 
 Status: approved 2026-11-21 with its picks (managers only; the user's deny of a hire goes on
 too); steps 1-3 built on branch `hire-asks`; the free end-to-end check passed; the paid re-run
-(2026-11-21) showed problems 1 and 2 fixed, and one ask from another cause (Progress).
+(2026-11-21) showed problems 1 and 2 fixed, and one ask from another cause; merged into
+`direct-providers`, not pushed (Progress).
 
 ## Goal
 
@@ -285,4 +286,6 @@ Pushing and deploying wait for your OK, as always.
   - Not fixed here: `files_list` lists one directory, so a model that wants the whole tree
     reaches for the shell. On a team with an OpenRouter key the sentinel reviews such a call
     instead of asking.
-- **Left:** merging, pushing and deploying, each with your OK.
+- **Merged** (2026-11-21, with your OK): `direct-providers` fast-forwarded from f9974d9 to
+  eab3212, the tree step 3's `pnpm check` passed on plus this plan. Not pushed.
+- **Left:** pushing and deploying, each with your OK.
