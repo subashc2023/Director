@@ -1,18 +1,71 @@
-import { ArrowUp, Square, X } from "lucide-react";
-import { useEffect } from "react";
+import { ArrowUp, Paperclip, Square, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
 import { createPortal } from "react-dom";
+import { ACCEPT, messageProblem, readFile, readsProblem, type ReadFile } from "./attachments";
 import type { Job } from "./bindings/Job";
 import type { QueuedMessage } from "./bindings/QueuedMessage";
 import type { Timer } from "./bindings/Timer";
+import { FileChip } from "./file-chips";
 import { FolderMenu } from "./folder-menu";
 import { clockTime } from "./format";
+import { harnessOf } from "./harnesses";
 import { LockButton } from "./machine-lock";
 import { ModelMenu, NoKeyNote } from "./model-menu";
 import { providerReady, useShell, type ChatView } from "./shell-state";
 import { ICON_SIZE } from "./icons";
+import { formatBytes } from "./storage";
 
 const FORM_ID = "composer-form";
 const KEYS_ID = "composer-keys";
+
+/** A file in the message box: read (`readFile`) once `reading` is false. Not kept across a reload. */
+export interface DraftFile extends ReadFile {
+  key: number;
+  name: string;
+  reading: boolean;
+}
+
+/** The message box's files, and what adds, removes and clears them. */
+export function useDraftFiles() {
+  const [files, setFiles] = useState<DraftFile[]>([]);
+  const nextKey = useRef(0);
+  const attach = useCallback((added: File[]) => {
+    for (const file of added) {
+      const key = nextKey.current++;
+      const reading: DraftFile = {
+        key,
+        name: file.name,
+        reading: true,
+        kind: null,
+        bytes: file.size,
+        data: "",
+        preview: null,
+        problem: null,
+      };
+      setFiles((current) => [...current, reading]);
+      // One removed while it was read stays removed: nothing matches its key.
+      const settle = (read: ReadFile) =>
+        setFiles((current) => current.map((f) => (f.key === key ? { ...f, ...read, reading: false } : f)));
+      readFile(file).then(settle, (cause: unknown) =>
+        settle({
+          kind: null,
+          bytes: file.size,
+          data: "",
+          preview: null,
+          problem: cause instanceof Error ? cause.message : "Can't read it",
+        }),
+      );
+    }
+  }, []);
+  const remove = useCallback((key: number) => setFiles((current) => current.filter((f) => f.key !== key)), []);
+  const clear = useCallback(() => setFiles([]), []);
+  return { files, attach, remove, clear };
+}
+
+/** Whether a drag carries files (rather than text or a link). */
+function draggingFiles(event: DragEvent): boolean {
+  return event.dataTransfer.types.includes("Files");
+}
 
 /**
  * The message box and its config line. On a draft it's a card floating mid-page, with the line
@@ -25,6 +78,10 @@ const KEYS_ID = "composer-keys";
  * before the message is written, not after it is sent. A timer the chat set (`wake_after`) shows
  * above the box too, with its note, until it fires or its × cancels it; so does each background
  * command it runs (`shell_start`), until it ends or its Stop stops it.
+ *
+ * Files come by the Attach button, a paste or a drop, and show as chips above the text; one that
+ * can't be sent says why, and Send waits until it's removed. Claude Code and Codex chats take
+ * text only, so they have no Attach.
  */
 export function Composer({
   docked,
@@ -32,6 +89,9 @@ export function Composer({
   view,
   text,
   onText,
+  files,
+  onAttach,
+  onRemoveFile,
   onSend,
   onStop,
   queued,
@@ -53,6 +113,9 @@ export function Composer({
   view: ChatView;
   text: string;
   onText: (text: string) => void;
+  files: DraftFile[];
+  onAttach: (files: File[]) => void;
+  onRemoveFile: (key: number) => void;
   onSend: () => void;
   onStop: () => void;
   queued: QueuedMessage[];
@@ -73,20 +136,52 @@ export function Composer({
   jobs: Job[];
   onStopJob: (id: number) => void;
 }) {
-  const { bottomSlot, reloadMachines, providers } = useShell();
+  const { bottomSlot, reloadMachines, providers, models } = useShell();
+  const picker = useRef<HTMLInputElement>(null);
+  const [dropping, setDropping] = useState(false);
   // A refused send may be a machine that locked since the list was loaded: Unlock then shows.
   useEffect(() => {
     if (error !== null) reloadMachines();
   }, [error, reloadMachines]);
   const provider = providers.status === "ready" ? providers.data.find((p) => p.id === view.provider) : undefined;
   const noKey = provider !== undefined && !providerReady(provider);
+  const canAttach = harnessOf(view.provider) === undefined;
+  // A model the list doesn't have may read anything: the daemon decides.
+  const reads = models.status === "ready" ? (models.data.models.find((m) => m.id === view.model)?.reads ?? null) : null;
+  const problems = files.map((file) => file.problem ?? (file.kind === null ? null : readsProblem(file.kind, reads)));
+  // A draft's files stay when its model turns to Claude Code or Codex; they can't go there.
+  const filesProblem =
+    files.length > 0 && !canAttach ? "Text only in this chat" : messageProblem(files.map((file) => file.bytes));
+  const filesReady = filesProblem === null && files.every((file, i) => !file.reading && problems[i] === null);
   const send = () => {
-    if (!noKey) onSend();
+    if (!noKey && filesReady) onSend();
   };
+  const drop = canAttach
+    ? {
+        onDragOver: (event: DragEvent) => {
+          if (!draggingFiles(event)) return;
+          event.preventDefault();
+          setDropping(true);
+        },
+        onDragLeave: (event: DragEvent) => {
+          if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) {
+            setDropping(false);
+          }
+        },
+        onDrop: (event: DragEvent) => {
+          if (!draggingFiles(event)) return;
+          event.preventDefault();
+          setDropping(false);
+          onAttach(Array.from(event.dataTransfer.files));
+        },
+      }
+    : {};
+  const place = docked ? (inTeam ? "composer docked in-team" : "composer docked") : "composer card";
   const line = (
     <ConfigLine
       view={view}
-      canSend={!view.running && !sending && text.trim() !== ""}
+      canSend={!view.running && !sending && (text.trim() !== "" || files.length > 0) && filesReady}
+      onAttach={canAttach ? () => picker.current?.click() : null}
       noKey={noKey}
       stopping={stopping}
       onStop={onStop}
@@ -96,7 +191,7 @@ export function Composer({
   );
   return (
     <>
-      <div className={docked ? (inTeam ? "composer docked in-team" : "composer docked") : "composer card"}>
+      <div className={dropping ? `${place} dropping` : place} {...drop}>
         {note !== null && (
           <p className="notice paused-note" role="status">
             {note}
@@ -151,6 +246,11 @@ export function Composer({
               <li key={message.id}>
                 <span className="muted small">Queued</span>
                 <span className="queued-text">{message.text}</span>
+                {message.files.length > 0 && (
+                  <span className="muted small">
+                    +{message.files.length} {message.files.length === 1 ? "file" : "files"}
+                  </span>
+                )}
                 <button
                   type="button"
                   className="icon-btn"
@@ -164,6 +264,38 @@ export function Composer({
             ))}
           </ul>
         )}
+        {files.length > 0 && (
+          <ul className="file-chips" aria-label="Files">
+            {files.map((file, i) => (
+              <FileChip
+                key={file.key}
+                name={file.name}
+                size={file.reading ? "Reading…" : formatBytes(file.bytes)}
+                preview={file.preview}
+                problem={problems[i] ?? null}
+                onRemove={() => onRemoveFile(file.key)}
+              />
+            ))}
+          </ul>
+        )}
+        {filesProblem !== null && (
+          <p role="alert" className="error">
+            {filesProblem}
+          </p>
+        )}
+        <input
+          ref={picker}
+          type="file"
+          multiple
+          accept={ACCEPT}
+          hidden
+          onChange={(event) => {
+            const chosen = Array.from(event.target.files ?? []);
+            // The same file can be picked again after it was removed.
+            event.target.value = "";
+            if (chosen.length > 0) onAttach(chosen);
+          }}
+        />
         <form
           id={FORM_ID}
           onSubmit={(event) => {
@@ -182,6 +314,15 @@ export function Composer({
             maxLength={20000}
             value={text}
             onChange={(event) => onText(event.target.value)}
+            onPaste={(event) => {
+              // A screenshot pastes as a file alone. A copy from a document or a sheet carries its
+              // text too (often with a picture of it), and pastes as that text.
+              if (!canAttach || event.clipboardData.types.includes("text/plain")) return;
+              const pasted = Array.from(event.clipboardData.files);
+              if (pasted.length === 0) return;
+              event.preventDefault();
+              onAttach(pasted);
+            }}
             onKeyDown={(event) => {
               if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault();
@@ -212,14 +353,15 @@ export function Composer({
 }
 
 /**
- * The line under the message box: the folder and model dropdowns, then Send, or Stop while a
- * turn runs. While only the agents below it work, Stop shows before Send. While the chat's
+ * The line under the message box: Attach, the folder and model dropdowns, then Send, or Stop
+ * while a turn runs. While only the agents below it work, Stop shows before Send. While the chat's
  * machine is locked, Unlock shows instead of Send, and without a key for the model's provider,
  * the note saying so.
  */
 function ConfigLine({
   view,
   canSend,
+  onAttach,
   noKey,
   stopping,
   onStop,
@@ -228,6 +370,8 @@ function ConfigLine({
 }: {
   view: ChatView;
   canSend: boolean;
+  /** Opens the file picker; null where files can't go (a Claude Code or Codex chat). */
+  onAttach: (() => void) | null;
   noKey: boolean;
   stopping: boolean;
   onStop: () => void;
@@ -249,6 +393,11 @@ function ConfigLine({
   return (
     <div className="config-line">
       <div className="config-chips">
+        {onAttach !== null && (
+          <button type="button" className="icon-btn" aria-label="Attach" title="Attach" onClick={onAttach}>
+            <Paperclip size={ICON_SIZE.inline} aria-hidden="true" />
+          </button>
+        )}
         <FolderMenu view={view} />
         <ModelMenu view={view} />
       </div>

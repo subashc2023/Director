@@ -1,8 +1,12 @@
 import { Copy, PenLine, RotateCw } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState, type HTMLAttributes, type ReactNode } from "react";
+import { imageType } from "./attachments";
 import type { ChatEntry } from "./bindings/ChatEntry";
+import type { FileInfo } from "./bindings/FileInfo";
 import { COPY_LABEL, CopyButton, CopyFace, useCopy } from "./copy";
+import { FileChip, fileUrl, MessageFiles } from "./file-chips";
 import { ICON_SIZE } from "./icons";
+import { formatBytes } from "./storage";
 
 export type UserEntry = Extract<ChatEntry, { kind: "user" }>;
 type Reply = Extract<ChatEntry, { kind: "assistant" }>;
@@ -20,16 +24,27 @@ export interface MessageActions {
   resendBlocked: string | null;
   switchBlocked: string | null;
   showVersion: (entryId: number) => void;
-  sendVersion: (versionOf: number, text: string) => Promise<boolean>;
+  /** Sends a new version of a message with `text` and the message's files `keep`. */
+  sendVersion: (versionOf: number, text: string, keep: number[]) => Promise<boolean>;
 }
 
 /**
- * A user message with Copy, Edit and Retry, and arrows between its versions when it has several.
- * On a touch screen, holding the message opens Copy, Edit and Retry in a sheet instead.
+ * A user message with its files, Copy, Edit and Retry, and arrows between its versions when it
+ * has several. On a touch screen, holding the message opens Copy, Edit and Retry in a sheet
+ * instead. Retry sends the files again; Edit can drop some, but not add any.
  */
-export function UserMessage({ entry, actions }: { entry: UserEntry; actions: MessageActions }) {
+export function UserMessage({
+  sessionId,
+  entry,
+  actions,
+}: {
+  sessionId: number;
+  entry: UserEntry;
+  actions: MessageActions;
+}) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(entry.text);
+  const [kept, setKept] = useState<FileInfo[]>(entry.files);
   const [sheet, setSheet] = useState(false);
   const hold = useHold(() => setSheet(true));
   const position = entry.versions.indexOf(entry.id);
@@ -37,17 +52,25 @@ export function UserMessage({ entry, actions }: { entry: UserEntry; actions: Mes
   const next = entry.versions[position + 1];
   const { resendBlocked, switchBlocked } = actions;
 
+  const canSendEdit = (draft.trim() !== "" || kept.length > 0) && resendBlocked === null;
+
   async function sendEdit() {
-    if (await actions.sendVersion(entry.id, draft)) setEditing(false);
+    const keep = kept.map((file) => file.id);
+    if (await actions.sendVersion(entry.id, draft, keep)) setEditing(false);
   }
 
   function edit() {
     setDraft(entry.text);
+    setKept(entry.files);
     setEditing(true);
   }
 
   function retry() {
-    void actions.sendVersion(entry.id, entry.text);
+    void actions.sendVersion(
+      entry.id,
+      entry.text,
+      entry.files.map((file) => file.id),
+    );
   }
 
   if (editing) {
@@ -64,10 +87,24 @@ export function UserMessage({ entry, actions }: { entry: UserEntry; actions: Mes
             if (event.key === "Escape") setEditing(false);
             if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
               event.preventDefault();
-              if (draft.trim() !== "" && resendBlocked === null) void sendEdit();
+              if (canSendEdit) void sendEdit();
             }
           }}
         />
+        {kept.length > 0 && (
+          <ul className="file-chips" aria-label="Files">
+            {kept.map((file) => (
+              <FileChip
+                key={file.id}
+                name={file.name}
+                size={formatBytes(file.bytes)}
+                preview={imageType(file.kind) === null ? null : fileUrl(sessionId, file.id)}
+                problem={null}
+                onRemove={() => setKept((current) => current.filter((f) => f.id !== file.id))}
+              />
+            ))}
+          </ul>
+        )}
         <div className="msg-actions">
           <button type="button" onClick={() => setEditing(false)}>
             Cancel
@@ -75,7 +112,7 @@ export function UserMessage({ entry, actions }: { entry: UserEntry; actions: Mes
           <button
             type="button"
             className="primary"
-            disabled={draft.trim() === "" || resendBlocked !== null}
+            disabled={!canSendEdit}
             title={resendBlocked ?? undefined}
             onClick={() => void sendEdit()}
           >
@@ -88,9 +125,12 @@ export function UserMessage({ entry, actions }: { entry: UserEntry; actions: Mes
 
   return (
     <div className="user-message">
-      <div className="msg user" {...hold}>
-        {entry.text}
-      </div>
+      {entry.text !== "" && (
+        <div className="msg user" {...hold}>
+          {entry.text}
+        </div>
+      )}
+      {entry.files.length > 0 && <MessageFiles sessionId={sessionId} files={entry.files} />}
       <div className="msg-actions">
         {entry.versions.length > 1 && (
           <span className="versions" title={switchBlocked ?? undefined}>

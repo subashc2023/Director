@@ -2907,6 +2907,73 @@ dialog.sheet::backdrop {
   white-space: nowrap;
 }
 
+/* Files on their way into a message, a chip each, above its text (or under it while it's edited). */
+.file-chips {
+  list-style: none;
+  margin: 0 0 var(--space-3);
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  max-width: 100%;
+  padding: var(--space-1) var(--space-1) var(--space-1) var(--space-3);
+  border: 1px solid var(--line);
+  color: inherit;
+  font-size: var(--text-sm);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.file-chip.refused {
+  border-color: var(--danger);
+}
+
+a.file-chip:hover {
+  background: var(--surface-2);
+}
+
+.file-chip img {
+  width: 2rem;
+  height: 2rem;
+  object-fit: cover;
+}
+
+.file-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* While files are dragged over the message box, it shows where they'll go. */
+.composer.dropping {
+  outline: 2px dashed var(--accent);
+  outline-offset: -2px;
+}
+
+/* A sent message's files, under its text: thumbnails (at most 240px) and chips. */
+.msg-files {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.file-thumb img {
+  display: block;
+  max-width: 240px;
+  max-height: 240px;
+  border: 1px solid var(--line);
+}
+
 /* The next request's body, as JSON: scrolls rather than stretching the sidebar. */
 .raw-request {
   max-height: 24rem;

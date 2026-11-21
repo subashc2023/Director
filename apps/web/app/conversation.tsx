@@ -17,7 +17,7 @@ import type { Session } from "./bindings/Session";
 import type { SessionState } from "./bindings/SessionState";
 import type { SessionUpdate } from "./bindings/SessionUpdate";
 import type { ShowBranch } from "./bindings/ShowBranch";
-import { Composer } from "./composer";
+import { Composer, useDraftFiles } from "./composer";
 import { errorText } from "./load";
 import { MessageRail } from "./message-rail";
 import { formatUsd } from "./money";
@@ -118,6 +118,7 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
   /** An edit, retry or version switch is on its way to the daemon. */
   const [acting, setActing] = useState(false);
   const [text, setText] = useState("");
+  const draftFiles = useDraftFiles();
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -445,9 +446,13 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
     }
   }
 
-  /** Sends the message box's text; while a turn runs, the daemon queues it for the turn. */
+  /**
+   * Sends the message box's text and files (the composer sends only once they're read and none is
+   * refused); while a turn runs, the daemon queues it for the turn.
+   */
   async function send() {
-    if (text.trim() === "" || sending) return;
+    if ((text.trim() === "" && draftFiles.files.length === 0) || sending) return;
+    const files = draftFiles.files.map((file) => ({ name: file.name, data: file.data }));
     setSending(true);
     setError(null);
     try {
@@ -457,6 +462,7 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
         const listed = models.status === "ready" ? models.data.models.find((m) => m.id === model) : undefined;
         const input: NewSession = {
           text,
+          files,
           provider: draft.provider ?? null,
           model: draft.model ?? null,
           model_machine_id: draft.modelMachineId ?? null,
@@ -473,9 +479,10 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
         void navigate(`/chat/${reply.session.id}`);
         return;
       }
-      const input: NewChatMessage = { text, version_of: null };
+      const input: NewChatMessage = { text, version_of: null, files };
       const reply = await api<SendReply>(`/sessions/${session.id}/messages`, json("POST", input));
       setText("");
+      draftFiles.clear();
       if (reply.kind === "queued") {
         setQueued((current) => [...current, reply.message]);
       } else {
@@ -553,14 +560,15 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
 
   /**
    * Sends `text` as a new version of user message `versionOf` (an edit, or a retry with the same
-   * text) and follows the branch it starts. Whether it was accepted.
+   * text), with the message's files `keep`, and follows the branch it starts. Whether it was
+   * accepted.
    */
-  async function sendVersion(versionOf: number, text: string): Promise<boolean> {
+  async function sendVersion(versionOf: number, text: string, keep: number[]): Promise<boolean> {
     if (session === null || running || acting) return false;
     setActing(true);
     setError(null);
     try {
-      const input: NewChatMessage = { text, version_of: versionOf };
+      const input: NewChatMessage = { text, version_of: versionOf, keep };
       await api<SendReply>(`/sessions/${session.id}/messages`, json("POST", input));
       // The transcript now ends on another branch, so it is loaded whole, not appended to.
       const state = await api<SessionState>(`/sessions/${session.id}`);
@@ -672,6 +680,9 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
       view={view}
       text={text}
       onText={setText}
+      files={draftFiles.files}
+      onAttach={draftFiles.attach}
+      onRemoveFile={draftFiles.remove}
       onSend={() => void send()}
       onStop={() => void stop()}
       queued={queued}
@@ -719,7 +730,7 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
                 <section key={id} className="turn" data-turn={id}>
                   {first.kind === "user" &&
                     (first.from === null ? (
-                      <UserMessage entry={first} actions={actions} />
+                      <UserMessage sessionId={session.id} entry={first} actions={actions} />
                     ) : (
                       <AgentMessage entry={first} from={first.from === sessionId ? null : first.from} />
                     ))}
