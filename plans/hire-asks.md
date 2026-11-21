@@ -1,6 +1,8 @@
 # Hire asks: a manager's notes without asking, asks worded for the hirer, work that goes on after a deny
 
-Status: proposed 2026-11-21; waits for your approval.
+Status: approved 2026-11-21 with its picks (managers only; the user's deny of a hire goes on
+too); steps 1-3 built on branch `hire-asks` and the free end-to-end check passed; the paid
+re-run waits for your OK (Progress).
 
 ## Goal
 
@@ -231,4 +233,38 @@ Pushing and deploying wait for your OK, as always.
 
 ## Progress
 
-Not started.
+- **Step 1** (c414e01): "Why it asks" by the review's stage. One wording change from the plan:
+  "the call is reviewed before it runs, and no review could be made", not "shell_run calls are
+  reviewed first", since Autopilot and protected writes send other tools to the sentinel too.
+- **Step 2** (ef4f360): a hire's turn goes on after a deny, from its hirer or the user.
+  - `tool_calls::denied` writes the result; the hirer's deny reserves the hire's slot first, as
+    an allow does ("busy; decide once its turn ends" while its turn ends).
+  - A paused hire, or one past the unattended turns, ends as before; the hirer's result says why.
+  - The planned `messages.rs` test already existed in `wake.rs`
+    (`a_worker_whose_waiting_call_is_denied_reports_and_wakes_its_foreman`): it changed with the
+    agreed behavior instead of a new one.
+- **Step 3** (7914e63): a manager is told its notes.
+  - Read with `Op::ReadText` after the folders' read succeeds; when that fails, the branch keeps
+    the notes it had, as it keeps the instruction files.
+  - One change from the plan: a file that can't be read, a missing one included, shows the
+    machine's own reason (".director/notes.md does not exist") rather than a "none yet" of the
+    server's, which would mean matching the machine's error text.
+  - Assumption checked: harnesses run only workers (`harness_hire`), and a CLI chat isn't told a
+    type's text unless hired, so no CLI manager gets the notes line.
+- `pnpm check` passed after each step (957, 959, 962 Rust tests; 93 web tests; both builds).
+- **Step 4, free end to end** (2026-11-21): a QA daemon on 7797 with a fresh data folder, the
+  fake model as Ollama and no OpenRouter key (scratchpad `hire-asks/`: `e2e.mjs`,
+  `fake-model.mjs`, `qa-daemon.ps1`). Four checks passed:
+  - A manager started in a folder with `.director/notes.md` gets the notes in its chat's part,
+    and the type's new line. The Prompt tab lists `.director/notes.md` (up to 6,000
+    characters) among each chat's pieces.
+  - It hires a worker, whose `shell_run` can't be reviewed. The ask reads "Why it asks: the call
+    is reviewed before it runs, and no review could be made." with no key named.
+  - The manager denies it with a note. The worker's call gets "Denied by manager #1 (Hello.):
+    Not with the shell. Don't work around this: take another approach, or say why in your
+    report.", with the notice "Denied by manager #1 (Hello.): Not with the shell."
+  - The worker's turn goes on to an answer and one report. The manager's result reads "Denied:
+    worker #2 (List the files) has your note as the call's error and goes on; its report comes
+    back as usual."
+- **Left:** the paid re-run of run 2 (`unified/paid.mjs`, about $0.01 on Haiku), with your OK;
+  then merging, pushing and deploying, each with your OK.
