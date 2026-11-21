@@ -266,6 +266,18 @@ test("a tool and its review are one row, worded by who decided, with Jev's spend
   assert.equal(rows.find((r) => r.kind === "message").label, "Brief from Director #1");
 });
 
+test("a review's spend splits as the daemon's totals do, whatever its stage", () => {
+  const spend = (fields) => eventRows([review(3, 10, 300, "f", fields)], agents)[0].spend;
+  // Jev passed it on and the reviewer was paid, but its reply couldn't be read.
+  assert.deepEqual(spend({ stage: "unreviewed", verdict: "ask_user", screen_p: 0.7, cost: 900_000, screen_cost: 100_000 }), [
+    { who: "Jev", nanos: 100_000 },
+    { who: "Reviewer", nanos: 800_000 },
+  ]);
+  // From before `screen_nanos`: Jev's alone when Jev decided it, else all the reviewer's.
+  assert.deepEqual(spend({ stage: "screen", cost: 30, screen_cost: null }), [{ who: "Jev", nanos: 30 }]);
+  assert.deepEqual(spend({ stage: "review", cost: 500, screen_cost: null }), [{ who: "Reviewer", nanos: 500 }]);
+});
+
 test("a review's words for each stage", () => {
   const base = { kind: "review", tool: "shell", verdict: "allow", risk: null, screen_p: null, model: null, cost: 0, screen_cost: null };
   assert.equal(reviewWords({ ...base, stage: "rule", verdict: "deny" }, "you"), "Rules: denied");

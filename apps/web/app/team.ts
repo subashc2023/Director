@@ -523,10 +523,14 @@ export function showsRow(row: EventRow, filter: EventFilter, only: number | null
 
 const MESSAGES = { yours: "You", wake: "Timer", brief: "Brief", report: "Report", ask: "Ask" } as const;
 
-/** What Jev's and the reviewer's calls cost for `review`: its `cost` split by `screen_cost`. */
+/**
+ * What Jev's and the reviewer's calls cost for `review`, split as the daemon's totals split it
+ * (`totals` in chat/team.rs): Jev's part is `screen_cost`, or all of a review from before it that
+ * Jev decided; the rest is the reviewer's, whatever the stage (a reply it couldn't read is paid).
+ */
 function sentinelSpend(review: Review): Spend[] {
-  const jev = review.stage === "screen" ? (review.screen_cost ?? review.cost) : (review.screen_cost ?? 0);
-  const reviewer = review.stage === "review" ? review.cost - (review.screen_cost ?? 0) : 0;
+  const jev = review.screen_cost ?? (review.stage === "screen" ? review.cost : 0);
+  const reviewer = review.cost - jev;
   return [
     ...(jev > 0 ? [{ who: "Jev" as const, nanos: jev }] : []),
     ...(reviewer > 0 ? [{ who: "Reviewer" as const, nanos: reviewer }] : []),
