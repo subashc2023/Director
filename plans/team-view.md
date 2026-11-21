@@ -575,3 +575,37 @@ different agents. It's all up to the director, which I will try to keep as a fro
   `cargo test -p directord` 997 passed. Migrations: 59 `call_ms` + `screen_nanos`, 60 the
   `chat_sessions` rebuild for archiving a hire, 61 `tasks`. The messages of 5b0c3d9 and cf35b29
   still say 59 and 60 (numbered before the merge); the code says 60 and 61.
+- 2026-11-21: migrations on a copy of D:\Backups\Director\director-20261120T100002Z.db (a
+  temporary ignored test, not committed): schema 55 → 61, 29 tables, no row count changed,
+  `integrity_check` ok, `foreign_key_check` empty; 21 chats, 8 hires.
+- 2026-11-21: free e2e (scratchpad `team-view/e2e/`: `start.ps1 -Fresh`, `node e2e.mjs`,
+  `stop.ps1`; QA daemon 7797, fake model 11549 with `qa-model` and `qa-model-b`): 17 checks
+  passed, re-run by hand. Director → manager → two workers, an allowed `files_write` ask and a
+  denied keyless `shell_run`, the re-brief to qa-model-b, tasks done, synthetic Jev rows split
+  exactly, cursor, stream, archive, run window. Not produced: `compaction` and `wake` events
+  (unit tests cover them).
+- 2026-11-21: steps 6 (e138128), 11 (0bb3036), 7 (740daa7) and 13 (bbf2b52) built by one agent
+  and fast-forwarded. Review found one bug, fixed in f823eb6: an Events row left out the
+  reviewer's cost of a review stored `unreviewed` after a paid, unreadable reply, though the
+  totals counted it (the row now splits as `totals` does). Step 14's docs: 3d35936.
+- 2026-11-21: on the merged branch, `pnpm check` passed (Rust 997 + 152 + 22 + 1, web 116,
+  clippy, build); the free e2e passed again (17 checks); the screenshot walk (scratchpad
+  `team-view/final/shots.mjs`, headless Edge, light and dark at 1512 and 375 px) passed every
+  check: rows, segments, hand-offs, the hover tip, the three sentinel wordings, the split spend, a
+  hire chosen with the team parts kept and Back, Team off, the phone's three panels, the Agents
+  menus and Archived fold, the folded archived row, no sideways scroll, no page errors. A fake
+  stream of 31 agents and 2,000 events drew in 16 ms per batch with no long task (the agent's
+  `w2/perf.mjs`).
+- 2026-11-21: paid check (scratchpad `team-view/paid/paid.mjs`: QA daemon 7797 with the real
+  keys, machine qa-desk, $0.06 a message): spent $0.0168 (models $0.0167 over 26 calls, Jev
+  $0.00012). The Director on Claude Haiku 5.5 hired one manager on qa-desk, which hired two
+  workers; slug.mjs and words.mjs and their tests were written and pass. The manager's list: 4
+  tasks, 5 updates, all done, the workers named. Jev screened 4 real `shell_run` calls (0.08 to
+  0.09, $0.00003 each, `screen_nanos` exact); none went on to the reviewer. Every call measured.
+  The re-brief moved the manager to openrouter `openai/gpt-5-nano` with its notice and no new
+  hire: Haiku before, nano after. The totals equal the rows. 23 checks passed and one failed: the
+  script read the run window from `window=all`; read as `window=run` from the same data, "This
+  run" starts at the second message (script fixed). Screenshots of this team, light and dark at
+  1512 and 375 px (`paid/shots.mjs`), passed. The models, not the code: the nano manager
+  re-reported run 1's test results without running them again (they were still right), and the
+  Haiku Director left its own list at 0/4.
