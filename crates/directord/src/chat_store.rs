@@ -1577,10 +1577,13 @@ pub fn history(conn: &Connection, session: i64) -> rusqlite::Result<History> {
     let mut messages = Vec::new();
     let (start, compaction_id) = match newest_compaction(conn, session)? {
         Some(compacted) => {
-            messages.push(Message::User(compaction::summary_message(
-                &compacted.summary,
-            )));
-            messages.extend(kept_request(conn, session, compacted.first_kept)?.map(Message::User));
+            messages.push(Message::User(
+                compaction::summary_message(&compacted.summary).into(),
+            ));
+            messages.extend(
+                kept_request(conn, session, compacted.first_kept)?
+                    .map(|text| Message::User(text.into())),
+            );
             (compacted.first_kept, compacted.id)
         }
         None => (0, 0),
@@ -1613,8 +1616,8 @@ pub fn history(conn: &Connection, session: i64) -> rusqlite::Result<History> {
         }
         let change: String = row.get("text")?;
         match messages.last_mut() {
-            Some(Message::User(text)) => *text = format!("{change}\n\n{text}"),
-            _ => messages.push(Message::User(change)),
+            Some(Message::User(user)) => user.text = format!("{change}\n\n{}", user.text),
+            _ => messages.push(Message::User(change.into())),
         }
     }
     Ok(History { frozen, messages })
@@ -1623,7 +1626,7 @@ pub fn history(conn: &Connection, session: i64) -> rusqlite::Result<History> {
 fn message_from_row(row: &Row, kind: &str) -> rusqlite::Result<Option<Message>> {
     let text: Option<String> = row.get("text")?;
     match kind {
-        "user" => Ok(text.map(Message::User)),
+        "user" => Ok(text.map(|text| Message::User(text.into()))),
         "assistant" => {
             let calls: String = row.get("tool_calls")?;
             let tool_calls = parse_tool_calls(&calls)?;
@@ -3074,7 +3077,7 @@ mod tests {
         assert_eq!(
             history.messages[..2],
             [
-                Message::User(compaction::summary_message("Summary.")),
+                Message::User(compaction::summary_message("Summary.").into()),
                 Message::User("q2".into()),
             ]
         );

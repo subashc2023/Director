@@ -1,6 +1,7 @@
 # Attachments in chats: images, PDFs and text files
 
-Status: proposed 2026-11-21, waiting for approval. Nothing is built.
+Status: approved 2026-11-21 with every pick below, the paid check included. Building on branch
+`chat-attachments`.
 
 ## Goal
 
@@ -569,3 +570,4 @@ are each over the 200-line guide, which is why this is a plan.
 
 - 2026-11-21: plan written. ENGINEERING.md sections read: Design, Errors, Tests, Networks, data
   and state, Security.
+- 2026-11-21: approved as written ("Approved"), with my picks for all eight open questions.

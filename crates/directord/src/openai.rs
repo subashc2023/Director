@@ -196,7 +196,7 @@ pub(crate) fn request_body(
     for message in messages {
         match message {
             Message::System(text) => system.push(text),
-            Message::User(text) => input.push(json!({ "role": "user", "content": text })),
+            Message::User(user) => input.push(json!({ "role": "user", "content": user.text })),
             Message::Assistant {
                 native: Some(Native::OpenAi(output)),
                 ..

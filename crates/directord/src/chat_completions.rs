@@ -213,7 +213,7 @@ pub enum Message {
     /// each ending with what joins it to the next (`context::SystemParts`). They're sent joined as
     /// they are, or where a provider caches by breakpoint, as blocks cached at each part's end.
     System(String),
-    User(String),
+    User(UserMessage),
     Assistant {
         text: Option<String>,
         tool_calls: Vec<ToolCall>,
@@ -225,11 +225,29 @@ pub enum Message {
     },
 }
 
+/// A user message as the model is sent it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserMessage {
+    pub text: String,
+}
+
+impl From<String> for UserMessage {
+    fn from(text: String) -> UserMessage {
+        UserMessage { text }
+    }
+}
+
+impl From<&str> for UserMessage {
+    fn from(text: &str) -> UserMessage {
+        text.to_owned().into()
+    }
+}
+
 impl Message {
     fn to_json(&self, dialect: Dialect) -> Value {
         match self {
             Message::System(text) => json!({ "role": "system", "content": text }),
-            Message::User(text) => json!({ "role": "user", "content": text }),
+            Message::User(user) => json!({ "role": "user", "content": user.text }),
             Message::Assistant {
                 text,
                 tool_calls,
@@ -732,7 +750,7 @@ pub async fn structured(
         "model": question.model,
         "messages": [
             Message::System(question.system.to_owned()).to_json(Dialect::OpenRouter),
-            Message::User(question.user.to_owned()).to_json(Dialect::OpenRouter),
+            Message::User(question.user.into()).to_json(Dialect::OpenRouter),
         ],
         "stream": false,
         "max_completion_tokens": question.max_output_tokens,

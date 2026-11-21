@@ -391,7 +391,10 @@ pub(super) async fn run_calls(
             if stop.borrow().is_some() {
                 return (i, Called::NotRun);
             }
-            let messages = [Message::System(prompt.to_string()), Message::User(item)];
+            let messages = [
+                Message::System(prompt.to_string()),
+                Message::User(item.into()),
+            ];
             let on_delta = |_: Delta<'_>| {};
             let call = Call {
                 model: &model,

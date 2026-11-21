@@ -376,7 +376,7 @@ pub(crate) fn request_body(
                 system.push(text);
                 continue;
             }
-            Message::User(text) => ("user", vec![json!({ "type": "text", "text": text })]),
+            Message::User(user) => ("user", vec![json!({ "type": "text", "text": user.text })]),
             Message::Assistant {
                 text,
                 tool_calls,

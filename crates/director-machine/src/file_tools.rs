@@ -518,8 +518,13 @@ pub fn replace_text(
 /// Makes `bytes` the content of the file at `path` so that a crash leaves either the old file
 /// or the new one, never a mix: a temp file beside it is written, given `permissions` (the old
 /// file's, if any; Unix only), flushed to disk, then renamed over it durably. On failure the
-/// temp file is removed, and the error says if that failed too.
-fn replace_file(path: &Path, bytes: &[u8], permissions: Option<fs::Permissions>) -> io::Result<()> {
+/// temp file is removed, and the error says if that failed too. The temp file's name is
+/// `.<name>.<16 hex>.director-tmp`. `path` must have a parent and a name.
+pub fn replace_file(
+    path: &Path,
+    bytes: &[u8],
+    permissions: Option<fs::Permissions>,
+) -> io::Result<()> {
     let dir = path.parent().expect("a resolved file path has a parent");
     let name = path.file_name().expect("a resolved file path has a name");
     let mut tag = [0u8; 8];

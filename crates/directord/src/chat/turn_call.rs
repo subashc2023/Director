@@ -425,7 +425,7 @@ impl Turn<'_> {
             return Ok(Some(Err(Compacted::Refused(why))));
         }
         let mut messages = request_messages(&head, history);
-        messages.push(Message::User(request));
+        messages.push(Message::User(request.into()));
         let on_delta = |delta: Delta<'_>| {
             self.live.send_modify(|live| match delta {
                 Delta::Thinking(more) => live.thinking.push_str(more),
@@ -713,7 +713,7 @@ impl Turn<'_> {
         }
         let messages = [
             Message::System(compaction::SUMMARY_PROMPT.to_owned()),
-            Message::User(request),
+            Message::User(request.into()),
         ];
         let on_delta = |delta: Delta<'_>| {
             self.live.send_modify(|live| match delta {
