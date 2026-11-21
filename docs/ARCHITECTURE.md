@@ -824,6 +824,18 @@ Config changes its own.
   again on each list the session stream sends. `agents_delegate` needs a `title` to hire, at
   most 60 characters; a chat whose frozen tools predate that is told the brief's first line is
   the default, and gets it, cut at a word boundary before 48 characters (`tools::title_needed`).
+  `GET /api/sessions/:id/team?window=run|all&after=<cursor>` (`chat/team.rs`, `plans/team-view.md`)
+  serves a whole tree to the team view: any agent's id gives its root's tree, 404 for another
+  account's. It has the tree's board (`agents::Scope::Tree`: no idle cut-off), a `live` mark on
+  each agent whose turn runs (since its newest entry; whether it waits for a slot) and the
+  window's events, oldest first, the newest 2,000 at most with the rest counted: messages (yours,
+  a brief down, a report or an ask up, told by direction and `agents::ASK`), model calls (measured
+  by `call_ms`, else the time since the entry before), tool results (with the start of their
+  arguments and paid work), the sentinel's reviews (Jev's part of the cost apart) and compactions
+  and notices. The window starts at the user's newest message anywhere in the tree (`run`) or at
+  the root's making (`all`); its totals split models, Jev's screens, the reviewer and paid tool
+  work. The cursor (`entries.reviews.spend`, the newest ids read) makes `after` exact, since ids
+  only grow.
 - **Agent types** (`agent_types.rs`, migration 38). A type is a markdown file with
   frontmatter, a superset of Claude Code's `.claude/agents/*.md`: `name`, `description`,
   `role`, `model` (a tier, `provider/model` or `inherit`; Claude Code's haiku, sonnet and opus

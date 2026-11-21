@@ -953,6 +953,15 @@ pub fn ancestors(conn: &Connection, id: i64) -> rusqlite::Result<Vec<i64>> {
         .collect()
 }
 
+/// The top of session `id`'s tree: the chat the user started, which is `id` itself for one.
+pub fn root(conn: &Connection, id: i64) -> rusqlite::Result<i64> {
+    conn.prepare_cached(&format!(
+        "WITH RECURSIVE {UP}
+         SELECT id FROM chat_sessions WHERE id IN (SELECT id FROM up) AND parent_id IS NULL"
+    ))?
+    .query_row([id], |row| row.get(0))
+}
+
 /// Session `id` and every agent below it.
 pub fn tree(conn: &Connection, id: i64) -> rusqlite::Result<Vec<i64>> {
     conn.prepare_cached(&format!("WITH RECURSIVE {DOWN} SELECT id FROM down"))?

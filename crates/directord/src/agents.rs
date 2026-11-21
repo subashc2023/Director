@@ -447,6 +447,10 @@ pub enum Scope {
     Account(UserId),
     /// Every agent below session `id`, not it.
     Below(i64),
+    /// Session `id`, a chat the user started, and every agent below it, whatever their age: the
+    /// idle cut-off doesn't apply (`BOARD_IDLE_DAYS`), since an old agent is still part of its
+    /// tree's history. The first `BOARD_ROWS` are listed all the same.
+    Tree(i64),
 }
 
 /// What an agent on the board is doing.
@@ -580,9 +584,17 @@ pub fn board(conn: &Connection, scope: Scope, busy: &HashSet<i64>) -> rusqlite::
             id,
             depth(conn, id)? + 1,
         ),
+        Scope::Tree(id) => (
+            format!(
+                "WITH RECURSIVE {DOWN} {OLD} ({SELECT} WHERE s.id IN (SELECT id FROM down))",
+                DOWN = sessions::DOWN
+            ),
+            id,
+            0,
+        ),
     };
     let cutoff = format!("-{BOARD_IDLE_DAYS} days");
-    let found: Vec<Found> = conn
+    let mut found: Vec<Found> = conn
         .prepare(&sql)?
         .query_map(params![key, cutoff], |row| {
             let id: i64 = row.get("id")?;
@@ -625,9 +637,14 @@ pub fn board(conn: &Connection, scope: Scope, busy: &HashSet<i64>) -> rusqlite::
         })?
         .collect::<rusqlite::Result<_>>()?;
     let top = match scope {
-        Scope::Account(_) => None,
+        Scope::Account(_) | Scope::Tree(_) => None,
         Scope::Below(id) => Some(id),
     };
+    if matches!(scope, Scope::Tree(_)) {
+        for row in &mut found {
+            row.old = false;
+        }
+    }
     let mut board = lay_out(found, top, top_level);
     for agent in &mut board.agents {
         if let Some((budget, spent)) = crate::budget::own(conn, agent.id)? {

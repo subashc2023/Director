@@ -26,6 +26,7 @@ pub fn routes() -> Router<Arc<Chat>> {
         .route("/me/storage", get(my_storage))
         .route("/sessions/{id}/context", get(context))
         .route("/sessions/{id}/events", get(events))
+        .route("/sessions/{id}/team", get(get_team))
         .route("/tools", get(list_tools))
         .route("/agents", get(agents_page))
         .route("/prompt", get(prompt_view))

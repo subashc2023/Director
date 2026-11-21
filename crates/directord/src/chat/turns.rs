@@ -87,6 +87,22 @@ impl Turns {
             .collect()
     }
 
+    /// The sessions whose turn is starting or running now, each with whether it waits for a slot
+    /// (`Live::waiting`) rather than makes calls.
+    pub(super) fn waiting_for_slot(&self) -> HashMap<i64, bool> {
+        self.sessions
+            .iter()
+            .filter(|(_, turn)| turn.is_busy())
+            .map(|(&id, turn)| {
+                let waiting = match turn {
+                    TurnState::Running { live, .. } => live.borrow().waiting,
+                    TurnState::Starting { .. } => false,
+                };
+                (id, waiting)
+            })
+            .collect()
+    }
+
     #[cfg(test)]
     pub(super) fn running(&self) -> usize {
         self.sessions.values().filter(|turn| turn.is_busy()).count()

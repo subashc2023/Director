@@ -100,6 +100,7 @@ mod prompt_view;
 mod routes;
 mod settings;
 mod slots;
+mod team;
 #[cfg(test)]
 mod test_support;
 mod tool_calls;
@@ -114,6 +115,7 @@ use self::messages::*;
 use self::prompt::*;
 pub use self::routes::routes;
 use self::slots::*;
+use self::team::*;
 use self::tool_calls::*;
 use self::turn::*;
 use self::turn_call::*;
