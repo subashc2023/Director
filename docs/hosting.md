@@ -84,8 +84,10 @@ To back up by hand, while the daemon runs:
 sqlite3 data/director.db "VACUUM INTO 'director-backup.db'"
 ```
 
-That's one consistent copy. Keep `secret.key` as well, stored apart from the copies (see "Where a
-key comes from" in the [README](../README.md)).
+That's one consistent copy of the database. Then copy `data/files`, the files attached to chats:
+each is stored once under its hash and never changes, so a copy taken after the snapshot holds every
+file it names. Keep `secret.key` as well, stored apart from the copies (see "Where a key comes from"
+in the [README](../README.md)).
 
 **Sizing the disk.** The database grows with what accounts keep:
 - Each account's chats are held to `DIRECTOR_CHAT_STORAGE_MB` (2 GB by default).
@@ -93,8 +95,10 @@ key comes from" in the [README](../README.md)).
 - An account owns at most 5 orgs besides its personal one.
 
 So by default one account can make the server keep about 2.8 GB, except the server owner, whose
-own chats and personal org aren't limited. Size the disk for the accounts you let in, plus room
-for the backups. The counts track the database's size within a few percent. Deleting chats makes
+own chats and personal org aren't limited. Files attached to chats count toward the chats' limit,
+though they're kept beside the database rather than in it. Size the disk for the accounts you let
+in, plus room for the backups: copies of the database, and one more copy of each file. The counts
+track the database's size within a few percent. Deleting chats makes
 room for new ones at once, but the file only shrinks with `VACUUM`.
 
 ## On a Linux server
@@ -143,7 +147,8 @@ room for new ones at once, but the file only shrinks with `VACUUM`.
 4. **Run `sudo bash director-…/deploy/upgrade.sh director-…-linux-x86_64.tar.gz`.** It installs
    the release in `/opt/director/releases/`, points `/opt/director/current` at it and starts the
    daemon.
-   - The data is in `/var/lib/director`: `director.db` and `secret.key`.
+   - The data is in `/var/lib/director`: `director.db`, `secret.key`, and `files`, the files
+     attached to chats.
    - Logs go to `journalctl -u directord`.
    - Make the owner account over an SSH tunnel first, as above.
 
@@ -176,13 +181,20 @@ and `systemctl restart directord`.
   `/var/backups/director`.
 - It keeps the last 48 snapshots, plus the first of each day for 14 days. Each one passes
   SQLite's integrity check before it's kept.
+- Files attached to chats (`/var/lib/director/files`) are copied once each into
+  `/var/backups/director/files`, before the first snapshot that names them is kept. A file is
+  removed from there once no kept snapshot names it.
 - The `director-backup` group may read them. Add the account another computer copies them with to
   that group, then schedule `deploy/pull-backup.ps1` there, nightly and at logon. It keeps 30
-  copies.
+  copies, and every file they name, in a `files` folder beside them: it never removes a file.
 - Copy `secret.key` off the server once, yourself, and keep it apart from the snapshots. It never
   changes, and a snapshot's saved keys open only with it.
 - `sudo bash /opt/director/current/deploy/restore.sh <snapshot>` puts a snapshot back. It moves
-  the current database aside rather than deleting it. Connections are refused while it does.
+  the current database aside rather than deleting it, with links to the current files. It copies
+  back the files the snapshot names from the `files` folder beside the snapshot, and refuses,
+  before stopping anything, when one is in neither place. Connections are refused while it runs.
+  To restore a pulled copy on a new server, copy the snapshot and its `files` folder there side
+  by side.
 
 **Lost passkeys.** As root, from a folder the `director` user can read (it looks for a `.env`
 there):
