@@ -25,7 +25,10 @@ export interface DraftFile extends ReadFile {
   reading: boolean;
 }
 
-/** The message box's files, and what adds, removes and clears them. */
+/**
+ * The message box's files, and what adds and removes them. A send removes the files it sent
+ * (`drop`), not all: one attached while it was on its way stays for the next message.
+ */
 export function useDraftFiles() {
   const [files, setFiles] = useState<DraftFile[]>([]);
   const nextKey = useRef(0);
@@ -58,8 +61,11 @@ export function useDraftFiles() {
     }
   }, []);
   const remove = useCallback((key: number) => setFiles((current) => current.filter((f) => f.key !== key)), []);
-  const clear = useCallback(() => setFiles([]), []);
-  return { files, attach, remove, clear };
+  const drop = useCallback(
+    (keys: number[]) => setFiles((current) => current.filter((f) => !keys.includes(f.key))),
+    [],
+  );
+  return { files, attach, remove, drop };
 }
 
 /** Whether a drag carries files (rather than text or a link). */

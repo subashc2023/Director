@@ -452,7 +452,8 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
    */
   async function send() {
     if ((text.trim() === "" && draftFiles.files.length === 0) || sending) return;
-    const files = draftFiles.files.map((file) => ({ name: file.name, data: file.data }));
+    const sent = draftFiles.files;
+    const files = sent.map((file) => ({ name: file.name, data: file.data }));
     setSending(true);
     setError(null);
     try {
@@ -482,7 +483,7 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
       const input: NewChatMessage = { text, version_of: null, files };
       const reply = await api<SendReply>(`/sessions/${session.id}/messages`, json("POST", input));
       setText("");
-      draftFiles.clear();
+      draftFiles.drop(sent.map((file) => file.key));
       if (reply.kind === "queued") {
         setQueued((current) => [...current, reply.message]);
       } else {
