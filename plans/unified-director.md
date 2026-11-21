@@ -571,4 +571,14 @@ On branch `unified-director`, one commit per step:
     - The ask's reason ("this chat's team has no OpenRouter key, which the sentinel needs") led
       the Director to take the file for a key file and deny the call.
     - A denial ends the hire's turn, so the Director re-briefed it.
-- **Left**: pushing and deploying, each with your OK.
+- **Deployed** (your "Merge and deploy", 2026-11-21). Migrations 57 and 58 ran again first, on a
+  copy of the box's 00:00 UTC hourly snapshot (schema 56, 21 chats, 474 entries): the same 4
+  chats converted, everything else equal, 24 ms. `pnpm check` passed on the merged tree.
+  `direct-providers` fast-forwarded and pushed (af7070c..2fc313a). Release
+  director-0.1.0-2fc313afc3; `upgrade.sh` at 00:39:15 UTC, snapshot
+  `/var/backups/director/pre-upgrade-20261121T003915Z.db`, with no chat running, queued or
+  waiting. After: schema 58, `integrity_check` ok, `foreign_key_check` empty, chats 7, 9, 10
+  and 11 managers, 474 entries, 1,181,460 bytes, both machines linked again, no warning in the
+  log, the public health check 200, and the Agents page shows the cards. Machines need no
+  update. Rollback: point `/opt/director/current` at director-0.1.0-97df016dff first, then
+  `restore.sh` with that snapshot.
