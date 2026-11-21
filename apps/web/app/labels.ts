@@ -2,8 +2,8 @@ import type { AgentRole } from "./bindings/AgentRole";
 import type { Session } from "./bindings/Session";
 import type { ToolReview } from "./bindings/ToolReview";
 import type { Verdict } from "./bindings/Verdict";
-import { folderName } from "./folder-picker";
-import { formatDuration } from "./format";
+import { folderName } from "./folder-picker.ts";
+import { formatDuration } from "./format.ts";
 
 export const ROLE_NAMES: Record<AgentRole, string> = { foreman: "Director", manager: "Manager", worker: "Worker" };
 
