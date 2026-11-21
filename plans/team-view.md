@@ -3,7 +3,8 @@
 Status: approved 2026-11-21 with one change: no one-manager-per-project rule (Decisions). Built
 on branch `team-view`; the checks and the paid check passed; merged, pushed and deployed
 2026-11-21 04:33 UTC as director-0.1.0-521085334a (Progress). Then, at the user's sketch, the team
-view moved to a page of its own, `/team/:id` (Decisions, "Pick 4 reversed").
+view moved to a page of its own, `/team/:id` (Decisions, "Pick 4 reversed"), deployed 05:33 UTC
+as director-0.1.0-74833ea788.
 
 ## Goal
 
@@ -652,3 +653,14 @@ in the chat screen." So option A:
   the lit chat in the list, the phone's four panels, no sideways scroll and no page errors. On the
   code before this change the walk fails at its first check (the cards link to `/chat/1` and
   `/chat/2`).
+- **Team page deployed** (your "Merge push and deploy", 2026-11-21). `direct-providers`
+  fast-forwarded 1938dc0 → 74833ea (the tree `pnpm check` and the walk passed on) and pushed.
+  Release director-0.1.0-74833ea788: only the web build changed (directord didn't recompile;
+  director-machine unchanged, so no machine update; no migration, so no snapshot check). Before:
+  schema 61, 28 chats, none running or waiting, nothing queued, no timers, no shell job running.
+  `upgrade.sh` at 05:33:50 UTC, snapshot `/var/backups/director/pre-upgrade-20261121T053350Z.db`.
+  After: both units active, schema 61, `integrity_check` ok, `foreign_key_check` empty, 28 chats,
+  14 hires, 629 entries (unchanged), both machines linked again within two seconds, no warning in
+  the log, the public health check 200, and the public manifest serving `routes/team`
+  (`team-main-ycjraCT9.js`, as in the tarball). Rollback: point `/opt/director/current` at
+  director-0.1.0-521085334a and restart (same schema, so no restore needed).
