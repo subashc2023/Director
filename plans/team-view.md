@@ -569,3 +569,9 @@ different agents. It's all up to the director, which I will try to keep as a fro
 
 - 2026-11-21: plan written.
 - 2026-11-21: approved without the one-manager rule (Decisions); branch `team-view`.
+- 2026-11-21: steps 1–2 (2bf16b7, ab213b8), 3–5 (1b8fb03, f461261, c304f27; d216010 adds a
+  `wake` sort for a chat's own timer and job messages and snake_cases the event kinds), 8
+  (4104549), 10 (5b0c3d9) and 12 (cf35b29) built by three parallel agents and merged;
+  `cargo test -p directord` 997 passed. Migrations: 59 `call_ms` + `screen_nanos`, 60 the
+  `chat_sessions` rebuild for archiving a hire, 61 `tasks`. The messages of 5b0c3d9 and cf35b29
+  still say 59 and 60 (numbered before the merge); the code says 60 and 61.
