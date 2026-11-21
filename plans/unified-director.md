@@ -508,3 +508,22 @@ On branch `unified-director`, one commit per step:
   `last_report` is the first paragraph, 600 characters, in `agents_overview` too. `agents_delegate`
   needs a title of at most 60 characters; a chat whose frozen spec has the old title wording gets
   the brief's first line cut before 48 characters (`tools::title_needed`, `fallback_title`).
+  3356073 adds the handler's test (each model's window filled).
+- **Step 9 (Part 4, web)**: b8f2558. Cards in a grid the page's width, what needs you first;
+  `projects.ts` (`projectHue`, `cards`, `share`) with node tests. The theme test already holds
+  every `glow-*` at 4.5:1 against every surface, stricter than the 3:1 planned, so it needed no
+  new rule. A card lists at most 8 hires and counts the rest.
+- **Step 10 (end to end, free)**: QA daemon on 7797 with its own data folder, the fake model as
+  Ollama, scratch folders (scratchpad `unified/`: `e2e.mjs`, `shots.mjs`). 8 API checks passed:
+  a folderless chat is the Director; one started in a folder is its manager, told the AGENTS.md
+  in the project's part; an edit waits through three messages; Compact reloads it and names it
+  ("AGENTS.md in …"); the manager hires a titled reviewer whose report comes back; the Director
+  hires a manager into another folder; the board's folders, context (3,020 tokens), cache share
+  (80%) and report paragraph; the Prompt tab's project pieces. Headless Edge, light and dark, 1512
+  and 375 px: 2 columns wide and 1 on a phone, no sideways scroll, each card's edge its project's
+  colour, titles at most 2 lines, reports 3, the chat's "Reloaded" row and Manager tags, no page
+  errors. Ollama lists no window, so the context bar was drawn with a window added to the page's
+  own fetch. A compaction needs more than it keeps, so the walk sends a long answer first. Found
+  and fixed: the report's list margin made a fourth line (zeroed inside cards).
+- **Not done**: the paid check, the snapshot run of migrations 57 and 58, Part 5's measurement;
+  each waits for your OK.

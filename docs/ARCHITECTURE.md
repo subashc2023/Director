@@ -965,6 +965,16 @@ Config changes its own.
   own (`needsYou(sessions)`). It shows on the Agents item in the left strip, in the tab's title
   ("(2) Director") and, where the browser has it, as the installed app's badge
   (`navigator.setAppBadge`).
+- **The Agents page** (`routes/agents.tsx`, `projects.ts`, `plans/unified-director.md`): what
+  needs you, then the board as cards in a grid the page's width (one column on a phone), those
+  that need you first. A card is a chat with the Director or a manager, yours or hired, with the
+  agents it hired as rows (a worker whose hirer isn't listed gets its own): its project and
+  machine, state, title (two lines at most), kind, model and who started it, spend against its
+  budget or allowance, context against its model's window and the cache share, the asks it holds,
+  its last report (three lines, as markdown) and when it was last active. Its left edge is its
+  project's colour, one of the `glow-*` tokens by a hash of the folder's path; the Director's is a
+  plain line. A chat you started with a folder is tagged with its project in the chat list and
+  its top bar (`labels.ts` `projectName`).
 
 ## Not built
 
