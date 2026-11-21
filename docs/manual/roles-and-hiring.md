@@ -44,6 +44,8 @@ An agent is a role on a project; its model is rented. A brief may also move the 
 {"agent": 12, "brief": "The tests pass. Now review the whole change for bugs.", "tier": "strong"}
 ```
 
+The user may archive any agent: it and the agents below it are stopped, and agents_overview says "archived by the user" on its line. A brief to it brings it back, as the user's next message in it or below it does; the user's archive is a decision, so brief an archived agent only when the job needs it.
+
 A hired agent's tools are never wider than its hirer's: a type that names tools hides the toolsets it names none of and denies the rest, and every call keeps the hirer's policies (director/tools).
 
 What every agent is told comes in four parts, most stable first. Director's: the base rules and its role (a hire's type text, then its job and the report). The user's: the agents note, their machines with what each is for, and the notes its kind is told (a hire, the environment note). Its project's: its folders' instruction files, and the skills and types in them. Its chat's: its computer, folders, who hired it and the date, a manager's notes (.director/notes.md in its first folder), the wiki's index, and the team's skills and the types it can hire. Agents of one type in one folder share the first three, so a second one hired there within a few minutes reads them from the provider's cache. The user sees the first two in the Prompt tab, where they edit their part and the types' text.

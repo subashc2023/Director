@@ -509,11 +509,18 @@ turned on at the computer, so a stolen login or a compromised server can't open 
   the exact body the next call would send, built by the same code the turn uses, without the
   headers. `GET /api/sessions/:id/export` downloads the session as JSON Lines: a header, then
   every entry of every branch with its `parent_id`, without providers' native content.
-- **Star, archive and delete** (migration 43), for a chat nobody hired; its hires go with it
-  (400 on a hire). `PATCH /api/sessions/:id` stars or archives (`starred_at`, `archived_at`,
+- **Star, archive and delete** (migration 43; migration 60 for archiving a hire). Starring and
+  delete are for a chat nobody hired, whose hires go with it (400 on a hire, whose spend counts
+  against every budget above it, so deleting one would hand that money back unseen). Archive is
+  for any agent. `PATCH /api/sessions/:id` stars or archives (`starred_at`, `archived_at`,
   neither moving `updated_at`), and the list puts starred chats first and archived ones last.
-  Archiving stops the tree as Stop does; the user's next word in the tree brings it back
-  (`sessions::attended`). `DELETE /api/sessions/:id` stops the tree, claims each of its chats
+  Archiving stops the agent and every agent below it as Stop does (a running turn ends and
+  reports "stopped" to its hirer), and only the agent is marked. It comes back on Unarchive, on
+  the user's next word in it or in any agent below it (`sessions::attended` clears the mark up
+  the chain), and on a brief from its hirer. `agents_overview` says "archived by the user" on
+  its line, and `agents::held_asks` (the Agents page's "Needs you") leaves out the asks of an
+  archived agent and of the agents below it (`sessions::archived_in_chain`); `BoardAgent` has
+  `archived`. `DELETE /api/sessions/:id` stops the tree, claims each of its chats
   as its turn ends (at most 10 s, else 409), then in one transaction keeps the tree's calls
   and reviews as `deleted_spend` (by team, account, day, source, provider, machine and
   model) and deletes it, its entries, queue and reviews going by `ON DELETE CASCADE`. A

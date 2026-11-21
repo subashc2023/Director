@@ -1304,6 +1304,115 @@ const MIGRATIONS: &[&str] = &[
                                    AND call_ms BETWEEN 0 AND 4294967295));
     ALTER TABLE tool_reviews ADD COLUMN screen_nanos INTEGER
         CHECK (screen_nanos IS NULL OR screen_nanos BETWEEN 0 AND cost_nanos);",
+    // 60: any agent may be archived (`plans/team-view.md`): `archived_at` no longer needs
+    // `parent_id IS NULL`; `starred_at` and `autopilot` stay for the chats the user starts. SQLite
+    // can't drop a CHECK, so the table is rebuilt as migration 57 did, by its procedure and for
+    // the same reasons: every other column word for word and in order, the indexes and triggers
+    // made again as they were, no trigger firing on the copy, and the rename in legacy mode.
+    "CREATE TABLE chat_sessions_new (
+        id                INTEGER PRIMARY KEY,
+        user_id           INTEGER REFERENCES users(id) ON DELETE CASCADE,
+        title             TEXT NOT NULL,
+        model             TEXT NOT NULL,
+        created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        updated_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        hidden_toolsets   TEXT NOT NULL DEFAULT '[]',
+        tool_policies     TEXT NOT NULL DEFAULT '{}',
+        awaiting_call_id  TEXT,
+        provider          TEXT NOT NULL DEFAULT 'openrouter',
+        head_id           INTEGER REFERENCES chat_entries(id),
+        effort            TEXT
+            CHECK (effort IN ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')),
+        max_output_tokens INTEGER
+            CHECK (max_output_tokens BETWEEN 1 AND 4294967295),
+        folders           TEXT NOT NULL DEFAULT '[]'
+            CHECK (json_valid(folders) AND json_type(folders) = 'array'),
+        running_call_id   TEXT,
+        machine_id        INTEGER REFERENCES machines(id),
+        team_id           INTEGER REFERENCES teams(id),
+        turn              TEXT CHECK (turn IN ('messages', 'compaction')),
+        model_machine_id  INTEGER REFERENCES machines(id)
+            CHECK (model_machine_id IS NULL OR provider = 'machine'),
+        role              TEXT
+            CHECK (role IN ('foreman', 'manager', 'worker')),
+        budget_nanos      INTEGER
+            CHECK ((budget_nanos IS NULL) = (role IS NULL) AND budget_nanos > 0),
+        reserved_nanos    INTEGER NOT NULL DEFAULT 0
+            CHECK (reserved_nanos >= 0),
+        parent_id         INTEGER
+            REFERENCES chat_sessions(id) ON DELETE CASCADE
+            CHECK (CASE role WHEN 'manager' THEN 1 WHEN 'worker' THEN parent_id IS NOT NULL
+                   ELSE parent_id IS NULL END),
+        paused            TEXT
+            CHECK (paused IS NULL
+                   OR (paused IN ('stopped', 'unattended', 'budget') AND role IS NOT NULL)),
+        unattended_turns  INTEGER NOT NULL DEFAULT 0
+            CHECK (unattended_turns >= 0),
+        agent_type        TEXT
+            CHECK (agent_type IS NULL OR (json_valid(agent_type) AND role IN ('manager', 'worker'))),
+        starred_at        TEXT
+            CHECK (starred_at IS NULL OR parent_id IS NULL),
+        archived_at       TEXT,
+        harness_session   TEXT
+            CHECK (harness_session IS NULL OR length(harness_session) BETWEEN 1 AND 100),
+        awaiting_with     INTEGER
+            REFERENCES chat_sessions(id) ON DELETE SET NULL,
+        stored_bytes      INTEGER NOT NULL DEFAULT 0
+            CHECK (stored_bytes >= 0),
+        autopilot         INTEGER NOT NULL DEFAULT 0
+            CHECK (autopilot IN (0, 1) AND (autopilot = 0 OR parent_id IS NULL))
+    ) STRICT;
+    INSERT INTO chat_sessions_new SELECT * FROM chat_sessions ORDER BY id;
+    DROP TABLE chat_sessions;
+    PRAGMA legacy_alter_table = ON;
+    ALTER TABLE chat_sessions_new RENAME TO chat_sessions;
+    PRAGMA legacy_alter_table = OFF;
+    CREATE INDEX chat_sessions_by_awaiting ON chat_sessions (awaiting_with)
+        WHERE awaiting_with IS NOT NULL;
+    CREATE INDEX chat_sessions_by_head ON chat_sessions (head_id) WHERE head_id IS NOT NULL;
+    CREATE INDEX chat_sessions_by_machine ON chat_sessions(machine_id);
+    CREATE INDEX chat_sessions_by_parent ON chat_sessions (parent_id);
+    CREATE INDEX chat_sessions_by_team ON chat_sessions(team_id);
+    CREATE INDEX chat_sessions_by_user ON chat_sessions(user_id, updated_at);
+    CREATE TRIGGER chat_sessions_hired_in_the_account BEFORE INSERT ON chat_sessions
+        WHEN NEW.parent_id IS NOT NULL
+         AND NEW.user_id IS NOT (SELECT user_id FROM chat_sessions WHERE id = NEW.parent_id)
+    BEGIN
+        SELECT RAISE(ABORT, 'an agent is in the account of the agent that hired it');
+    END;
+    CREATE TRIGGER chat_sessions_new_in_a_team BEFORE INSERT ON chat_sessions
+        WHEN NEW.user_id IS NOT NULL AND NEW.team_id IS NULL
+    BEGIN
+        SELECT RAISE(ABORT, 'a chat with an account needs a team');
+    END;
+    CREATE TRIGGER chat_sessions_stay_in_a_team BEFORE UPDATE OF user_id, team_id ON chat_sessions
+        WHEN NEW.user_id IS NOT NULL AND NEW.team_id IS NULL
+    BEGIN
+        SELECT RAISE(ABORT, 'a chat with an account needs a team');
+    END;
+    CREATE TRIGGER chat_sessions_stay_in_the_account BEFORE UPDATE OF parent_id, user_id
+        ON chat_sessions
+        WHEN NEW.parent_id IS NOT NULL
+         AND NEW.user_id IS NOT (SELECT user_id FROM chat_sessions WHERE id = NEW.parent_id)
+    BEGIN
+        SELECT RAISE(ABORT, 'an agent is in the account of the agent that hired it');
+    END;
+    CREATE TRIGGER chat_sessions_stored_change AFTER UPDATE OF stored_bytes ON chat_sessions
+        WHEN OLD.user_id IS NEW.user_id
+    BEGIN
+        UPDATE users SET chat_bytes = chat_bytes + NEW.stored_bytes - OLD.stored_bytes
+            WHERE id = NEW.user_id;
+    END;
+    CREATE TRIGGER chat_sessions_stored_delete AFTER DELETE ON chat_sessions
+    BEGIN
+        UPDATE users SET chat_bytes = chat_bytes - OLD.stored_bytes WHERE id = OLD.user_id;
+    END;
+    CREATE TRIGGER chat_sessions_stored_moved AFTER UPDATE OF user_id ON chat_sessions
+        WHEN OLD.user_id IS NOT NEW.user_id
+    BEGIN
+        UPDATE users SET chat_bytes = chat_bytes - OLD.stored_bytes WHERE id = OLD.user_id;
+        UPDATE users SET chat_bytes = chat_bytes + NEW.stored_bytes WHERE id = NEW.user_id;
+    END;",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -3346,8 +3455,8 @@ mod tests {
         .unwrap();
         run(&spend("", "'2026-11-17', 1, 1, 0, 0")).unwrap();
         for bad in [
+            // A hire may be archived since migration 60, but not starred.
             "UPDATE chat_sessions SET starred_at = 'x' WHERE id = 2".to_owned(),
-            "UPDATE chat_sessions SET archived_at = 'x' WHERE id = 2".to_owned(),
             spend("", "'2026-11-17T00:00:00.000Z', 0, 1, 0, 0"),
             spend("", "'2026-13-01', 0, 1, 0, 0"),
             spend("", "'2026-11-17', 2, 1, 0, 0"),
@@ -3775,9 +3884,16 @@ mod tests {
                 "CHECK (CASE role WHEN 'manager' THEN 1 WHEN 'worker' THEN parent_id IS NOT NULL
                         ELSE parent_id IS NULL END)",
             );
+            // Migration 60, which runs after, lifts the archived rule (its own test is below).
+            let archived =
+                strip("archived_at TEXT CHECK (archived_at IS NULL OR parent_id IS NULL),");
             let expected: Vec<String> = before
                 .iter()
-                .map(|entry| entry.replace(&rule, &new_rule))
+                .map(|entry| {
+                    entry
+                        .replace(&rule, &new_rule)
+                        .replace(&archived, "archived_atTEXT,")
+                })
                 .collect();
             assert_ne!(expected, before, "the old rule was found");
             assert_eq!(schema_of(conn, "chat_sessions"), expected);
@@ -3827,6 +3943,123 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// Migration 60 rebuilds `chat_sessions` so a hire may be archived, as 57 rebuilt it: every row
+    /// of every table stays, the references hold (and still cascade), and the columns, indexes and
+    /// triggers are as they were, the one CHECK aside. A hire still can't be starred or on Autopilot.
+    #[test]
+    fn migration_60_lets_a_hire_be_archived_and_keeps_everything_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let mut conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for sql in &MIGRATIONS[..59] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 59).unwrap();
+        conn.execute_batch(
+            r#"INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');
+               INSERT INTO orgs (id, name, personal_of) VALUES (1, 'P', 1);
+               INSERT INTO teams (id, org_id, name) VALUES (1, 1, 'P');
+               INSERT INTO chat_sessions (id, user_id, team_id, title, model, role, budget_nanos,
+                                          parent_id, folders, starred_at, archived_at, autopilot)
+                   VALUES (1, 1, 1, 'Project', 'a/b', 'manager', 1, NULL, '["/w"]', 'x', 'y', 1),
+                          (2, 1, 1, 'Hire', 'a/b', 'worker', 1, 1, '[]', NULL, NULL, 0),
+                          (3, 1, 1, 'Talk', 'a/b', 'foreman', 1, NULL, '[]', NULL, NULL, 0);
+               INSERT INTO chat_entries (id, session_id, kind, text)
+                   VALUES (1, 1, 'user', 'Fix it'), (2, 2, 'user', 'Brief');
+               INSERT INTO chat_queue (session_id, text, from_session_id) VALUES (1, 'More', 2);
+               INSERT INTO chat_timers (session_id, due_at, note, set_at)
+                   VALUES (2, 'x', 'Check', 'x');"#,
+        )
+        .unwrap();
+        let (before, counts) = (schema_of(&conn, "chat_sessions"), row_counts(&conn));
+        let bytes = |conn: &Connection| -> (i64, i64) {
+            conn.query_row(
+                "SELECT chat_bytes, (SELECT SUM(stored_bytes) FROM chat_sessions WHERE user_id = 1)
+                 FROM users WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        let stored = bytes(&conn);
+        assert!(stored.0 > 0 && stored.0 == stored.1, "{stored:?}");
+        // As `migrate` runs it: foreign keys off, and checked before the commit.
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute_batch(MIGRATIONS[59]).unwrap();
+        tx.pragma_update(None, "user_version", 60).unwrap();
+        let broken: Vec<String> = tx
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(broken.is_empty(), "{broken:?}");
+        tx.commit().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+
+        assert_eq!(row_counts(&conn), counts);
+        assert_eq!(bytes(&conn), stored);
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        let strip = |sql: &str| -> String { sql.split_whitespace().collect() };
+        let rule = strip("archived_at TEXT CHECK (archived_at IS NULL OR parent_id IS NULL),");
+        let expected: Vec<String> = before
+            .iter()
+            .map(|entry| entry.replace(&rule, "archived_atTEXT,"))
+            .collect();
+        assert_ne!(expected, before, "the old rule was found");
+        assert_eq!(schema_of(&conn, "chat_sessions"), expected);
+        // The rows kept their marks, the starred and archived chat's included.
+        let marks: Vec<(i64, Option<String>, Option<String>, i64)> = conn
+            .prepare("SELECT id, starred_at, archived_at, autopilot FROM chat_sessions ORDER BY id")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            marks,
+            [
+                (1, Some("x".into()), Some("y".into()), 1),
+                (2, None, None, 0),
+                (3, None, None, 0)
+            ]
+        );
+
+        // A hire may be archived; it may not be starred, nor on Autopilot.
+        let set = |column: &str, to: &str| {
+            conn.execute(
+                &format!("UPDATE chat_sessions SET {column} = {to} WHERE id = 2"),
+                [],
+            )
+        };
+        assert!(set("archived_at", "'z'").is_ok());
+        assert!(set("starred_at", "'z'").is_err());
+        assert!(set("autopilot", "1").is_err());
+        // Deleting a chat still takes what refers to it, and its account's count.
+        conn.execute("DELETE FROM chat_sessions WHERE id = 1", [])
+            .unwrap();
+        let left: i64 = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM chat_entries) + (SELECT COUNT(*) FROM chat_queue)
+                        + (SELECT COUNT(*) FROM chat_timers)
+                        + (SELECT COUNT(*) FROM chat_sessions WHERE id IN (1, 2))",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0);
+        let (counted, held) = bytes(&conn);
+        assert_eq!(counted, held);
     }
 
     /// Deleting a chat removes its entries, reviews, sub-chats and wiki pages' rows; for each, SQLite

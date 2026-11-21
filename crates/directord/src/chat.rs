@@ -159,7 +159,7 @@ const NEEDS_MODEL_MACHINE: &str = "a session on provider machine needs model_mac
 /// Why a harness worker can't run: its folders aren't on one of its account's machines.
 const NO_HARNESS_MACHINE: &str = "a harness worker runs in its folders on one of your machines, and this chat's folders aren't \
      on one";
-/// Why a hire can't be starred, archived or deleted by itself.
+/// Why a hire can't be starred, put on Autopilot or deleted by itself. It can be archived.
 const HIRES_GO_WITH: &str = "a hired agent goes with the chat that hired it";
 /// How long `Chat::delete` waits for the turns of a chat's tree to end once it stops them.
 const DELETE_WAIT: Duration = Duration::from_secs(10);

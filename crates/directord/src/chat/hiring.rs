@@ -444,6 +444,8 @@ impl Chat {
                 // A paused agent's parent may resume it: the user resumed the parent, or it had
                 // stopped for a budget the brief raises.
                 sessions::unpause(&tx, id)?;
+                // And from the archive: the hirer wants it working again.
+                sessions::unarchive(&tx, id)?;
                 if let Some(now_on) = &switched {
                     let notice = format!("{hirer} switched this agent's model to {now_on}.");
                     chat_store::insert_notice(&tx, id, &notice)?;
@@ -1151,7 +1153,7 @@ impl Chat {
                     "model": agent.model,
                     "machine": agent.machine,
                     "folders": agent.folders,
-                    "doing": doing(&agent.state),
+                    "doing": doing(agent),
                     "budget": agent.budget.map(dollars),
                     "spent": agent.spent.map(dollars),
                     "last_active": agent.last_active,
@@ -1207,17 +1209,21 @@ impl Chat {
     }
 }
 
-/// What an agent on the board is doing, for the model.
-fn doing(state: &agents::BoardState) -> String {
-    match state {
+/// What an agent on the board is doing, for the model. One the user archived says so: it and
+/// what is below it are stopped, until a brief or the user brings them back.
+fn doing(agent: &agents::BoardAgent) -> String {
+    if agent.archived {
+        return "archived by the user".into();
+    }
+    match &agent.state {
         agents::BoardState::Working => "working".into(),
         agents::BoardState::Asking { held_by: None, .. } => {
             "waiting for the user to decide on a tool call".into()
         }
         agents::BoardState::Asking {
-            held_by: Some(agent),
+            held_by: Some(holder),
             ..
-        } => format!("waiting for agent #{agent} to decide on a tool call"),
+        } => format!("waiting for agent #{holder} to decide on a tool call"),
         agents::BoardState::Paused { why } => match why {
             Paused::Stopped => "paused: stopped".into(),
             Paused::Unattended => "paused: ran its turns without the user".into(),

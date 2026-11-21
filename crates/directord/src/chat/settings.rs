@@ -693,7 +693,10 @@ impl Chat {
                 };
                 if marks.starred.is_some() || marks.archived.is_some() || marks.autopilot.is_some()
                 {
-                    if current.parent_id.is_some() {
+                    // Any agent may be archived; stars and Autopilot are for a chat the user started.
+                    if current.parent_id.is_some()
+                        && (marks.starred.is_some() || marks.autopilot.is_some())
+                    {
                         return Ok(Err(HIRES_GO_WITH.into()));
                     }
                     sessions::mark(&tx, user, id, marks)?;
@@ -713,7 +716,8 @@ impl Chat {
         let mut session = updated
             .map_err(SessionError::Invalid)?
             .ok_or(SessionError::NotFound)?;
-        // An archived chat is stopped, with its agents, as Stop does, and their kernels end.
+        // An archived chat or agent is stopped, with the agents below it, as Stop does, and their
+        // kernels end.
         if marks.archived == Some(true) {
             self.stop(user, id).await?;
             self.end_sessions(id).await?;
@@ -735,8 +739,8 @@ mod tests {
 
     use super::*;
     use crate::chat::test_support::{
-        SEARCH, SESSION, app, app_as, call, calls_reply, delta, gated, harness, hire, kinds,
-        make_foreman, messages_uri, notice_text, paused_of, priced_harness, prices_of,
+        SEARCH, SESSION, app, app_as, brief_by_hand, call, calls_reply, delta, gated, harness,
+        hire, kinds, make_foreman, messages_uri, notice_text, paused_of, priced_harness, prices_of,
         read_prices_from_the_fake, results, running, second_team, set_director_tools,
         streams_then_holds, team_of, text_reply, texts, vendor_model_prices,
     };
@@ -2702,14 +2706,12 @@ mod tests {
                 (newest, false, true)
             ]
         );
-        for fields in [json!({ "starred": true }), json!({ "archived": true })] {
-            let (status, body) = patch(worker, fields.clone()).await;
-            assert_eq!(
-                (status, body["error"].as_str()),
-                (StatusCode::BAD_REQUEST, Some(HIRES_GO_WITH)),
-                "{fields}"
-            );
-        }
+        // A hire can't be starred (it can be archived: `archiving_a_hire_...`).
+        let (status, body) = patch(worker, json!({ "starred": true })).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (StatusCode::BAD_REQUEST, Some(HIRES_GO_WITH))
+        );
         let (_, body) = patch(SESSION, json!({ "starred": false })).await;
         assert_eq!(body["starred"], false);
     }
@@ -2819,5 +2821,126 @@ mod tests {
         assert_eq!(texts(&entries).last().unwrap(), "Back.");
         let (_, state) = call(&app(&h), Method::GET, &uri, None).await;
         assert_eq!(state["session"]["archived"], false);
+    }
+
+    /// Archiving a hire stops it as Stop does, mid-call, and its hirer is told it stopped; the
+    /// overview says the user archived it; it can't be starred; and a brief from its hirer brings
+    /// it back and starts it again.
+    #[tokio::test]
+    async fn archiving_a_hire_stops_it_reports_to_its_hirer_and_a_brief_brings_it_back() {
+        let delegate = json!({ "agent": 2, "brief": "Again, please." }).to_string();
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            streams_then_holds(&[delta(json!({ "content": "Hel" }))]),
+            // The hirer, woken by the stop report: it looks, then briefs the hire again.
+            calls_reply(&[("o", "agents_overview", "{}")]),
+            calls_reply(&[("d", "agents_delegate", &delegate)]),
+            // After the brief, the hirer's next call and the hire's race to the fake.
+            text_reply("Noted."),
+            text_reply("Done."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        assert_eq!(worker, 2);
+        brief_by_hand(&h, worker, SESSION).await;
+        h.streamed(worker, "Hel").await;
+
+        let patch = |fields: Value| {
+            let app = app(&h);
+            async move {
+                call(
+                    &app,
+                    Method::PATCH,
+                    &format!("/sessions/{worker}"),
+                    Some(fields),
+                )
+                .await
+            }
+        };
+        let (status, body) = patch(json!({ "starred": true })).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (StatusCode::BAD_REQUEST, Some(HIRES_GO_WITH))
+        );
+        let (status, body) = patch(json!({ "archived": true })).await;
+        assert_eq!((status, &body["archived"]), (StatusCode::OK, &json!(true)));
+        h.ended(worker).await;
+        h.chat.wait_idle().await;
+
+        // Its call was cut and it is paused. As after a Stop, its report is queued for the hirer,
+        // which it wakes no one for.
+        assert_eq!(paused_of(&h, worker).await, Some(Paused::Stopped));
+        let queued =
+            h.db.call(|conn| chat_store::queued(conn, SESSION))
+                .await
+                .unwrap();
+        let report =
+            format!("Worker #{worker} (hired) stopped without a final answer: Stopped while");
+        assert!(
+            queued.len() == 1 && queued[0].text.starts_with(&report),
+            "{queued:?}"
+        );
+        assert!(h.transcript().await.is_empty(), "the hirer wasn't woken");
+
+        let transcript = h.say("Look, then brief it again.").await;
+        assert!(texts(&transcript)[0].starts_with(&report));
+        let got = results(&transcript);
+        let overview: Value = serde_json::from_str(&got[0].1).unwrap();
+        assert_eq!(overview["agents"][1]["doing"], "archived by the user");
+        // The brief brought it back: not archived, not paused, and its turn ran on the brief.
+        assert!(
+            got[1].1.starts_with("Briefed worker #2 (hired)."),
+            "{}",
+            got[1].1
+        );
+        let (_, state) = call(&app(&h), Method::GET, &format!("/sessions/{worker}"), None).await;
+        assert_eq!(state["session"]["archived"], false);
+        assert_eq!(paused_of(&h, worker).await, None);
+        let worked = texts(&h.transcript_of(worker).await);
+        assert!(
+            worked.iter().any(|text| text.ends_with("Again, please.")),
+            "{worked:?}"
+        );
+    }
+
+    /// Archiving a manager stops the workers below it; the user's message to one of them brings
+    /// back the whole chain above it.
+    #[tokio::test]
+    async fn your_message_to_an_agent_below_an_archived_one_brings_it_back() {
+        let mut h = harness(vec![vendor_model_prices(), text_reply("Hi.")]).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let manager = hire(&h, SESSION, "manager", 50_000_000).await;
+        let worker = hire(&h, manager, "worker", 10_000_000).await;
+        let archived_of = |id: i64| {
+            let app = app(&h);
+            async move {
+                let (_, state) = call(&app, Method::GET, &format!("/sessions/{id}"), None).await;
+                state["session"]["archived"].clone()
+            }
+        };
+        let (status, _) = call(
+            &app(&h),
+            Method::PATCH,
+            &format!("/sessions/{manager}"),
+            Some(json!({ "archived": true })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(archived_of(manager).await, true);
+        assert_eq!(
+            archived_of(worker).await,
+            false,
+            "only the manager is marked"
+        );
+        assert_eq!(paused_of(&h, worker).await, Some(Paused::Stopped));
+
+        h.say_in(worker, "Hello.").await;
+        assert_eq!(archived_of(manager).await, false);
+        assert_eq!(paused_of(&h, worker).await, None);
+        // The hire's own hirer above the manager was never archived, and stays as it was.
+        assert_eq!(archived_of(SESSION).await, false);
     }
 }

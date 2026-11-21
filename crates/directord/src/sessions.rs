@@ -216,8 +216,9 @@ pub struct Session {
     pub team_id: i64,
     /// Starred, a chat nobody hired: `GET /api/sessions` lists it first.
     pub starred: bool,
-    /// Archived, a chat nobody hired: its tree was stopped, and it's listed last. The user's next
-    /// word in its tree brings it back.
+    /// Archived by the user, a chat they started or any agent: it and what is below it were
+    /// stopped, and a chat they started is listed last. It comes back on Unarchive, the user's next
+    /// word in it or anywhere below it, and, for an agent, a brief from the agent that hired it.
     pub archived: bool,
     /// Whether the sentinel decides the calls this chat's tree would ask the user about (a tool
     /// whose policy is ask), instead of the user. Set on a chat nobody hired; a hire shows its
@@ -386,8 +387,8 @@ pub struct SessionUpdate {
     /// the chat that hired it.
     #[ts(optional)]
     pub starred: Option<bool>,
-    /// Left out: unchanged. Archives a chat nobody hired, stopping its tree as `stop` does, or
-    /// brings it back; 400 for a hire.
+    /// Left out: unchanged. Archives a chat or an agent, stopping it and everything below it as
+    /// `stop` does, or brings it back.
     #[ts(optional)]
     pub archived: Option<bool>,
     /// Left out: unchanged. Turns `Session::autopilot` on or off for a chat nobody hired and its
@@ -975,17 +976,47 @@ pub fn unpause(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// A brief from the agent that hired session `id` brings it back from the archive.
+pub fn unarchive(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE chat_sessions SET archived_at = NULL WHERE id = ?1",
+        [id],
+    )?;
+    Ok(())
+}
+
 /// The user acted in session `id` (a message, a decision, run anyway): it is no longer paused,
-/// its tree has run no turn unattended (`count_unattended`), and its chat isn't archived.
+/// its tree has run no turn unattended (`count_unattended`), and neither it nor any chat above it
+/// is archived, so the agent they reached comes back with the hirers that lead to it.
 pub fn attended(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     unpause(conn, id)?;
     conn.execute(
+        &format!("UPDATE chat_sessions SET unattended_turns = 0 WHERE id = {ROOT}"),
+        [id],
+    )?;
+    conn.execute(
         &format!(
-            "UPDATE chat_sessions SET unattended_turns = 0, archived_at = NULL WHERE id = {ROOT}"
+            "WITH RECURSIVE {UP}
+             UPDATE chat_sessions SET archived_at = NULL
+             WHERE id IN (SELECT id FROM up) AND archived_at IS NOT NULL"
         ),
         [id],
     )?;
     Ok(())
+}
+
+/// Whether session `id`, or any chat above it, is archived: the user put it away, and what is
+/// below it with it.
+pub fn archived_in_chain(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
+    conn.query_row(
+        &format!(
+            "WITH RECURSIVE {UP}
+             SELECT EXISTS (SELECT 1 FROM chat_sessions
+                            WHERE id IN (SELECT id FROM up) AND archived_at IS NOT NULL)"
+        ),
+        [id],
+        |row| row.get(0),
+    )
 }
 
 /// Counts a turn an agent's message starts in session `id` against its tree, on the root.
@@ -1045,7 +1076,7 @@ pub fn list(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<Session>> {
     .collect()
 }
 
-/// What `mark` changes on a chat nobody hired: each `Some` sets it, `None` leaves it.
+/// What `mark` changes on a chat: each `Some` sets it, `None` leaves it.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Marks {
     pub starred: Option<bool>,
@@ -1054,7 +1085,8 @@ pub struct Marks {
 }
 
 /// Stars or unstars, archives or brings back, and turns Autopilot on or off for `user`'s session
-/// `id`, as `marks` says; none moves `updated_at`. The table's CHECKs refuse each on a hire.
+/// `id`, as `marks` says; none moves `updated_at`. The table's CHECKs refuse starring and Autopilot
+/// on a hire; archiving is for any agent.
 pub fn mark(conn: &Connection, user: UserId, id: i64, marks: Marks) -> rusqlite::Result<()> {
     const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
     conn.execute(

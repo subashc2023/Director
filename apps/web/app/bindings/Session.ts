@@ -112,8 +112,9 @@ team_id: number,
  */
 starred: boolean, 
 /**
- * Archived, a chat nobody hired: its tree was stopped, and it's listed last. The user's next
- * word in its tree brings it back.
+ * Archived by the user, a chat they started or any agent: it and what is below it were
+ * stopped, and a chat they started is listed last. It comes back on Unarchive, the user's next
+ * word in it or anywhere below it, and, for an agent, a brief from the agent that hired it.
  */
 archived: boolean, 
 /**

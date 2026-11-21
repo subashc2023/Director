@@ -387,7 +387,8 @@ pub struct HeldAsk {
     pub notes: Vec<String>,
 }
 
-/// The asks `user` holds, in any of their chats, oldest first.
+/// The asks `user` holds, in any of their chats, oldest first. An agent archived, or below one
+/// that is, holds none that need them (`sessions::archived_in_chain`).
 pub fn held_asks(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<HeldAsk>> {
     let waiting: Vec<(i64, String, String)> = conn
         .prepare_cached(
@@ -399,6 +400,9 @@ pub fn held_asks(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<HeldAs
         .collect::<rusqlite::Result<_>>()?;
     let mut asks = Vec::new();
     for (session, title, call_id) in waiting {
+        if sessions::archived_in_chain(conn, session)? {
+            continue;
+        }
         let call = chat_store::unanswered_calls(conn, session)?
             .into_iter()
             .map(|(_, call)| call)
@@ -496,6 +500,9 @@ pub struct BoardAgent {
     /// Its folders, as stored; the first is its project, for a manager.
     pub folders: Vec<String>,
     pub state: BoardState,
+    /// The user archived it, which stopped it and every agent below it. Those below aren't
+    /// marked: they are with it (`sessions::archived_in_chain`).
+    pub archived: bool,
     /// Its budget, or for a chat the user started, its allowance per message; `null` without one.
     pub budget: Option<UsdNanos>,
     /// What it and every agent below it spent against `budget`.
@@ -550,7 +557,7 @@ struct Found {
 pub fn board(conn: &Connection, scope: Scope, busy: &HashSet<i64>) -> rusqlite::Result<Board> {
     const SELECT: &str = "SELECT s.id, s.parent_id, s.role, s.title, s.agent_type, s.provider,
                s.model, m.name AS machine, s.folders, s.paused, s.awaiting_call_id,
-               s.awaiting_with, s.created_at,
+               s.awaiting_with, s.created_at, s.archived_at IS NOT NULL AS archived,
                (SELECT created_at FROM chat_entries WHERE session_id = s.id
                 ORDER BY id DESC LIMIT 1) AS newest,
                EXISTS (SELECT 1 FROM chat_timers WHERE session_id = s.id)
@@ -625,6 +632,7 @@ pub fn board(conn: &Connection, scope: Scope, busy: &HashSet<i64>) -> rusqlite::
                     machine: row.get("machine")?,
                     folders: crate::sessions::folders_from_row(row)?,
                     state,
+                    archived: row.get("archived")?,
                     budget: None,
                     spent: None,
                     last_active: newest.unwrap_or(created),
@@ -1443,6 +1451,78 @@ mod tests {
             queued[0].text
         );
         assert_eq!(answers, (false, false, false, true, Some(1), true));
+    }
+
+    /// An ask the user holds is theirs to answer unless its agent, or one above it, is archived;
+    /// the board says which agent is archived, and the user's word below one brings it back.
+    #[tokio::test]
+    async fn an_archived_agent_and_the_agents_below_it_hold_no_asks_for_the_user() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let (open, archived, listed, back) = db
+            .call(|conn| {
+                let ann = crate::sessions::tests::insert_user(conn, "ann@example.com");
+                insert_agent(conn, 1, ann, None, "foreman", "+0 days");
+                insert_agent(conn, 2, ann, Some(1), "manager", "+0 days");
+                insert_agent(conn, 3, ann, Some(2), "worker", "+0 days");
+                insert_agent(conn, 4, ann, Some(1), "worker", "+0 days");
+                // Workers 3 and 4 each wait on a call that only the user may decide.
+                for asker in [3, 4] {
+                    let call = ToolCall {
+                        id: "a".into(),
+                        name: "files_write".into(),
+                        arguments: "{}".into(),
+                    };
+                    chat_store::insert_assistant(
+                        conn,
+                        asker,
+                        None,
+                        "openrouter",
+                        None,
+                        &reply(None, vec![call.clone()]),
+                    )?;
+                    wait(conn, asker, &call, Ask::Protected)?;
+                }
+                let asking = |conn: &Connection| -> rusqlite::Result<Vec<i64>> {
+                    Ok(held_asks(conn, ann)?
+                        .iter()
+                        .map(|ask| ask.session)
+                        .collect())
+                };
+                let open = asking(conn)?;
+                crate::sessions::mark(
+                    conn,
+                    ann,
+                    2,
+                    crate::sessions::Marks {
+                        archived: Some(true),
+                        ..Default::default()
+                    },
+                )?;
+                let archived = asking(conn)?;
+                let board = board(conn, Scope::Below(1), &HashSet::new())?;
+                let listed: Vec<(i64, bool)> = board
+                    .agents
+                    .iter()
+                    .map(|agent| (agent.id, agent.archived))
+                    .collect();
+                crate::sessions::attended(conn, 3)?;
+                Ok((open, archived, listed, asking(conn)?))
+            })
+            .await
+            .unwrap();
+        assert_eq!(open, [3, 4]);
+        assert_eq!(
+            archived,
+            [4],
+            "the worker below the archived manager is left out"
+        );
+        // Only the manager is marked; the worker below it is with it.
+        assert_eq!(listed, [(2, true), (3, false), (4, false)]);
+        assert_eq!(
+            back,
+            [3, 4],
+            "the user's word in the worker brings the manager back"
+        );
     }
 
     /// The ask agent 2's call `a` sends up, after the sentinel's review at `stage` with `reason`.

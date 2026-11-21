@@ -65,8 +65,8 @@ budget?: UsdNanos,
  */
 starred?: boolean, 
 /**
- * Left out: unchanged. Archives a chat nobody hired, stopping its tree as `stop` does, or
- * brings it back; 400 for a hire.
+ * Left out: unchanged. Archives a chat or an agent, stopping it and everything below it as
+ * `stop` does, or brings it back.
  */
 archived?: boolean, 
 /**

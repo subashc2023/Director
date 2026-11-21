@@ -31,6 +31,11 @@ machine: string | null,
  */
 folders: Array<string>, state: BoardState, 
 /**
+ * The user archived it, which stopped it and every agent below it. Those below aren't
+ * marked: they are with it (`sessions::archived_in_chain`).
+ */
+archived: boolean, 
+/**
  * Its budget, or for a chat the user started, its allowance per message; `null` without one.
  */
 budget: UsdNanos | null, 
