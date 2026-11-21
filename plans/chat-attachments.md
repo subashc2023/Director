@@ -611,3 +611,10 @@ are each over the 200-line guide, which is why this is a plan.
 - 2026-11-21: on a touch screen a message's buttons show only by holding its text, so a message of
   files alone had no Edit or Retry. Its buttons now stay, without Copy (nothing to copy); checked
   with touch emulated in headless Edge, failing on the build before.
+- 2026-11-21: merged (direct-providers fast-forwarded to 7386cdb) and pushed. A copy of the box's
+  08:00 UTC snapshot migrated 61 -> 62: the two new tables, empty; every other table's rows
+  unchanged; integrity ok. Deployed 08:34:47 UTC as director-0.1.0-7386cdb7fd (snapshot
+  pre-upgrade-20261121T083447Z.db): schema 62, both machines linked again, no warnings, the file
+  route answers 401 without a login, and a run of director-backup.service under systemd passed.
+  No machine update is needed. Rollback: point /opt/director/current at director-0.1.0-74833ea788
+  first, then restore.sh with that snapshot.
