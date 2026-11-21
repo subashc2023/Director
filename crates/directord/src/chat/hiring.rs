@@ -4,6 +4,17 @@
 
 use super::*;
 
+/// A brief to an agent the caller hired (`Chat::brief`).
+struct Briefing<'a> {
+    agent: i64,
+    budget: Option<UsdNanos>,
+    /// Another model for it, or a tier's: never both.
+    model: Option<tools::ModelChoice>,
+    tier: Option<Tier>,
+    /// What it is told, as written.
+    text: &'a str,
+}
+
 /// A model choice resolved (`Chat::resolve_choice`).
 pub(super) struct Resolved {
     pub provider: &'static ProviderDef,
@@ -31,9 +42,20 @@ impl Chat {
                 self.hire(session, settings, call, &delegation.brief, *new)
                     .await?
             }
-            Hire::Agent { id, budget } => {
-                let brief = (id, budget, delegation.brief.as_str());
-                self.brief(session, settings, call, brief).await?
+            Hire::Agent {
+                id,
+                budget,
+                model,
+                tier,
+            } => {
+                let briefing = Briefing {
+                    agent: id,
+                    budget,
+                    model,
+                    tier,
+                    text: &delegation.brief,
+                };
+                self.brief(session, settings, call, briefing).await?
             }
         };
         if let Err(why) = done {
@@ -356,18 +378,26 @@ impl Chat {
         Ok(Ok(()))
     }
 
-    /// Briefs agent `id`, which agent `session` hired, with `brief` (naming `session`), gives it
-    /// a new `budget` when one is given, and resumes it if it was paused: queued for its running
-    /// turn's next step, or a turn on it starts (`wake`). Nothing changes once `session` is
-    /// paused, as by a Stop while this call ran.
+    /// Briefs agent `briefing.agent`, which agent `session` hired, with the brief (naming
+    /// `session`), gives it a new budget when one is given, and resumes it if it was paused:
+    /// queued for its running turn's next step, or a turn on it starts (`wake`). With a model or
+    /// tier it is moved to that model first (`switch_model`), and its chat gets a notice saying
+    /// who did. Nothing changes once `session` is paused, as by a Stop while this call ran.
     async fn brief(
         self: &Arc<Self>,
         session: i64,
         settings: &sessions::Settings,
         call: &ToolCall,
-        (id, budget, brief): (i64, Option<UsdNanos>, &str),
+        briefing: Briefing<'_>,
     ) -> rusqlite::Result<Result<(), String>> {
         let started = Instant::now();
+        let Briefing {
+            agent: id,
+            budget,
+            model,
+            tier,
+            text: brief,
+        } = briefing;
         let (Some(user), Some(own)) = (settings.user, settings.budget) else {
             return Ok(Err(format!("not run: {NOT_IN_TEAM}")));
         };
@@ -376,6 +406,16 @@ impl Chat {
                 "budget_usd is more than your own budget of ${own}"
             )));
         }
+        let switched = match model.is_some() || tier.is_some() {
+            true => match self
+                .switch_model(session, settings, id, (model, tier))
+                .await?
+            {
+                Ok(now_on) => Some(now_on),
+                Err(why) => return Ok(Err(why)),
+            },
+            false => None,
+        };
         let brief = brief.to_owned();
         let call = call.clone();
         let briefed = self
@@ -404,18 +444,25 @@ impl Chat {
                 // A paused agent's parent may resume it: the user resumed the parent, or it had
                 // stopped for a budget the brief raises.
                 sessions::unpause(&tx, id)?;
+                if let Some(now_on) = &switched {
+                    let notice = format!("{hirer} switched this agent's model to {now_on}.");
+                    chat_store::insert_notice(&tx, id, &notice)?;
+                }
                 chat_store::queue_from(
                     &tx,
                     id,
                     session,
                     &format!("Brief from {hirer}:\n\n{brief}"),
                 )?;
+                let new_model = switched
+                    .map(|now_on| format!(", now on {now_on}"))
+                    .unwrap_or_default();
                 let new_budget = budget
                     .map(|budget| format!(", with a budget of ${budget}"))
                     .unwrap_or_default();
                 let result = format!(
-                    "Briefed {agent}{new_budget}. Its report comes back to you as a message when \
-                     its turn ends."
+                    "Briefed {agent}{new_model}{new_budget}. Its report comes back to you as a \
+                     message when its turn ends."
                 );
                 let outcome = Outcome::ok(result);
                 chat_store::insert_tool_result(
@@ -434,6 +481,106 @@ impl Chat {
         }
         self.wake(id).await?;
         Ok(Ok(()))
+    }
+
+    /// Moves agent `id`, which agent `session` hired, onto `model` or the model the account chose
+    /// for `tier` (one it hasn't set is `session`'s own, as for a new hire), from its next call.
+    /// Checked and stored as the Config tab's change is (`update`): the model must exist, the
+    /// team must be able to use its provider, and a harness worker stays on its harness. Stored
+    /// before the brief goes out, so a brief refused after it leaves the new model. The text for
+    /// the notice and the result, "<provider> <model>[ on <machine>]", else why not.
+    async fn switch_model(
+        self: &Arc<Self>,
+        session: i64,
+        settings: &sessions::Settings,
+        id: i64,
+        (model, tier): (Option<tools::ModelChoice>, Option<Tier>),
+    ) -> rusqlite::Result<Result<String, String>> {
+        let (Some(user), Some(team)) = (settings.user, settings.team) else {
+            return Ok(Err(format!("not run: {NOT_IN_TEAM}")));
+        };
+        let (target, tiers) = self
+            .db
+            .call(move |conn| {
+                let yours =
+                    matches!(agents::agent(conn, id)?, Some((_, Some(hirer))) if hirer == session);
+                let target = match yours {
+                    true => Some((
+                        sessions::settings(conn, id)?.machine,
+                        sessions::paused(conn, session)?.is_some(),
+                    )),
+                    false => None,
+                };
+                Ok((target, tiers::load(conn, user)?))
+            })
+            .await?;
+        let Some((agent_machine, hirer_paused)) = target else {
+            return Ok(Err(format!(
+                "agent {id} isn't one you hired; agents_overview lists yours"
+            )));
+        };
+        if hirer_paused {
+            return Ok(Err(PAUSED_MEANWHILE.to_owned()));
+        }
+        let chosen = match (model, tier) {
+            (Some(model), _) => Some(model),
+            (None, Some(tier)) => tiers.get(tier).cloned(),
+            (None, None) => None,
+        };
+        let (provider, model, model_machine, harness_on) = match chosen {
+            None => match &settings.model_machine {
+                Ok(machine) => (
+                    settings.provider.clone(),
+                    settings.model.clone(),
+                    machine.clone(),
+                    None,
+                ),
+                Err(why) => return Ok(Err(why.to_string())),
+            },
+            Some(choice) => match self.resolve_choice(user, team.id, choice).await? {
+                Ok(resolved) => (
+                    resolved.provider.id.to_owned(),
+                    resolved.model,
+                    resolved.machine,
+                    resolved.harness_on.flatten(),
+                ),
+                Err(why) => return Ok(Err(why)),
+            },
+        };
+        // A harness worker's turns run on its own machine, which `on` may only name.
+        if let Some(on) = harness_on
+            && agent_machine
+                .as_ref()
+                .is_none_or(|machine| machine.name != on)
+        {
+            return Ok(Err(format!(
+                "a harness worker runs on its own machine: leave on out, or name {}",
+                agent_machine
+                    .as_ref()
+                    .map_or("its machine", |machine| machine.name.as_str())
+            )));
+        }
+        let place = match model_machine.clone() {
+            Some(on) => {
+                let team = team.id;
+                let label = self
+                    .db
+                    .call(move |conn| agents::machine_label(conn, user, team, &on))
+                    .await?;
+                format!(" on {label}")
+            }
+            None => String::new(),
+        };
+        let update = SessionUpdate {
+            provider: Some(provider.clone()),
+            model: Some(model.clone()),
+            model_machine_id: model_machine.map(|machine| Some(machine.id)),
+            ..Default::default()
+        };
+        match self.update(user, id, update).await {
+            Ok(_) => Ok(Ok(format!("{provider} {model}{place}"))),
+            Err(err) => told(err).map(Err),
+        }
     }
 
     /// Runs `call`, an `agents_decide` of agent `session`: answers the ask of agent
@@ -2991,6 +3138,153 @@ mod tests {
         );
         assert!(h.transcript_of(theirs).await.is_empty());
         h.chat.wait_idle().await;
+    }
+
+    /// A brief with a model or a tier moves the hire onto it before the brief goes out, so its next
+    /// call is on it, and its chat says who switched it. A harness worker stays on its harness,
+    /// another's agent isn't touched, and `type` still can't change.
+    #[tokio::test]
+    async fn a_brief_with_a_model_or_tier_moves_the_hire_and_a_bad_switch_changes_nothing() {
+        let mut h = harness(vec![]).await;
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        let codex = hire(&h, SESSION, "worker", 10_000_000).await;
+        let manager = hire(&h, SESSION, "manager", 10_000_000).await;
+        let theirs = hire(&h, manager, "worker", 1_000_000).await;
+        let user = h.user;
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET provider = 'codex', model = 'gpt-5.6-luna'
+                 WHERE id = ?1",
+                [codex],
+            )?;
+            let tiers = r#"{"fast":{"provider":"openrouter","model":"vendor/fast"}}"#;
+            conn.execute(
+                "INSERT INTO model_tiers (user_id, tiers) VALUES (?1, ?2)",
+                rusqlite::params![user.0, tiers],
+            )
+        })
+        .await
+        .unwrap();
+        let other = json!({ "provider": "openrouter", "model": "other/model" });
+        let briefs = [
+            json!({ "brief": "Again.", "agent": worker, "model": other }),
+            json!({ "brief": "Quick.", "agent": worker, "tier": "fast" }),
+            json!({ "brief": "Now.", "agent": codex, "model": other }),
+            json!({ "brief": "Now.", "agent": codex, "model": { "provider": "codex",
+                    "model": "gpt-5.6-luna", "on": "ELSEWHERE" } }),
+            json!({ "brief": "Yours?", "agent": theirs, "model": other }),
+            json!({ "brief": "As?", "agent": worker, "type": "reviewer" }),
+            json!({ "brief": "Odd.", "agent": worker, "model": { "provider": "nope",
+                    "model": "x" } }),
+        ]
+        .map(|args| args.to_string());
+        let calls: Vec<(String, &str, &str)> = briefs
+            .iter()
+            .enumerate()
+            .map(|(i, args)| (format!("b{i}"), "agents_delegate", args.as_str()))
+            .collect();
+        let refs: Vec<(&str, &str, &str)> = calls
+            .iter()
+            .map(|(id, name, args)| (id.as_str(), *name, *args))
+            .collect();
+        let prices = prices_of(&["vendor/model", "other/model", "vendor/fast"]);
+        let mut script = vec![prices, calls_reply(&refs)];
+        script.extend((0..4).map(|_| text_reply("Done.")));
+        h.fake = FakeEndpoint::start(script).await;
+        read_prices_from_the_fake(&mut h);
+
+        let got = results(&h.say("switch them").await);
+        let said: Vec<&str> = got.iter().map(|(_, output, _)| output.as_str()).collect();
+        assert_eq!(
+            said[0],
+            format!(
+                "Briefed worker #{worker} (hired), now on openrouter other/model. Its report \
+                 comes back to you as a message when its turn ends."
+            )
+        );
+        assert!(
+            said[1].contains("now on openrouter vendor/fast"),
+            "{}",
+            said[1]
+        );
+        assert!(
+            said[2].contains("a harness worker stays on its harness"),
+            "{}",
+            said[2]
+        );
+        assert!(said[3].contains("runs on its own machine"), "{}", said[3]);
+        assert_eq!(
+            said[4],
+            format!("agent {theirs} isn't one you hired; agents_overview lists yours")
+        );
+        assert!(
+            said[5].contains("with agent, give only brief, budget_usd and model or tier"),
+            "{}",
+            said[5]
+        );
+        assert!(said[6].contains("nope"), "{}", said[6]);
+        assert_eq!(
+            got.iter()
+                .map(|(_, _, is_error)| *is_error)
+                .collect::<Vec<_>>(),
+            [false, false, true, true, true, true, true]
+        );
+
+        let model_of = |id: i64| {
+            let app = app(&h);
+            async move {
+                let (_, listed) = call(&app, Method::GET, &format!("/sessions/{id}"), None).await;
+                (
+                    listed["session"]["provider"].clone(),
+                    listed["session"]["model"].clone(),
+                )
+            }
+        };
+        // The second brief moved it again, to the tier's model; nothing else changed.
+        assert_eq!(
+            model_of(worker).await,
+            (json!("openrouter"), json!("vendor/fast"))
+        );
+        assert_eq!(
+            model_of(codex).await,
+            (json!("codex"), json!("gpt-5.6-luna"))
+        );
+        assert_eq!(
+            model_of(theirs).await,
+            (json!("openrouter"), json!("vendor/model"))
+        );
+        // Its next call, started by the briefs, was on the tier's model, and its chat says who
+        // switched it, each time.
+        h.chat.wait_idle().await;
+        assert!(
+            h.fake
+                .seen()
+                .iter()
+                .any(|req| req.body["model"] == "vendor/fast"),
+            "{:?}",
+            h.fake
+                .seen()
+                .iter()
+                .map(|req| &req.body["model"])
+                .collect::<Vec<_>>()
+        );
+        let notices: Vec<String> = h
+            .transcript_of(worker)
+            .await
+            .iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::Notice { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            notices,
+            [
+                "director #1 (test) switched this agent's model to openrouter other/model.",
+                "director #1 (test) switched this agent's model to openrouter vendor/fast.",
+            ]
+        );
     }
 
     /// Each model shows once, at its list prices: not a cache write's price or a longer prompt's,

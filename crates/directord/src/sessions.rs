@@ -331,7 +331,7 @@ pub struct NewSessionReply {
 }
 
 /// Fields left out stay as they are.
-#[derive(Deserialize, TS)]
+#[derive(Default, Deserialize, TS)]
 #[ts(export)]
 #[serde(deny_unknown_fields)]
 pub struct SessionUpdate {

@@ -800,7 +800,10 @@ Config changes its own.
   Director or a manager). `agents_delegate` hires a worker or a manager, with the hirer's tool
   settings and, unless the call names others, its machine, folders and model (and on the same
   model its thinking level and reply limit), and a budget no larger than the hirer's own; or
-  it briefs one the hirer hired. A `new_folder` is made on the hire's machine
+  it briefs one the hirer hired, which with a `model` or `tier` first moves it to that model
+  (`Chat::switch_model` calls `Chat::update`, so the checks are the Config tab's: the model
+  exists, the team may use its provider, a harness worker stays on its harness); the hire's
+  chat gets a notice naming the model and who switched it. A `new_folder` is made on the hire's machine
   (`Op::MakeFolder`, the folder menu's New folder) after every other check, and is its folder
   in place of the hirer's. The hire, its brief (its first message) and the call's result are
   one transaction, and its turn starts after. It returns at once. Each agent's prompt says

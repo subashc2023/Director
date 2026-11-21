@@ -38,6 +38,12 @@ To give an agent you hired more work, name it with `agent`, as agents_overview l
 {"agent": 12, "brief": "Now add a test for an empty password, and run the tests.", "budget_usd": 0.2}
 ```
 
+An agent is a role on a project; its model is rented. A brief may also move the agent to another model, with `model` or `tier` (never both), when the job changes: it is checked as the user's change in the agent's settings is, and its next model call is on it. The agent's chat notes who switched it, and the result says what it is on now. A Claude Code or Codex worker stays on its harness (another model of it is fine); hire another worker for another provider. `type`, `role`, `title`, `machine`, `folders` and `new_folder` can't change on a brief.
+
+```agents_delegate
+{"agent": 12, "brief": "The tests pass. Now review the whole change for bugs.", "tier": "strong"}
+```
+
 A hired agent's tools are never wider than its hirer's: a type that names tools hides the toolsets it names none of and denies the rest, and every call keeps the hirer's policies (director/tools).
 
 What every agent is told comes in four parts, most stable first. Director's: the base rules and its role (a hire's type text, then its job and the report). The user's: the agents note, their machines with what each is for, and the notes its kind is told (a hire, the environment note). Its project's: its folders' instruction files, and the skills and types in them. Its chat's: its computer, folders, who hired it and the date, a manager's notes (.director/notes.md in its first folder), the wiki's index, and the team's skills and the types it can hire. Agents of one type in one folder share the first three, so a second one hired there within a few minutes reads them from the provider's cache. The user sees the first two in the Prompt tab, where they edit their part and the types' text.

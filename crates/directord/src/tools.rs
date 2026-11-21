@@ -357,10 +357,13 @@ pub struct Delegation {
 #[derive(Debug, PartialEq)]
 pub enum Hire {
     New(Box<NewAgent>),
-    /// One of the caller's agents, with a new budget when one is given.
+    /// One of the caller's agents, with a new budget when one is given, and another model when
+    /// `model` or `tier` is (never both): its next call is on it.
     Agent {
         id: i64,
         budget: Option<UsdNanos>,
+        model: Option<ModelChoice>,
+        tier: Option<Tier>,
     },
 }
 
@@ -482,6 +485,9 @@ impl DelegateArguments {
                 _ => Err("budget_usd must be more than 0".to_owned()),
             })
             .transpose()?;
+        if self.model.is_some() && self.tier.is_some() {
+            return Err("give model or tier, not both".into());
+        }
         let to = match self.agent {
             Some(id) => {
                 let new_only = [
@@ -491,16 +497,16 @@ impl DelegateArguments {
                     self.machine.is_some(),
                     self.folders.is_some(),
                     self.new_folder.is_some(),
-                    self.model.is_some(),
-                    self.tier.is_some(),
                 ];
                 if new_only.contains(&true) {
-                    return Err("with agent, give only brief and budget_usd".into());
+                    return Err("with agent, give only brief, budget_usd and model or tier".into());
                 }
-                Hire::Agent { id, budget }
-            }
-            None if self.model.is_some() && self.tier.is_some() => {
-                return Err("give model or tier, not both".into());
+                Hire::Agent {
+                    id,
+                    budget,
+                    model: self.model,
+                    tier: self.tier,
+                }
             }
             None => Hire::New(Box::new(NewAgent {
                 role: match self.role.as_deref() {
@@ -1412,7 +1418,7 @@ fn agents_specs() -> Vec<ToolSpec> {
                     },
                     "agent": {
                         "type": "integer",
-                        "description": "One of your agents, from agents_overview, to brief instead of hiring a new one. Then give only brief and budget_usd."
+                        "description": "One of your agents, from agents_overview, to brief instead of hiring a new one. Then give only brief and budget_usd, and a model or tier to move it to another model (a harness worker stays on its harness): an agent is a role, its model is rented, so switch the model rather than hire another agent for the same job."
                     },
                     "type": {
                         "type": "string",
@@ -2644,10 +2650,23 @@ mod tests {
                 brief: "More.".into(),
                 to: Hire::Agent {
                     id: 7,
-                    budget: None
+                    budget: None,
+                    model: None,
+                    tier: None,
                 },
             }))
         );
+        let Ok(Tool::Delegate(Delegation {
+            to: Hire::Agent { tier, .. },
+            ..
+        })) = Tool::parse(
+            "agents_delegate",
+            r#"{"brief":"More.","agent":7,"tier":"strong"}"#,
+        )
+        else {
+            panic!("a brief on a tier")
+        };
+        assert_eq!(tier, Some(Tier::Strong));
         let long = json!({ "brief": "x".repeat(MAX_BRIEF_CHARS + 1), "budget_usd": 1 }).to_string();
         let long_title = json!({ "brief": "x", "budget_usd": 1, "title": "t".repeat(61) });
         let long_title = long_title.to_string();
@@ -2672,19 +2691,23 @@ mod tests {
             ),
             (
                 r#"{"brief":"x","agent":7,"role":"worker"}"#,
-                "with agent, give only brief and budget_usd",
+                "with agent, give only brief, budget_usd and model or tier",
             ),
             (
-                r#"{"brief":"x","agent":7,"tier":"fast"}"#,
-                "with agent, give only brief and budget_usd",
+                r#"{"brief":"x","agent":7,"tier":"fast","type":"reviewer"}"#,
+                "with agent, give only brief, budget_usd and model or tier",
             ),
             (
                 r#"{"brief":"x","agent":7,"type":"reviewer"}"#,
-                "with agent, give only brief and budget_usd",
+                "with agent, give only brief, budget_usd and model or tier",
             ),
             (
                 r#"{"brief":"x","agent":7,"new_folder":{"parent":"/w","name":"a"}}"#,
-                "with agent, give only brief and budget_usd",
+                "with agent, give only brief, budget_usd and model or tier",
+            ),
+            (
+                r#"{"brief":"x","agent":7,"tier":"fast","model":{"provider":"openai","model":"gpt-6.1"}}"#,
+                "give model or tier, not both",
             ),
             (
                 r#"{"brief":"x","budget_usd":1,"new_folder":{"parent":"/w","name":"a","deep":true}}"#,
