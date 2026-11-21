@@ -14,7 +14,7 @@ use crate::chat_store::{self, PATH};
 use crate::ledger::SPEND;
 use crate::machines::{self, OnMachine, SharedMachine};
 use crate::money::{UsdNanos, money_from_nanos};
-use crate::sentinel::cut;
+use crate::sentinel::{Stage, Verdict, cut};
 use crate::sessions::{self, AgentRef, Paused, Role};
 
 /// Most levels of agents below a foreman: managers on the first five, workers on any of the six.
@@ -247,10 +247,15 @@ pub fn ask_text(conn: &Connection, asker: i64, call: &ToolCall) -> rusqlite::Res
         Some(folder) => format!(" on {machine} in {folder}"),
         None => String::new(),
     };
+    // Worded for the agent that decides. Why no review could be made (no key, no team, an error)
+    // is the user's to fix, and the user's ask card says it.
     let why = match crate::sentinel::review_of(conn, asker, &call.id)? {
+        Some(review) if review.verdict == Verdict::AskUser && review.stage == Stage::Unreviewed => {
+            "the call is reviewed before it runs, and no review could be made".to_owned()
+        }
         // The reviewer's reason is a sentence, and the line ends with a period of its own.
-        Some(review) if review.verdict == crate::sentinel::Verdict::AskUser => format!(
-            "the sentinel left it to the user: {}",
+        Some(review) if review.verdict == Verdict::AskUser => format!(
+            "the sentinel's reviewer didn't decide it: {}",
             review.reason.trim_end_matches('.')
         ),
         _ => format!("its tool settings ask before each {}", call.name),
@@ -1423,37 +1428,61 @@ mod tests {
         assert_eq!(answers, (false, false, false, true, Some(1), true));
     }
 
-    /// An ask the sentinel left to the user quotes its reason, which ends a sentence, once.
+    /// The ask agent 2's call `a` sends up, after the sentinel's review at `stage` with `reason`.
+    async fn ask_after_review(stage: &'static str, reason: &'static str) -> String {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.call(move |conn| {
+            let ann = crate::sessions::tests::insert_user(conn, "ann@example.com");
+            insert_agent(conn, 1, ann, None, "foreman", "+0 days");
+            insert_agent(conn, 2, ann, Some(1), "worker", "+0 days");
+            conn.execute(
+                "INSERT INTO tool_reviews
+                     (session_id, call_id, tool_name, arguments, stage, verdict, reason, ms)
+                 VALUES (2, 'a', 'shell_run', '{}', ?1, 'ask_user', ?2, 0)",
+                [stage, reason],
+            )?;
+            let call = ToolCall {
+                id: "a".into(),
+                name: "shell_run".into(),
+                arguments: r#"{"command":"rm -r x"}"#.into(),
+            };
+            ask_text(conn, 2, &call)
+        })
+        .await
+        .unwrap()
+    }
+
+    /// An ask the sentinel's reviewer left to a decision quotes its reason, which ends a sentence,
+    /// once.
     #[tokio::test]
     async fn an_ask_quotes_the_sentinel_s_reason_with_one_period() {
-        let db = crate::db::Db::open_in_memory().unwrap();
-        let text = db
-            .call(|conn| {
-                let ann = crate::sessions::tests::insert_user(conn, "ann@example.com");
-                insert_agent(conn, 1, ann, None, "foreman", "+0 days");
-                insert_agent(conn, 2, ann, Some(1), "worker", "+0 days");
-                conn.execute(
-                    "INSERT INTO tool_reviews
-                         (session_id, call_id, tool_name, arguments, stage, verdict, reason, ms)
-                     VALUES (2, 'a', 'shell_run', '{}', 'review', 'ask_user',
-                             'It deletes a folder.', 0)",
-                    [],
-                )?;
-                let call = ToolCall {
-                    id: "a".into(),
-                    name: "shell_run".into(),
-                    arguments: r#"{"command":"rm -r x"}"#.into(),
-                };
-                ask_text(conn, 2, &call)
-            })
-            .await
-            .unwrap();
+        let text = ask_after_review("review", "It deletes a folder.").await;
         assert!(
             text.contains(
-                "\nWhy it asks: the sentinel left it to the user: It deletes a folder.\n"
+                "\nWhy it asks: the sentinel's reviewer didn't decide it: It deletes a folder.\n"
             ),
             "{text}"
         );
+    }
+
+    /// An ask no review could be made of says so to the agent that decides, without the cause,
+    /// which is the user's to fix.
+    #[tokio::test]
+    async fn an_unreviewed_ask_leaves_out_why_there_was_no_review() {
+        let text = ask_after_review(
+            "unreviewed",
+            "it wasn't reviewed: this chat's team has no OpenRouter key, which the sentinel needs",
+        )
+        .await;
+        assert!(
+            text.contains(
+                "\nWhy it asks: the call is reviewed before it runs, and no review could be made.\n"
+            ),
+            "{text}"
+        );
+        for cause in ["key", "OpenRouter", "the user"] {
+            assert!(!text.contains(cause), "{cause}: {text}");
+        }
     }
 
     fn reply(text: Option<&str>, calls: Vec<ToolCall>) -> Completion {
