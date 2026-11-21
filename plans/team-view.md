@@ -1,8 +1,8 @@
 # Team view: chats by machine and project, the team on a timeline, agents as roles, task lists
 
 Status: approved 2026-11-21 with one change: no one-manager-per-project rule (Decisions). Built
-on branch `team-view`; the checks and the paid check passed; merged into `direct-providers`
-2026-11-21, not pushed or deployed (Progress).
+on branch `team-view`; the checks and the paid check passed; merged, pushed and deployed
+2026-11-21 04:33 UTC as director-0.1.0-521085334a (Progress).
 
 ## Goal
 
@@ -613,3 +613,15 @@ different agents. It's all up to the director, which I will try to keep as a fro
 - **Merged** (2026-11-21, with your OK): `direct-providers` fast-forwarded from 6671417 to
   ef5bb4f, the tree all of the above passed on, plus this note. Not pushed or deployed; before a
   deploy, re-run the migration check on a fresh box snapshot.
+- **Deployed** (your "Push and deploy", 2026-11-21). Migrations on a copy of the box's 04:00 UTC
+  hourly snapshot (the same temporary test): schema 58 → 61, 29 tables, no row count changed,
+  `integrity_check` ok, `foreign_key_check` empty, 21 chats, 8 hires. Pushed 6671417..5210853.
+  Release director-0.1.0-521085334a (directord rebuilt; director-machine unchanged, so no machine
+  update). Before: schema 58, 21 chats, none running or waiting, nothing queued, no timers, no
+  shell job running. `upgrade.sh` at 04:33:32 UTC, snapshot
+  `/var/backups/director/pre-upgrade-20261121T043332Z.db`. After: both units active, schema 61,
+  `integrity_check` ok, `foreign_key_check` empty, 21 chats, 8 hires, 474 entries, both machines
+  linked again within a second, no warning in the log, the public health check 200, and the new
+  web build's chat page served. Rollback: point `/opt/director/current` at
+  director-0.1.0-008e447889 first, then `restore.sh` with that snapshot; anything written after
+  the upgrade is lost.
