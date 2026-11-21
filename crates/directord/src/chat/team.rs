@@ -240,6 +240,13 @@ pub(super) struct TeamQuery {
     after: Option<String>,
 }
 
+/// The query of `GET /api/sessions/:id/team/events`.
+#[derive(Deserialize)]
+pub(super) struct TeamStreamQuery {
+    #[serde(default)]
+    pub(super) window: Window,
+}
+
 impl Chat {
     /// The tree session `id` of `user`'s is in, from its root (`read`); `NotFound` for another
     /// account's. `after`: only the events past it.
@@ -259,6 +266,114 @@ impl Chat {
                 read(conn, root, window, after, &running)
             })
             .await?)
+    }
+
+    /// A team stream (`TeamFollow`) over the tree session `id` of `user`'s is in; `NotFound`
+    /// before anything is sent.
+    pub(super) async fn follow_team(
+        self: &Arc<Self>,
+        user: UserId,
+        id: i64,
+        window: Window,
+    ) -> Result<TeamFollow, SessionError> {
+        self.owned(user, id).await?;
+        Ok(TeamFollow {
+            _open: OpenStream::new(&self.streams),
+            changed: self.list_changed.subscribe(),
+            closed: self.closed.subscribe(),
+            chat: Arc::clone(self),
+            user,
+            session: id,
+            window,
+            sent: None,
+            running: false,
+        })
+    }
+
+    /// `read_next` for `user`'s session `id`; `NotFound` once it is gone or isn't `user`'s.
+    async fn next_team(
+        &self,
+        user: UserId,
+        id: i64,
+        window: Window,
+        sent: Option<Sent>,
+    ) -> Result<Option<(Team, Sent)>, SessionError> {
+        self.owned(user, id).await?;
+        let running = self.lock().waiting_for_slot();
+        Ok(self
+            .db
+            .call(move |conn| {
+                let root = sessions::root(conn, id)?;
+                read_next(conn, root, window, sent.as_ref(), &running)
+            })
+            .await?)
+    }
+}
+
+/// One team stream (`GET /api/sessions/:id/team/events`): the tree session `session` is in, read
+/// again when a turn starts or ends anywhere (`Chat::list_changed`), every `EVENTS_CHECK` while
+/// a turn runs in the tree and every `SESSIONS_CHECK` otherwise. It sends a `team` event, a
+/// `Team`, only when the read differs from what it sent:
+/// - The first is a full `Team`: the window's events (the newest `TEAM_EVENTS`) and its totals.
+/// - A later one carries only the events after the cursor of the one before (`Team::events`, to
+///   append, and `left_out` for any it skipped), with the agents and the totals whole, to replace
+///   what the client has.
+/// - When `window_start` has moved (the user sent a message, so the run is a new one), it is a
+///   full `Team` again, which replaces everything the client has.
+pub(super) struct TeamFollow {
+    pub(super) _open: OpenStream,
+    chat: Arc<Chat>,
+    user: UserId,
+    session: i64,
+    window: Window,
+    changed: watch::Receiver<()>,
+    /// `Chat::closed`.
+    closed: watch::Receiver<bool>,
+    /// What was last sent; `None` before the first event.
+    sent: Option<Sent>,
+    /// A turn ran in the tree at the last read.
+    running: bool,
+}
+
+impl TeamFollow {
+    /// The next `team` event; `None` when the tree can't be read (deleted, or a database error:
+    /// a client reconnects), and once the server has stopped every turn on its way down.
+    pub(super) async fn next(&mut self) -> Option<Event> {
+        loop {
+            if self.sent.is_some() {
+                let check = if self.running {
+                    EVENTS_CHECK
+                } else {
+                    SESSIONS_CHECK
+                };
+                tokio::select! {
+                    // The senders live as long as the chat this stream holds.
+                    _ = self.changed.changed() => {}
+                    () = tokio::time::sleep(check) => {}
+                    _ = self.closed.wait_for(|closed| *closed) => return None,
+                }
+            }
+            // Marked seen before the read, so a change during it brings another.
+            self.changed.borrow_and_update();
+            let read = self
+                .chat
+                .next_team(self.user, self.session, self.window, self.sent.clone())
+                .await;
+            match read {
+                Ok(Some((team, sent))) => {
+                    self.running = team.agents.iter().any(|agent| agent.live.is_some());
+                    self.sent = Some(sent);
+                    let event = Event::default().event("team").json_data(&team);
+                    return Some(event.expect("a team serializes"));
+                }
+                Ok(None) => {}
+                Err(SessionError::NotFound) => return None,
+                Err(err) => {
+                    tracing::warn!(session = self.session, ?err, "a team stream ended");
+                    return None;
+                }
+            }
+        }
     }
 }
 
@@ -303,10 +418,74 @@ fn read(
         totals: totals(conn, root, &window_start)?,
         window_start,
         cursor: cursor.to_string(),
-        now: conn.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |row| {
-            row.get(0)
-        })?,
+        now: clock(conn)?,
     })
+}
+
+/// The server's clock, in the form stored timestamps have.
+fn clock(conn: &Connection) -> rusqlite::Result<String> {
+    conn.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |row| {
+        row.get(0)
+    })
+}
+
+/// What a team stream has sent, which decides what it sends next.
+#[derive(Clone, Debug)]
+pub(super) struct Sent {
+    cursor: Cursor,
+    window_start: String,
+    /// `Team::agents`, as sent: another goes out when it changes.
+    agents: String,
+    totals: TeamTotals,
+}
+
+/// The next `Team` a stream that has sent `sent` (nothing yet: `None`) is to send, and what it
+/// has then sent; `None` when nothing has changed. Reads as `read` does. A window that has moved
+/// (the user sent a message) starts over with a full `Team`; else only the events after
+/// `sent.cursor` come, with the agents and totals whole, and the totals are summed again only
+/// when the cursor moved.
+fn read_next(
+    conn: &Connection,
+    root: i64,
+    window: Window,
+    sent: Option<&Sent>,
+    running: &HashMap<i64, bool>,
+) -> rusqlite::Result<Option<(Team, Sent)>> {
+    let cursor = newest(conn, root)?;
+    let window_start = window_start(conn, root, window)?;
+    let agents = agents_of(conn, root, running)?;
+    let listed = serde_json::to_string(&agents).expect("agents serialize");
+    let known = sent.filter(|sent| sent.window_start == window_start);
+    if known.is_some_and(|known| known.cursor == cursor && known.agents == listed) {
+        return Ok(None);
+    }
+    let (events, left_out) = events(
+        conn,
+        root,
+        &window_start,
+        known.map_or_else(Cursor::default, |known| known.cursor),
+    )?;
+    let totals = match known {
+        Some(known) if known.cursor == cursor => known.totals.clone(),
+        _ => totals(conn, root, &window_start)?,
+    };
+    let sent = Sent {
+        cursor,
+        window_start: window_start.clone(),
+        agents: listed,
+        totals: totals.clone(),
+    };
+    let team = Team {
+        root,
+        agents,
+        window_start,
+        events,
+        left_out,
+        totals,
+        cursor: cursor.to_string(),
+        now: clock(conn)?,
+    };
+    Ok(Some((team, sent)))
 }
 
 /// The agents of the tree below `root`, with the live ones marked.
@@ -672,11 +851,13 @@ fn totals(conn: &Connection, root: i64, start: &str) -> rusqlite::Result<TeamTot
 
 #[cfg(test)]
 mod tests {
-    use axum::http::Method;
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use tower::ServiceExt;
 
     use super::*;
     use crate::chat::test_support::{
-        Harness, SESSION, app, app_as, call, fill, gated, harness, hire, make_foreman,
+        EventStream, Harness, SESSION, app, app_as, call, fill, gated, harness, hire, make_foreman,
         priced_harness, text_reply, vendor_model_prices, waiting,
     };
     use crate::sessions::tests::insert_user;
@@ -1251,5 +1432,84 @@ mod tests {
             gate.notify_one();
         }
         h.chat.wait_idle().await;
+    }
+
+    /// The next event within 2 s: a change in the tree sends `list_changed`, which wakes the
+    /// stream well before its `SESSIONS_CHECK`.
+    async fn soon(stream: &mut EventStream) -> Value {
+        let next = tokio::time::timeout(Duration::from_secs(2), stream.next());
+        let event = next.await.expect("within 2 s").expect("the stream goes on");
+        assert_eq!(event.kind, "team");
+        event.data
+    }
+
+    #[tokio::test]
+    async fn the_stream_sends_a_full_team_then_what_is_new_and_starts_over_for_a_new_window() {
+        let h = harness(vec![]).await;
+        let tree = fixture(&h).await;
+        let uri = format!("/sessions/{}/team/events", tree.worker);
+        let mut stream = EventStream::open_at(&app(&h), &uri, &[]).await;
+
+        // The first is the whole of the run.
+        let first = soon(&mut stream).await;
+        assert_eq!(first["events"].as_array().unwrap().len(), 15);
+        assert_eq!(first["window_start"], "2026-01-01T10:00:00.000Z");
+
+        // A new entry sends the events after it, with the agents and totals whole.
+        let worker = tree.worker;
+        h.db.call(move |conn| {
+            conn.execute(
+                "INSERT INTO chat_entries (session_id, kind, text, created_at)
+                 VALUES (?1, 'notice', 'Again', '2026-01-01T10:01:00.000Z')",
+                [worker],
+            )
+        })
+        .await
+        .unwrap();
+        h.chat.list_changed();
+        let second = soon(&mut stream).await;
+        assert_eq!(described(&second), [(worker, "Notice".to_owned())]);
+        assert_ne!(second["cursor"], first["cursor"]);
+        assert_eq!(second["agents"].as_array().unwrap().len(), 3);
+        assert_eq!(second["totals"], first["totals"]);
+
+        // Nothing changed: nothing is sent.
+        h.chat.list_changed();
+        let quiet = tokio::time::timeout(Duration::from_millis(300), stream.next()).await;
+        assert!(quiet.is_err(), "{quiet:?}");
+
+        // Your message below the root moves the window. What the new run holds from before the
+        // cursor (stored times that are later than its start) is sent again: a full `Team`.
+        let manager = tree.manager;
+        h.db.call(move |conn| {
+            conn.execute(
+                "INSERT INTO chat_entries (session_id, kind, text, created_at)
+                 VALUES (?1, 'user', 'Again', '2026-01-01T10:00:12.700Z')",
+                [manager],
+            )
+        })
+        .await
+        .unwrap();
+        h.chat.list_changed();
+        let third = soon(&mut stream).await;
+        assert_eq!(third["window_start"], "2026-01-01T10:00:12.700Z");
+        assert_eq!(
+            described(&third),
+            [
+                (manager, "Message/Yours".to_owned()),
+                (manager, "Compaction".to_owned()),
+                (SESSION, "Message/Report".to_owned()),
+                (worker, "Notice".to_owned()),
+            ]
+        );
+
+        // Another account can't open it.
+        let bob =
+            h.db.call(|conn| Ok(insert_user(conn, "bob@example.com")))
+                .await
+                .unwrap();
+        let theirs = Request::builder().uri(&uri).body(Body::empty()).unwrap();
+        let response = app_as(&h, bob).oneshot(theirs).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 }

@@ -27,6 +27,7 @@ pub fn routes() -> Router<Arc<Chat>> {
         .route("/sessions/{id}/context", get(context))
         .route("/sessions/{id}/events", get(events))
         .route("/sessions/{id}/team", get(get_team))
+        .route("/sessions/{id}/team/events", get(team_events))
         .route("/tools", get(list_tools))
         .route("/agents", get(agents_page))
         .route("/prompt", get(prompt_view))
@@ -135,6 +136,25 @@ async fn sessions_events(
     Sse::new(renewing(events))
         .keep_alive(KeepAlive::new().interval(EVENTS_KEEPALIVE))
         .into_response()
+}
+
+/// Server-sent events: `team`, the tree session `id` is in as `GET /api/sessions/:id/team` gives
+/// it, at once and then whenever it changes (`TeamFollow` says what each carries), until a
+/// `renew` ends it (`renewing`). 404 for another account's session.
+async fn team_events(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+    Query(query): Query<TeamStreamQuery>,
+) -> Result<Response, SessionError> {
+    let follow = chat.follow_team(user, id, query.window).await?;
+    let events = stream::unfold(follow, |mut follow| async move {
+        let event = follow.next().await?;
+        Some((Ok::<_, Infallible>(event), follow))
+    });
+    Ok(Sse::new(renewing(events))
+        .keep_alive(KeepAlive::new().interval(EVENTS_KEEPALIVE))
+        .into_response())
 }
 
 /// 202 with the new session and its stored first message; the first turn runs on. Takes JSON

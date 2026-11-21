@@ -835,7 +835,12 @@ Config changes its own.
   and notices. The window starts at the user's newest message anywhere in the tree (`run`) or at
   the root's making (`all`); its totals split models, Jev's screens, the reviewer and paid tool
   work. The cursor (`entries.reviews.spend`, the newest ids read) makes `after` exact, since ids
-  only grow.
+  only grow. `GET /api/sessions/:id/team/events?window=…` follows it as `team` events (the shape of
+  the session list stream): it reads when a turn starts or ends, every second while a turn runs in
+  the tree and every 5 s otherwise, and sends only when something changed. The first event is a
+  full `Team`; a later one has only the events after the one before's cursor, with the agents and
+  totals whole (the totals are summed again only when the cursor moved); one whose `window_start`
+  moved, because the user sent a message, is a full `Team` again.
 - **Agent types** (`agent_types.rs`, migration 38). A type is a markdown file with
   frontmatter, a superset of Claude Code's `.claude/agents/*.md`: `name`, `description`,
   `role`, `model` (a tier, `provider/model` or `inherit`; Claude Code's haiku, sonnet and opus
