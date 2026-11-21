@@ -336,7 +336,7 @@ enum Linked {
 
 /// Stores `files` as message `message`'s, in order: each new one as a row of the session's
 /// (its bytes are already in the file store), each one attached again as the same row. An id
-/// of `Attach::Again` must be a file of the session (`files_in_chat`).
+/// of `Attach::Again` must be a file of the session (`kept_bytes`).
 fn link_files(
     conn: &Connection,
     session: i64,
@@ -379,17 +379,22 @@ fn link_files(
     Ok(())
 }
 
-/// Whether every one of `ids` is a file of the session.
-pub fn files_in_chat(conn: &Connection, session: i64, ids: &[i64]) -> rusqlite::Result<bool> {
-    let mut found = conn.prepare_cached(
-        "SELECT EXISTS (SELECT 1 FROM chat_files WHERE id = ?2 AND session_id = ?1)",
-    )?;
+/// The bytes of files `ids` together, when every one is a file of the session; `None` when one
+/// isn't.
+pub fn kept_bytes(conn: &Connection, session: i64, ids: &[i64]) -> rusqlite::Result<Option<u64>> {
+    let mut found =
+        conn.prepare_cached("SELECT bytes FROM chat_files WHERE id = ?2 AND session_id = ?1")?;
+    let mut total = 0u64;
     for &id in ids {
-        if !found.query_row(params![session, id], |row| row.get::<_, bool>(0))? {
-            return Ok(false);
+        match found
+            .query_row(params![session, id], |row| row.get::<_, i64>(0))
+            .optional()?
+        {
+            Some(bytes) => total += bytes as u64,
+            None => return Ok(None),
         }
     }
-    Ok(true)
+    Ok(Some(total))
 }
 
 /// The files of user entry `entry`, in order, as `history` sends them before they're read.
@@ -1418,7 +1423,7 @@ fn file_tokens(
         &format!(
             "{PATH} SELECT COALESCE(SUM(f.tokens), 0)
              FROM chat_message_files l JOIN chat_files f ON f.id = l.file_id
-             WHERE (l.entry_id IN path AND l.entry_id >= ?2) OR l.entry_id IS ?3"
+             WHERE (l.entry_id IN path AND l.entry_id >= ?2) OR l.entry_id = ?3"
         ),
         params![session, from, also],
         |row| row.get(0),
@@ -3693,7 +3698,7 @@ mod tests {
                 .prepare("SELECT id FROM chat_files ORDER BY id")?
                 .query_map([], |row| row.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
-            assert!(files_in_chat(conn, S, &ids)?);
+            assert_eq!(kept_bytes(conn, S, &ids)?, Some(6_000));
             let again: Vec<Attach> = ids.iter().rev().map(|&id| Attach::Again(id)).collect();
             insert_message(conn, S, "look", Some(first.id()), None, &again)?;
             assert_eq!(stored_bytes(conn, S)? - before, grown + 204);
@@ -3713,7 +3718,7 @@ mod tests {
                 "INSERT INTO chat_sessions (id, title, model) VALUES (2, 'other', 'm')",
                 [],
             )?;
-            assert!(!files_in_chat(conn, 2, &ids)?);
+            assert_eq!(kept_bytes(conn, 2, &ids)?, None);
             let theirs = insert_message(conn, 2, "x", None, None, &[Attach::Again(ids[0])]);
             assert!(theirs.is_err());
             let changed = conn.execute("UPDATE chat_files SET name = 'c.png'", []);
@@ -3743,8 +3748,12 @@ mod tests {
                 HashSet::from([Sha256::of(b"notes.md")])
             );
             assert_eq!(stored_bytes(conn, S)? - before, 200 + 8 + 300);
+            // A queued message's file is in no context until it's delivered.
+            assert_eq!(context_estimate(conn, S, 0)?, 0);
 
             assert_eq!(deliver_queued(conn, S)?, 1);
+            let text_tokens = compaction::tokens(chars_from(conn, S, 0)?);
+            assert_eq!(context_estimate(conn, S, 0)?, text_tokens + 1_600);
             let sent = history(conn, S)?.messages;
             assert_eq!(
                 sent,

@@ -569,7 +569,8 @@ async fn authenticate(State(auth): State<Arc<Auth>>, mut req: Request, next: Nex
 }
 
 /// Headers every response gets: no content-type sniffing, no Referer, and how it may be cached.
-/// API responses never are, since they hold per-user data. A file under `/assets` is named by its
+/// API responses never are, since they hold per-user data, unless their handler says how (a chat's
+/// file, whose bytes never change under its URL, is kept privately). A file under `/assets` is named by its
 /// content, so a copy is good for a year. Everything else (`index.html`, the icons) is checked
 /// with the server on each use (a 304 while unchanged), so a deploy shows at the next load.
 /// Non-API responses also get the page policy (when a web UI is served), which only matters for
@@ -589,7 +590,9 @@ async fn security_headers(
         (false, false) => "no-cache",
     };
     let headers = res.headers_mut();
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    if !api || !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    }
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -3053,6 +3056,24 @@ mod tests {
                 !is_api,
                 "{uri} {host}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_api_response_is_kept_only_as_its_handler_says() {
+        let app = Router::new()
+            .route("/api/plain", get(|| async { "x" }))
+            .route(
+                "/api/file",
+                get(|| async { ([(header::CACHE_CONTROL, "private, max-age=60")], "x") }),
+            )
+            .layer(middleware::from_fn_with_state(None, security_headers));
+        for (uri, cache) in [
+            ("/api/plain", "no-store"),
+            ("/api/file", "private, max-age=60"),
+        ] {
+            let (_, headers, _) = send_with(&app, Method::GET, uri, HOST, &[], None).await;
+            assert_eq!(headers[header::CACHE_CONTROL], cache, "{uri}");
         }
     }
 

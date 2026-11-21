@@ -33,6 +33,20 @@ pub struct Outgoing {
     pub keep: Vec<i64>,
 }
 
+/// A message's files checked (`Chat::attach`), not yet in the store (`Chat::store`).
+#[derive(Default)]
+pub(super) struct Attaching {
+    keep: Vec<i64>,
+    new: Vec<files::Checked>,
+}
+
+/// A message's files on their way to being stored with it (`Chat::send_message`).
+enum Files {
+    Checked(Attaching),
+    /// In the store already: a message that found no turn to queue for after all.
+    Stored(Vec<Attach>),
+}
+
 /// Which branch to show: the one through `entry_id`, one of a user message's `versions`.
 #[derive(Deserialize, TS)]
 #[ts(export)]
@@ -133,13 +147,14 @@ impl Chat {
             true => Reads::default(),
             false => self.session_reads(id).await?,
         };
-        let attach = self
+        let attaching = self
             .attach((Some(id), &session.provider), reads, files, keep)
             .await?;
-        let (text, attach) = match version_of {
+        let (text, files) = match version_of {
             // Only while this process runs a turn there: a session still marked as running one
             // after a crash, or after its end couldn't be stored, starts a turn as usual.
             None if self.lock().is_busy(id) => {
+                let attach = self.store(attaching).await?;
                 let queued = self
                     .db
                     .call(move |conn| {
@@ -154,10 +169,11 @@ impl Chat {
                     .await?;
                 match queued {
                     Ok(message) => return Ok(SendReply::Queued { message }),
-                    Err(unqueued) => unqueued,
+                    // The turn ended meanwhile: the message starts one, its files already stored.
+                    Err((text, attach)) => (text, Files::Stored(attach)),
                 }
             }
-            _ => (text, attach),
+            _ => (text, Files::Checked(attaching)),
         };
         if let Some(entry) = version_of {
             // Entries are never deleted, so this stays true until the insert below.
@@ -181,6 +197,11 @@ impl Chat {
                 (context, chat_store::Read::All { unread })
             }
             None => self.message_context(id).await?,
+        };
+        // Past every check that refuses a message, so a refused one leaves no file behind.
+        let attach = match files {
+            Files::Checked(attaching) => self.store(attaching).await?,
+            Files::Stored(attach) => attach,
         };
         let entry = self
             .db
@@ -208,22 +229,21 @@ impl Chat {
         })
     }
 
-    /// The files a message is stored with: `keep`, files of session `id` attached again, then
-    /// `files`, checked and put in the store. `id` is `None` for a new chat's first message, which
-    /// keeps none. Refused, with nothing stored, in a Claude Code or Codex chat (`provider`), past
-    /// `files::MAX_FILES` together, for a file `files::check_all` refuses or of a kind the chat's
-    /// model is known not to read (`reads`), and for a kept id that isn't the session's. A file
-    /// put in the store whose message then isn't stored goes at the next start
-    /// (`FileStore::sweep`).
+    /// A message's files checked, nothing stored yet (`store` does that once nothing else can
+    /// refuse the message): `keep`, files of session `id` attached again, then `files`. `id` is
+    /// `None` for a new chat's first message, which keeps none. Refused in a Claude Code or Codex
+    /// chat (`provider`), past `files::MAX_FILES` or `files::MAX_MESSAGE_BYTES` together, for a
+    /// file `files::check_all` refuses or of a kind the chat's model is known not to read
+    /// (`reads`), and for a kept id that isn't the session's.
     pub(super) async fn attach(
         &self,
         (id, provider): (Option<i64>, &str),
         reads: Reads,
         files: Vec<NewFile>,
         keep: Vec<i64>,
-    ) -> Result<Vec<Attach>, SessionError> {
+    ) -> Result<Attaching, SessionError> {
         if files.is_empty() && keep.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Attaching::default());
         }
         if providers::harness_of(provider).is_some() {
             return Err(SessionError::Invalid(
@@ -236,25 +256,43 @@ impl Chat {
                 files::MAX_FILES
             )));
         }
-        let checked = files::check_all(files).map_err(SessionError::Invalid)?;
+        // Decoding and scanning up to 25 MB takes too long for the runtime's threads.
+        let checked = tokio::task::spawn_blocking(move || files::check_all(files))
+            .await
+            .expect("checking files never panics")
+            .map_err(SessionError::Invalid)?;
         if let Some((file, why)) = checked
             .iter()
             .find_map(|file| Some((file, reads.refusal(file.kind)?)))
         {
             return Err(SessionError::Invalid(format!("{}: {why}", file.name)));
         }
-        let mut attach: Vec<Attach> = keep.iter().map(|&file| Attach::Again(file)).collect();
         if !keep.is_empty() {
             let Some(id) = id else {
                 return Err(SessionError::NoSuchFile);
             };
+            let ids = keep.clone();
             let kept = self
                 .db
-                .call(move |conn| chat_store::files_in_chat(conn, id, &keep))
-                .await?;
-            if !kept {
-                return Err(SessionError::NoSuchFile);
+                .call(move |conn| chat_store::kept_bytes(conn, id, &ids))
+                .await?
+                .ok_or(SessionError::NoSuchFile)?;
+            let new: usize = checked.iter().map(|file| file.bytes.len()).sum();
+            if kept + new as u64 > files::MAX_MESSAGE_BYTES as u64 {
+                return Err(SessionError::Invalid("over 25 MB together".to_owned()));
             }
+        }
+        Ok(Attaching { keep, new: checked })
+    }
+
+    /// `attaching`'s files as its message is stored with them: the kept ones, then the new ones
+    /// put in the store. A file put here whose message then isn't stored (the database refused
+    /// it) goes at the next start (`FileStore::sweep`).
+    pub(super) async fn store(&self, attaching: Attaching) -> Result<Vec<Attach>, SessionError> {
+        let Attaching { keep, new: checked } = attaching;
+        let mut attach: Vec<Attach> = keep.into_iter().map(Attach::Again).collect();
+        if checked.is_empty() {
+            return Ok(attach);
         }
         let store = Arc::clone(&self.files);
         let new = tokio::task::spawn_blocking(move || {
@@ -2161,6 +2199,12 @@ mod tests {
                 StatusCode::NOT_FOUND,
                 "no such file in this chat",
             ),
+            // Good files, refused for something else: checked before they're stored.
+            (
+                json!({ "text": "again", "version_of": 99, "files": [file_json("a.png", PNG)] }),
+                StatusCode::BAD_REQUEST,
+                "no user message 99 in this session",
+            ),
         ];
         for (body, status, error) in refused {
             for session in [SESSION, other] {
@@ -2180,7 +2224,41 @@ mod tests {
         }
         assert!(h.transcript().await.is_empty());
         assert_eq!(stored_files(&h).await, 0);
+        let on_disk = h.chat.files.sweep(&HashSet::new()).unwrap();
+        assert_eq!(
+            on_disk.files, 0,
+            "a refused message's files never reach the disk"
+        );
         assert!(h.fake.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn kept_files_count_toward_a_messages_25_mb() {
+        let h = harness(vec![]).await;
+        let app = app(&h);
+        // 25 MB already in the chat: keeping them is at the limit, and one more byte is over it.
+        let kept: Vec<i64> =
+            h.db.call(|conn| {
+                let mut ids = Vec::new();
+                for (n, bytes) in [(1, 20_000_000), (2, 5_000_000)] {
+                    conn.execute(
+                        "INSERT INTO chat_files (session_id, sha256, bytes, kind, name, tokens)
+                         VALUES (?1, ?2, ?3, 'pdf', 'big.pdf', 0)",
+                        rusqlite::params![SESSION, format!("{n:064x}"), bytes],
+                    )?;
+                    ids.push(conn.last_insert_rowid());
+                }
+                Ok(ids)
+            })
+            .await
+            .unwrap();
+        let body = json!({ "text": "", "keep": kept, "files": [file_json("a.txt", b"a")] });
+        let (status, answer) = call(&app, Method::POST, &messages_uri(SESSION), Some(body)).await;
+        assert_eq!(
+            (status, answer["error"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("over 25 MB together"))
+        );
+        assert!(h.transcript().await.is_empty());
     }
 
     #[tokio::test]

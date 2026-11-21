@@ -603,6 +603,8 @@ pub fn parts(user: &crate::chat_completions::UserMessage) -> Vec<Part<'_>> {
 pub struct Swept {
     pub files: usize,
     pub bytes: u64,
+    /// Files it couldn't remove, each logged: they stay until a later start.
+    pub failed: usize,
 }
 
 /// Files stored once each by content under `<data dir>/files/`.
@@ -677,7 +679,8 @@ impl FileStore {
 
     /// At startup only, before anything is served, so no write is in flight: removes the temp
     /// files a crash left and the files no row names (`referenced`). Names it doesn't know are
-    /// left alone.
+    /// left alone. A file it can't remove (one held open by a virus scanner, say) is logged and
+    /// skipped: it costs only disk, which isn't worth the server not starting.
     pub fn sweep(&self, referenced: &HashSet<Sha256>) -> io::Result<Swept> {
         let mut swept = Swept::default();
         for folder in fs::read_dir(&self.root)? {
@@ -693,10 +696,20 @@ impl FileStore {
                     !referenced.contains(&sha256) && folder.file_name().to_str() == Some(&name[..2])
                 });
                 if unreferenced || name.ends_with(TEMP_SUFFIX) {
-                    let bytes = file.metadata()?.len();
-                    fs::remove_file(file.path())?;
-                    swept.files += 1;
-                    swept.bytes += bytes;
+                    let path = file.path();
+                    match file.metadata().and_then(|meta| {
+                        fs::remove_file(&path)?;
+                        Ok(meta.len())
+                    }) {
+                        Ok(bytes) => {
+                            swept.files += 1;
+                            swept.bytes += bytes;
+                        }
+                        Err(err) => {
+                            tracing::warn!(path = %path.display(), %err, "can't remove a file no message names");
+                            swept.failed += 1;
+                        }
+                    }
                 }
             }
         }
@@ -1045,8 +1058,18 @@ pub(crate) mod tests {
         )
         .unwrap();
         fs::write(folder.join("notes.txt"), b"n").unwrap();
+        // One it can't remove (a folder by a stored file's name) is skipped, not fatal.
+        let stuck = Sha256::of(b"stuck");
+        fs::create_dir(store.path(&stuck)).unwrap();
         let swept = store.sweep(&HashSet::from([kept])).unwrap();
-        assert_eq!(swept, Swept { files: 2, bytes: 5 });
+        assert_eq!(
+            swept,
+            Swept {
+                files: 2,
+                bytes: 5,
+                failed: 1
+            }
+        );
         assert_eq!(&*store.get(&kept, 4).unwrap(), b"kept");
         assert_eq!(
             store.get(&gone, 4).unwrap_err().kind(),

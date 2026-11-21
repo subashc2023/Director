@@ -346,7 +346,7 @@ impl Chat {
             true => Reads::default(),
             false => self.inference.reads(&route, &model).await,
         };
-        let attach = self
+        let attaching = self
             .attach((None, provider.id), reads, input.files, Vec::new())
             .await?;
         let machine = self.machine(user, input.machine_id).await?;
@@ -397,6 +397,8 @@ impl Chat {
             conversation: None,
             native_pdfs: false,
         };
+        // Past every check that refuses the chat, so a refused one leaves no file behind.
+        let attach = self.store(attaching).await?;
         let (mut session, entry) = self
             .db
             .call(move |conn| {

@@ -1425,7 +1425,8 @@ const MIGRATIONS: &[&str] = &[
     // edit) link the same file, so its bytes are stored and counted once. A file counts 200 + its
     // name + its bytes into its chat (migration 54's rule).
     "CREATE TABLE chat_files (
-        id INTEGER PRIMARY KEY,
+        -- Never reused, so a file's URL always names the same bytes and a browser may keep them.
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
         session_id INTEGER NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
         sha256 TEXT NOT NULL CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
         bytes INTEGER NOT NULL CHECK (bytes BETWEEN 1 AND 20000000),
