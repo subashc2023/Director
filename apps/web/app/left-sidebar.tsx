@@ -75,9 +75,6 @@ export function LeftSidebar() {
         <NavLink to="/chat" className="square" aria-label="Chat" title="Chat">
           <MessagesSquare size={ICON_SIZE.bar} aria-hidden="true" />
         </NavLink>
-        <NavLink to="/wiki" className="square" aria-label="Wiki" title="Wiki">
-          <BookOpen size={ICON_SIZE.bar} aria-hidden="true" />
-        </NavLink>
         <NavLink
           to="/agents"
           className="square"
@@ -93,6 +90,9 @@ export function LeftSidebar() {
         </NavLink>
         <NavLink to="/prompt" className="square" aria-label="Prompt" title="Prompt">
           <ScrollText size={ICON_SIZE.bar} aria-hidden="true" />
+        </NavLink>
+        <NavLink to="/wiki" className="square" aria-label="Wiki" title="Wiki">
+          <BookOpen size={ICON_SIZE.bar} aria-hidden="true" />
         </NavLink>
       </nav>
       {leftOpen && <div className="panel">{onWiki ? <WikiList /> : onPrompt ? <PromptList /> : <ChatList />}</div>}

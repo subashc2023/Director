@@ -73,7 +73,7 @@ export default function Agents() {
         )}
       </section>
       <section>
-        <h2>Company</h2>
+        <h2>Agents</h2>
         {board.agents.length === 0 ? (
           <p className="muted">No agents yet. The Director hires them as it works.</p>
         ) : (

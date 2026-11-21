@@ -737,6 +737,7 @@ main > .agents-page {
 
 /* A card (projects.ts): its left edge in its project's colour; the Director's, a plain line. */
 .agent-card {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
@@ -789,6 +790,30 @@ main > .agents-page {
 .card-path,
 .card-meta {
   overflow-wrap: anywhere;
+}
+
+/*
+ * The title's link stretches over the whole card, so a click anywhere opens the chat. Every other
+ * link in the card (a hire, one in the report) sits above it. The focus ring is drawn around the
+ * card, since the link itself is only a line.
+ */
+.card-title::after {
+  position: absolute;
+  inset: 0;
+  content: "";
+}
+
+.card-title:focus-visible {
+  outline: none;
+}
+
+.card-title:focus-visible::after {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.agent-card a:not(.card-title) {
+  position: relative;
 }
 
 /* A title ends after two lines; a report after three. */
