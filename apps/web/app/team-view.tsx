@@ -1,6 +1,8 @@
+import { Ban, Circle, CircleCheck, LoaderCircle } from "lucide-react";
 import { memo, useEffect, useId, useMemo, useRef, useState, type MouseEvent, type PointerEvent } from "react";
 import { Link } from "react-router";
 import type { BoardAgent } from "./bindings/BoardAgent";
+import type { TaskStatus } from "./bindings/TaskStatus";
 import { ChatMenu } from "./chat-menu";
 import { folderName } from "./folder-picker";
 import { formatDuration } from "./format";
@@ -16,10 +18,12 @@ import {
   kindOf,
   liveSegments,
   place,
+  progress,
   agentsOf,
   projects,
   showsRow,
   tagOf,
+  taskTree,
   ticks,
   timeline,
   totalsLines,
@@ -29,6 +33,7 @@ import {
   type EventRow,
   type Segment,
   type SegmentKind,
+  type TaskBranch,
   type Timeline,
 } from "./team";
 import type { TeamState, TeamWindow } from "./team-stream";
@@ -348,6 +353,7 @@ export function TeamCards({ state, chosen }: { state: TeamState; chosen: number 
         const path = hues.get(agent.id) ?? null;
         const chat = chats.find((session) => session.id === agent.id);
         const dot = archived.has(agent.id) ? null : boardDot(agent.state, titles);
+        const steps = progress(agent.tasks);
         return (
           <li
             key={agent.id}
@@ -370,6 +376,7 @@ export function TeamCards({ state, chosen }: { state: TeamState; chosen: number 
               {archived.has(agent.id) ? "Archived" : (dot?.label ?? "Idle")}
             </div>
             <div className="card-meta muted small">{agent.model}</div>
+            {steps !== null && <div className="small">{steps}</div>}
             {agent.spent !== null && <div className="muted small">{formatUsd(agent.spent)}</div>}
           </li>
         );
@@ -378,12 +385,77 @@ export function TeamCards({ state, chosen }: { state: TeamState; chosen: number 
   );
 }
 
-/** The team's events, newest first, with the window's spend. */
+type SideTab = "tasks" | "events";
+const SIDE_TABS: readonly { id: SideTab; text: string }[] = [
+  { id: "tasks", text: "Tasks" },
+  { id: "events", text: "Events" },
+];
+
+/** Tasks and Events, the team's lists, one at a time. */
 export function TeamSide({ state, chosen, onChoose }: { state: TeamState; chosen: number; onChoose: (id: number) => void }) {
+  const [tab, setTab] = useState<SideTab>("tasks");
   return (
-    <section className="team-side" aria-label="Events">
-      <Events state={state} chosen={chosen} onChoose={onChoose} />
+    <section className="team-side" aria-label="Tasks and events">
+      <header className="tl-head">
+        <Segmented label="Show" options={SIDE_TABS} value={tab} onChange={setTab} />
+      </header>
+      {tab === "tasks" ? <Tasks state={state} /> : <Events state={state} chosen={chosen} onChoose={onChoose} />}
     </section>
+  );
+}
+
+const TASK_ICONS: Record<TaskStatus, typeof Circle> = { pending: Circle, working: LoaderCircle, done: CircleCheck, dropped: Ban };
+const TASK_WORDS: Record<TaskStatus, string> = { pending: "To do", working: "Working", done: "Done", dropped: "Dropped" };
+
+/** The root's task list, each task handed to an agent opening into that agent's own list. */
+function Tasks({ state }: { state: TeamState }) {
+  const agents = agentsOf(state.team.agents);
+  const branch = useMemo(() => taskTree(agents, state.team.root), [state.team.agents, state.team.root]);
+  if (branch === null) return null;
+  const empty = branch.items.length === 0 && branch.others.length === 0;
+  return (
+    <div className="team-list">
+      {empty && <p className="muted small">No tasks yet.</p>}
+      <TaskList branch={branch} top />
+    </div>
+  );
+}
+
+function TaskList({ branch, top = false }: { branch: TaskBranch; top?: boolean }) {
+  const { agent } = branch;
+  const dot = boardDot(agent.state, new Map());
+  const steps = progress(agent.tasks);
+  return (
+    <>
+      {!top && (
+        <div className="task-agent small">
+          <Link to={`/chat/${agent.id}`}>{tagOf(agent)}</Link>
+          {steps !== null ? <span>{steps}</span> : <span className="muted">{[dot?.label ?? "Idle", agent.title].join(" · ")}</span>}
+        </div>
+      )}
+      {(branch.items.length > 0 || branch.others.length > 0) && (
+        <ul className="task-list">
+          {branch.items.map(({ task, branch: below }, index) => {
+            const Icon = TASK_ICONS[task.status];
+            return (
+              <li key={index} data-status={task.status}>
+                <span className="task-line">
+                  <Icon size={14} aria-label={TASK_WORDS[task.status]} role="img" />
+                  <span className="task-title">{task.title}</span>
+                </span>
+                {task.note !== null && <span className="muted small">{task.note}</span>}
+                {below !== null && <TaskList branch={below} />}
+              </li>
+            );
+          })}
+          {branch.others.map((other) => (
+            <li key={other.agent.id}>
+              <TaskList branch={other} />
+            </li>
+          ))}
+        </ul>
+      )}
+    </>
   );
 }
 

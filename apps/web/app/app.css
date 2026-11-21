@@ -3933,6 +3933,55 @@ dialog.sheet::backdrop {
   border-left: 2px solid var(--accent);
 }
 
+.task-list {
+  margin: 0;
+  padding: 0 0 0 var(--space-7);
+  list-style: none;
+}
+
+.team-list > .task-list {
+  padding-left: 0;
+}
+
+.task-list li {
+  margin: var(--space-3) 0;
+}
+
+.task-line {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+}
+
+.task-line svg {
+  flex: none;
+  margin-top: 0.2em;
+}
+
+.task-list li[data-status="working"] > .task-line svg {
+  color: var(--info);
+}
+
+.task-list li[data-status="done"] > .task-line svg {
+  color: var(--success);
+}
+
+.task-list li[data-status="done"] .task-title {
+  color: var(--fg-muted);
+}
+
+.task-list li[data-status="dropped"] > .task-line {
+  color: var(--fg-muted);
+  text-decoration: line-through;
+}
+
+.task-agent {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  margin: var(--space-2) 0;
+}
+
 /* In the team view the config line stays under the box, with a rule over it. */
 .composer.in-team .config-line {
   padding: var(--space-3) 0;
