@@ -3,4 +3,4 @@
 /**
  * Who a message is from and to.
  */
-export type MessageSort = "Yours" | "Brief" | "Report" | "Ask";
+export type MessageSort = "yours" | "wake" | "brief" | "report" | "ask";

@@ -8,7 +8,7 @@ import type { Verdict } from "./Verdict";
 /**
  * What a `TeamEvent` is. Each names the stored row it is from, which is what the cursor counts.
  */
-export type TeamWhat = { "kind": "Message", entry: number, 
+export type TeamWhat = { "kind": "message", entry: number, 
 /**
  * The agent that sent it; `null` for yours.
  */
@@ -16,7 +16,7 @@ from: number | null, sort: MessageSort,
 /**
  * Its first line, cut at `HEAD_CHARS` characters.
  */
-head: string, } | { "kind": "Call", entry: number, 
+head: string, } | { "kind": "call", entry: number, 
 /**
  * The provider the call went to (a `providers` id).
  */
@@ -40,7 +40,7 @@ cost: UsdNanos | null,
 /**
  * The tools it called, in order.
  */
-tools: Array<string>, } | { "kind": "Tool", entry: number, 
+tools: Array<string>, } | { "kind": "tool", entry: number, 
 /**
  * The call's id: what its review (`Review::call_id`) is matched by.
  */
@@ -53,7 +53,7 @@ head: string, is_error: boolean,
 /**
  * The paid work the tool did besides the chat's model calls (`tool_spend`).
  */
-spend: UsdNanos | null, } | { "kind": "Review", call_id: string, tool: string, 
+spend: UsdNanos | null, } | { "kind": "review", call_id: string, tool: string, 
 /**
  * What decided it.
  */
@@ -77,7 +77,7 @@ cost: UsdNanos,
 /**
  * Jev's part of `cost`; `null` where it isn't known (`tool_reviews.screen_nanos`).
  */
-screen_cost: UsdNanos | null, } | { "kind": "Compaction", entry: number, 
+screen_cost: UsdNanos | null, } | { "kind": "compaction", entry: number, 
 /**
  * The model that wrote it.
  */
@@ -85,7 +85,7 @@ model: string, cost: UsdNanos | null,
 /**
  * The estimated size of the context that set it off, in tokens.
  */
-tokens_before: number, } | { "kind": "Notice", entry: number, 
+tokens_before: number, } | { "kind": "notice", entry: number, 
 /**
  * Cut at `NOTICE_CHARS` characters.
  */

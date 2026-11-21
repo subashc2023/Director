@@ -82,7 +82,7 @@ pub struct TeamEvent {
 /// What a `TeamEvent` is. Each names the stored row it is from, which is what the cursor counts.
 #[derive(Clone, Debug, PartialEq, Serialize, TS)]
 #[ts(export)]
-#[serde(tag = "kind")]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TeamWhat {
     /// A user entry: yours, or one an agent sent.
     Message {
@@ -161,9 +161,13 @@ pub enum TeamWhat {
 /// Who a message is from and to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
 #[ts(export)]
+#[serde(rename_all = "snake_case")]
 pub enum MessageSort {
     /// The user's own.
     Yours,
+    /// From the agent itself: a timer it set fired, or a background command it started ended
+    /// (`timers`, `jobs`).
+    Wake,
     /// From the agent that hired this one, down to it.
     Brief,
     /// From an agent below this one, up to it: its final answer or how it stopped.
@@ -684,7 +688,7 @@ fn entry_event(row: &rusqlite::Row) -> rusqlite::Result<TeamEvent> {
             let text: String = row.get("text")?;
             let (from, hirer): (Option<i64>, Option<i64>) =
                 (row.get("from_session_id")?, row.get("hirer")?);
-            let sort = message_sort(from, hirer, &text);
+            let sort = message_sort(row.get("session_id")?, from, hirer, &text);
             let head = head(&text);
             (
                 TeamWhat::Message {
@@ -763,12 +767,14 @@ fn entry_event(row: &rusqlite::Row) -> rusqlite::Result<TeamEvent> {
     })
 }
 
-/// Who a user entry is from and to. A message with no sender is the user's. An agent's goes down
-/// when it is from the agent that hired the session (`hirer`) and up otherwise, where an ask
-/// (`agents::ASK`) is told from a report by how it starts.
-fn message_sort(from: Option<i64>, hirer: Option<i64>, text: &str) -> MessageSort {
+/// Who a user entry of `session` is from and to. A message with no sender is the user's, and one
+/// from the session itself is a timer's or a background command's. An agent's goes down when it is
+/// from the agent that hired the session (`hirer`) and up otherwise, where an ask (`agents::ASK`)
+/// is told from a report by how it starts.
+fn message_sort(session: i64, from: Option<i64>, hirer: Option<i64>, text: &str) -> MessageSort {
     match from {
         None => MessageSort::Yours,
+        Some(from) if from == session => MessageSort::Wake,
         Some(from) if hirer == Some(from) => MessageSort::Brief,
         Some(_) if text.starts_with(agents::ASK) => MessageSort::Ask,
         Some(_) => MessageSort::Report,
@@ -1103,21 +1109,21 @@ mod tests {
 
         let team = team_of_tree(&h, SESSION, "?window=all").await;
         let expected = [
-            (SESSION, "Message/Yours"),
-            (SESSION, "Call"),
-            (m, "Message/Brief"),
-            (m, "Call"),
-            (m, "Review"),
-            (m, "Tool"),
-            (w, "Message/Brief"),
-            (w, "Review"),
-            (w, "Review"),
-            (w, "Notice"),
-            (m, "Message/Ask"),
-            (m, "Message/Report"),
-            (m, "Review"),
-            (m, "Compaction"),
-            (SESSION, "Message/Report"),
+            (SESSION, "message/yours"),
+            (SESSION, "call"),
+            (m, "message/brief"),
+            (m, "call"),
+            (m, "review"),
+            (m, "tool"),
+            (w, "message/brief"),
+            (w, "review"),
+            (w, "review"),
+            (w, "notice"),
+            (m, "message/ask"),
+            (m, "message/report"),
+            (m, "review"),
+            (m, "compaction"),
+            (SESSION, "message/report"),
         ];
         let expected: Vec<(i64, String)> = expected
             .iter()
@@ -1232,6 +1238,31 @@ mod tests {
         );
     }
 
+    /// A message a chat sends itself, a timer's or a background command's end, is neither yours
+    /// nor a report: it doesn't start a run either.
+    #[tokio::test]
+    async fn a_timers_message_is_a_wake() {
+        let h = harness(vec![]).await;
+        let tree = fixture(&h).await;
+        let worker = tree.worker;
+        h.db.call(move |conn| {
+            conn.execute(
+                "INSERT INTO chat_entries (session_id, kind, text, from_session_id, created_at)
+                 VALUES (?1, 'user', 'Timer', ?1, '2026-01-01T10:15:00.000Z')",
+                [worker],
+            )
+        })
+        .await
+        .unwrap();
+
+        let team = team_of_tree(&h, SESSION, "").await;
+        assert_eq!(team["window_start"], "2026-01-01T10:00:00.000Z");
+        assert_eq!(
+            described(&team).last(),
+            Some(&(worker, "message/wake".to_owned()))
+        );
+    }
+
     #[tokio::test]
     async fn the_totals_split_jevs_screens_from_the_reviewers_and_cover_the_window() {
         let h = harness(vec![]).await;
@@ -1276,7 +1307,7 @@ mod tests {
         .unwrap();
         let team = team_of_tree(&h, tree.worker, "?window=run").await;
         assert_eq!(team["window_start"], "2026-01-01T10:05:00.000Z");
-        assert_eq!(described(&team), [(manager, "Message/Yours".to_owned())]);
+        assert_eq!(described(&team), [(manager, "message/yours".to_owned())]);
         assert_eq!(
             team["totals"],
             json!({
@@ -1327,7 +1358,7 @@ mod tests {
         let next = team_of_tree(&h, SESSION, &format!("?window=all&after={cursor}")).await;
         assert_eq!(
             described(&next),
-            [(worker, "Notice".to_owned()), (worker, "Review".to_owned())]
+            [(worker, "notice".to_owned()), (worker, "review".to_owned())]
         );
         assert_eq!(next["left_out"], 0);
         assert_ne!(next["cursor"], json!(cursor));
@@ -1468,7 +1499,7 @@ mod tests {
         .unwrap();
         h.chat.list_changed();
         let second = soon(&mut stream).await;
-        assert_eq!(described(&second), [(worker, "Notice".to_owned())]);
+        assert_eq!(described(&second), [(worker, "notice".to_owned())]);
         assert_ne!(second["cursor"], first["cursor"]);
         assert_eq!(second["agents"].as_array().unwrap().len(), 3);
         assert_eq!(second["totals"], first["totals"]);
@@ -1496,10 +1527,10 @@ mod tests {
         assert_eq!(
             described(&third),
             [
-                (manager, "Message/Yours".to_owned()),
-                (manager, "Compaction".to_owned()),
-                (SESSION, "Message/Report".to_owned()),
-                (worker, "Notice".to_owned()),
+                (manager, "message/yours".to_owned()),
+                (manager, "compaction".to_owned()),
+                (SESSION, "message/report".to_owned()),
+                (worker, "notice".to_owned()),
             ]
         );
 
