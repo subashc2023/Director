@@ -10,7 +10,7 @@ Agents go at most 6 levels below the Director: managers on the first five, worke
 
 ## Hiring
 
-agents_delegate hires an agent, or gives more work to one you hired. It returns at once. The agent works in its own chat, and its report comes back to you as a message when its turn ends, so you needn't wait in a turn. The agent sees nothing of your chat: the brief must stand alone, with the job, where it is, how to check it and what to report.
+agents_delegate hires an agent, or gives more work to one you hired. It returns at once. The agent works in its own chat, and its report comes back to you as a message when its turn ends, so you needn't wait in a turn. The agent sees nothing of your chat: the brief must stand alone, with the job, where it is, how to check it and what to report. Files the user attaches reach only your chat, so put what the agent needs from them in the brief.
 
 A new agent gets your account, team, tool settings, machine, folders and model, unless the call names others:
 

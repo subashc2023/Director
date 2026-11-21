@@ -3364,6 +3364,7 @@ mod tests {
                 h.db.clone(),
                 Arc::new(inference),
                 machines,
+                Arc::clone(&h.chat.files),
                 DEFAULT_MAX_TURNS,
                 crate::storage::Limits::DEFAULT,
             )

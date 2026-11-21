@@ -38,6 +38,10 @@ pub enum SessionError {
     /// The account's chats hold its storage limit or more (`storage::chats_refused`, whose text
     /// it carries): nothing new starts until it deletes some.
     StorageFull(String),
+    /// No such file in the session (`GET /api/sessions/:id/files/:file`, or a `keep` id).
+    NoSuchFile,
+    /// The file store couldn't write or read a file: the server's to fix. Why.
+    FileStore(String),
     Db(rusqlite::Error),
 }
 
@@ -107,6 +111,11 @@ impl SessionError {
             ),
             // Not 507: the account's to fix, and the `load` line counts 5xx as the server's.
             SessionError::StorageFull(message) => (StatusCode::CONFLICT, message),
+            SessionError::NoSuchFile => (
+                StatusCode::NOT_FOUND,
+                "no such file in this chat".to_owned(),
+            ),
+            SessionError::FileStore(why) => (StatusCode::INTERNAL_SERVER_ERROR, why),
             SessionError::Db(err) => return Err(err),
         })
     }
@@ -123,9 +132,10 @@ pub(super) fn no_such_message(entry: i64) -> SessionError {
     SessionError::Invalid(format!("no user message {entry} in this session"))
 }
 
-/// The text of a first or later message, checked. Doesn't change it: it is stored as written.
-pub(super) fn check_text(text: &str) -> Result<(), SessionError> {
-    if text.trim().is_empty() {
+/// The text of a first or later message, checked; it may be blank when the message has files.
+/// Doesn't change it: it is stored as written.
+pub(super) fn check_text(text: &str, has_files: bool) -> Result<(), SessionError> {
+    if text.trim().is_empty() && !has_files {
         return Err(SessionError::Blank);
     }
     if text.chars().count() > MAX_USER_CHARS {

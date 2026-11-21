@@ -1,17 +1,33 @@
 //! The HTTP handlers of the chat API.
 
+use axum::extract::DefaultBodyLimit;
+use axum::handler::Handler as _;
+
 use super::*;
+
+/// Most bytes the two routes that take a message's files accept; every other route keeps axum's
+/// 2 MB.
+const SEND_BODY_LIMIT: usize = 36_000_000;
 
 pub fn routes() -> Router<Arc<Chat>> {
     Router::new()
-        .route("/sessions", get(list).post(create))
+        .route(
+            "/sessions",
+            get(list).post(create.layer(DefaultBodyLimit::max(SEND_BODY_LIMIT))),
+        )
         .route("/sessions/events", get(sessions_events))
         .route("/sessions/defaults", get(defaults))
         .route(
             "/sessions/{id}",
             get(show).patch(update).delete(delete_session),
         )
-        .route("/sessions/{id}/messages", post(send))
+        // A message's files come base64 in its JSON (`plans/chat-attachments.md`, Options 2):
+        // 25 MB of them is about 33 MB.
+        .route(
+            "/sessions/{id}/messages",
+            post(send).layer(DefaultBodyLimit::max(SEND_BODY_LIMIT)),
+        )
+        .route("/sessions/{id}/files/{file}", get(file))
         .route("/sessions/{id}/branch", post(branch))
         .route("/sessions/{id}/decision", post(decide))
         .route("/sessions/{id}/run-anyway", post(run_anyway))
@@ -212,8 +228,48 @@ async fn send(
     Path(id): Path<i64>,
     Json(input): Json<NewChatMessage>,
 ) -> Result<(StatusCode, Json<SendReply>), SessionError> {
-    let reply = chat.send(user, id, input.text, input.version_of).await?;
+    let message = Outgoing {
+        text: input.text,
+        version_of: input.version_of,
+        files: input.files,
+        keep: input.keep,
+    };
+    let reply = chat.send_message(user, id, message).await?;
     Ok((StatusCode::ACCEPTED, Json(reply)))
+}
+
+/// File `file` of session `id`, as stored: an image shown inline, a PDF or text file as a
+/// download. Same-origin, so it is sandboxed and never sniffed: its kind came from its bytes,
+/// SVG is refused, and the web app shows images only through `<img>`. 404 for a file that isn't
+/// that chat's, or a chat that isn't the account's.
+async fn file(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+    Path((id, file)): Path<(i64, i64)>,
+) -> Result<Response, SessionError> {
+    let (info, bytes) = chat.file(user, id, file).await?;
+    let disposition = match info.kind.is_image() {
+        true => "inline",
+        false => "attachment",
+    };
+    let headers = [
+        (header::CONTENT_TYPE, info.kind.media_type().to_owned()),
+        (
+            header::CONTENT_DISPOSITION,
+            format!("{disposition}; {}", files::disposition_name(&info.name)),
+        ),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; sandbox".to_owned(),
+        ),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+        // A file's bytes never change under its id.
+        (
+            header::CACHE_CONTROL,
+            "private, max-age=31536000, immutable".to_owned(),
+        ),
+    ];
+    Ok((headers, axum::body::Bytes::from_owner(bytes)).into_response())
 }
 
 /// The exact body of the session's next model call; 503 without the key it needs.

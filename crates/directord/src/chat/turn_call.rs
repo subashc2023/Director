@@ -1,6 +1,8 @@
 //! One model call of a turn: the budget hold, the context estimate, compaction, the call and its
 //! retries.
 
+use std::borrow::Cow;
+
 use super::*;
 use crate::chat_store::CompactionSource;
 use crate::compaction::{Compactor, Made, Transcript};
@@ -29,6 +31,39 @@ pub(super) fn request_messages(head: &chat_store::Frozen, history: Vec<Message>)
         .collect();
     messages.extend(history);
     messages
+}
+
+/// `call`'s messages and options as `route` is sent them. Without files, as they are. With files,
+/// those the call can't carry become lines (`files::fit`), the rest are read from the store when
+/// `read` (a call; the request view shows them as stored), and OpenRouter is told whether the
+/// model reads PDFs itself (`CallOptions::native_pdfs`).
+pub(super) async fn with_files<'a>(
+    chat: &Chat,
+    route: &Route,
+    call: &Call<'a>,
+    read: bool,
+) -> Result<(Cow<'a, [Message]>, CallOptions), ChatError> {
+    if !files::any(call.messages) {
+        return Ok((Cow::Borrowed(call.messages), call.options));
+    }
+    let reads = chat.inference.reads(route, call.model).await;
+    let native_pdfs = chat.inference.native_pdfs(route, call.model).await;
+    let mut messages = call.messages.to_vec();
+    files::fit(&mut messages, reads);
+    if read {
+        let store = Arc::clone(&chat.files);
+        messages = tokio::task::spawn_blocking(move || {
+            files::read_in(&store, &mut messages).map(|()| messages)
+        })
+        .await
+        .expect("reading files never panics")
+        .map_err(ChatError::MissingFile)?;
+    }
+    let options = CallOptions {
+        native_pdfs,
+        ..call.options
+    };
+    Ok((Cow::Owned(messages), options))
 }
 
 /// The tokens a call's system prompt and tools take, by the estimate compaction uses.
@@ -98,6 +133,16 @@ impl Turn<'_> {
         route: &Route,
         call: &Call<'_>,
     ) -> rusqlite::Result<Called> {
+        // Once for all attempts: the files are read before the first.
+        let (messages, options) = match with_files(self.chat, route, call, true).await {
+            Ok(prepared) => prepared,
+            Err(err) => return Ok(Called::Failed(err)),
+        };
+        let call = &Call {
+            messages: &messages,
+            options,
+            ..*call
+        };
         let next_call = || {
             self.live.send_replace(Live {
                 call: NEXT_CALL.fetch_add(1, Ordering::Relaxed),
@@ -641,6 +686,7 @@ impl Turn<'_> {
             effort: self.inference.lowest_effort(&by.route, &by.model).await,
             max_output_tokens: Some(compaction::RESULT_SUMMARY_TOKENS),
             conversation: Some(self.session),
+            native_pdfs: false,
         };
         let ran = fanout::run_calls(
             Arc::clone(self.inference),
@@ -1274,6 +1320,7 @@ mod tests {
             h.db.clone(),
             Arc::new(inference),
             Arc::clone(&h.chat.env.machines),
+            Arc::clone(&h.chat.files),
             DEFAULT_MAX_TURNS,
             crate::storage::Limits::DEFAULT,
         ));

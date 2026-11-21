@@ -25,6 +25,7 @@ use serde_json::{Map, Value, json};
 use ts_rs::TS;
 
 use crate::anthropic;
+use crate::files::{self, Attached, Part};
 use crate::money::UsdNanos;
 use crate::providers::{self, Dialect};
 use crate::secret::Secret;
@@ -127,6 +128,9 @@ pub struct CallOptions {
     /// from it (`conversation_key`), so each call of a conversation lands where the previous
     /// call's prompt is cached.
     pub conversation: Option<i64>,
+    /// OpenRouter only: the model reads PDFs itself (`file` in its catalog entry), so a call that
+    /// carries one asks for OpenRouter's `native` engine; otherwise for its free text extraction.
+    pub native_pdfs: bool,
 }
 
 impl CallOptions {
@@ -225,15 +229,19 @@ pub enum Message {
     },
 }
 
-/// A user message as the model is sent it.
+/// A user message as the model is sent it: its files, in the order attached, then its text.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UserMessage {
     pub text: String,
+    pub files: Vec<Attached>,
 }
 
 impl From<String> for UserMessage {
     fn from(text: String) -> UserMessage {
-        UserMessage { text }
+        UserMessage {
+            text,
+            files: Vec::new(),
+        }
     }
 }
 
@@ -247,7 +255,30 @@ impl Message {
     fn to_json(&self, dialect: Dialect) -> Value {
         match self {
             Message::System(text) => json!({ "role": "system", "content": text }),
-            Message::User(user) => json!({ "role": "user", "content": user.text }),
+            // As it always was without files, so a chat's cached prefix stays the same.
+            Message::User(user) if user.files.is_empty() => {
+                json!({ "role": "user", "content": user.text })
+            }
+            Message::User(user) => {
+                let content: Vec<Value> = files::parts(user)
+                    .into_iter()
+                    .map(|part| match part {
+                        Part::Text(text) => json!({ "type": "text", "text": text }),
+                        Part::Image { media_type, data } => json!({
+                            "type": "image_url",
+                            "image_url": { "url": files::data_url(media_type, &data) },
+                        }),
+                        Part::Pdf { name, data } => json!({
+                            "type": "file",
+                            "file": {
+                                "filename": name,
+                                "file_data": files::data_url("application/pdf", &data),
+                            },
+                        }),
+                    })
+                    .collect();
+                json!({ "role": "user", "content": content })
+            }
             Message::Assistant {
                 text,
                 tool_calls,
@@ -375,6 +406,9 @@ pub enum ChatError {
     Refused { status: u16, message: String },
     /// A 2xx whose body is oversized, not JSON, or not shaped like a completion.
     BadResponse(String),
+    /// A file the call carries couldn't be read from this server's store (`files::read_in`):
+    /// which, and why. Nothing was sent.
+    MissingFile(String),
 }
 
 impl fmt::Display for ChatError {
@@ -407,6 +441,9 @@ impl fmt::Display for ChatError {
                 write!(f, "the request was refused ({status}): {message}")
             }
             ChatError::BadResponse(message) => write!(f, "unusable model response: {message}"),
+            ChatError::MissingFile(message) => {
+                write!(f, "an attached file can't be read: {message}")
+            }
         }
     }
 }
@@ -435,7 +472,9 @@ impl ChatError {
                 message: f(message),
             },
             ChatError::BadResponse(message) => ChatError::BadResponse(f(message)),
-            other @ (ChatError::NotConfigured(_) | ChatError::Timeout(_)) => other,
+            other @ (ChatError::NotConfigured(_)
+            | ChatError::Timeout(_)
+            | ChatError::MissingFile(_)) => other,
         }
     }
 }
@@ -656,6 +695,15 @@ pub(crate) fn request_body(dialect: Dialect, call: &Call<'_>) -> Value {
             }
             if claude {
                 body["cache_control"] = json!({ "type": "ephemeral" });
+            }
+            // Pinned, or OpenRouter would read a PDF with its paid OCR engine for a model that
+            // doesn't read files itself ($2 per 1,000 pages, every call).
+            if files::any_pdf(call.messages) {
+                let engine = match options.native_pdfs {
+                    true => "native",
+                    false => "cloudflare-ai",
+                };
+                body["plugins"] = json!([{ "id": "file-parser", "pdf": { "engine": engine } }]);
             }
         }
         Dialect::Ollama => {
@@ -2074,6 +2122,7 @@ mod tests {
                 effort: None,
                 max_output_tokens,
                 conversation: None,
+                native_pdfs: false,
             }
             .timeout()
             .as_secs()
@@ -2952,6 +3001,71 @@ mod tests {
         assert_eq!(
             got.thinking.as_deref(),
             Some("Weighed two options.\n\nThen picked one.")
+        );
+    }
+
+    /// A message's files go before its text as content parts, each after a line naming it; a
+    /// call with a PDF pins OpenRouter's engine: its own reading where the model reads files,
+    /// else its free text extraction, never its paid OCR. Ollama gets no plugins.
+    #[test]
+    fn files_go_as_content_parts_and_a_pdf_pins_openrouters_engine() {
+        let body = |dialect, native_pdfs, messages: &[Message]| {
+            let call = Call {
+                model: "vendor/model",
+                options: CallOptions {
+                    native_pdfs,
+                    ..CallOptions::default()
+                },
+                messages,
+                tools: &[],
+                on_delta: &ignore_delta,
+            };
+            request_body(dialect, &call)
+        };
+        let sample = [files::tests::sample()];
+        let free = body(Dialect::OpenRouter, false, &sample);
+        assert_eq!(
+            free["messages"][0],
+            json!({ "role": "user", "content": [
+                { "type": "text", "text": "Attached: a.png" },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,cG5n" } },
+                { "type": "text", "text": "Attached: b.pdf" },
+                { "type": "file", "file": {
+                    "filename": "b.pdf", "file_data": "data:application/pdf;base64,cGRm",
+                } },
+                { "type": "text", "text": "Attached: c.csv\nx,y" },
+                { "type": "text", "text": "[d.png: an image this model can't read]" },
+                { "type": "text", "text": "What are these?" },
+            ] })
+        );
+        assert_eq!(
+            free["plugins"],
+            json!([{ "id": "file-parser", "pdf": { "engine": "cloudflare-ai" } }])
+        );
+        let native = body(Dialect::OpenRouter, true, &sample);
+        assert_eq!(native["plugins"][0]["pdf"]["engine"], "native");
+
+        let image = [Message::User(UserMessage {
+            text: String::new(),
+            files: vec![Attached::File {
+                name: "a.png".into(),
+                kind: files::FileKind::Png,
+                bytes: b"png".as_slice().into(),
+            }],
+        })];
+        let ollama = body(Dialect::Ollama, false, &image);
+        assert_eq!(
+            ollama["messages"][0]["content"],
+            json!([
+                { "type": "text", "text": "Attached: a.png" },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,cG5n" } },
+            ])
+        );
+        assert!(ollama.get("plugins").is_none());
+        assert!(
+            body(Dialect::OpenRouter, false, &image)
+                .get("plugins")
+                .is_none()
         );
     }
 

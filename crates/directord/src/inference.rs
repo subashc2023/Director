@@ -17,6 +17,7 @@ use crate::chat_completions::{
     self, ApiKey, Call, ChatError, Completion, Effort, Endpoint, Incoming,
 };
 use crate::families;
+use crate::files::Reads;
 use crate::keys::Keys;
 use crate::machines::{self, Machines, OnMachine};
 use crate::money::UsdNanos;
@@ -56,6 +57,8 @@ pub struct ProviderModel {
     pub efforts: Vec<Effort>,
     /// The level used when a session picks none, when the provider says (OpenRouter only).
     pub default_effort: Option<Effort>,
+    /// Which files it reads (`reads_of`): the composer refuses the others before sending.
+    pub reads: Reads,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -241,6 +244,7 @@ impl Inference {
                 priced_as: None,
                 efforts: Vec::new(),
                 default_effort: None,
+                reads: reads_of(provider, None),
             })
             .collect();
         Ok(ProviderModels {
@@ -419,7 +423,10 @@ impl Inference {
             Wire::ChatCompletions(Dialect::OpenRouter) => {
                 let catalog = self.prices.catalog().await?;
                 return Ok(ProviderModels {
-                    models: catalog.iter().map(catalog_model).collect(),
+                    models: catalog
+                        .iter()
+                        .map(|model| catalog_model(provider, model))
+                        .collect(),
                     prices_error: None,
                 });
             }
@@ -498,6 +505,7 @@ impl Inference {
                     },
                     supports_tools: priced.map(|priced| priced.summary.supports_tools),
                     priced_as: priced.map(|priced| priced.summary.id.clone()),
+                    reads: reads_of(provider, priced),
                 }
             })
             .collect();
@@ -567,6 +575,32 @@ impl Inference {
             }
             _ => None,
         }
+    }
+
+    /// What `model` on `route` reads (`reads_of`), by the catalog entry it is priced as; as if it
+    /// were unlisted when the catalog can't be read now.
+    pub async fn reads(&self, route: &Route, model: &str) -> Reads {
+        let catalog = self.prices.catalog().await.ok();
+        let priced = catalog
+            .as_deref()
+            .and_then(|catalog| priced_in(route.provider, catalog, model));
+        reads_of(route.provider, priced)
+    }
+
+    /// Whether OpenRouter's model `model` reads PDFs itself (`file` in its catalog entry), so a
+    /// call that carries one asks for OpenRouter's `native` engine (`CallOptions::native_pdfs`).
+    /// False for every other provider, and when the catalog doesn't say.
+    pub async fn native_pdfs(&self, route: &Route, model: &str) -> bool {
+        if !matches!(
+            route.provider.wire,
+            Wire::ChatCompletions(Dialect::OpenRouter)
+        ) {
+            return false;
+        }
+        let Ok(catalog) = self.prices.catalog().await else {
+            return false;
+        };
+        priced_in(route.provider, &catalog, model).is_some_and(|priced| reads_input(priced, "file"))
     }
 
     /// The most a call to `model` on `route` can cost, before it is made: `prompt_tokens` (an
@@ -671,9 +705,62 @@ impl Inference {
     }
 }
 
-fn catalog_model(model: &PricedModel) -> ProviderModel {
+/// The catalog entry `provider`'s model `model` is priced as: OpenRouter's own, Anthropic's and
+/// OpenAI's by `pricing::find`; none for a provider priced otherwise.
+fn priced_in<'c>(
+    provider: &ProviderDef,
+    catalog: &'c [PricedModel],
+    model: &str,
+) -> Option<&'c PricedModel> {
+    match provider.pricing {
+        Pricing::Catalog { author, slug } => pricing::find(catalog, author, slug, model),
+        Pricing::Reported => catalog.iter().find(|listed| listed.summary.id == model),
+        Pricing::Free | Pricing::Subscription => None,
+    }
+}
+
+/// Whether catalog entry `priced` lists `modality` among its inputs.
+fn reads_input(priced: &PricedModel, modality: &str) -> bool {
+    priced
+        .summary
+        .input_modalities
+        .iter()
+        .any(|input| input == modality)
+}
+
+/// What a model of `provider` reads (`files::Reads`), by the catalog entry it is priced as
+/// (`priced`; `None` when it isn't listed): OpenRouter's images as its entry says, and PDFs
+/// always (OpenRouter reads them for any model); Anthropic's and OpenAI's images as their entry
+/// says, and PDFs the same (their PDF input needs a model that reads images); a model server's
+/// (Ollama's, a machine's) list doesn't say about images, and it takes no PDFs; a harness takes
+/// no files here.
+fn reads_of(provider: &ProviderDef, priced: Option<&PricedModel>) -> Reads {
+    let images = priced.map(|priced| reads_input(priced, "image"));
+    match (provider.base, provider.wire) {
+        (Base::Machine, _) | (_, Wire::ChatCompletions(Dialect::Ollama)) => Reads {
+            images: None,
+            pdfs: Some(false),
+        },
+        (_, Wire::Harness) => Reads {
+            images: Some(false),
+            pdfs: Some(false),
+        },
+        (_, Wire::ChatCompletions(Dialect::OpenRouter)) => Reads {
+            images,
+            pdfs: Some(true),
+        },
+        (_, Wire::OpenAiResponses | Wire::AnthropicMessages) => Reads {
+            images,
+            pdfs: images,
+        },
+    }
+}
+
+/// OpenRouter's (`provider`'s) catalog entry `model`, as the model picker shows it.
+fn catalog_model(provider: &ProviderDef, model: &PricedModel) -> ProviderModel {
     let summary = &model.summary;
     ProviderModel {
+        reads: reads_of(provider, Some(model)),
         id: summary.id.clone(),
         name: summary.name.clone(),
         group: families::author(&summary.id),
@@ -788,6 +875,7 @@ pub fn list_failure(source: &str, err: &ChatError) -> String {
             format!("{source} refused the request ({status}): {message}")
         }
         ChatError::BadResponse(message) => format!("unexpected answer from {source}: {message}"),
+        ChatError::MissingFile(_) => err.to_string(),
     }
 }
 

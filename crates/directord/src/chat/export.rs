@@ -186,6 +186,15 @@ impl Chat {
             tools: &head.tools,
             on_delta: &|_| {},
         };
+        // Files as the call would carry them, each shown by its type and size, not its bytes.
+        let (messages, options) = with_files(self, &route, &call, false)
+            .await
+            .map_err(|err| SessionError::Invalid(err.to_string()))?;
+        let call = Call {
+            messages: &messages,
+            options,
+            ..call
+        };
         let body = self
             .inference
             .request_body(&route, &call)
@@ -411,7 +420,7 @@ mod tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(lines[0]["type"], "session");
-        assert_eq!(lines[0]["format"], 1);
+        assert_eq!(lines[0]["format"], 2);
         assert_eq!(lines[0]["model"], "vendor/model");
         let entries: Vec<(i64, Value, &str)> = lines[1..]
             .iter()

@@ -21,6 +21,7 @@ use crate::chat_completions::{CallOptions, Effort};
 use crate::chat_store::{self, ChatEntry};
 use crate::compaction::{self, Compactor, ContextLimits};
 use crate::director;
+use crate::files::{FileInfo, NewFile};
 use crate::jobs::{self, Job};
 use crate::ledger::SPEND;
 use crate::machines::{self, ModelAccess, OnMachine};
@@ -263,17 +264,24 @@ pub struct SessionState {
 pub struct QueuedMessage {
     /// What `DELETE /api/sessions/:id/queue/:id` takes; not an entry's id.
     pub id: i64,
+    /// May be empty when it has files.
     pub text: String,
     /// The agent that wrote it, a brief or a report; `null` for the user's own.
     pub from: Option<i64>,
+    /// Its files, in the order attached; a turn stores them with it.
+    pub files: Vec<FileInfo>,
 }
 
 #[derive(Deserialize, TS)]
 #[ts(export)]
 #[serde(deny_unknown_fields)]
 pub struct NewSession {
-    /// The first message: 1 to 20,000 characters, not blank.
+    /// The first message: at most 20,000 characters, not blank unless it has files.
     pub text: String,
+    /// The first message's files, as `NewChatMessage::files`.
+    #[serde(default)]
+    #[ts(optional, as = "Option<Vec<NewFile>>")]
+    pub files: Vec<NewFile>,
     /// Defaults to the daemon's `DIRECTOR_MODEL` on OpenRouter; required on any other provider.
     pub model: Option<String>,
     /// False: a No memory chat (`Session::memory`). Left out: true. Its tools are otherwise the
@@ -1341,6 +1349,7 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                     effort: effort_from_row(row)?,
                     max_output_tokens: row.get("max_output_tokens")?,
                     conversation: None,
+                    native_pdfs: false,
                 },
                 folders: folders_from_row(row)?,
                 machine,
@@ -1959,6 +1968,7 @@ pub mod tests {
                 effort: Some(Effort::Xhigh),
                 max_output_tokens: Some(64_000),
                 conversation: None,
+                native_pdfs: false,
             };
             let session = create(
                 conn,
@@ -2002,6 +2012,7 @@ pub mod tests {
                     effort: Some(Effort::None),
                     max_output_tokens: Some(64_000),
                     conversation: None,
+                    native_pdfs: false,
                 }
             );
             assert_eq!(set.unwrap().effort, Some(Effort::None));
@@ -2013,6 +2024,7 @@ pub mod tests {
                     effort: Some(Effort::None),
                     max_output_tokens: Some(1_024),
                     conversation: None,
+                    native_pdfs: false,
                 }
             );
             let cleared = update(conn, ann, session.id, &change(Some(None), Some(None)))?.unwrap();

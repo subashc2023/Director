@@ -69,6 +69,7 @@ pub(super) async fn harness_with(
             db.clone(),
             inference_at(&fake, keys, Arc::clone(&machines)),
             machines,
+            Arc::new(crate::files::FileStore::scratch()),
             max_turns,
             crate::storage::Limits::DEFAULT,
         )
@@ -125,6 +126,7 @@ pub(super) async fn harness_with_storage(script: Vec<Reply>, chats: u64) -> Harn
             db.clone(),
             inference_at(&fake, Arc::clone(&keys), Arc::clone(&machines)),
             machines,
+            Arc::new(crate::files::FileStore::scratch()),
             DEFAULT_MAX_TURNS,
             storage,
         )
@@ -924,6 +926,7 @@ pub(super) fn read_prices_from_the_fake_limited(h: &mut Harness, limits: TurnLim
             h.db.clone(),
             Arc::new(inference),
             machines,
+            Arc::clone(&h.chat.files),
             DEFAULT_MAX_TURNS,
             crate::storage::Limits::DEFAULT,
         )

@@ -789,6 +789,7 @@ mod tests {
                 db.clone(),
                 Arc::clone(&inference),
                 Arc::clone(&machines),
+                Arc::new(crate::files::FileStore::scratch()),
                 crate::chat::DEFAULT_MAX_TURNS,
                 crate::storage::Limits::DEFAULT,
             )),
@@ -5438,7 +5439,7 @@ mod tests {
         let lines: Vec<Value> = body.lines().map(json_of).collect();
         assert_eq!(
             (&lines[0]["type"], &lines[0]["format"], &lines[0]["email"]),
-            (&json!("account"), &json!(1), &json!(EMAIL))
+            (&json!("account"), &json!(2), &json!(EMAIL))
         );
         let orgs: Vec<(Value, Value, Vec<Value>)> = lines
             .iter()

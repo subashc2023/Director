@@ -177,6 +177,7 @@ mod tests {
                 db.clone(),
                 inference,
                 Arc::clone(&machines),
+                Arc::new(crate::files::FileStore::scratch()),
                 crate::chat::DEFAULT_MAX_TURNS,
                 crate::storage::Limits::DEFAULT,
             )),

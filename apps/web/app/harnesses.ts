@@ -44,6 +44,8 @@ export function harnessModels(
     priced_as: null,
     efforts: model.efforts.filter((effort): effort is Effort => EFFORTS.includes(effort)),
     default_effort: null,
+    // A harness chat takes text only (`inference::reads_of`).
+    reads: { images: false, pdfs: false },
   }));
   return { status: "ready", data: { models, prices_error: null } };
 }

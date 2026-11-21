@@ -1,6 +1,7 @@
 //! A chat's settings: readiness, team, machine and folder checks, `create` and `update`.
 
 use super::*;
+use crate::files::Reads;
 
 impl Chat {
     /// `NotConfigured` when session `id`'s team can't use `provider` now (or, on provider
@@ -284,7 +285,7 @@ impl Chat {
         user: UserId,
         input: NewSession,
     ) -> Result<NewSessionReply, SessionError> {
-        check_text(&input.text)?;
+        check_text(&input.text, !input.files.is_empty())?;
         let limits = self.storage;
         let used = self
             .db
@@ -341,6 +342,13 @@ impl Chat {
         self.inference
             .ready(&route)
             .map_err(SessionError::NotConfigured)?;
+        let reads = match input.files.is_empty() {
+            true => Reads::default(),
+            false => self.inference.reads(&route, &model).await,
+        };
+        let attach = self
+            .attach((None, provider.id), reads, input.files, Vec::new())
+            .await?;
         let machine = self.machine(user, input.machine_id).await?;
         self.check_unlocked(machine.as_ref().map(|machine| machine.id))?;
         let folders = match input.folders {
@@ -387,6 +395,7 @@ impl Chat {
             effort: input.effort,
             max_output_tokens: input.max_output_tokens,
             conversation: None,
+            native_pdfs: false,
         };
         let (mut session, entry) = self
             .db
@@ -440,7 +449,7 @@ impl Chat {
                     session = sessions::update(&tx, user, session.id, &changes)?
                         .expect("the session was created in this transaction");
                 }
-                let entry = chat_store::insert_user(&tx, session.id, &text, None)?;
+                let entry = chat_store::insert_first(&tx, session.id, &text, &attach)?;
                 let read = chat_store::Read::All { unread };
                 chat_store::refresh_context(&tx, session.id, context, read)?;
                 chat_store::begin_turn(&tx, session.id, TurnKind::Messages)?;

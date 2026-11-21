@@ -1418,6 +1418,53 @@ const MIGRATIONS: &[&str] = &[
     // Only adds, after 59's rebuild.
     "ALTER TABLE chat_sessions ADD COLUMN tasks TEXT
         CHECK (tasks IS NULL OR (json_valid(tasks) AND json_type(tasks) = 'array'));",
+    // 62: files attached to user messages (`plans/chat-attachments.md`, `files`). A file's bytes
+    // are `<data dir>/files/<2 hex>/<sha256>`; its row is never changed, since messages are never
+    // edited, only given new versions. A link says which message (an entry, or a queued message
+    // until it's delivered) a file goes with, in order; a message's other versions (a retry, an
+    // edit) link the same file, so its bytes are stored and counted once. A file counts 200 + its
+    // name + its bytes into its chat (migration 54's rule).
+    "CREATE TABLE chat_files (
+        id INTEGER PRIMARY KEY,
+        session_id INTEGER NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+        sha256 TEXT NOT NULL CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+        bytes INTEGER NOT NULL CHECK (bytes BETWEEN 1 AND 20000000),
+        kind TEXT NOT NULL CHECK (kind IN ('png', 'jpeg', 'gif', 'webp', 'pdf', 'text')),
+        name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 255),
+        -- The context estimate's tokens for it (`files::estimate_tokens`).
+        tokens INTEGER NOT NULL CHECK (tokens >= 0),
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    ) STRICT;
+    CREATE INDEX chat_files_session ON chat_files(session_id);
+    CREATE INDEX chat_files_sha256 ON chat_files(sha256);
+    CREATE TABLE chat_message_files (
+        file_id INTEGER NOT NULL REFERENCES chat_files(id) ON DELETE CASCADE,
+        entry_id INTEGER REFERENCES chat_entries(id) ON DELETE CASCADE,
+        queued_id INTEGER REFERENCES chat_queue(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL CHECK (position BETWEEN 0 AND 9),
+        CHECK ((entry_id IS NULL) <> (queued_id IS NULL))
+    ) STRICT;
+    CREATE UNIQUE INDEX chat_message_files_entry ON chat_message_files(entry_id, position)
+        WHERE entry_id IS NOT NULL;
+    CREATE UNIQUE INDEX chat_message_files_queued ON chat_message_files(queued_id, position)
+        WHERE queued_id IS NOT NULL;
+    CREATE INDEX chat_message_files_file ON chat_message_files(file_id);
+    CREATE TRIGGER chat_files_stored_insert AFTER INSERT ON chat_files
+    BEGIN
+        UPDATE chat_sessions SET stored_bytes = stored_bytes + 200 + octet_length(NEW.name)
+            + NEW.bytes
+            WHERE id = NEW.session_id;
+    END;
+    CREATE TRIGGER chat_files_stored_delete AFTER DELETE ON chat_files
+    BEGIN
+        UPDATE chat_sessions SET stored_bytes = stored_bytes - 200 - octet_length(OLD.name)
+            - OLD.bytes
+            WHERE id = OLD.session_id;
+    END;
+    CREATE TRIGGER chat_files_immutable BEFORE UPDATE ON chat_files
+    BEGIN
+        SELECT RAISE(ABORT, 'a stored file is never changed');
+    END;",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -3870,7 +3917,12 @@ mod tests {
 
         let db = Db::open(&path).unwrap();
         db.call_now(|conn| {
-            assert_eq!(row_counts(conn), counts);
+            // Later migrations add tables (62: files); every table that was there keeps its rows.
+            let kept: Vec<(String, i64)> = row_counts(conn)
+                .into_iter()
+                .filter(|(table, _)| counts.iter().any(|(had, _)| had == table))
+                .collect();
+            assert_eq!(kept, counts);
             assert_eq!(bytes(conn), stored);
             let broken: Vec<String> = conn
                 .prepare("PRAGMA foreign_key_check")?

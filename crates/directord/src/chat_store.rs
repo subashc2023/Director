@@ -8,6 +8,7 @@
 //! message (`PATH`). Every new entry continues the head, or, for a new version, forks at the
 //! versioned message's parent; a trigger makes it the new head.
 
+use std::collections::HashSet;
 use std::error::Error;
 use std::time::Duration;
 
@@ -18,9 +19,10 @@ use serde_json::Value;
 use ts_rs::TS;
 
 use crate::budget;
-use crate::chat_completions::{Completion, Message, Native, ToolCall, ToolSpec};
+use crate::chat_completions::{Completion, Message, Native, ToolCall, ToolSpec, UserMessage};
 use crate::compaction::{self, Transcript};
 use crate::context::{self, ChatContext, ContextSnapshot};
+use crate::files::{Attach, Attached, FileInfo, Sha256, StoredFile};
 use crate::money::UsdNanos;
 use crate::providers::{self, Dialect, Wire};
 use crate::sentinel::{self, ToolReview, review_json};
@@ -43,7 +45,10 @@ const OUTCOME_UNKNOWN: &str = "outcome unknown: the server stopped while this wa
 pub enum ChatEntry {
     User {
         id: i64,
+        /// May be empty when it has files.
         text: String,
+        /// Its files, in the order attached (`GET /api/sessions/:id/files/:file`).
+        files: Vec<FileInfo>,
         /// The agent that wrote it, a brief or a report, whose text begins by naming it; `null`
         /// for the user's own message.
         from: Option<i64>,
@@ -142,7 +147,8 @@ impl ChatEntry {
 
 /// The columns `entry_from_row` reads, from `chat_entries` unaliased. `reasoning_details` is
 /// deliberately absent: the UI doesn't need it. `versions` is a user entry's siblings of its kind,
-/// as a JSON array; `review` a tool result's review, as `sentinel::review_json!` reads it.
+/// as a JSON array, and `files` its files, as one (`parse_files`); `review` a tool result's review,
+/// as `sentinel::review_json!` reads it.
 const ENTRY_COLUMNS: &str = concat!(
     "id, kind, text, thinking, tool_calls, tool_call_id, tool_name, \
     is_error, duration_ms, model, cost_nanos, prompt_tokens, completion_tokens, created_at, \
@@ -152,6 +158,12 @@ const ENTRY_COLUMNS: &str = concat!(
         WHERE v.session_id = chat_entries.session_id AND v.kind = 'user'
           AND v.parent_id IS chat_entries.parent_id
     ) END AS versions, \
+    CASE WHEN kind = 'user' THEN (
+        SELECT json_group_array(json_object('id', f.id, 'name', f.name, 'kind', f.kind,
+                                            'bytes', f.bytes) ORDER BY l.position)
+        FROM chat_message_files l JOIN chat_files f ON f.id = l.file_id
+        WHERE l.entry_id = chat_entries.id
+    ) END AS files, \
     (SELECT ",
     review_json!(),
     " FROM tool_reviews r WHERE r.id = chat_entries.review_id) AS review"
@@ -178,6 +190,7 @@ fn entry_from_row(row: &Row) -> rusqlite::Result<ChatEntry> {
             Ok(ChatEntry::User {
                 id,
                 text: row.get("text")?,
+                files: parse_files(&row.get::<_, String>("files")?)?,
                 from: row.get("from_session_id")?,
                 created_at,
                 versions: serde_json::from_str(&versions)
@@ -272,25 +285,29 @@ fn parse_tool_calls(json: &str) -> rusqlite::Result<Vec<ToolCall>> {
 /// the transcript.
 const HEAD: &str = "(SELECT head_id FROM chat_sessions WHERE id = ?1)";
 
-/// Stores a user message at the end of the transcript, or, with `version_of` (a user entry of
-/// the session: check it with `is_user_entry`), as a new version of that message: it follows the
-/// same entry, so the transcript continues from it on a branch of its own.
+/// Stores a user message without files at the end of the transcript, or, with `version_of` (a
+/// user entry of the session: check it with `is_user_entry`), as a new version of that message:
+/// it follows the same entry, so the transcript continues from it on a branch of its own. The
+/// server stores messages with `begin_message_turn` and `insert_first`; tests use this.
+#[cfg(test)]
 pub fn insert_user(
     conn: &Connection,
     session: i64,
     text: &str,
     version_of: Option<i64>,
 ) -> rusqlite::Result<ChatEntry> {
-    insert_message(conn, session, text, version_of, None)
+    insert_message(conn, session, text, version_of, None, &[])
 }
 
-/// `insert_user`, or a message agent `from` wrote, a brief or a report (`deliver_queued`).
+/// `insert_user` with `files` (`link_files`), or a message agent `from` wrote, a brief or a
+/// report (`deliver_queued`).
 fn insert_message(
     conn: &Connection,
     session: i64,
     text: &str,
     version_of: Option<i64>,
     from: Option<i64>,
+    files: &[Attach],
 ) -> rusqlite::Result<ChatEntry> {
     conn.execute(
         &format!(
@@ -301,11 +318,141 @@ fn insert_message(
         ),
         params![session, text, version_of, from],
     )?;
+    let id = conn.last_insert_rowid();
+    link_files(conn, session, Linked::Entry(id), files)?;
     conn.query_row(
         &format!("SELECT {ENTRY_COLUMNS} FROM chat_entries WHERE id = ?1"),
-        [conn.last_insert_rowid()],
+        [id],
         entry_from_row,
     )
+}
+
+/// The message a file is linked to: a user entry, or a queued message until it's delivered.
+#[derive(Clone, Copy, Debug)]
+enum Linked {
+    Entry(i64),
+    Queued(i64),
+}
+
+/// Stores `files` as message `message`'s, in order: each new one as a row of the session's
+/// (its bytes are already in the file store), each one attached again as the same row. An id
+/// of `Attach::Again` must be a file of the session (`files_in_chat`).
+fn link_files(
+    conn: &Connection,
+    session: i64,
+    message: Linked,
+    files: &[Attach],
+) -> rusqlite::Result<()> {
+    let (entry, queued) = match message {
+        Linked::Entry(id) => (Some(id), None),
+        Linked::Queued(id) => (None, Some(id)),
+    };
+    // A message has at most `files::MAX_FILES` files of at most `files::MAX_PDF_BYTES` each, so
+    // the casts below hold.
+    for (position, file) in files.iter().enumerate() {
+        let position = position as i64;
+        let id = match file {
+            Attach::New(new) => conn.query_row(
+                "INSERT INTO chat_files (session_id, sha256, bytes, kind, name, tokens)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
+                params![
+                    session,
+                    new.sha256,
+                    new.bytes as i64,
+                    new.kind,
+                    new.name,
+                    new.tokens
+                ],
+                |row| row.get::<_, i64>(0),
+            )?,
+            Attach::Again(id) => *id,
+        };
+        let linked = conn.execute(
+            "INSERT INTO chat_message_files (file_id, entry_id, queued_id, position)
+             SELECT id, ?3, ?4, ?5 FROM chat_files WHERE id = ?2 AND session_id = ?1",
+            params![session, id, entry, queued, position],
+        )?;
+        if linked == 0 {
+            return Err(corrupt("files", format!("file {id} isn't this chat's")));
+        }
+    }
+    Ok(())
+}
+
+/// Whether every one of `ids` is a file of the session.
+pub fn files_in_chat(conn: &Connection, session: i64, ids: &[i64]) -> rusqlite::Result<bool> {
+    let mut found = conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM chat_files WHERE id = ?2 AND session_id = ?1)",
+    )?;
+    for &id in ids {
+        if !found.query_row(params![session, id], |row| row.get::<_, bool>(0))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The files of user entry `entry`, in order, as `history` sends them before they're read.
+fn entry_files(conn: &Connection, entry: i64) -> rusqlite::Result<Vec<Attached>> {
+    conn.prepare_cached(
+        "SELECT f.name, f.kind, f.sha256, f.bytes
+         FROM chat_message_files l JOIN chat_files f ON f.id = l.file_id
+         WHERE l.entry_id = ?1 ORDER BY l.position",
+    )?
+    .query_map([entry], |row| {
+        Ok(Attached::Stored(StoredFile {
+            name: row.get(0)?,
+            kind: row.get(1)?,
+            sha256: row.get(2)?,
+            // At least 1, by its CHECK.
+            bytes: row.get::<_, i64>(3)? as u64,
+        }))
+    })?
+    .collect()
+}
+
+/// File `file` of the session, with its hash; `None` when it isn't the session's.
+pub fn file(
+    conn: &Connection,
+    session: i64,
+    file: i64,
+) -> rusqlite::Result<Option<(FileInfo, Sha256)>> {
+    conn.query_row(
+        "SELECT id, name, kind, bytes, sha256 FROM chat_files WHERE id = ?2 AND session_id = ?1",
+        params![session, file],
+        |row| {
+            let info = FileInfo {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                kind: row.get(2)?,
+                bytes: row.get::<_, i64>(3)? as u64,
+            };
+            Ok((info, row.get(4)?))
+        },
+    )
+    .optional()
+}
+
+/// `insert_user` at the end of the transcript with `files`: a new chat's first message.
+pub fn insert_first(
+    conn: &Connection,
+    session: i64,
+    text: &str,
+    files: &[Attach],
+) -> rusqlite::Result<ChatEntry> {
+    insert_message(conn, session, text, None, None, files)
+}
+
+/// A message's files as `ENTRY_COLUMNS` and `queued` read them: a JSON array of `FileInfo`s.
+fn parse_files(json: &str) -> rusqlite::Result<Vec<FileInfo>> {
+    serde_json::from_str(json).map_err(|err| corrupt("files", err))
+}
+
+/// Every file any chat stores, for the startup sweep (`FileStore::sweep`).
+pub fn stored_hashes(conn: &Connection) -> rusqlite::Result<HashSet<Sha256>> {
+    conn.prepare("SELECT DISTINCT sha256 FROM chat_files")?
+        .query_map([], |row| row.get(0))?
+        .collect()
 }
 
 /// Whether `id` is a user message of the session, on any branch.
@@ -1007,21 +1154,21 @@ pub fn begin_turn(conn: &Connection, session: i64, kind: TurnKind) -> rusqlite::
     Ok(())
 }
 
-/// Starts a turn on a message the user sent into an existing chat: stores `text` (as a version of
-/// `version_of` when given, `insert_user`), records the context the model should know
-/// (`refresh_context`), touches the session, counts the user as attending it, and marks a turn
-/// running. Call it in the transaction that starts the turn, after `repair`, and after
+/// Starts a turn on a message the user sent into an existing chat: stores `text` with `files`
+/// (as a version of `version_of` when given, `insert_user`), records the context the model should
+/// know (`refresh_context`), touches the session, counts the user as attending it, and marks a
+/// turn running. Call it in the transaction that starts the turn, after `repair`, and after
 /// `deliver_queued` when the message isn't an edit: the caller owns those two, since what is
 /// queued must be stored ahead of the message and `run_anyway` stores none.
 pub fn begin_message_turn(
     conn: &Connection,
     session: i64,
-    text: &str,
+    (text, files): (&str, &[Attach]),
     version_of: Option<i64>,
     context: ChatContext,
     read: Read,
 ) -> rusqlite::Result<ChatEntry> {
-    let entry = insert_user(conn, session, text, version_of)?;
+    let entry = insert_message(conn, session, text, version_of, None, files)?;
     refresh_context(conn, session, context, read)?;
     sessions::touch(conn, session)?;
     sessions::attended(conn, session)?;
@@ -1029,12 +1176,15 @@ pub fn begin_message_turn(
     Ok(entry)
 }
 
-/// Queues `text` for the session's turn when that turn takes messages; `None` when no turn does.
-/// One statement, so a message can't be queued after the turn's last look (`deliver_or_end`).
+/// Queues `text` with `files` for the session's turn when that turn takes messages; `None` when
+/// no turn does. One statement queues it, so a message can't be queued after the turn's last look
+/// (`deliver_or_end`). Call it in a transaction, so a message is queued with its files or not at
+/// all.
 pub fn queue(
     conn: &Connection,
     session: i64,
     text: &str,
+    files: &[Attach],
 ) -> rusqlite::Result<Option<QueuedMessage>> {
     let id = conn
         .query_row(
@@ -1045,11 +1195,14 @@ pub fn queue(
             |row| row.get(0),
         )
         .optional()?;
-    Ok(id.map(|id| QueuedMessage {
-        id,
-        text: text.to_owned(),
-        from: None,
-    }))
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    link_files(conn, session, Linked::Queued(id), files)?;
+    let queued = queued(conn, session)?
+        .into_iter()
+        .find(|queued| queued.id == id);
+    Ok(Some(queued.expect("queued in this transaction")))
 }
 
 /// Queues `text`, written by agent `from` (a brief or a report), for the session, whatever runs
@@ -1067,35 +1220,51 @@ pub fn queue_from(conn: &Connection, session: i64, from: i64, text: &str) -> rus
 /// What is queued for the session, oldest first.
 pub fn queued(conn: &Connection, session: i64) -> rusqlite::Result<Vec<QueuedMessage>> {
     conn.prepare_cached(
-        "SELECT id, text, from_session_id FROM chat_queue WHERE session_id = ?1 ORDER BY id",
+        "SELECT q.id, q.text, q.from_session_id,
+                (SELECT json_group_array(json_object('id', f.id, 'name', f.name, 'kind', f.kind,
+                                                     'bytes', f.bytes) ORDER BY l.position)
+                 FROM chat_message_files l JOIN chat_files f ON f.id = l.file_id
+                 WHERE l.queued_id = q.id)
+         FROM chat_queue q WHERE q.session_id = ?1 ORDER BY q.id",
     )?
     .query_map([session], |row| {
         Ok(QueuedMessage {
             id: row.get(0)?,
             text: row.get(1)?,
             from: row.get(2)?,
+            files: parse_files(&row.get::<_, String>(3)?)?,
         })
     })?
     .collect()
 }
 
-/// Takes queued message `id` back; false when it isn't queued (a turn stored it, or it never
-/// was).
+/// Takes queued message `id` back, with the files only it was stored with; false when it isn't
+/// queued (a turn stored it, or it never was). Call it in a transaction.
 pub fn unqueue(conn: &Connection, session: i64, id: i64) -> rusqlite::Result<bool> {
     let removed = conn.execute(
         "DELETE FROM chat_queue WHERE id = ?2 AND session_id = ?1",
         params![session, id],
     )?;
+    // Its links went with it.
+    conn.execute(
+        "DELETE FROM chat_files WHERE session_id = ?1
+           AND NOT EXISTS (SELECT 1 FROM chat_message_files l WHERE l.file_id = chat_files.id)",
+        [session],
+    )?;
     Ok(removed > 0)
 }
 
-/// Stores what is queued as user messages at the end of the transcript, oldest first, empties the
-/// queue, and touches the session when there were any; how many. Call it in a transaction, so
-/// each is either stored or still queued.
+/// Stores what is queued as user messages at the end of the transcript, oldest first, each with
+/// its files, empties the queue, and touches the session when there were any; how many. Call it
+/// in a transaction, so each is either stored or still queued.
 pub fn deliver_queued(conn: &Connection, session: i64) -> rusqlite::Result<usize> {
     let queued = queued(conn, session)?;
     for message in &queued {
-        insert_message(conn, session, &message.text, None, message.from)?;
+        let entry = insert_message(conn, session, &message.text, None, message.from, &[])?;
+        conn.execute(
+            "UPDATE chat_message_files SET entry_id = ?2, queued_id = NULL WHERE queued_id = ?1",
+            params![message.id, entry.id()],
+        )?;
     }
     if let Some(newest) = queued.last() {
         conn.execute(
@@ -1198,13 +1367,13 @@ fn newest_compaction(conn: &Connection, session: i64) -> rusqlite::Result<Option
 }
 
 /// The user message a compaction keeps ahead of its kept part when its cut fell inside a turn
-/// (`first_kept` isn't a user message): the newest one before it, word for word. `None` when the
-/// cut fell on a user message.
+/// (`first_kept` isn't a user message): the newest one before it, word for word, with its id.
+/// `None` when the cut fell on a user message.
 fn kept_request(
     conn: &Connection,
     session: i64,
     first_kept: i64,
-) -> rusqlite::Result<Option<String>> {
+) -> rusqlite::Result<Option<(i64, String)>> {
     let kind: String = conn.query_row(
         "SELECT kind FROM chat_entries WHERE id = ?1",
         [first_kept],
@@ -1215,11 +1384,11 @@ fn kept_request(
     }
     conn.query_row(
         &format!(
-            "{PATH} SELECT text FROM chat_entries
+            "{PATH} SELECT id, text FROM chat_entries
              WHERE id IN path AND kind = 'user' AND id < ?2 ORDER BY id DESC LIMIT 1"
         ),
         params![session, first_kept],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )
     .optional()
 }
@@ -1237,10 +1406,31 @@ fn chars_from(conn: &Connection, session: i64, from: i64) -> rusqlite::Result<us
     Ok(usize::try_from(chars).unwrap_or(usize::MAX))
 }
 
+/// The estimate's tokens (`chat_files.tokens`) of the files of the branch's user entries from
+/// `from` on, and of entry `also` when given (a compaction's kept request).
+fn file_tokens(
+    conn: &Connection,
+    session: i64,
+    from: i64,
+    also: Option<i64>,
+) -> rusqlite::Result<u32> {
+    let tokens: i64 = conn.query_row(
+        &format!(
+            "{PATH} SELECT COALESCE(SUM(f.tokens), 0)
+             FROM chat_message_files l JOIN chat_files f ON f.id = l.file_id
+             WHERE (l.entry_id IN path AND l.entry_id >= ?2) OR l.entry_id IS ?3"
+        ),
+        params![session, from, also],
+        |row| row.get(0),
+    )?;
+    Ok(u32::try_from(tokens).unwrap_or(u32::MAX))
+}
+
 /// An estimate, in tokens, of what the branch's next call sends. With a call since the last
 /// compaction that reported its tokens: that call's prompt and completion, plus characters ÷ 4
-/// of every entry after it. Without one: characters ÷ 4 of all `history` sends, plus
-/// `fixed_tokens` (the estimates of the system prompt and the tools).
+/// of every entry after it and the files those carry. Without one: characters ÷ 4 of all
+/// `history` sends and its files' estimates, plus `fixed_tokens` (the estimates of the system
+/// prompt and the tools).
 pub fn context_estimate(
     conn: &Connection,
     session: i64,
@@ -1249,20 +1439,24 @@ pub fn context_estimate(
     let compacted = newest_compaction(conn, session)?;
     let since = compacted.as_ref().map_or(0, |compacted| compacted.id);
     if let Some((id, tokens)) = reported_since(conn, session, since)? {
-        let after = compaction::tokens(chars_from(conn, session, id + 1)?);
+        let after = compaction::tokens(chars_from(conn, session, id + 1)?)
+            .saturating_add(file_tokens(conn, session, id + 1, None)?);
         return Ok(tokens.saturating_add(after));
     }
-    let (start, kept) = match compacted {
+    let (start, kept, request) = match compacted {
         Some(compacted) => {
             let request = kept_request(conn, session, compacted.first_kept)?;
             let kept = compaction::summary_message(&compacted.summary).len()
-                + request.map_or(0, |text| text.len());
-            (compacted.first_kept, kept)
+                + request.as_ref().map_or(0, |(_, text)| text.len());
+            (compacted.first_kept, kept, request.map(|(id, _)| id))
         }
-        None => (0, 0),
+        None => (0, 0, None),
     };
     let chars = kept.saturating_add(chars_from(conn, session, start)?);
-    Ok(fixed_tokens.saturating_add(compaction::tokens(chars)))
+    let files = file_tokens(conn, session, start, request)?;
+    Ok(fixed_tokens
+        .saturating_add(compaction::tokens(chars))
+        .saturating_add(files))
 }
 
 /// What the branch's context held after its newest call since the last compaction that reported
@@ -1326,7 +1520,7 @@ pub fn compaction_source(
     }
     let rows: Vec<Row> = conn
         .prepare_cached(&format!(
-            "{PATH} SELECT id, kind, text, tool_calls, tool_name, {ENTRY_CHARS}, tool_call_id
+            "{PATH} SELECT id, kind, {NAMED_TEXT}, tool_calls, tool_name, {ENTRY_CHARS}, tool_call_id
              FROM chat_entries WHERE id IN path AND id >= ?2 AND kind NOT IN {NOT_MESSAGES}
              ORDER BY id"
         ))?
@@ -1380,6 +1574,17 @@ pub fn compaction_source(
 /// daemon's one connection, so a long search goes in many short calls with other queries between.
 pub const SCAN_ROWS: usize = 100;
 pub const SCAN_BYTES: usize = 2 << 20;
+
+/// A row's `text`, as SQL over `chat_entries`: a user message's is followed by a line naming its
+/// files (`Attached: a.png, b.pdf`), as the history tools and a compaction's transcript show it.
+const NAMED_TEXT: &str = "CASE WHEN kind = 'user' AND EXISTS (
+        SELECT 1 FROM chat_message_files n WHERE n.entry_id = chat_entries.id
+    ) THEN (
+        SELECT CASE WHEN chat_entries.text = '' THEN '' ELSE chat_entries.text || char(10) END
+               || 'Attached: ' || group_concat(f.name, ', ' ORDER BY l.position)
+        FROM chat_message_files l JOIN chat_files f ON f.id = l.file_id
+        WHERE l.entry_id = chat_entries.id
+    ) ELSE text END AS text";
 
 /// The kinds the history tools show, as SQL: what a conversation is made of.
 const HISTORY_KINDS: &str = "('user', 'assistant', 'tool_result')";
@@ -1436,7 +1641,7 @@ pub fn entries_before(
     before: i64,
 ) -> rusqlite::Result<Vec<HistoryEntry>> {
     let mut rows = conn.prepare_cached(&format!(
-        "{PATH} SELECT id, kind, created_at, text, tool_calls, tool_name FROM chat_entries
+        "{PATH} SELECT id, kind, created_at, {NAMED_TEXT}, tool_calls, tool_name FROM chat_entries
          WHERE id IN path AND id < ?2 AND kind IN {HISTORY_KINDS} ORDER BY id DESC LIMIT ?3"
     ))?;
     let mut found = rows.query(params![session, before, SCAN_ROWS as i64])?;
@@ -1470,7 +1675,7 @@ pub fn entries_from(
         return Ok(None);
     }
     let mut rows = conn.prepare_cached(&format!(
-        "{PATH} SELECT id, kind, created_at, text, tool_calls, tool_name FROM chat_entries
+        "{PATH} SELECT id, kind, created_at, {NAMED_TEXT}, tool_calls, tool_name FROM chat_entries
          WHERE id IN path AND id >= ?2 AND kind IN {HISTORY_KINDS} ORDER BY id LIMIT ?3"
     ))?;
     let entries = rows
@@ -1580,10 +1785,10 @@ pub fn history(conn: &Connection, session: i64) -> rusqlite::Result<History> {
             messages.push(Message::User(
                 compaction::summary_message(&compacted.summary).into(),
             ));
-            messages.extend(
-                kept_request(conn, session, compacted.first_kept)?
-                    .map(|text| Message::User(text.into())),
-            );
+            if let Some((id, text)) = kept_request(conn, session, compacted.first_kept)? {
+                let files = entry_files(conn, id)?;
+                messages.push(Message::User(UserMessage { text, files }));
+            }
             (compacted.first_kept, compacted.id)
         }
         None => (0, 0),
@@ -1603,10 +1808,12 @@ pub fn history(conn: &Connection, session: i64) -> rusqlite::Result<History> {
         let kind: String = row.get("kind")?;
         if kind != "context" {
             let mut message = message_from_row(row, &kind)?;
-            if id < prefix_changed
-                && let Some(Message::Assistant { native, .. }) = &mut message
-            {
-                *native = native.take().map(Native::after_prefix_change);
+            match &mut message {
+                Some(Message::Assistant { native, .. }) if id < prefix_changed => {
+                    *native = native.take().map(Native::after_prefix_change);
+                }
+                Some(Message::User(user)) => user.files = entry_files(conn, id)?,
+                _ => {}
             }
             messages.extend(message);
             continue;
@@ -3418,5 +3625,190 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    // Files (`plans/chat-attachments.md`).
+
+    /// A new file named `name` of `bytes` bytes, as a send stores it.
+    fn new_file(name: &str, kind: crate::files::FileKind, bytes: u64) -> Attach {
+        Attach::New(crate::files::NewStored {
+            name: name.into(),
+            kind,
+            sha256: Sha256::of(name.as_bytes()),
+            bytes,
+            tokens: 1_600,
+        })
+    }
+
+    /// Its stored form, as `history` sends it.
+    fn stored(name: &str, kind: crate::files::FileKind, bytes: u64) -> Attached {
+        Attached::Stored(StoredFile {
+            name: name.into(),
+            kind,
+            sha256: Sha256::of(name.as_bytes()),
+            bytes,
+        })
+    }
+
+    fn stored_bytes(conn: &Connection, session: i64) -> rusqlite::Result<i64> {
+        conn.query_row(
+            "SELECT stored_bytes FROM chat_sessions WHERE id = ?1",
+            [session],
+            |row| row.get(0),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_message_keeps_its_files_in_order_counted_once_across_its_versions() {
+        use crate::files::FileKind::{Pdf, Png};
+        let db = open().await;
+        db.call(|conn| {
+            let before = stored_bytes(conn, S)?;
+            let files = [new_file("a.png", Png, 1_000), new_file("b.pdf", Pdf, 5_000)];
+            let first = insert_message(conn, S, "look", None, None, &files)?; // 1
+            // The entry's 200 + its 4 bytes, and each file's 200 + its name + its bytes.
+            let grown = 204 + (200 + 5 + 1_000) + (200 + 5 + 5_000);
+            assert_eq!(stored_bytes(conn, S)? - before, grown);
+            let expected = vec![stored("a.png", Png, 1_000), stored("b.pdf", Pdf, 5_000)];
+            let sent = history(conn, S)?.messages;
+            assert_eq!(
+                sent,
+                [Message::User(UserMessage {
+                    text: "look".into(),
+                    files: expected.clone(),
+                })]
+            );
+            assert_eq!(stored_hashes(conn)?.len(), 2);
+            // The estimate counts each file's tokens; the history tools name the files.
+            let text_tokens = compaction::tokens(chars_from(conn, S, 0)?);
+            assert_eq!(context_estimate(conn, S, 0)?, text_tokens + 3_200);
+            let read = entries_from(conn, S, first.id(), 10)?.unwrap();
+            assert_eq!(
+                read[0].text.as_deref(),
+                Some("look\nAttached: a.png, b.pdf")
+            );
+
+            // A retry attaches the same rows again: only its entry is counted.
+            let ids: Vec<i64> = conn
+                .prepare("SELECT id FROM chat_files ORDER BY id")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert!(files_in_chat(conn, S, &ids)?);
+            let again: Vec<Attach> = ids.iter().rev().map(|&id| Attach::Again(id)).collect();
+            insert_message(conn, S, "look", Some(first.id()), None, &again)?;
+            assert_eq!(stored_bytes(conn, S)? - before, grown + 204);
+            let retried = history(conn, S)?.messages;
+            let Some(Message::User(user)) = retried.first() else {
+                panic!("expected the retry: {retried:?}");
+            };
+            assert_eq!(user.files, [expected[1].clone(), expected[0].clone()]);
+            let read = entries_before(conn, S, i64::MAX)?;
+            assert_eq!(
+                read[0].text.as_deref(),
+                Some("look\nAttached: b.pdf, a.png")
+            );
+
+            // Another chat's file can't be attached here, and a stored file never changes.
+            conn.execute(
+                "INSERT INTO chat_sessions (id, title, model) VALUES (2, 'other', 'm')",
+                [],
+            )?;
+            assert!(!files_in_chat(conn, 2, &ids)?);
+            let theirs = insert_message(conn, 2, "x", None, None, &[Attach::Again(ids[0])]);
+            assert!(theirs.is_err());
+            let changed = conn.execute("UPDATE chat_files SET name = 'c.png'", []);
+            assert!(changed.unwrap_err().to_string().contains("never changed"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_queued_message_is_delivered_with_its_files_or_taken_back_with_them() {
+        use crate::files::FileKind::Text;
+        let db = open().await;
+        db.call(|conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET turn = 'messages' WHERE id = ?1",
+                [S],
+            )?;
+            let before = stored_bytes(conn, S)?;
+            let queued = queue(conn, S, "", &[new_file("notes.md", Text, 300)])?.unwrap();
+            let taken = queue(conn, S, "no", &[new_file("gone.txt", Text, 50)])?.unwrap();
+            assert!(unqueue(conn, S, taken.id)?);
+            // The taken-back message's file went with it; the other is still counted.
+            assert_eq!(
+                stored_hashes(conn)?,
+                HashSet::from([Sha256::of(b"notes.md")])
+            );
+            assert_eq!(stored_bytes(conn, S)? - before, 200 + 8 + 300);
+
+            assert_eq!(deliver_queued(conn, S)?, 1);
+            let sent = history(conn, S)?.messages;
+            assert_eq!(
+                sent,
+                [Message::User(UserMessage {
+                    text: String::new(),
+                    files: vec![stored("notes.md", Text, 300)],
+                })]
+            );
+            let left: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM chat_message_files WHERE queued_id IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(left, 0, "{queued:?}'s link moved to its entry");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_compaction_keeps_the_files_of_the_request_it_cut_inside() {
+        use crate::files::FileKind::Png;
+        let db = open().await;
+        let history = db
+            .call(|conn| {
+                insert_message(
+                    conn,
+                    S,
+                    "what's this?",
+                    None,
+                    None,
+                    &[new_file("a.png", Png, 9)],
+                )?;
+                refresh_context(conn, S, chat_context(&["/w"]), ALL)?;
+                let long = "a".repeat(100_000); // 25,000 tokens: the kept part starts at 3
+                let calling = reply(Some(&long), vec![call("c")]);
+                insert_assistant(conn, S, None, "openrouter", None, &calling)?; // 3
+                insert_tool_result(conn, S, &call("c"), &Outcome::ok("r".into()), None)?;
+                let source = compaction_source(conn, S)?.expect("something to summarize");
+                assert_eq!(source.first_kept, 3);
+                assert_eq!(
+                    source.transcript.text(),
+                    "[User]: what's this?\nAttached: a.png"
+                );
+                let new = NewCompaction {
+                    text: "Summary.".into(),
+                    first_kept: 3,
+                    tokens_before: 60_000,
+                    context: chat_context(&["/w"]),
+                    unread: None,
+                };
+                let summary_call = reply(Some("Summary."), vec![]);
+                insert_compaction(conn, S, None, "openrouter", None, &summary_call, &new)?;
+                history(conn, S)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            history.messages[1],
+            Message::User(UserMessage {
+                text: "what's this?".into(),
+                files: vec![stored("a.png", Png, 9)],
+            })
+        );
     }
 }

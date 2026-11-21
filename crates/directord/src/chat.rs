@@ -64,6 +64,7 @@ use crate::compaction;
 use crate::context::{self, ChatContext, ContextSnapshot};
 use crate::db::Db;
 use crate::director;
+use crate::files::{self, FileStore};
 use crate::http::{ApiError, ApiErrorBody};
 use crate::inference::{Ended, Inference, Route};
 use crate::keys::Keys;
@@ -207,6 +208,8 @@ const TIMER_CHECK: Duration = Duration::from_secs(60);
 pub struct Chat {
     db: Db,
     inference: Arc<Inference>,
+    /// The bytes of the files users attach (`files`).
+    files: Arc<FileStore>,
     env: ToolEnv,
     /// What an account's chats may hold: nothing new starts past it, and a turn stops at its
     /// next model call.
@@ -240,8 +243,9 @@ struct ToolEnv {
     arena: Arena,
 }
 
-/// What `GET /api/sessions/:id/export` lines are: version 1.
-const EXPORT_FORMAT: u32 = 1;
+/// What `GET /api/sessions/:id/export` lines are: version 2, whose user entries list their files
+/// (`FileInfo`, without their bytes).
+const EXPORT_FORMAT: u32 = 2;
 
 impl Chat {
     /// `max_turns`: the server's turn slots across all teams, at least 1.
@@ -249,11 +253,13 @@ impl Chat {
         db: Db,
         inference: Arc<Inference>,
         machines: Arc<Machines>,
+        files: Arc<FileStore>,
         max_turns: usize,
         storage: storage::Limits,
     ) -> Self {
         Self {
             db,
+            files,
             storage,
             env: ToolEnv {
                 machines,

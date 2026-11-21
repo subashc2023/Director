@@ -32,6 +32,7 @@ use crate::chat_completions::{
     Native, OnDelta, ToolCall, ToolSpec, arguments_object, conversation_key, error_message, tokens,
     truncate_chars,
 };
+use crate::files::{self, Part};
 
 /// Sends the call's model the conversation and returns its reply, streaming it to
 /// `call.on_delta`. One attempt, plus one more without summaries if OpenAI refused to give them
@@ -196,7 +197,27 @@ pub(crate) fn request_body(
     for message in messages {
         match message {
             Message::System(text) => system.push(text),
-            Message::User(user) => input.push(json!({ "role": "user", "content": user.text })),
+            Message::User(user) if user.files.is_empty() => {
+                input.push(json!({ "role": "user", "content": user.text }));
+            }
+            Message::User(user) => {
+                let content: Vec<Value> = files::parts(user)
+                    .into_iter()
+                    .map(|part| match part {
+                        Part::Text(text) => json!({ "type": "input_text", "text": text }),
+                        Part::Image { media_type, data } => json!({
+                            "type": "input_image",
+                            "image_url": files::data_url(media_type, &data),
+                        }),
+                        Part::Pdf { name, data } => json!({
+                            "type": "input_file",
+                            "filename": name,
+                            "file_data": files::data_url("application/pdf", &data),
+                        }),
+                    })
+                    .collect();
+                input.push(json!({ "role": "user", "content": content }));
+            }
             Message::Assistant {
                 native: Some(Native::OpenAi(output)),
                 ..
@@ -528,6 +549,7 @@ mod tests {
             effort: Some(effort),
             max_output_tokens: None,
             conversation: None,
+            native_pdfs: false,
         }
     }
 
@@ -606,6 +628,26 @@ mod tests {
         }
     }
 
+    /// A message's files go before its text as input parts, each after a line naming it.
+    #[test]
+    fn files_go_as_input_parts() {
+        let messages = [crate::files::tests::sample()];
+        let body = request_body("gpt-x", CallOptions::default(), &messages, &[], false);
+        assert_eq!(
+            body["input"],
+            json!([{ "role": "user", "content": [
+                { "type": "input_text", "text": "Attached: a.png" },
+                { "type": "input_image", "image_url": "data:image/png;base64,cG5n" },
+                { "type": "input_text", "text": "Attached: b.pdf" },
+                { "type": "input_file", "filename": "b.pdf",
+                  "file_data": "data:application/pdf;base64,cGRm" },
+                { "type": "input_text", "text": "Attached: c.csv\nx,y" },
+                { "type": "input_text", "text": "[d.png: an image this model can't read]" },
+                { "type": "input_text", "text": "What are these?" },
+            ] }])
+        );
+    }
+
     /// A system prompt in parts is one developer message, the parts joined as they are.
     #[test]
     fn system_parts_are_one_developer_message() {
@@ -653,6 +695,7 @@ mod tests {
             effort: Some(Effort::Low),
             max_output_tokens: Some(16_384),
             conversation: Some(7),
+            native_pdfs: false,
         };
         call_with(&fake, options, &history, &tools).await.unwrap();
 

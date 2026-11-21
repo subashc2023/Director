@@ -353,6 +353,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::chat_store;
     use crate::db::Db;
+    use crate::files::{Attach, FileKind, NewStored, Sha256};
     use crate::sessions;
     use crate::sessions::tests::insert_user;
     use crate::teams;
@@ -387,6 +388,12 @@ pub(crate) mod tests {
                 .map(|i| row.get(i))
                 .collect::<rusqlite::Result<_>>()?;
             *chats.entry(row.get(0)?).or_default() += 200 + sum(&columns);
+        }
+        let mut files = conn.prepare("SELECT session_id, name, bytes FROM chat_files")?;
+        let mut rows = files.query([])?;
+        while let Some(row) = rows.next()? {
+            let bytes: i64 = row.get(2)?;
+            *chats.entry(row.get(0)?).or_default() += 200 + sum(&[row.get(1)?]) + bytes;
         }
         let mut counters = Counters::new();
         let mut accounts: BTreeMap<i64, i64> = BTreeMap::new();
@@ -556,6 +563,27 @@ pub(crate) mod tests {
         chat_store::queue_from(conn, chat, hire, "Report: dönë")?;
         chat_store::deliver_queued(conn, chat)?;
         check(conn, "a queued message's delivery");
+        let file = |name: &str| {
+            Attach::New(NewStored {
+                name: name.into(),
+                kind: FileKind::Text,
+                sha256: Sha256::of(name.as_bytes()),
+                bytes: 1_000,
+                tokens: 250,
+            })
+        };
+        conn.execute(
+            "UPDATE chat_sessions SET turn = 'messages' WHERE id = ?1",
+            [chat],
+        )?;
+        chat_store::queue(conn, chat, "fïles", &[file("ä.md"), file("b.md")])?;
+        chat_store::deliver_queued(conn, chat)?;
+        check(conn, "a message with files");
+        let taken = chat_store::queue(conn, chat, "", &[file("c.md")])?.unwrap();
+        check(conn, "a queued message with a file");
+        chat_store::unqueue(conn, chat, taken.id)?;
+        check(conn, "a queued message taken back with its file");
+        conn.execute("UPDATE chat_sessions SET turn = NULL WHERE id = ?1", [chat])?;
         conn.execute(
             "UPDATE chat_entries
              SET context_json = json_set(context_json, '$.tool_specs[0].description', 'Óld.')
@@ -875,7 +903,8 @@ pub(crate) mod tests {
                 .collect()
             })
             .unwrap();
-        assert_eq!(names.len(), 16);
+        // Migration 54's 16, and 62's two for files.
+        assert_eq!(names.len(), 18);
         for name in names {
             let db = Db::open_in_memory().unwrap();
             db.call_now(|conn| conn.execute_batch(&format!("DROP TRIGGER {name}")))

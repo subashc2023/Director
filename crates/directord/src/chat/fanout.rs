@@ -122,6 +122,7 @@ impl Chat {
             effort: self.inference.lowest_effort(&route, &model).await,
             max_output_tokens: Some(map.max_output_tokens),
             conversation: Some(session),
+            native_pdfs: false,
         };
         let count = items.len();
         let ran = run_calls(

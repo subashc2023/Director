@@ -571,3 +571,13 @@ are each over the 200-line guide, which is why this is a plan.
 - 2026-11-21: plan written. ENGINEERING.md sections read: Design, Errors, Tests, Networks, data
   and state, Security.
 - 2026-11-21: approved as written ("Approved"), with my picks for all eight open questions.
+- 2026-11-21: step 1 committed (6586797).
+- 2026-11-21: steps 2 to 4 committed as one. Clippy's dead-code lint fails on store code that
+  nothing calls yet, so the store, the wires and the API land together. Where they differ from
+  the plan:
+  - `history` hands back `Attached::Stored` (name, kind, hash, size); the call reads the bytes
+    off the database connection, and the request view shows a placeholder for them;
+  - exports list each file's `FileInfo`, without its hash;
+  - a file past the call's cap says "past the 32.0 MB a call carries";
+  - `ChatEntry` and `QueuedMessage` carry their files from this commit, and the web's harness
+    models read neither images nor PDFs, so the web typechecks.

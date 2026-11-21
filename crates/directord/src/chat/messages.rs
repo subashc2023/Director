@@ -2,16 +2,35 @@
 //! a denied call anyway, compact by hand, show another branch.
 
 use super::*;
+use crate::files::{Attach, FileInfo, NewFile, NewStored, Reads};
 
 #[derive(Deserialize, TS)]
 #[ts(export)]
 pub struct NewChatMessage {
-    /// 1 to 20,000 characters, not blank. Stored as written.
+    /// At most 20,000 characters, not blank unless the message has files. Stored as written.
     pub text: String,
     /// Store it as a new version of this user message (an edit, or a retry with the same text)
     /// instead of after the last entry: the conversation continues from it on a new branch, and
     /// the message's other versions keep theirs.
     pub version_of: Option<i64>,
+    /// Images, PDFs and text files to attach (`files::check`): with `keep`, at most 10, and at
+    /// most 25 MB together. Not in a Claude Code or Codex chat.
+    #[serde(default)]
+    #[ts(optional, as = "Option<Vec<NewFile>>")]
+    pub files: Vec<NewFile>,
+    /// Files of this chat (`FileInfo::id`) to attach again, ahead of `files`: a retry's keeps
+    /// all of its message's, an edit's some.
+    #[serde(default)]
+    #[ts(optional, as = "Option<Vec<i64>>")]
+    pub keep: Vec<i64>,
+}
+
+/// A message as the user sends it (`Chat::send_message`): `NewChatMessage`'s fields.
+pub struct Outgoing {
+    pub text: String,
+    pub version_of: Option<i64>,
+    pub files: Vec<NewFile>,
+    pub keep: Vec<i64>,
 }
 
 /// Which branch to show: the one through `entry_id`, one of a user message's `versions`.
@@ -65,14 +84,8 @@ pub enum SendReply {
 }
 
 impl Chat {
-    /// Stores `text` as the user's message in the session and starts a turn on it; returns the
-    /// stored entry without waiting for the turn. An interrupted earlier turn is repaired first,
-    /// and messages queued for a turn that ended without taking them are stored ahead of it.
-    /// While a turn runs that takes messages, the message is queued for it instead
-    /// (`chat_store::queue`). With `version_of` (a user message of the session), the message is a
-    /// new version of that one, and the turn continues the conversation from there (see
-    /// `chat_store::insert_user`); an edit is never queued, since it forks what a running turn
-    /// works on.
+    /// `send_message` without files, as most tests send.
+    #[cfg(test)]
     pub async fn send(
         self: &Arc<Self>,
         user: UserId,
@@ -80,14 +93,50 @@ impl Chat {
         text: String,
         version_of: Option<i64>,
     ) -> Result<SendReply, SessionError> {
+        let message = Outgoing {
+            text,
+            version_of,
+            files: Vec::new(),
+            keep: Vec::new(),
+        };
+        self.send_message(user, id, message).await
+    }
+
+    /// Stores the user's message in the session, with its files (`attach`: checked and put in the
+    /// store first), and starts a turn on it; returns the stored entry without waiting for the
+    /// turn. An interrupted earlier turn is repaired first, and messages queued for a turn that
+    /// ended without taking them are stored ahead of it. While a turn runs that takes messages,
+    /// the message is queued for it instead (`chat_store::queue`). With `version_of` (a user
+    /// message of the session), the message is a new version of that one, and the turn continues
+    /// the conversation from there (`chat_store::begin_message_turn`); an edit is never queued,
+    /// since it forks what a running turn works on.
+    pub async fn send_message(
+        self: &Arc<Self>,
+        user: UserId,
+        id: i64,
+        message: Outgoing,
+    ) -> Result<SendReply, SessionError> {
+        let Outgoing {
+            text,
+            version_of,
+            files,
+            keep,
+        } = message;
         let session = self.owned(user, id).await?;
-        check_text(&text)?;
+        check_text(&text, !files.is_empty() || !keep.is_empty())?;
         if version_of.is_some() {
             on_harness(&session.provider, "editing or retrying an earlier message")?;
         }
         // Before queueing, which `check_ready` comes after: a queued message is stored too.
         self.check_storage(id).await?;
-        let text = match version_of {
+        let reads = match files.is_empty() {
+            true => Reads::default(),
+            false => self.session_reads(id).await?,
+        };
+        let attach = self
+            .attach((Some(id), &session.provider), reads, files, keep)
+            .await?;
+        let (text, attach) = match version_of {
             // Only while this process runs a turn there: a session still marked as running one
             // after a crash, or after its end couldn't be stored, starts a turn as usual.
             None if self.lock().is_busy(id) => {
@@ -95,20 +144,20 @@ impl Chat {
                     .db
                     .call(move |conn| {
                         let tx = conn.transaction()?;
-                        let queued = chat_store::queue(&tx, id, &text)?;
+                        let queued = chat_store::queue(&tx, id, &text, &attach)?;
                         if queued.is_some() {
                             sessions::attended(&tx, id)?;
                         }
                         tx.commit()?;
-                        Ok(queued.ok_or(text))
+                        Ok(queued.ok_or((text, attach)))
                     })
                     .await?;
                 match queued {
                     Ok(message) => return Ok(SendReply::Queued { message }),
-                    Err(text) => text,
+                    Err(unqueued) => unqueued,
                 }
             }
-            _ => text,
+            _ => (text, attach),
         };
         if let Some(entry) = version_of {
             // Entries are never deleted, so this stays true until the insert below.
@@ -141,8 +190,14 @@ impl Chat {
                 if version_of.is_none() {
                     chat_store::deliver_queued(&tx, id)?;
                 }
-                let entry =
-                    chat_store::begin_message_turn(&tx, id, &text, version_of, context, read)?;
+                let entry = chat_store::begin_message_turn(
+                    &tx,
+                    id,
+                    (&text, &attach),
+                    version_of,
+                    context,
+                    read,
+                )?;
                 tx.commit()?;
                 Ok(entry)
             })
@@ -153,13 +208,129 @@ impl Chat {
         })
     }
 
+    /// The files a message is stored with: `keep`, files of session `id` attached again, then
+    /// `files`, checked and put in the store. `id` is `None` for a new chat's first message, which
+    /// keeps none. Refused, with nothing stored, in a Claude Code or Codex chat (`provider`), past
+    /// `files::MAX_FILES` together, for a file `files::check_all` refuses or of a kind the chat's
+    /// model is known not to read (`reads`), and for a kept id that isn't the session's. A file
+    /// put in the store whose message then isn't stored goes at the next start
+    /// (`FileStore::sweep`).
+    pub(super) async fn attach(
+        &self,
+        (id, provider): (Option<i64>, &str),
+        reads: Reads,
+        files: Vec<NewFile>,
+        keep: Vec<i64>,
+    ) -> Result<Vec<Attach>, SessionError> {
+        if files.is_empty() && keep.is_empty() {
+            return Ok(Vec::new());
+        }
+        if providers::harness_of(provider).is_some() {
+            return Err(SessionError::Invalid(
+                "Claude Code and Codex chats take text only".to_owned(),
+            ));
+        }
+        if files.len() + keep.len() > files::MAX_FILES {
+            return Err(SessionError::Invalid(format!(
+                "at most {} files a message",
+                files::MAX_FILES
+            )));
+        }
+        let checked = files::check_all(files).map_err(SessionError::Invalid)?;
+        if let Some((file, why)) = checked
+            .iter()
+            .find_map(|file| Some((file, reads.refusal(file.kind)?)))
+        {
+            return Err(SessionError::Invalid(format!("{}: {why}", file.name)));
+        }
+        let mut attach: Vec<Attach> = keep.iter().map(|&file| Attach::Again(file)).collect();
+        if !keep.is_empty() {
+            let Some(id) = id else {
+                return Err(SessionError::NoSuchFile);
+            };
+            let kept = self
+                .db
+                .call(move |conn| chat_store::files_in_chat(conn, id, &keep))
+                .await?;
+            if !kept {
+                return Err(SessionError::NoSuchFile);
+            }
+        }
+        let store = Arc::clone(&self.files);
+        let new = tokio::task::spawn_blocking(move || {
+            checked
+                .into_iter()
+                .map(|file| {
+                    let sha256 = store.put(&file.bytes)?;
+                    Ok(Attach::New(NewStored {
+                        tokens: files::estimate_tokens(file.kind, &file.bytes),
+                        bytes: file.bytes.len() as u64,
+                        name: file.name,
+                        kind: file.kind,
+                        sha256,
+                    }))
+                })
+                .collect::<std::io::Result<Vec<_>>>()
+        })
+        .await
+        .expect("storing files never panics")
+        .map_err(|err| SessionError::FileStore(format!("storing a file failed: {err}")))?;
+        attach.extend(new);
+        Ok(attach)
+    }
+
+    /// What session `id`'s model reads (`Inference::reads`); `Reads::default()`, which refuses
+    /// nothing, when its calls can't be made now (sending says why).
+    pub(super) async fn session_reads(&self, id: i64) -> Result<Reads, SessionError> {
+        let settings = self
+            .db
+            .call(move |conn| sessions::settings(conn, id))
+            .await?;
+        Ok(match callable(&settings) {
+            Ok(route) => self.inference.reads(&route, &settings.model).await,
+            Err(_) => Reads::default(),
+        })
+    }
+
+    /// File `file` of session `id` and its bytes (`GET /api/sessions/:id/files/:file`).
+    /// `NoSuchFile` when it isn't that session's; `FileStore` when its bytes can't be read.
+    pub async fn file(
+        &self,
+        user: UserId,
+        id: i64,
+        file: i64,
+    ) -> Result<(FileInfo, Arc<[u8]>), SessionError> {
+        self.owned(user, id).await?;
+        let found = self
+            .db
+            .call(move |conn| chat_store::file(conn, id, file))
+            .await?;
+        let Some((info, sha256)) = found else {
+            return Err(SessionError::NoSuchFile);
+        };
+        let store = Arc::clone(&self.files);
+        let bytes = info.bytes;
+        let read = tokio::task::spawn_blocking(move || store.get(&sha256, bytes))
+            .await
+            .expect("reading a file never panics")
+            .map_err(|err| {
+                SessionError::FileStore(format!("{} can't be read: {err}", info.name))
+            })?;
+        Ok((info, read))
+    }
+
     /// Takes queued message `queued` back before its turn stores it; `NotQueued` when it is no
     /// longer queued.
     pub async fn unqueue(&self, user: UserId, id: i64, queued: i64) -> Result<(), SessionError> {
         self.owned(user, id).await?;
         let removed = self
             .db
-            .call(move |conn| chat_store::unqueue(conn, id, queued))
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let removed = chat_store::unqueue(&tx, id, queued)?;
+                tx.commit()?;
+                Ok(removed)
+            })
             .await?;
         if removed {
             Ok(())
@@ -289,7 +460,8 @@ impl Chat {
                     "Run anyway: I allow the {tool} call you were denied. Make it again, exactly \
                      as before."
                 );
-                let entry = chat_store::begin_message_turn(&tx, id, &text, None, context, read)?;
+                let entry =
+                    chat_store::begin_message_turn(&tx, id, (&text, &[]), None, context, read)?;
                 tx.commit()?;
                 Ok(Ok(entry))
             })
@@ -471,6 +643,7 @@ mod tests {
             db.clone(),
             inference_at(&fake, Keys::detached(&[]), Arc::clone(&machines)),
             machines,
+            Arc::new(crate::files::FileStore::scratch()),
             DEFAULT_MAX_TURNS,
             crate::storage::Limits::DEFAULT,
         ));
@@ -698,6 +871,7 @@ mod tests {
                 h.db.clone(),
                 Arc::clone(&h.chat.inference),
                 Arc::clone(&h.chat.env.machines),
+                Arc::clone(&h.chat.files),
                 DEFAULT_MAX_TURNS,
                 crate::storage::Limits::DEFAULT,
             )
@@ -1527,6 +1701,7 @@ mod tests {
             db.clone(),
             inference_at(&fake, Keys::detached(&[]), Arc::clone(&machines)),
             machines,
+            Arc::new(crate::files::FileStore::scratch()),
             DEFAULT_MAX_TURNS,
             crate::storage::Limits::DEFAULT,
         ));
@@ -1801,5 +1976,373 @@ mod tests {
                 .await
                 .unwrap();
         assert!(held.bytes < 1_000_000, "{held:?}");
+    }
+
+    // Files (`plans/chat-attachments.md`).
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+    const PDF: &[u8] = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n";
+
+    fn file_json(name: &str, bytes: &[u8]) -> Value {
+        use base64::Engine as _;
+        json!({ "name": name, "data": base64::engine::general_purpose::STANDARD.encode(bytes) })
+    }
+
+    async fn stored_files(h: &Harness) -> i64 {
+        h.db.call(|conn| conn.query_row("SELECT COUNT(*) FROM chat_files", [], |row| row.get(0)))
+            .await
+            .unwrap()
+    }
+
+    /// The files of the message the `n`th request to the model ends with.
+    fn last_user_content(h: &Harness, n: usize) -> Value {
+        h.request_messages(n).last().unwrap()["content"].clone()
+    }
+
+    #[tokio::test]
+    async fn a_message_with_files_is_stored_shown_served_and_sent_to_the_model() {
+        let h = harness(vec![text_reply("A picture and a table.")]).await;
+        let app = app(&h);
+        let body = json!({
+            "text": "What are these?",
+            "files": [file_json("C:\\pics\\cat.png", PNG), file_json("data.csv", b"x,y\n1,2")],
+        });
+        let (status, sent) = call(&app, Method::POST, &messages_uri(SESSION), Some(body)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{sent}");
+        let files = sent["entry"]["files"].clone();
+        assert_eq!(
+            files
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| (
+                    f["name"].as_str().unwrap(),
+                    f["kind"].as_str().unwrap(),
+                    f["bytes"].as_u64().unwrap()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("cat.png", "png", PNG.len() as u64),
+                ("data.csv", "text", 7)
+            ]
+        );
+        h.chat.wait_for_turn(SESSION).await;
+
+        // The model got the image and the table, named, ahead of the question.
+        use base64::Engine as _;
+        let png = base64::engine::general_purpose::STANDARD.encode(PNG);
+        assert_eq!(
+            last_user_content(&h, 0),
+            json!([
+                { "type": "text", "text": "Attached: cat.png" },
+                { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{png}") } },
+                { "type": "text", "text": "Attached: data.csv\nx,y\n1,2" },
+                { "type": "text", "text": "What are these?" },
+            ])
+        );
+        // The transcript and the export show them; the request view names the image's size,
+        // not its bytes.
+        let (_, state) = call(&app, Method::GET, &format!("/sessions/{SESSION}"), None).await;
+        assert_eq!(state["entries"][0]["files"], files);
+        let (_, view) = call(
+            &app,
+            Method::GET,
+            &format!("/sessions/{SESSION}/request"),
+            None,
+        )
+        .await;
+        let shown = view["body"]["messages"].to_string();
+        assert!(
+            shown.contains("[image/png, 16 bytes]") && !shown.contains(&png),
+            "{shown}"
+        );
+        let export = h.chat.export(h.user, SESSION).await.unwrap();
+        assert!(export.contains("\"files\":[{\"id\":"), "{export}");
+
+        // The image is served inline, the table as a download, each sandboxed.
+        let image = files[0]["id"].as_i64().unwrap();
+        let table = files[1]["id"].as_i64().unwrap();
+        let get = |user, file: i64| {
+            let app = app_as(&h, user);
+            async move {
+                let request = axum::http::Request::builder()
+                    .uri(format!("/sessions/{SESSION}/files/{file}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                tower::ServiceExt::oneshot(app, request).await.unwrap()
+            }
+        };
+        let response = get(h.user, image).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers().clone();
+        assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+        assert_eq!(
+            headers[header::CONTENT_DISPOSITION],
+            "inline; filename=\"cat.png\"; filename*=UTF-8''cat.png"
+        );
+        assert_eq!(
+            headers[header::CONTENT_SECURITY_POLICY],
+            "default-src 'none'; sandbox"
+        );
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(
+            headers[header::CACHE_CONTROL],
+            "private, max-age=31536000, immutable"
+        );
+        let bytes = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(&bytes[..], PNG);
+        let response = get(h.user, table).await;
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
+        assert!(
+            response.headers()[header::CONTENT_DISPOSITION]
+                .to_str()
+                .unwrap()
+                .starts_with("attachment; ")
+        );
+
+        // Another account gets a 404, and so does another chat's id.
+        let bob =
+            h.db.call(|conn| Ok(insert_user(conn, "bob@example.com")))
+                .await
+                .unwrap();
+        assert_eq!(get(bob, image).await.status(), StatusCode::NOT_FOUND);
+        let other = h.new_session("vendor/model").await;
+        let (status, body) = call(
+            &app,
+            Method::GET,
+            &format!("/sessions/{other}/files/{image}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (StatusCode::NOT_FOUND, Some("no such file in this chat"))
+        );
+    }
+
+    #[tokio::test]
+    async fn each_refused_message_is_a_400_or_404_that_stores_nothing() {
+        let h = harness(vec![]).await;
+        let app = app(&h);
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>x</script></svg>";
+        let eleven: Vec<Value> = (0..11)
+            .map(|i| file_json(&format!("{i}.png"), PNG))
+            .collect();
+        let other = h.new_session("vendor/model").await;
+        let refused = [
+            (
+                json!({ "text": " " }),
+                StatusCode::BAD_REQUEST,
+                "text must not be blank",
+            ),
+            (
+                json!({ "text": "", "files": [file_json("x.svg", svg.as_bytes())] }),
+                StatusCode::BAD_REQUEST,
+                "x.svg: images, PDFs and text only",
+            ),
+            (
+                json!({ "text": "", "files": [file_json("e.txt", b"")] }),
+                StatusCode::BAD_REQUEST,
+                "e.txt: empty",
+            ),
+            (
+                json!({ "text": "", "files": eleven }),
+                StatusCode::BAD_REQUEST,
+                "at most 10 files a message",
+            ),
+            (
+                json!({ "text": "again", "keep": [1] }),
+                StatusCode::NOT_FOUND,
+                "no such file in this chat",
+            ),
+        ];
+        for (body, status, error) in refused {
+            for session in [SESSION, other] {
+                let (got, answer) = call(
+                    &app,
+                    Method::POST,
+                    &messages_uri(session),
+                    Some(body.clone()),
+                )
+                .await;
+                assert_eq!(
+                    (got, answer["error"].as_str()),
+                    (status, Some(error)),
+                    "{body}"
+                );
+            }
+        }
+        assert!(h.transcript().await.is_empty());
+        assert_eq!(stored_files(&h).await, 0);
+        assert!(h.fake.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_model_known_not_to_read_images_refuses_them_but_takes_a_pdf_on_openrouter() {
+        // The catalog lists vendor/model as reading text only.
+        let h = priced_harness(vendor_model_prices(), vec![text_reply("Read it.")]).await;
+        let app = app(&h);
+        let (status, body) = call(
+            &app,
+            Method::POST,
+            &messages_uri(SESSION),
+            Some(json!({ "text": "", "files": [file_json("a.png", PNG)] })),
+        )
+        .await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (
+                StatusCode::BAD_REQUEST,
+                Some("a.png: this model can't read images")
+            )
+        );
+        assert_eq!(stored_files(&h).await, 0);
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            &messages_uri(SESSION),
+            Some(json!({ "text": "Summarize.", "files": [file_json("b.pdf", PDF)] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        h.chat.wait_for_turn(SESSION).await;
+        // OpenRouter reads it with its free engine: the catalog doesn't say the model reads files.
+        let body = h.fake.seen().last().unwrap().body.clone();
+        assert_eq!(
+            body["plugins"],
+            json!([{ "id": "file-parser", "pdf": { "engine": "cloudflare-ai" } }])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_claude_code_chat_takes_text_only() {
+        let h = harness(vec![]).await;
+        h.db.call(|conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET provider = ?2 WHERE id = ?1",
+                rusqlite::params![SESSION, providers::CLAUDE_CODE_PROVIDER],
+            )
+        })
+        .await
+        .unwrap();
+        let (status, body) = call(
+            &app(&h),
+            Method::POST,
+            &messages_uri(SESSION),
+            Some(json!({ "text": "look", "files": [file_json("a.png", PNG)] })),
+        )
+        .await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (
+                StatusCode::BAD_REQUEST,
+                Some("Claude Code and Codex chats take text only")
+            )
+        );
+        assert_eq!(stored_files(&h).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_retry_keeps_its_messages_files_and_an_edit_can_drop_them() {
+        let h = harness(vec![
+            text_reply("one"),
+            text_reply("two"),
+            text_reply("three"),
+        ])
+        .await;
+        let app = app(&h);
+        let body = json!({ "text": "Compare.", "files": [file_json("a.png", PNG), file_json("b.pdf", PDF)] });
+        let (_, sent) = call(&app, Method::POST, &messages_uri(SESSION), Some(body)).await;
+        h.chat.wait_for_turn(SESSION).await;
+        let first = sent["entry"]["id"].as_i64().unwrap();
+        let ids: Vec<i64> = sent["entry"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["id"].as_i64().unwrap())
+            .collect();
+        let retry = json!({ "text": "Compare.", "version_of": first, "keep": ids });
+        let (status, retried) = call(&app, Method::POST, &messages_uri(SESSION), Some(retry)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{retried}");
+        assert_eq!(retried["entry"]["files"], sent["entry"]["files"]);
+        h.chat.wait_for_turn(SESSION).await;
+        // The same two rows, so their bytes count once (`chat_files_stored_insert`).
+        assert_eq!(stored_files(&h).await, 2);
+        assert_eq!(last_user_content(&h, 1).as_array().unwrap().len(), 5);
+
+        let edit = json!({ "text": "Just this one.", "version_of": first, "keep": [ids[1]] });
+        let (_, edited) = call(&app, Method::POST, &messages_uri(SESSION), Some(edit)).await;
+        assert_eq!(edited["entry"]["files"].as_array().unwrap().len(), 1);
+        assert_eq!(edited["entry"]["files"][0]["name"], "b.pdf");
+        h.chat.wait_for_turn(SESSION).await;
+        let content = last_user_content(&h, 2);
+        assert_eq!(content[0]["text"], "Attached: b.pdf");
+        assert_eq!(content.as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_message_queued_during_a_turn_keeps_its_files() {
+        let g = gated(vec![text_reply("first"), text_reply("second")]);
+        let h = crate::chat::test_support::harness(g.replies).await;
+        h.chat
+            .send(h.user, SESSION, "go".into(), None)
+            .await
+            .unwrap();
+        g.arrived.wait(0).await;
+        let message = Outgoing {
+            text: String::new(),
+            version_of: None,
+            files: vec![NewFile {
+                name: "late.png".into(),
+                data: {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::STANDARD.encode(PNG)
+                },
+            }],
+            keep: Vec::new(),
+        };
+        let SendReply::Queued { message } =
+            h.chat.send_message(h.user, SESSION, message).await.unwrap()
+        else {
+            panic!("expected it queued");
+        };
+        assert_eq!(message.files.len(), 1);
+        assert_eq!(message.files[0].name, "late.png");
+        g.gates[0].notify_one();
+        g.arrived.wait(1).await;
+        g.gates[1].notify_one();
+        h.chat.wait_for_turn(SESSION).await;
+        let content = last_user_content(&h, 1);
+        assert_eq!(content[0]["text"], "Attached: late.png");
+        assert_eq!(content[1]["type"], "image_url");
+    }
+
+    #[tokio::test]
+    async fn a_25_mb_message_gets_in_under_the_body_limit() {
+        let h = harness(vec![text_reply("Five pictures.")]).await;
+        let image = {
+            let mut bytes = PNG.to_vec();
+            bytes.resize(files::MAX_IMAGE_BYTES, 0);
+            bytes
+        };
+        let five: Vec<Value> = (0..5)
+            .map(|i| file_json(&format!("{i}.png"), &image))
+            .collect();
+        let (status, sent) = call(
+            &app(&h),
+            Method::POST,
+            &messages_uri(SESSION),
+            Some(json!({ "text": "", "files": five })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{}", sent["error"]);
+        h.chat.wait_for_turn(SESSION).await;
+        assert_eq!(stored_files(&h).await, 5);
     }
 }

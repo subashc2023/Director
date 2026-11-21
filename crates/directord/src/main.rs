@@ -16,6 +16,7 @@ mod db;
 mod director;
 mod families;
 mod fanout;
+mod files;
 mod harness;
 mod http;
 mod inference;
@@ -187,6 +188,27 @@ async fn run() -> Result<(), BoxError> {
             "this computer's background commands died with the last run"
         );
     }
+    // Before anything is served, so no file is being written: files no message names any more
+    // (their chats were deleted, or a send died between writing them and storing its message).
+    let files = Arc::new(
+        files::FileStore::open(&data_dir)
+            .map_err(|err| format!("opening the file store in {}: {err}", data_dir.display()))?,
+    );
+    let referenced = db
+        .call(|conn| chat_store::stored_hashes(conn))
+        .await
+        .map_err(|err| format!("reading which files messages name: {err}"))?;
+    let sweeping = Arc::clone(&files);
+    let swept = tokio::task::spawn_blocking(move || sweeping.sweep(&referenced))
+        .await?
+        .map_err(|err| format!("removing files no message names: {err}"))?;
+    if swept.files > 0 {
+        tracing::info!(
+            files = swept.files,
+            bytes = swept.bytes,
+            "removed files no message names"
+        );
+    }
 
     let master_key_path = data_dir.join("secret.key");
     let master = keys::MasterKey::load_or_create(&master_key_path)?;
@@ -262,6 +284,7 @@ async fn run() -> Result<(), BoxError> {
         db.clone(),
         Arc::clone(&inference),
         Arc::clone(&machines),
+        Arc::clone(&files),
         max_turns,
         storage,
     ));
@@ -756,6 +779,7 @@ mod tests {
             db.clone(),
             Arc::clone(&inference),
             Arc::clone(&machines),
+            Arc::new(crate::files::FileStore::scratch()),
             chat::DEFAULT_MAX_TURNS,
             crate::storage::Limits::DEFAULT,
         ));

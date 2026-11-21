@@ -34,6 +34,7 @@ use crate::chat_completions::{
     self, Call, ChatError, Completion, Delta, Effort, Endpoint, FinishReason, LIST_TIMEOUT,
     Message, Native, OnDelta, ToolCall, arguments_object, tokens, truncate_chars,
 };
+use crate::files::{self, Part};
 
 /// Anthropic's API root.
 pub const BASE_URL: &str = "https://api.anthropic.com/v1";
@@ -376,7 +377,30 @@ pub(crate) fn request_body(
                 system.push(text);
                 continue;
             }
-            Message::User(user) => ("user", vec![json!({ "type": "text", "text": user.text })]),
+            Message::User(user) if user.files.is_empty() => {
+                ("user", vec![json!({ "type": "text", "text": user.text })])
+            }
+            Message::User(user) => {
+                let blocks = files::parts(user)
+                    .into_iter()
+                    .map(|part| match part {
+                        Part::Text(text) => json!({ "type": "text", "text": text }),
+                        Part::Image { media_type, data } => json!({
+                            "type": "image",
+                            "source": { "type": "base64", "media_type": media_type, "data": data },
+                        }),
+                        Part::Pdf { data, .. } => json!({
+                            "type": "document",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "application/pdf",
+                                "data": data,
+                            },
+                        }),
+                    })
+                    .collect();
+                ("user", blocks)
+            }
             Message::Assistant {
                 text,
                 tool_calls,
@@ -641,6 +665,33 @@ mod tests {
 
     /// A system prompt in parts goes as text blocks, each but the last cached at its end, beside
     /// the top-level breakpoint; one in one part goes as one string, as before parts.
+    /// A message's files go before its text as image and document blocks, each after a line
+    /// naming it.
+    #[test]
+    fn files_go_as_image_and_document_blocks() {
+        let call = Call {
+            model: "claude-x",
+            options: CallOptions::default(),
+            messages: &[crate::files::tests::sample()],
+            tools: &[],
+            on_delta: &ignore_delta,
+        };
+        let body = request_body(&call, false, true).0;
+        let source = |media_type: &str, data: &str| json!({ "type": "base64", "media_type": media_type, "data": data });
+        assert_eq!(
+            body["messages"],
+            json!([{ "role": "user", "content": [
+                { "type": "text", "text": "Attached: a.png" },
+                { "type": "image", "source": source("image/png", "cG5n") },
+                { "type": "text", "text": "Attached: b.pdf" },
+                { "type": "document", "source": source("application/pdf", "cGRm") },
+                { "type": "text", "text": "Attached: c.csv\nx,y" },
+                { "type": "text", "text": "[d.png: an image this model can't read]" },
+                { "type": "text", "text": "What are these?" },
+            ] }])
+        );
+    }
+
     #[test]
     fn system_parts_are_blocks_cached_at_their_ends() {
         let body = |messages: &[Message]| {
@@ -792,6 +843,7 @@ mod tests {
             effort: Some(Effort::Xhigh),
             max_output_tokens: Some(64_000),
             conversation: Some(7),
+            native_pdfs: false,
         };
         streamed(&fake, options, &history, &tools, &ignore_delta)
             .await
@@ -889,6 +941,7 @@ mod tests {
                     effort: Some(Effort::Low),
                     max_output_tokens: None,
                     conversation: None,
+                    native_pdfs: false,
                 },
                 &history
             )
