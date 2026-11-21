@@ -1768,6 +1768,21 @@ mod tests {
                 ),
             ),
             (
+                "director/tools",
+                format!(
+                    "at most {} tasks, each a title (at most {} characters)",
+                    crate::tasks::MAX_TASKS,
+                    crate::tasks::MAX_TITLE_CHARS
+                ),
+            ),
+            (
+                "director/tools",
+                format!(
+                    "an optional note (at most {} characters)",
+                    crate::tasks::MAX_NOTE_CHARS
+                ),
+            ),
+            (
                 "director/wiki",
                 format!("at most {MAX_PATH_CHARS} characters, such as"),
             ),

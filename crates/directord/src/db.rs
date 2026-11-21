@@ -1413,6 +1413,11 @@ const MIGRATIONS: &[&str] = &[
         UPDATE users SET chat_bytes = chat_bytes - OLD.stored_bytes WHERE id = OLD.user_id;
         UPDATE users SET chat_bytes = chat_bytes + NEW.stored_bytes WHERE id = NEW.user_id;
     END;",
+    // 61: an agent's task list (`plans/team-view.md`, Part 4, `tasks`): a JSON array of
+    // `{title, status, agent?, note?}`, replaced whole by `tasks_update`; NULL when it has none.
+    // Only adds, after 59's rebuild.
+    "ALTER TABLE chat_sessions ADD COLUMN tasks TEXT
+        CHECK (tasks IS NULL OR (json_valid(tasks) AND json_type(tasks) = 'array'));",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -3884,15 +3889,20 @@ mod tests {
                 "CHECK (CASE role WHEN 'manager' THEN 1 WHEN 'worker' THEN parent_id IS NOT NULL
                         ELSE parent_id IS NULL END)",
             );
-            // Migration 60, which runs after, lifts the archived rule (its own test is below).
+            // Migration 60, which runs after, lifts the archived rule (its own test is below), and
+            // migration 61 adds the `tasks` column to the end of the table's SQL.
             let archived =
                 strip("archived_at TEXT CHECK (archived_at IS NULL OR parent_id IS NULL),");
+            let end = "parent_idISNULL)))STRICT";
+            let tasks = "parent_idISNULL)),tasksTEXTCHECK(tasksISNULLOR(json_valid(tasks)\
+                         ANDjson_type(tasks)='array')))STRICT";
             let expected: Vec<String> = before
                 .iter()
                 .map(|entry| {
                     entry
                         .replace(&rule, &new_rule)
                         .replace(&archived, "archived_atTEXT,")
+                        .replace(end, tasks)
                 })
                 .collect();
             assert_ne!(expected, before, "the old rule was found");
@@ -4060,6 +4070,27 @@ mod tests {
         assert_eq!(left, 0);
         let (counted, held) = bytes(&conn);
         assert_eq!(counted, held);
+    }
+
+    /// Migration 61: a chat's task list is NULL or a JSON array, which nothing else may be.
+    #[test]
+    fn migration_61_keeps_a_task_list_to_a_json_array_or_none() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        conn.execute_batch(
+            "INSERT INTO chat_sessions (id, title, model, role, budget_nanos)
+             VALUES (1, 'Chat', 'a/b', 'foreman', 1);",
+        )
+        .unwrap();
+        let set = |to: &str| conn.execute("UPDATE chat_sessions SET tasks = ?1 WHERE id = 1", [to]);
+        assert!(set("[]").is_ok() && set(r#"[{"title":"a","status":"done"}]"#).is_ok());
+        assert!(
+            conn.execute("UPDATE chat_sessions SET tasks = NULL WHERE id = 1", [])
+                .is_ok()
+        );
+        for bad in ["{}", "not json", r#""text""#, "3"] {
+            assert!(set(bad).is_err(), "accepted {bad}");
+        }
     }
 
     /// Deleting a chat removes its entries, reviews, sub-chats and wiki pages' rows; for each, SQLite

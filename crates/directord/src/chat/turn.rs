@@ -649,7 +649,8 @@ mod tests {
                 "wake_after",
                 "context_compact",
                 "web_fetch",
-                "llm_map"
+                "llm_map",
+                "tasks_update"
             ]
         );
     }

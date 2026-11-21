@@ -636,6 +636,7 @@ mod tests {
                 "notes",
                 "python",
                 "shell",
+                "tasks",
                 "terminal",
                 "wake",
                 "web",

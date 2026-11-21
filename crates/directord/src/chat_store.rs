@@ -2787,6 +2787,7 @@ mod tests {
             note_texts: Vec::new(),
             machines_text: None,
             manager_notes_text: None,
+            tasks_text: None,
             breaks: Vec::new(),
         }
     }

@@ -42,6 +42,7 @@ mod sentinel_eval;
 mod sessions;
 mod sse;
 mod storage;
+mod tasks;
 mod teams;
 mod tiers;
 mod timers;

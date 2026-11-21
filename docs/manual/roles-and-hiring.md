@@ -44,6 +44,8 @@ An agent is a role on a project; its model is rented. A brief may also move the 
 {"agent": 12, "brief": "The tests pass. Now review the whole change for bugs.", "tier": "strong"}
 ```
 
+An agent that hires keeps a task list for its own work (tasks_update, director/tools) and names the agent doing each step it hands out. agents_overview shows each agent's progress on its line, as "3/7; now: Add the API route", so read it before you ask an agent how far along it is.
+
 The user may archive any agent: it and the agents below it are stopped, and agents_overview says "archived by the user" on its line. A brief to it brings it back, as the user's next message in it or below it does; the user's archive is a decision, so brief an archived agent only when the job needs it.
 
 A hired agent's tools are never wider than its hirer's: a type that names tools hides the toolsets it names none of and denies the rest, and every call keeps the hirer's policies (director/tools).

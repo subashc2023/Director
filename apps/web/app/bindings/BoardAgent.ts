@@ -2,6 +2,7 @@
 import type { AgentRole } from "./AgentRole";
 import type { BoardContext } from "./BoardContext";
 import type { BoardState } from "./BoardState";
+import type { Task } from "./Task";
 import type { UsdNanos } from "./UsdNanos";
 
 /**
@@ -35,6 +36,10 @@ folders: Array<string>, state: BoardState,
  * marked: they are with it (`sessions::archived_in_chain`).
  */
 archived: boolean, 
+/**
+ * Its task list (`tasks_update`), as it last set it; empty before it has one.
+ */
+tasks: Array<Task>, 
 /**
  * Its budget, or for a chat the user started, its allowance per message; `null` without one.
  */

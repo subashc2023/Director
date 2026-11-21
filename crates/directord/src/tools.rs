@@ -29,6 +29,7 @@ use crate::machines::NewFolder;
 use crate::money::UsdNanos;
 use crate::notes::{self, NotesCall};
 use crate::sessions::Role;
+use crate::tasks::{self, Task};
 use crate::tiers::Tier;
 use crate::timers;
 use crate::web;
@@ -105,6 +106,16 @@ pub enum Tool {
     /// Keys typed into the chat's terminal on its machine (`Op::Terminal`), reviewed first when
     /// they press Enter. Stop ends the wait (`Op::Cancel`); the terminal keeps running.
     Terminal(TerminalCall),
+    /// Replaces the chat's task list (`tasks`), checked: sizes and statuses here, the agents it
+    /// names where it is stored. Only Director's own database, so it is never reviewed or asked
+    /// about.
+    Tasks(Vec<Task>),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TasksArguments {
+    tasks: Vec<Task>,
 }
 
 #[derive(Deserialize)]
@@ -865,6 +876,15 @@ const TOOLSETS: &[Toolset] = &[
         hirers_only: false,
         directors_only: false,
     },
+    // Not in `MEMORY_TOOLSETS`: the list is the chat's own, which No memory leaves alone.
+    Toolset {
+        id: "tasks",
+        label: "Tasks",
+        tools: &["tasks_update"],
+        needs_folder: false,
+        hirers_only: false,
+        directors_only: false,
+    },
 ];
 
 /// The toolsets that reach past a chat, which a No memory chat hides (`sessions::Session::memory`):
@@ -1017,6 +1037,7 @@ pub fn specs() -> Vec<ToolSpec> {
         llm_specs,
         python_specs,
         terminal_specs,
+        tasks_specs,
     ]
     .into_iter()
     .flat_map(|toolset_specs| toolset_specs())
@@ -1480,7 +1501,7 @@ fn agents_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "agents_overview".into(),
-            description: "See what you can hire with and who works below you: the user's machines, each with the folders it shares while online, and those their team shares for models only, your model and the user's tiers and pinned models with their prices and windows (models_pick lists more, by task), your budget, and every agent below you, each after the one that hired it, with what it is doing and the gist of its last report. In a chat with the Director, that is every agent of the user's, in all their chats.".into(),
+            description: "See what you can hire with and who works below you: the user's machines, each with the folders it shares while online, and those their team shares for models only, your model and the user's tiers and pinned models with their prices and windows (models_pick lists more, by task), your budget, and every agent below you, each after the one that hired it, with what it is doing, how far its task list is and the gist of its last report. In a chat with the Director, that is every agent of the user's, in all their chats.".into(),
             parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         },
         ToolSpec {
@@ -1760,8 +1781,50 @@ fn terminal_specs() -> Vec<ToolSpec> {
     ]
 }
 
+/// The `tasks` toolset's tools, in the order `TOOLSETS` lists them.
+fn tasks_specs() -> Vec<ToolSpec> {
+    vec![ToolSpec {
+        name: "tasks_update".into(),
+        description: "Set your task list, which the user and the agent that hired you watch. Send the whole list each time: it replaces the last. For work of more than a few steps, list the steps before you start, mark each working as you begin it and done (or dropped, if it won't be done) as it ends, and name the agent on a step you hand out. At most 30 tasks. It changes nothing but the list.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "tasks": {
+                    "type": "array",
+                    "maxItems": tasks::MAX_TASKS,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "title": {
+                                "type": "string",
+                                "description": "The step, in a few words: at most 100 characters."
+                            },
+                            "status": {
+                                "type": "string",
+                                "enum": ["pending", "working", "done", "dropped"]
+                            },
+                            "agent": {
+                                "type": "integer",
+                                "description": "The agent doing it, from agents_overview: one below you."
+                            },
+                            "note": {
+                                "type": "string",
+                                "description": "A line of detail, such as what it waits on: at most 300 characters."
+                            }
+                        },
+                        "required": ["title", "status"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "required": ["tasks"],
+            "additionalProperties": false,
+        }),
+    }]
+}
+
 /// The tools that change state when they run. Every other tool only reads.
-const WRITING_TOOLS: [&str; 16] = [
+const WRITING_TOOLS: [&str; 17] = [
     "wiki_write",
     "wiki_edit",
     "wiki_delete",
@@ -1778,11 +1841,12 @@ const WRITING_TOOLS: [&str; 16] = [
     "llm_map",
     "python_run",
     "terminal_send",
+    "tasks_update",
 ];
 
 /// The few words a client shows for each tool. The model reads the tool's `description`
 /// instead, which also carries the rules for calling it.
-const SUMMARIES: [(&str, &str); 30] = [
+const SUMMARIES: [(&str, &str); 31] = [
     ("history_search", "Search what was compacted"),
     ("history_read", "Read earlier messages"),
     ("wiki_list", "List the team's wiki pages"),
@@ -1813,6 +1877,7 @@ const SUMMARIES: [(&str, &str); 30] = [
     ("llm_map", "Run a prompt on many items"),
     ("python_run", "Run Python, keeping variables"),
     ("terminal_send", "Type into a terminal"),
+    ("tasks_update", "Update the task list"),
 ];
 
 /// What a client shows about a tool, in the order the model is offered them.
@@ -2088,6 +2153,10 @@ impl Tool {
             "terminal_send" => {
                 let args: TerminalArguments = serde_json::from_str(arguments).map_err(invalid)?;
                 args.check()
+            }
+            "tasks_update" => {
+                let args: TasksArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                Ok(Tool::Tasks(tasks::check(args.tasks)?))
             }
             _ if mcp_toolset(name).is_some() => {
                 match serde_json::from_str::<Value>(arguments).map_err(invalid)? {
@@ -2493,7 +2562,8 @@ mod tests {
                 "web_fetch",
                 "llm_map",
                 "python_run",
-                "terminal_send"
+                "terminal_send",
+                "tasks_update"
             ]
         );
         let writes: Vec<bool> = infos.iter().map(|i| i.writes).collect();
@@ -2502,7 +2572,7 @@ mod tests {
             [
                 false, false, false, false, false, true, true, true, false, true, true, false,
                 false, false, true, true, true, true, true, true, false, true, false, true, false,
-                false, false, true, true, true
+                false, false, true, true, true, true
             ]
         );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
@@ -2548,21 +2618,26 @@ mod tests {
             "context_compact",
             "web_fetch",
             "llm_map",
+            "tasks_update",
         ];
         assert_eq!(
             offered(&[]),
             [&["history_search", "history_read"][..], &wiki, &rest].concat()
         );
         assert_eq!(
-            offered(&["models", "wake", "context", "web", "llm", "wiki"]),
+            offered(&["models", "wake", "context", "web", "llm", "wiki", "tasks"]),
             ["history_search", "history_read"]
         );
         assert_eq!(
-            offered(&["history", "models", "wake", "context", "web", "llm"]),
+            offered(&[
+                "history", "models", "wake", "context", "web", "llm", "tasks"
+            ]),
             wiki
         );
         assert_eq!(offered(&["history", "wiki"]), rest);
-        let all = ["history", "models", "wake", "context", "web", "llm", "wiki"];
+        let all = [
+            "history", "models", "wake", "context", "web", "llm", "wiki", "tasks",
+        ];
         assert!(offered(&all).is_empty());
     }
 
@@ -2575,7 +2650,9 @@ mod tests {
                 .collect()
         };
         // The tools every chat has, which these tests leave out to show the agents' alone.
-        let others = ["history", "models", "wake", "context", "web", "llm", "wiki"];
+        let others = [
+            "history", "models", "wake", "context", "web", "llm", "wiki", "tasks",
+        ];
         assert_eq!(
             offered(&others, true),
             ["agents_delegate", "agents_overview", "agents_decide"]
@@ -2774,7 +2851,9 @@ mod tests {
                 .map(|s| s.name)
                 .collect()
         };
-        let all = ["history", "models", "wake", "context", "web", "llm", "wiki"];
+        let all = [
+            "history", "models", "wake", "context", "web", "llm", "wiki", "tasks",
+        ];
         assert!(offered(&all, false).is_empty());
         assert_eq!(
             offered(&all, true),
@@ -2794,7 +2873,7 @@ mod tests {
         assert_eq!(
             offered(
                 &[
-                    "history", "models", "wake", "context", "web", "llm", "wiki", "files"
+                    "history", "models", "wake", "context", "web", "llm", "wiki", "tasks", "files"
                 ],
                 true
             ),
@@ -2807,8 +2886,8 @@ mod tests {
             ]
         );
         let hidden = [
-            "history", "models", "wake", "context", "web", "llm", "wiki", "files", "shell",
-            "python", "terminal",
+            "history", "models", "wake", "context", "web", "llm", "wiki", "tasks", "files",
+            "shell", "python", "terminal",
         ];
         assert!(offered(&hidden, true).is_empty());
         assert!(needs_folder("files") && !needs_folder("history"));
@@ -2935,6 +3014,7 @@ mod tests {
                 ("llm_map".to_owned(), Policy::Allow),
                 ("python_run".to_owned(), Policy::Allow),
                 ("terminal_send".to_owned(), Policy::Allow),
+                ("tasks_update".to_owned(), Policy::Allow),
             ])
         );
     }
@@ -3053,9 +3133,49 @@ mod tests {
                 "llm_map" => r#"{"prompt":"p","items":["a"]}"#,
                 "python_run" => r#"{"code":"1"}"#,
                 "terminal_send" => r#"{"keys":["ls"]}"#,
+                "tasks_update" => r#"{"tasks":[]}"#,
                 _ => "{}",
             };
             assert!(Tool::parse(&spec.name, args).is_ok(), "{}", spec.name);
+        }
+    }
+
+    /// A task list is checked when parsed: its statuses and fields, and its sizes.
+    #[test]
+    fn a_tasks_update_checks_statuses_fields_and_sizes_and_keeps_the_list() {
+        let list = r#"{"tasks":[
+            {"title":" Add the route ","status":"working","agent":12,"note":"waiting"},
+            {"title":"Ship","status":"pending"}]}"#;
+        let Ok(Tool::Tasks(tasks)) = Tool::parse("tasks_update", list) else {
+            panic!("a task list")
+        };
+        assert_eq!(
+            tasks
+                .iter()
+                .map(|task| task.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Add the route", "Ship"]
+        );
+        assert_eq!(tasks[0].agent, Some(12));
+        let too_many = json!({ "tasks": vec![json!({ "title": "x", "status": "done" }); 31] });
+        let long = json!({ "tasks": [{ "title": "t".repeat(101), "status": "done" }] });
+        let (too_many, long) = (too_many.to_string(), long.to_string());
+        for (arguments, expected) in [
+            (
+                r#"{"tasks":[{"title":"a","status":"started"}]}"#,
+                "unknown variant `started`",
+            ),
+            (r#"{"tasks":[{"title":"a"}]}"#, "missing field `status`"),
+            (
+                r#"{"tasks":[{"title":"a","status":"done","owner":1}]}"#,
+                "unknown field `owner`",
+            ),
+            (r#"{}"#, "missing field `tasks`"),
+            (too_many.as_str(), "at most 30 tasks"),
+            (long.as_str(), "title is at most 100"),
+        ] {
+            let err = Tool::parse("tasks_update", arguments).unwrap_err();
+            assert!(err.contains(expected), "{arguments}: {err}");
         }
     }
 

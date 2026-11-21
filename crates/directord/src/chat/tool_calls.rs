@@ -178,7 +178,9 @@ struct MachineTool<'a> {
 /// it was stopped. An MCP tool (`Tool::Mcp`) runs only if the chat's machine offers it now; it asks
 /// before it is sent, counts as writing, is reviewed only under Autopilot (by default it asks: the
 /// user is the review), and Stop cuts it too. `wake_after` sets the chat's timer (`timers`) in one
-/// transaction with its result, and tells the firing task. `context_compact` only answers: the
+/// transaction with its result, and tells the firing task. `tasks_update` stores the chat's task
+/// list in one with its result (`tasks`): a daemon tool with the default policy, so the sentinel
+/// never sees it and the user is never asked. `context_compact` only answers: the
 /// turn compacts once the step's results are in (`drive_turn`). A tool that runs is timed around
 /// its run alone (a machine's tool: the machine's answer): not the wait for approval, for the
 /// database connection, or for storing the result.
@@ -496,6 +498,16 @@ async fn daemon_tool(
             })
             .await?;
             chat.timer_set.notify_one();
+            Ok(CallStep::Answered)
+        }
+        // Director's own bookkeeping: the list changes in the transaction that stores the result,
+        // and a client reads it again from the list the session stream sends.
+        Tool::Tasks(list) => {
+            store_run(db, session, call, move |tx| {
+                tasks::update(tx, session, &list)
+            })
+            .await?;
+            chat.list_changed();
             Ok(CallStep::Answered)
         }
         // A URL the conversation doesn't hold may carry what the model put in it: only the user
@@ -1394,7 +1406,8 @@ mod tests {
             "web_fetch".to_owned(),
             "llm_map".to_owned(),
             "python_run".to_owned(),
-            "terminal_send".to_owned()
+            "terminal_send".to_owned(),
+            "tasks_update".to_owned()
         ]));
         let got = results(&entries);
         assert_eq!(got.len(), 5, "c1 to c5 answered, c6 waiting: {got:?}");
@@ -3058,6 +3071,48 @@ mod tests {
         assert_eq!(h.fake.seen().len(), 5, "no review");
     }
 
+    /// `tasks_update` changes only Director's own record: under Autopilot, with its default policy,
+    /// the sentinel is never shown it, no call is made to review it, and nobody is asked.
+    #[tokio::test]
+    async fn a_task_update_under_autopilot_is_never_reviewed_or_asked_about() {
+        let list = json!({ "tasks": [
+            { "title": "Add the route", "status": "working" },
+            { "title": "Ship", "status": "pending" },
+        ] })
+        .to_string();
+        let h = harness(vec![
+            calls_reply(&[("t1", "tasks_update", &list)]),
+            text_reply("Listed."),
+        ])
+        .await;
+        patch_tools(&h, SESSION, json!({ "autopilot": true })).await;
+
+        let entries = h.say("Plan it.").await;
+        assert_eq!(
+            results(&entries)[0],
+            (
+                "t1".to_owned(),
+                "Saved: 0 of 2 done; working on: Add the route.".to_owned(),
+                false
+            )
+        );
+        assert!(review_on(&entries, "t1").is_none());
+        // Its own call and the final reply: no model call reviewed it.
+        assert_eq!(h.fake.seen().len(), 2);
+        assert_eq!(awaiting(&h).await, None);
+        let (reviews, stored) =
+            h.db.call(|conn| {
+                let reviews: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM tool_reviews", [], |row| row.get(0))?;
+                Ok((reviews, crate::tasks::load(conn, SESSION)?))
+            })
+            .await
+            .unwrap();
+        assert_eq!(reviews, 0);
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].title, "Add the route");
+    }
+
     /// An MCP call counts as writing while it runs, so a crash leaves its outcome unknown; Stop
     /// cancels it on the machine.
     #[tokio::test]
@@ -3152,7 +3207,8 @@ mod tests {
                 "models_pick",
                 "context_compact",
                 "web_fetch",
-                "llm_map"
+                "llm_map",
+                "tasks_update"
             ]
         );
         assert_valid(&entries);

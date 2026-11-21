@@ -503,6 +503,8 @@ pub struct BoardAgent {
     /// The user archived it, which stopped it and every agent below it. Those below aren't
     /// marked: they are with it (`sessions::archived_in_chain`).
     pub archived: bool,
+    /// Its task list (`tasks_update`), as it last set it; empty before it has one.
+    pub tasks: Vec<crate::tasks::Task>,
     /// Its budget, or for a chat the user started, its allowance per message; `null` without one.
     pub budget: Option<UsdNanos>,
     /// What it and every agent below it spent against `budget`.
@@ -557,7 +559,7 @@ struct Found {
 pub fn board(conn: &Connection, scope: Scope, busy: &HashSet<i64>) -> rusqlite::Result<Board> {
     const SELECT: &str = "SELECT s.id, s.parent_id, s.role, s.title, s.agent_type, s.provider,
                s.model, m.name AS machine, s.folders, s.paused, s.awaiting_call_id,
-               s.awaiting_with, s.created_at, s.archived_at IS NOT NULL AS archived,
+               s.awaiting_with, s.created_at, s.archived_at IS NOT NULL AS archived, s.tasks,
                (SELECT created_at FROM chat_entries WHERE session_id = s.id
                 ORDER BY id DESC LIMIT 1) AS newest,
                EXISTS (SELECT 1 FROM chat_timers WHERE session_id = s.id)
@@ -633,6 +635,7 @@ pub fn board(conn: &Connection, scope: Scope, busy: &HashSet<i64>) -> rusqlite::
                     folders: crate::sessions::folders_from_row(row)?,
                     state,
                     archived: row.get("archived")?,
+                    tasks: crate::tasks::parse_stored(row.get("tasks")?)?,
                     budget: None,
                     spent: None,
                     last_active: newest.unwrap_or(created),

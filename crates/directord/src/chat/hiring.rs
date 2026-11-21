@@ -1142,7 +1142,7 @@ impl Chat {
             .agents
             .iter()
             .map(|agent| {
-                json!({
+                let mut line = json!({
                     "id": agent.id,
                     "hired_by": agent.hired_by,
                     "level": agent.level,
@@ -1158,7 +1158,12 @@ impl Chat {
                     "spent": agent.spent.map(dollars),
                     "last_active": agent.last_active,
                     "last_report": agent.last_report,
-                })
+                });
+                // Only an agent with a list has the key.
+                if let Some(tasks) = tasks::progress(&agent.tasks) {
+                    line["tasks"] = json!(tasks);
+                }
+                line
             })
             .collect();
         // How each type did on each model lately, for choosing the next hire's.
@@ -2064,7 +2069,8 @@ mod tests {
                     "wake_after",
                     "context_compact",
                     "web_fetch",
-                    "llm_map"
+                    "llm_map",
+                    "tasks_update"
                 ]
                 .map(String::from)
             )
@@ -2381,8 +2387,8 @@ mod tests {
         assert_eq!(
             session["hidden_toolsets"],
             json!([
-                "agents", "context", "history", "llm", "models", "notes", "python", "terminal",
-                "wake", "web", "wiki"
+                "agents", "context", "history", "llm", "models", "notes", "python", "tasks",
+                "terminal", "wake", "web", "wiki"
             ])
         );
         assert_eq!(
@@ -3391,6 +3397,102 @@ mod tests {
                      "spent": "$0.00", "last_report": null }])
         );
         assert_eq!(seen["agents_not_listed"], Value::Null);
+    }
+
+    /// An agent sets its task list, naming only agents below it, and each set replaces the list
+    /// whole; the agent that hired another reads its progress and its working tasks on its
+    /// overview line, and an agent with no list has none.
+    #[tokio::test]
+    async fn a_task_list_is_stored_whole_and_shows_on_the_hirers_overview_line() {
+        let mut h = harness(vec![]).await;
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let manager = hire(&h, SESSION, "manager", 50_000_000).await;
+        let worker = hire(&h, manager, "worker", 10_000_000).await;
+        let list = |tasks: Value| json!({ "tasks": tasks }).to_string();
+        let first = list(json!([
+            { "title": "Write the schema", "status": "done" },
+            { "title": "Add the API route", "status": "working", "agent": manager,
+              "note": "waiting on the schema" },
+            { "title": "Ship", "status": "pending" },
+            { "title": "Polish", "status": "dropped" },
+        ]));
+        let elsewhere = list(json!([{ "title": "Not mine", "status": "pending", "agent": 999 }]));
+        // The foreman is no agent below itself.
+        let itself = list(json!([{ "title": "Me", "status": "pending", "agent": SESSION }]));
+        let replacing = list(json!([{ "title": "Ship", "status": "done" }]));
+        let script = vec![
+            vendor_model_prices(),
+            calls_reply(&[
+                ("a", "agents_overview", "{}"),
+                ("b", "tasks_update", &first),
+                ("c", "tasks_update", &elsewhere),
+                ("d", "tasks_update", &itself),
+                ("e", "tasks_update", &replacing),
+            ]),
+            text_reply("Noted."),
+        ];
+        h.fake = FakeEndpoint::start(script).await;
+        read_prices_from_the_fake(&mut h);
+        // The manager's list, as its own `tasks_update` stored it.
+        let stored = json!([
+            { "title": "Write the schema", "status": "done", "agent": null, "note": null },
+            { "title": "Add the API route", "status": "working", "agent": worker, "note": null },
+            { "title": "Ship", "status": "pending", "agent": null, "note": null },
+            { "title": "Polish", "status": "dropped", "agent": null, "note": null },
+        ])
+        .to_string();
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET tasks = ?2 WHERE id = ?1",
+                rusqlite::params![manager, stored],
+            )
+        })
+        .await
+        .unwrap();
+
+        let got = results(&h.say("Plan it.").await);
+        let said: Vec<&str> = got.iter().map(|(_, output, _)| output.as_str()).collect();
+        // Done of those not dropped, and the tasks being worked on; the others have no list yet.
+        // (A chat with the Director sees the whole tree, itself on top.)
+        let overview: Value = serde_json::from_str(said[0]).unwrap();
+        let lines: Vec<(&Value, Option<&Value>)> = overview["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|agent| (&agent["id"], agent.get("tasks")))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                (&json!(SESSION), None),
+                (&json!(manager), Some(&json!("1/3; now: Add the API route"))),
+                (&json!(worker), None)
+            ]
+        );
+        assert_eq!(
+            said[1],
+            "Saved: 1 of 3 done; working on: Add the API route."
+        );
+        for refused in &said[2..4] {
+            assert!(
+                refused.starts_with("agent ") && refused.contains("doesn't work below you"),
+                "{refused}"
+            );
+        }
+        assert_eq!(said[4], "Saved: 1 of 1 done.");
+        let is_error: Vec<bool> = got.iter().map(|(_, _, is_error)| *is_error).collect();
+        assert_eq!(is_error, [false, false, true, true, false]);
+        // The last one replaced the first whole.
+        let mine =
+            h.db.call(|conn| crate::tasks::load(conn, SESSION))
+                .await
+                .unwrap();
+        assert_eq!(
+            mine.iter()
+                .map(|task| task.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Ship"]
+        );
     }
 
     /// Each of the user's machines shows the folders it shares while it is online, which is where

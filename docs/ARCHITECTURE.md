@@ -419,7 +419,8 @@ turned on at the computer, so a stolen login or a compromised server can't open 
   chat is told. The project's: the folders' instruction files and the skills and types read
   from them, so agents of one kind in one folder share it. The chat's: its computer, OS,
   folders, hirer and the date, a manager's notes (`.director/notes.md` in its first folder, read
-  with `Op::ReadText`, or why they couldn't be read), the wiki's index, and the team wiki's
+  with `Op::ReadText`, or why they couldn't be read), its task list (`tasks::told`, as it is at
+  the checkpoint, when it has one and is offered `tasks_update`), the wiki's index, and the team wiki's
   skills and the team's and built-in types it can hire. An empty part is left out. The entry records where each part
   begins (`breaks`), which the calls send apart (above): on Claude, each part but the last is
   cached at its end, which with the conversation's makes the four breakpoints a request may
@@ -667,6 +668,17 @@ lowercase letters, and `mcp` is left for MCP servers' tools, `mcp__<server>__<to
 - `python` and `terminal`: `python_run` runs a cell in the chat's Python kernel, and
   `terminal_send` types keys into the chat's terminal and answers with its screen, both on
   the chat's machine (`Op::Python`, `Op::Terminal`); the machine keeps them (see Machines).
+- `tasks` (`tasks.rs`, migration 61, `plans/team-view.md`): `tasks_update` replaces the chat's
+  task list (`chat_sessions.tasks`, a JSON array of at most 30 `{title, status, agent?, note?}`,
+  a title at most 100 characters and a note 300; `agent` must be an agent below the caller),
+  in one transaction with its result. It is Director's own bookkeeping, a daemon tool with the
+  default policy like `notes_*`, so the sentinel never sees it and nobody is asked; the base
+  prompt tells an agent to keep a list for work of more than a few steps. It is offered to every
+  agent on Director's own tools, so not to a Claude Code or Codex worker, whose CLI keeps its
+  own list. `agents_overview` gives each agent's progress ("3/7; now: Add the API route":
+  done of those not dropped, and the tasks working), `BoardAgent::tasks` the list, and a
+  checkpoint tells the chat its list (above), which is how it survives compaction. The list
+  isn't counted in the account's stored bytes (at most about 12 KB a chat).
 - `mcp__<server>`: the tools of an MCP server on the chat's machine (see Machines).
 
 Every call of a chat carries its tools' definitions, so a test (`chat/prompt.rs`) holds the

@@ -46,6 +46,7 @@ pub(super) fn chat_context(
         note_texts: Vec::new(),
         machines_text: None,
         manager_notes_text: None,
+        tasks_text: None,
         breaks: Vec::new(),
     }
 }
@@ -284,23 +285,29 @@ impl Chat {
             .db
             .call(move |conn| sessions::settings(conn, id))
             .await?;
-        self.settings_context(&settings).await
+        self.settings_context(id, &settings).await
     }
 
-    /// `read_context` for a session with `settings`.
+    /// `read_context` for session `session`, with `settings`, and its task list as it is now
+    /// (`ChatContext::set_tasks`): read where its prompt data is, at a checkpoint.
     pub(super) async fn settings_context(
         &self,
+        session: i64,
         settings: &sessions::Settings,
     ) -> rusqlite::Result<(ChatContext, Option<String>)> {
         let who = (settings.role, settings.parent, settings.agent_type.clone());
-        self.read_context(
-            (who, settings.team.map(|team| team.id), settings.user),
-            settings.machine.as_ref(),
-            &settings.folders,
-            offered_tools(settings, self.inference.keys()),
-            settings.this_computer,
-        )
-        .await
+        let (mut context, unread) = self
+            .read_context(
+                (who, settings.team.map(|team| team.id), settings.user),
+                settings.machine.as_ref(),
+                &settings.folders,
+                offered_tools(settings, self.inference.keys()),
+                settings.this_computer,
+            )
+            .await?;
+        let list = self.db.call(move |conn| tasks::load(conn, session)).await?;
+        context.set_tasks(&list);
+        Ok((context, unread))
     }
 
     /// Session `id`'s context for its next message or wake (`chat_store::refresh_context`): read
@@ -328,7 +335,7 @@ impl Chat {
         if !checkpoint {
             return Ok((now, chat_store::Read::Settings));
         }
-        let (context, unread) = self.settings_context(&settings).await?;
+        let (context, unread) = self.settings_context(id, &settings).await?;
         Ok((context, chat_store::Read::All { unread }))
     }
 }
@@ -374,7 +381,8 @@ mod tests {
                 "wake_after",
                 "context_compact",
                 "web_fetch",
-                "llm_map"
+                "llm_map",
+                "tasks_update"
             ]
         );
         let prompt = h.request_messages(0)[0]["content"]
@@ -414,7 +422,7 @@ mod tests {
         )
         .await;
         h.say("one").await;
-        assert_eq!(h.request_tools(0).unwrap().len(), 13);
+        assert_eq!(h.request_tools(0).unwrap().len(), 14);
         h.say_in(other, "two").await;
         assert_eq!(
             h.request_tools(1).unwrap(),
@@ -429,7 +437,8 @@ mod tests {
                 "models_pick",
                 "context_compact",
                 "web_fetch",
-                "llm_map"
+                "llm_map",
+                "tasks_update"
             ]
         );
     }
@@ -441,7 +450,7 @@ mod tests {
             &app(&h),
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "hidden_toolsets": ["history", "wake", "wiki", "context", "web", "llm", "models"] })),
+            Some(json!({ "hidden_toolsets": ["history", "wake", "wiki", "context", "web", "llm", "models", "tasks"] })),
         )
         .await;
         h.say("hi").await;
@@ -509,7 +518,7 @@ mod tests {
             "wiki_delete",
             "models_pick",
         ];
-        let after = ["context_compact", "web_fetch", "llm_map"];
+        let after = ["context_compact", "web_fetch", "llm_map", "tasks_update"];
         assert_eq!(h.request_tools(0).unwrap(), [&before[..], &after].concat());
         assert_eq!(
             h.request_tools(1).unwrap(),
@@ -645,6 +654,7 @@ mod tests {
             "context_compact",
             "web_fetch",
             "llm_map",
+            "tasks_update",
         ];
         assert_eq!(names, offered);
 
@@ -756,7 +766,8 @@ mod tests {
                 "web_fetch",
                 "llm_map",
                 "python_run",
-                "terminal_send"
+                "terminal_send",
+                "tasks_update"
             ]
         );
         assert_eq!(
@@ -901,6 +912,66 @@ mod tests {
         };
         assert!(text.contains(&told_notes("Tests: cargo test.")), "{text}");
         assert_eq!(snapshot.reloaded, ["the notes in .director/notes.md"]);
+    }
+
+    /// A chat's task list is told in its part at a checkpoint: the compaction's fresh prompt has it
+    /// as it was then, while the prompt the chat had stays as it was until then. A chat that hid
+    /// the tool isn't told it.
+    #[tokio::test]
+    async fn a_task_list_is_told_at_a_compaction_and_not_before() {
+        let long = "a".repeat(100_000);
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            text_reply(&long),
+            text_reply("two"),
+            text_reply("Summary."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        h.say("first").await;
+        let prompt = h.system_prompt().await.unwrap();
+        assert!(!prompt.contains("Your task list"), "{prompt}");
+
+        let tasks = json!([
+            { "title": "Add the API route", "status": "working", "agent": 7, "note": "wait" },
+            { "title": "Ship", "status": "pending", "agent": null, "note": null },
+        ])
+        .to_string();
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET tasks = ?2 WHERE id = ?1",
+                rusqlite::params![SESSION, tasks],
+            )
+        })
+        .await
+        .unwrap();
+        h.say("second").await;
+        assert_eq!(h.request_messages(1)[0]["content"], prompt.as_str());
+
+        h.chat.compact(h.user, SESSION, None).await.unwrap();
+        h.chat.wait_for_turn(SESSION).await;
+        let Some(ChatEntry::System { text, .. }) = h.full_transcript_of(SESSION).await.pop() else {
+            panic!("a fresh system entry follows the compaction");
+        };
+        let told = "Your task list, as it was when this chat was last compacted (tasks_update \
+                    has newer ones in the conversation):\n<tasks>\n\
+                    - [working] Add the API route (agent #7): wait\n- [pending] Ship\n</tasks>";
+        let chat = text.find("\n\nThis chat:\n");
+        let at = text.find(told);
+        assert!(
+            at.is_some() && chat < at,
+            "the chat's part tells it: {text}"
+        );
+
+        // Without the tool to change it, a chat isn't told it.
+        let mut context = ChatContext::default();
+        context.set_tasks(&[crate::tasks::Task {
+            title: "x".into(),
+            status: crate::tasks::TaskStatus::Done,
+            agent: None,
+            note: None,
+        }]);
+        assert_eq!(context.tasks_text, None);
     }
 
     /// A manager whose notes can't be read (none are written yet) is told why, and a worker in

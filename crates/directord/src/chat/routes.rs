@@ -503,7 +503,8 @@ mod tests {
                 ("web", "Web"),
                 ("llm", "LLM"),
                 ("python", "Python"),
-                ("terminal", "Terminal")
+                ("terminal", "Terminal"),
+                ("tasks", "Tasks")
             ]
         );
         let needs: Vec<(bool, bool, bool)> = body
@@ -534,7 +535,9 @@ mod tests {
                 (false, false, false),
                 (false, false, false),
                 (true, false, false),
-                (true, false, false)
+                (true, false, false),
+                // tasks
+                (false, false, false)
             ]
         );
         let tools: Vec<&Value> = body
@@ -579,7 +582,8 @@ mod tests {
                 ("web_fetch", false),
                 ("llm_map", true),
                 ("python_run", true),
-                ("terminal_send", true)
+                ("terminal_send", true),
+                ("tasks_update", true)
             ]
         );
         assert_eq!(body[3]["tools"].as_array().unwrap().len(), 5);
