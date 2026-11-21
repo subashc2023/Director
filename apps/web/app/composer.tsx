@@ -17,7 +17,8 @@ const KEYS_ID = "composer-keys";
 /**
  * The message box and its config line. On a draft it's a card floating mid-page, with the line
  * under the text. Once there is a session it docks: the textarea sits on the bottom bar and the
- * line moves into the bar, through a portal, so both share the chat width. While a turn runs,
+ * line moves into the bar, through a portal, so both share the chat width (in the team view's
+ * panel it stays under the box instead). While a turn runs,
  * Enter still sends: the message is queued for the turn's next step, and shows above the box
  * until then. On a machine that is locked, Unlock takes Send's place. When the chat's team has no
  * key for the model's provider, a note saying so does, and nothing sends: the key is missing
@@ -27,6 +28,7 @@ const KEYS_ID = "composer-keys";
  */
 export function Composer({
   docked,
+  inTeam,
   view,
   text,
   onText,
@@ -46,6 +48,8 @@ export function Composer({
   onStopJob,
 }: {
   docked: boolean;
+  /** In the team view's panel, where the config line stays under the box, not in the bottom bar. */
+  inTeam: boolean;
   view: ChatView;
   text: string;
   onText: (text: string) => void;
@@ -92,7 +96,7 @@ export function Composer({
   );
   return (
     <>
-      <div className={docked ? "composer docked" : "composer card"}>
+      <div className={docked ? (inTeam ? "composer docked in-team" : "composer docked") : "composer card"}>
         {note !== null && (
           <p className="notice paused-note" role="status">
             {note}
@@ -200,9 +204,9 @@ export function Composer({
             {view.configError}
           </p>
         )}
-        {!docked && line}
+        {(!docked || inTeam) && line}
       </div>
-      {docked && bottomSlot !== null && createPortal(line, bottomSlot)}
+      {docked && !inTeam && bottomSlot !== null && createPortal(line, bottomSlot)}
     </>
   );
 }

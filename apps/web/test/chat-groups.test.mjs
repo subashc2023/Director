@@ -1,7 +1,7 @@
 // Tests for the left sidebar's groups and a chat's tree dot (app/chat-groups.ts).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { chatGroups, rootOf, THIS_COMPUTER } from "../app/chat-groups.ts";
+import { chatGroups, rootOf, teamRootOf, THIS_COMPUTER } from "../app/chat-groups.ts";
 
 let next = 1;
 /** A session as the list streams it, idle, a chat you started with the Director unless told otherwise. */
@@ -124,4 +124,8 @@ test("rootOf finds the chat you started from any agent in its tree", () => {
   assert.equal(rootOf(all, deep.id)?.id, boss.id);
   assert.equal(rootOf(all, other.id)?.id, other.id);
   assert.equal(rootOf(all, Number.NaN), undefined);
+  // Only a tree with a hire has a team view, whichever agent of it is open.
+  assert.equal(teamRootOf(all, deep.id)?.id, boss.id);
+  assert.equal(teamRootOf(all, boss.id)?.id, boss.id);
+  assert.equal(teamRootOf(all, other.id), undefined);
 });

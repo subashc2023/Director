@@ -1,8 +1,11 @@
+import { Users } from "lucide-react";
 import { useEffect, type KeyboardEvent, type PointerEvent } from "react";
 import { Link, Outlet, redirect, useMatches } from "react-router";
 import { api } from "../api";
 import { Backdrop } from "../backdrop";
 import type { AuthState } from "../bindings/AuthState";
+import { teamRootOf } from "../chat-groups";
+import { ICON_SIZE } from "../icons";
 import { LeftSidebar, LeftToggle, UserCorner } from "../left-sidebar";
 import {
   clampSidebarWidth,
@@ -111,8 +114,11 @@ function Grid({
   passkeys,
   storage,
 }: Pick<Route.ComponentProps["loaderData"], "user" | "serverOwner" | "passkeys" | "storage">) {
-  const { leftOpen, rightOpen } = usePrefs();
-  const { view, setBottomSlot, settings, setSettings, waiting } = useShell();
+  const { leftOpen, rightOpen, team } = usePrefs();
+  const { view, sessions, setBottomSlot, settings, setSettings, waiting } = useShell();
+  // The Team button shows while the open chat's tree has a hire (`routes/chat-session.tsx`).
+  const hasTeam =
+    sessions.status === "ready" && view?.session != null && teamRootOf(sessions.data, view.session.id) !== undefined;
   const matches = useMatches();
   const handle = pageHandle(matches.at(-1)?.handle);
   const title = view?.session?.title ?? handle.title ?? "Director";
@@ -145,6 +151,12 @@ function Grid({
           <time dateTime={view.session.created_at} title={formatDateTime(view.session.created_at)}>
             Created {timeAgo(view.session.created_at)}
           </time>
+        )}
+        {hasTeam && (
+          <button type="button" className="team-toggle" aria-pressed={team} onClick={() => setPrefs({ team: !team })}>
+            <Users size={ICON_SIZE.inline} aria-hidden="true" />
+            Team
+          </button>
         )}
       </div>
       <div className="corner tr">

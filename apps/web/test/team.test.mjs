@@ -216,7 +216,7 @@ test("idle gaps over two minutes are cut to a narrow break; segments are at leas
     [false, true, false],
   );
   assert.equal(axis.pieces[1].w, BREAK_PX);
-  assert.equal(axis.pieces[0].w + axis.pieces[2].w + BREAK_PX, 500);
+  assert.ok(Math.abs(axis.pieces[0].w + axis.pieces[2].w + BREAK_PX - 500) < 1e-9);
   assert.equal(gapLabel(3 * 3_600_000), "3 h");
   // Both spans are 10 s, so they share the rest equally; the break takes its width however long.
   assert.equal(axis.pieces[0].w, axis.pieces[2].w);

@@ -3490,3 +3490,506 @@ dialog.sheet::backdrop {
 .pin-toggle[aria-pressed="true"] {
   color: var(--accent);
 }
+
+/*
+ * The team view (team-view.tsx, routes/chat-session.tsx). Without a team the page's wrappers
+ * vanish, so the chat is laid out as it always was. With one: the timeline on top, then the agents
+ * and the chosen agent's chat on the left and Tasks and Events on the right.
+ */
+
+.chat-page,
+.chat-page .team-lower,
+.chat-page .team-chat {
+  display: contents;
+}
+
+.chat-page[data-team] {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.chat-page[data-team] .team-lower {
+  display: grid;
+  flex: 1;
+  grid-template-columns: minmax(0, 1fr) minmax(18rem, 28rem);
+  min-height: 0;
+}
+
+.chat-page[data-team] .team-chat {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-right: 1px solid var(--line);
+}
+
+.team-toggle {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-3);
+  margin-left: auto;
+  padding: var(--space-2) var(--space-5);
+  font-size: var(--text-sm);
+}
+
+.team-toggle[aria-pressed="true"] {
+  border-color: var(--accent);
+}
+
+/* The phone's panel picker; the wide layout shows every panel. */
+.chat-page > .segmented {
+  display: none;
+}
+
+.team-timeline {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  max-height: 42%;
+  min-width: 0;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+}
+
+.tl-head {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3) var(--space-7);
+  padding: var(--space-3) var(--space-6);
+  border-bottom: 1px solid var(--line);
+}
+
+.tl-head h2 {
+  margin: 0;
+  font-size: var(--text-md);
+}
+
+.tl-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-5);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tl-legend li {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.tl-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  background: var(--line-strong);
+}
+
+.tl-body {
+  display: flex;
+  min-height: 0;
+  overflow: auto;
+}
+
+.tl-labels {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  flex: none;
+  width: 13rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  background: var(--surface);
+  border-right: 1px solid var(--line);
+}
+
+.tl-label {
+  height: 24px;
+  border-left: 3px solid var(--line-strong);
+}
+
+:is(.tl-label, .chip)[data-hue="1"] {
+  border-left-color: var(--glow-1);
+}
+
+:is(.tl-label, .chip)[data-hue="2"] {
+  border-left-color: var(--glow-2);
+}
+
+:is(.tl-label, .chip)[data-hue="3"] {
+  border-left-color: var(--glow-3);
+}
+
+:is(.tl-label, .chip)[data-hue="4"] {
+  border-left-color: var(--glow-4);
+}
+
+.tl-label button {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  height: 100%;
+  padding: 0 var(--space-3);
+  overflow: hidden;
+  text-align: left;
+  white-space: nowrap;
+  background: none;
+  border: 0;
+}
+
+.tl-label button:hover {
+  background: var(--surface-2);
+}
+
+.tl-label button[aria-current] {
+  background: var(--surface-2);
+}
+
+.tl-label button:focus-visible {
+  outline-offset: -2px;
+}
+
+.tl-archived {
+  display: block;
+  padding: 0 var(--space-4);
+  font-size: var(--text-sm);
+  line-height: 24px;
+}
+
+.tl-indent {
+  flex: none;
+}
+
+.tl-kind {
+  flex: none;
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.tl-title {
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--text-sm);
+  color: var(--fg-muted);
+  text-overflow: ellipsis;
+}
+
+.tl-chart {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+
+.tl-chart svg {
+  display: block;
+}
+
+.tl-row {
+  fill: transparent;
+  cursor: pointer;
+}
+
+.tl-row:hover,
+.tl-row.chosen {
+  fill: var(--surface-2);
+}
+
+.tl-gap {
+  fill: var(--surface-2);
+}
+
+.tl-axis line {
+  stroke: var(--line);
+}
+
+.tl-axis text {
+  fill: var(--fg-muted);
+  font-size: var(--text-xs);
+}
+
+/* What each segment is: model calls, tool runs, and the sentinel's stages (the legend shows the same). */
+.tl-seg {
+  cursor: pointer;
+}
+
+.tl-seg.tl-call,
+.tl-swatch.tl-call {
+  fill: var(--seg-system);
+  background: var(--seg-system);
+}
+
+.tl-seg.tl-tool,
+.tl-swatch.tl-tool {
+  fill: var(--seg-tools);
+  background: var(--seg-tools);
+}
+
+.tl-seg.tl-error {
+  fill: var(--danger);
+}
+
+.tl-seg.tl-live {
+  fill: var(--info);
+  fill-opacity: 0.6;
+}
+
+.tl-seg.tl-rule,
+.tl-swatch.tl-rule {
+  fill: var(--line-strong);
+  background: var(--line-strong);
+}
+
+.tl-seg.tl-jev,
+.tl-swatch.tl-jev {
+  fill: var(--success);
+  background: var(--success);
+}
+
+.tl-seg.tl-reviewer,
+.tl-swatch.tl-reviewer {
+  fill: var(--accent);
+  background: var(--accent);
+}
+
+.tl-seg.tl-unreviewed,
+.tl-swatch.tl-unreviewed {
+  fill: var(--glow-4);
+  background: var(--glow-4);
+}
+
+.tl-seg.tl-wait {
+  fill: var(--fg-muted);
+  fill-opacity: 0.5;
+}
+
+.tl-swatch.tl-wait {
+  background: var(--fg-muted);
+  opacity: 0.5;
+}
+
+/* A call whose start was inferred: dashed, not as solid as a measured one. */
+.tl-seg.tl-about {
+  fill-opacity: 0.6;
+  stroke: var(--fg-muted);
+  stroke-dasharray: 2 2;
+}
+
+/* A brief or an answer between two rows: a line joining them, its end on the row it reached. */
+.handoff line {
+  stroke: var(--fg-muted);
+  pointer-events: none;
+}
+
+.handoff.ask line {
+  stroke: var(--glow-4);
+  stroke-dasharray: 3 2;
+}
+
+.handoff .from {
+  fill: var(--surface);
+  stroke: var(--fg-muted);
+}
+
+.handoff .to {
+  fill: var(--fg-muted);
+}
+
+.handoff.brief .to {
+  fill: var(--accent);
+}
+
+.handoff.ask .to {
+  fill: var(--glow-4);
+}
+
+.tl-tip {
+  position: fixed;
+  z-index: 3;
+  width: max-content;
+  max-width: 20rem;
+  padding: var(--space-3) var(--space-5);
+  font-size: var(--text-sm);
+  background: var(--raised);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  pointer-events: none;
+}
+
+/* The agents as cards in a strip; the chosen one is ringed in the accent. */
+.team-cards {
+  display: flex;
+  flex: none;
+  gap: var(--space-5);
+  margin: 0;
+  padding: var(--space-5) var(--space-6);
+  overflow-x: auto;
+  list-style: none;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+}
+
+.team-card {
+  flex: 0 0 13rem;
+  padding: var(--space-4) var(--space-5);
+}
+
+.team-card[data-chosen] {
+  background: var(--surface-2);
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
+.team-card.archived {
+  opacity: 0.65;
+}
+
+.team-card .card-state {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.team-side {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--surface);
+}
+
+.team-list {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-5);
+  min-height: 0;
+  padding: var(--space-5) var(--space-6);
+  overflow: auto;
+}
+
+.team-totals {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-6);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.event-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3) var(--space-5);
+}
+
+.chip {
+  padding: var(--space-1) var(--space-4);
+  font-size: var(--text-sm);
+  border-left: 3px solid var(--line-strong);
+}
+
+.chip[aria-pressed="true"] {
+  border-color: var(--accent);
+}
+
+.event-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.event {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr);
+  gap: var(--space-2) var(--space-4);
+  align-items: start;
+  padding: var(--space-3) 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.event-main {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.event-label {
+  font-weight: 600;
+}
+
+.event[data-error] .event-label {
+  color: var(--danger);
+}
+
+.event-review {
+  padding-left: var(--space-3);
+  border-left: 2px solid var(--accent);
+}
+
+/* In the team view the config line stays under the box, with a rule over it. */
+.composer.in-team .config-line {
+  padding: var(--space-3) 0;
+  border-top: 1px solid var(--line);
+}
+
+@media (max-width: 719.98px) {
+  .chat-page[data-team] > .segmented {
+    display: flex;
+    flex: none;
+    padding: var(--space-3) var(--space-6);
+    background: var(--surface);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .chat-page[data-team] > .segmented label {
+    flex: 1;
+    text-align: center;
+  }
+
+  .chat-page[data-team] .team-lower {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .chat-page[data-team] .team-chat {
+    flex: 1;
+    border-right: 0;
+  }
+
+  .chat-page[data-team][data-panel="chat"] :is(.team-timeline, .team-cards, .team-side),
+  .chat-page[data-team][data-panel="team"] :is(.chat, .team-side),
+  .chat-page[data-team][data-panel="log"] :is(.team-timeline, .team-chat) {
+    display: none;
+  }
+
+  .chat-page[data-team][data-panel="team"] .team-timeline {
+    max-height: none;
+  }
+
+  .chat-page[data-team][data-panel="team"] :is(.team-lower, .team-chat) {
+    flex: none;
+  }
+
+  .tl-legend {
+    display: none;
+  }
+
+  .tl-labels {
+    width: 8rem;
+  }
+
+  .event {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .event-main {
+    grid-column: 1 / -1;
+  }
+}

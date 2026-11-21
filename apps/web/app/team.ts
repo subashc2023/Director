@@ -34,7 +34,7 @@ export const WAIT_GAP_MS = 2_000;
 /** A span in which no agent of the tree did anything, longer than this, is cut from the axis. */
 export const IDLE_GAP_MS = 120_000;
 /** How wide a cut is drawn. */
-export const BREAK_PX = 28;
+export const BREAK_PX = 48;
 /** Most events the page keeps, as the daemon's `TEAM_EVENTS` is the most it sends at once. */
 export const KEPT_EVENTS = 4_000;
 
@@ -243,7 +243,13 @@ export function timeline(team: Pick<Team, "agents" | "events">): Timeline {
   const segments: Segment[] = [];
   const handoffs: Handoff[] = [];
   const busy: Interval[] = [];
+  /** Each agent's calls and tool results: what the waits and the running turn's label read. */
   const work = new Map<number, TeamEvent[]>();
+  const worked = (event: TeamEvent) => {
+    const events = work.get(event.session) ?? [];
+    events.push(event);
+    work.set(event.session, events);
+  };
   for (const event of team.events) {
     const at = Date.parse(event.at);
     const start = at - (event.ms ?? 0);
@@ -255,7 +261,7 @@ export function timeline(team: Pick<Team, "agents" | "events">): Timeline {
           segments.push({ kind: "call", agent: event.session, start, end: at, tone: "call", about: !event.measured, lines: callLines(what, event.ms, event.measured) });
         }
         busy.push({ start, end: at });
-        work.set(event.session, [...(work.get(event.session) ?? []), event]);
+        worked(event);
         break;
       case "compaction":
         if (listed) {
@@ -284,7 +290,7 @@ export function timeline(team: Pick<Team, "agents" | "events">): Timeline {
           });
         }
         busy.push({ start, end: at });
-        work.set(event.session, [...(work.get(event.session) ?? []), event]);
+        worked(event);
         break;
       case "review":
         if (listed) {
@@ -395,19 +401,18 @@ export interface Axis {
 }
 
 /**
- * The time axis for what happened in `busy`, up to `end` if later, fitted to `width` px: gaps of
- * more than `IDLE_GAP_MS` between one thing and the next become breaks, and the rest of the width
- * is shared among the stretches in between by their length. With nothing, a second.
+ * The time axis for what happened in `busy`, up to `end` (the clock, while a turn runs; else
+ * null), fitted to `width` px: gaps of more than `IDLE_GAP_MS` between one thing and the next
+ * become breaks, and the rest of the width is shared among the stretches in between by their
+ * length. With nothing, a second.
  */
-export function axisOf(busy: readonly Interval[], end: number, width: number): Axis {
-  const sorted = [...busy, { start: end, end }].sort((a, b) => a.start - b.start);
-  const spans: Interval[] = [];
+export function axisOf(busy: readonly Interval[], end: number | null, width: number): Axis {
+  const sorted = [...busy, ...(end === null ? [] : [{ start: end, end }])].sort((a, b) => a.start - b.start);
   const pieces: Omit<Piece, "x" | "w">[] = [];
-  let reach = sorted[0]?.start ?? end;
+  let reach = sorted[0]?.start ?? 0;
   let from = reach;
   for (const item of sorted) {
     if (item.start - reach > IDLE_GAP_MS) {
-      spans.push({ start: from, end: reach });
       pieces.push({ from, to: reach, gap: false }, { from: reach, to: item.start, gap: true });
       from = item.start;
     }

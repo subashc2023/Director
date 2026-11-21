@@ -12,7 +12,7 @@ import {
 /**
  * Per-device preferences, kept in localStorage: the theme, how tool calls and the user's own
  * messages show, the chat width, which sidebars are open, how wide, which right-hand tab is
- * showing, and which chat groups are folded.
+ * showing, which chat groups are folded, and whether a team shows.
  * Storage can be blocked or hold junk, so every read and write is guarded and falls back to the
  * defaults.
  */
@@ -47,6 +47,8 @@ export interface Prefs {
   rightTab: RightTab;
   /** The keys of the chat list's folded groups (`chat-groups.ts`). */
   collapsed: string[];
+  /** Whether a chat whose agents hired others shows its team (the Team button in the top bar). */
+  team: boolean;
 }
 
 export const CHAT_WIDTH = { min: 36, max: 96, step: 4 } as const;
@@ -74,6 +76,7 @@ const DEFAULTS: Prefs = {
   rightWidth: 24,
   rightTab: "config",
   collapsed: ["archived"],
+  team: true,
 };
 
 const STORAGE_KEY = "director.prefs";
@@ -140,6 +143,7 @@ function parse(text: string | null): Prefs {
     rightWidth,
     rightTab,
     collapsed,
+    team,
   } = stored;
   return {
     theme: isTheme(theme) ? theme : DEFAULTS.theme,
@@ -158,6 +162,7 @@ function parse(text: string | null): Prefs {
     rightWidth: isSidebarWidth("right", rightWidth) ? rightWidth : DEFAULTS.rightWidth,
     rightTab: isRightTab(rightTab) ? rightTab : DEFAULTS.rightTab,
     collapsed: isKeys(collapsed) ? collapsed : DEFAULTS.collapsed,
+    team: typeof team === "boolean" ? team : DEFAULTS.team,
   };
 }
 

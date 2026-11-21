@@ -93,6 +93,12 @@ export function rootOf(sessions: readonly Session[], id: number): Session | unde
   return at;
 }
 
+/** The chat you started that `id` belongs to, when its tree has at least one hire: the chats with a team view. */
+export function teamRootOf(sessions: readonly Session[], id: number): Session | undefined {
+  const root = rootOf(sessions, id);
+  return root !== undefined && sessions.some((session) => session.parent_id === root.id) ? root : undefined;
+}
+
 /** The account's sessions as the sidebar groups them; `machines` names `Session.machine_id`. */
 export function chatGroups(sessions: readonly Session[], machines: readonly Pick<Machine, "id" | "name">[]): ChatGroups {
   const children = new Map<number, Session[]>();

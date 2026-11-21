@@ -97,9 +97,11 @@ function groupTurns(entries: ChatEntry[]): Turn[] {
 /**
  * One chat: a session's transcript, or (`initial` null) a draft whose config lives here until
  * the first message creates the session. Publishes its config to the shell for the right
- * sidebar. Mount it with `key` set to the session id, so each session starts clean.
+ * sidebar. Mount it with `key` set to the session id, so each session starts clean. `inTeam`: it
+ * sits in the team view's panel, so its composer keeps its config line under the box instead of
+ * handing it to the page's bottom bar.
  */
-export function Conversation({ initial }: { initial: SessionState | null }) {
+export function Conversation({ initial, inTeam }: { initial: SessionState | null; inTeam: boolean }) {
   const navigate = useNavigate();
   const { setView, refreshSessions, defaults, models, sessions, teams, director } = useShell();
   const [session, setSession] = useState<Session | null>(initial?.session ?? null);
@@ -666,6 +668,7 @@ export function Conversation({ initial }: { initial: SessionState | null }) {
   const composer = (
     <Composer
       docked={session !== null}
+      inTeam={inTeam}
       view={view}
       text={text}
       onText={setText}
