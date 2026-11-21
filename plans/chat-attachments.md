@@ -581,3 +581,19 @@ are each over the 200-line guide, which is why this is a plan.
   - a file past the call's cap says "past the 32.0 MB a call carries";
   - `ChatEntry` and `QueuedMessage` carry their files from this commit, and the web's harness
     models read neither images nor PDFs, so the web typechecks.
+- 2026-11-21: a review of steps 2 to 4 (a fresh agent, then each finding checked here) led to
+  b60175f:
+  - the context estimate counted every chat's queued files (`entry_id IS NULL`);
+  - a refused send left its files on disk until the next start: `attach` now only checks, and
+    `store` writes once nothing else can refuse the message;
+  - kept files count toward the 25 MB;
+  - the startup sweep logs a file it can't remove instead of stopping the start;
+  - the file route's Cache-Control was overwritten by the API middleware's `no-store`, and file
+    ids are AUTOINCREMENT so a kept URL never names other bytes.
+
+  Its claim that Anthropic takes 32 MB requests and 5 MB images was checked against the docs:
+  the first-party API takes 128 MB and 10 MB (base64), as planned.
+- 2026-11-21: step 5 (53bc37f), with eba9b5a: a chat started with files alone is titled by its
+  first file (the walk showed an empty title). Step 6 (ce1239b): backup.sh takes a lock, since
+  the timer's run and upgrade.sh's can meet and one's pruning could remove another's new copies.
+  Step 7: the docs.

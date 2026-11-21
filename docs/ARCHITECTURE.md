@@ -99,6 +99,13 @@ How accounts work:
 - **A login** expires 30 days after it was last used.
 - **The served UI** gets a strict Content-Security-Policy. The hashes of React Router's inline
   scripts are computed from `index.html` at startup.
+- **Files attached to chats** come from the same origin as the UI
+  (`GET /api/sessions/:id/files/:file`, 404 for a file that isn't that chat's or a chat that isn't
+  the account's), so nothing in one may run there. Its kind comes from its bytes, SVG is refused,
+  and it's served as its kind's type with `nosniff` and `Content-Security-Policy: default-src
+  'none'; sandbox`: an image inline, which the UI shows only through `<img>`, a PDF or text file as
+  a download. A file's id is never reused and its bytes never change, so it's the one API
+  response a browser keeps (`private`, a year).
 - **The UI's files are compressed once, at build time.** `apps/web/scripts/compress.mjs` writes
   a `.br` and a `.gz` copy beside each, which `ServeDir` sends to browsers that accept one. Files
   under `/assets` are named by their content, so they're cached for a year (`immutable`), and a
@@ -360,6 +367,16 @@ turned on at the computer, so a stolen login or a compromised server can't open 
     the session's limit to the model's own, or unset where the provider doesn't say (Ollama).
     A chat keeps the limit it has until a model is chosen. The daemon checks only that
     it is at least 1. A call's timeout grows with its limit (`plans/reply-length.md`).
+  - **Files** (The chat) go in their message's content, in order, before its text, each after a
+    text part naming it (`Attached: a.pdf`); a text file is that part with its contents. An image is
+    Anthropic's `image` block, OpenAI's `input_image` or chat completions' `image_url`, as base64 or
+    a `data:` URL; a PDF is a `document` block, an `input_file` or a `file` part. A call carrying a
+    PDF names OpenRouter's PDF engine: `native` for a model its catalog says reads files, else the
+    free `cloudflare-ai` text extraction, never the paid OCR it would fall back to. A message
+    without files is sent exactly as before, so cached prefixes hold. Each listed model carries
+    what it reads (`reads`): OpenRouter's from its catalog's input modalities (PDFs always),
+    Anthropic's and OpenAI's from the catalog entry they're priced as; Ollama and machines' models
+    read no PDFs and aren't known to read images, and harnesses read neither.
 
 - **OpenRouter's panel** (`openrouter.rs`, one panel in Settings → Providers). Read-only, and
   read live with nothing stored:
@@ -479,7 +496,7 @@ turned on at the computer, so a stolen login or a compromised server can't open 
   provider's (Anthropic's list, OpenRouter's catalog, the catalog entry OpenAI's model is priced
   as), else assumed to be 128,000 tokens; Ollama cuts long prompts itself at its own `num_ctx`,
   unseen. The estimate is the newest call's reported tokens since the last compaction plus
-  characters ÷ 4 of what came after. Every call a compaction makes counts in the spend and is held
+  characters ÷ 4 of what came after and its files' estimates (Files, below). Every call a compaction makes counts in the spend and is held
   against the budget first: the summary call on the entry, the calls before it as a tool's paid
   work (`tool_spend`, `compaction-<first kept>`); a summary call that writes no summary is stored
   as an empty reply, which no request sends, so it counts too.
@@ -508,8 +525,30 @@ turned on at the computer, so a stolen login or a compromised server can't open 
 - **What was sent.** No request body is stored: every input of a call is an entry (the system
   prompt included), so the transcript is the record. `GET /api/sessions/:id/request` returns
   the exact body the next call would send, built by the same code the turn uses, without the
-  headers. `GET /api/sessions/:id/export` downloads the session as JSON Lines: a header, then
-  every entry of every branch with its `parent_id`, without providers' native content.
+  headers, a file's bytes shown as its type and size. `GET /api/sessions/:id/export` downloads
+  the session as JSON Lines (format 2): a header, then every entry of every branch with its
+  `parent_id`, without providers' native content, a user entry listing its files without their
+  bytes.
+- **Files** (`files.rs`, migration 62, `plans/chat-attachments.md`). A user message, a new chat's
+  first included, may carry images (PNG, JPEG, GIF, WebP; 5 MB each), PDFs (20 MB) and UTF-8 text
+  files (256 KB), at most 10 and 25 MB together, sent as base64 in its JSON (`files`, under a
+  36 MB body limit), and its text may then be blank. The kind comes from the bytes, never the
+  name; an SVG is refused. `keep` attaches files of the chat again: a retry keeps its message's,
+  an edit some. Claude Code and Codex chats take text only.
+  - **Stored once.** A file's bytes are `<data dir>/files/<2 hex>/<sha256>`, written durably
+    before the row that names it (`chat_files`, never updated) is committed, and only once nothing
+    else can refuse the message. A link (`chat_message_files`) puts it on a message or a queued one,
+    in order, and moves to the entry when the queue is delivered. A message's versions link the same
+    row, so a file counts once into its chat's storage: 200 + its name + its bytes. The startup
+    sweep removes the files no row names: a crash's leftovers and deleted chats'. Backups copy each
+    file once (docs/hosting.md).
+  - **In every call.** `history` names a branch's files; each call reads them off the database's
+    connection (`turn_call::with_files`), the newest first up to 100 files and 32 MB, and sends an
+    older one as a line (`[a.pdf: not sent, past the 32.0 MB a call carries]`), as it does a file
+    of a kind the chat's model, changed since, is known not to read (a new one is refused). The context
+    estimate counts an image as 1,600 tokens, a PDF its bytes ÷ 25 (at least 4,000) and text its
+    characters ÷ 4. The compaction's transcript and the history tools name a message's files
+    (`Attached: a.png, b.pdf`); a hire is told none of them, so a brief must carry what it needs.
 - **Star, archive and delete** (migration 43; migration 60 for archiving a hire). Starring and
   delete are for a chat nobody hired, whose hires go with it (400 on a hire, whose spend counts
   against every budget above it, so deleting one would hand that money back unseen). Archive is
@@ -1006,7 +1045,12 @@ Config changes its own.
   links to its agent, a paused chat says why above the composer, as a chat's timer (with ×) and
   running background commands (each with Stop) show there, a wake's card heading isn't a link, and
   Stop on an agent with agents is "Stop all", shown beside Send while only its agents work
-  (`conversation.tsx`, `composer.tsx`). The Config tab shows a chat's allowance per message
+  (`conversation.tsx`, `composer.tsx`). The message box takes files by Attach, a paste or a drop,
+  as chips; a big PNG, JPEG or WebP is scaled to 2,000 px first, and a file the daemon would
+  refuse, or the model can't read, says why on its chip and holds Send (`attachments.ts` mirrors
+  the daemon's checks). A sent message's images show as thumbnails that open full size, its
+  other files as chips that download (`file-chips.tsx`); Retry sends them again and Edit can drop
+  some. The Config tab shows a chat's allowance per message
   (editable) and what's spent since your message, or a hire's role, hirer and budget, and the agents
   it hired; its Tools are the Director's in a chat with it, for every chat (`right-sidebar.tsx`).
   The Tasks tab shows the chat's task list, each task handed to a hire opening into the hire's own,

@@ -19,7 +19,9 @@ that runs on each computer, wired together end to end. They support these featur
   with tools (allow, ask or deny per tool), a persisted transcript, and the cost of every call.
   Replies stream in, thinking first. Any message can be copied (a reply's answer, or with its
   thinking too); editing or retrying a message keeps the earlier versions, with arrows to switch
-  between them. Every chat is a chat with your one Director: they share its tool settings, the notes
+  between them. A message can carry images, PDFs and text files (attached, pasted or dropped; 10
+  files, 25 MB), which go to the model in its own API's form, refused before sending when the model
+  can't read them; Claude Code and Codex chats take text only. Every chat is a chat with your one Director: they share its tool settings, the notes
   it keeps (your standing instructions, what it knows of you and your setup, what it has learned)
   and the team wiki. It hires managers and workers that report back to it, and each of your messages
   lets a chat and its agents spend up to its allowance ($5 by default, Settings → Director) before
@@ -93,8 +95,8 @@ organization, then an invite link, and send it yourself (nothing is emailed). Wi
 of its own; it isn't in any organization until invited, and never uses the deployment's keys. It
 works once, for 7 days. When someone loses their password, the owner makes them a reset link in
 Settings → Accounts and hands it over; it works once, for 24 hours, and signs out their other
-devices. In Settings → Account, anyone can export their account and chats as one file, and anyone
-but the owner can delete their account. If the owner loses theirs, stop the daemon and delete the
+devices. In Settings → Account, anyone can export their account and chats as one file (the files
+attached to chats are named in it, not included), and anyone but the owner can delete their account. If the owner loses theirs, stop the daemon and delete the
 `users` row in `data/director.db`; when no account is left, the next visit offers sign-up again.
 
 **Passkeys.** In Settings → Account, anyone can add a passkey (Windows Hello, Face ID, a phone, a
