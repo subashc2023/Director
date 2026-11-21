@@ -2,8 +2,8 @@
 
 Status: approved 2026-11-21 with its picks (managers only; the user's deny of a hire goes on
 too); steps 1-3 built on branch `hire-asks`; the free end-to-end check passed; the paid re-run
-(2026-11-21) showed problems 1 and 2 fixed, and one ask from another cause; merged into
-`direct-providers`, not pushed (Progress).
+(2026-11-21) showed problems 1 and 2 fixed, and one ask from another cause; merged, pushed and
+deployed 2026-11-21 01:46 UTC as director-0.1.0-008e447889 (Progress).
 
 ## Goal
 
@@ -287,5 +287,13 @@ Pushing and deploying wait for your OK, as always.
     reaches for the shell. On a team with an OpenRouter key the sentinel reviews such a call
     instead of asking.
 - **Merged** (2026-11-21, with your OK): `direct-providers` fast-forwarded from f9974d9 to
-  eab3212, the tree step 3's `pnpm check` passed on plus this plan. Not pushed.
-- **Left:** pushing and deploying, each with your OK.
+  eab3212, the tree step 3's `pnpm check` passed on plus this plan.
+- **Deployed** (your "Push and deploy", 2026-11-21). Pushed f9974d9..008e447. Release
+  director-0.1.0-008e447889, whose binary has the new ask, deny and notes texts. Before: schema
+  58, 21 chats, none running or waiting, nothing queued, no timers, every shell job ended.
+  `upgrade.sh` at 01:46:25 UTC, snapshot `/var/backups/director/pre-upgrade-20261121T014625Z.db`.
+  After: both units active, schema 58, `integrity_check` ok, `foreign_key_check` empty, 21
+  chats, 474 entries, 1,181,460 bytes, both machines linked again, no warning in the log, the
+  public health check 200. No migration and no machine update (`Op::ReadText` was already on
+  every machine). Rollback: point `/opt/director/current` at director-0.1.0-2fc313afc3 and
+  restart; the schema is the same.
