@@ -44,6 +44,7 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [polish-run](polish-run.md) | done | README; ARCHITECTURE: Retired (the desktop app) |
 | [providers-and-tool-policy](providers-and-tool-policy.md) | done | ARCHITECTURE: Tools and approvals, Accounts, orgs, teams, keys (keys), Providers and models |
 | [reply-length](reply-length.md) | done | ARCHITECTURE: Providers and models |
+| [repo-cleanup](repo-cleanup.md) | active: approved 2026-11-25, being built on branch `repo-cleanup` | none yet |
 | [restart-gap](restart-gap.md) | done | ARCHITECTURE: Turns (stopping the daemon); docs/hosting.md (upgrades) |
 | [robust-tools](robust-tools.md) | done, except the real Tavily search, which waits for the owner's OK | ARCHITECTURE: Tools and approvals, Machines; docs/machines.md |
 | [self-fix-loop](self-fix-loop.md) | done through step 5; step 7, the paid run, waits for the owner's OK | ARCHITECTURE: Agents (the team wiki's `director/self-fix`) |
