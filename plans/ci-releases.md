@@ -262,3 +262,10 @@ in a pull request. Running the workflow, and deploying, wait for your OK.
   - A review found two bugs, both fixed: the draft job would be skipped whenever the builds were
     reused (a skipped job upstream makes the implied `success()` false), and release-linux.sh
     read no Rust version from a CRLF checkout on the Windows PC.
+- 2026-11-25: the pull request's Release run passed: Windows in 9 min, Linux in 13 min with no
+  cache (a pull request never saves one), and a tarball laid out as above. Step 3's checks then
+  became a step of the workflow, since this Mac has no Docker to run them on:
+  `scripts/smoke-release.sh` runs each release in a plain Debian 13 container, pinned by digest,
+  before it's uploaded. The Linux `director-machine version` must name its own sum, and
+  `directord` must answer `/api/health` within 30 s. Checked here with stub programs: a pass, a
+  wrong sum, a crash, a 500 and a damaged tarball.

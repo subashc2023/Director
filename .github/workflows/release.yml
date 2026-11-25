@@ -17,6 +17,7 @@ on:
       - scripts/release-image
       - scripts/release-linux.sh
       - scripts/build-machine-windows.ps1
+      - scripts/smoke-release.sh
       - .github/workflows/release.yml
 
 permissions:
@@ -186,6 +187,16 @@ jobs:
             ${{ runner.temp }}/cargo-registry
             ${{ runner.temp }}/target
           key: ${{ steps.cache.outputs.cache-primary-key }}
+      # Debian 13, as the server runs, with nothing installed: the machine program runs, and
+      # directord starts and answers /api/health.
+      - name: The release, run in plain Debian
+        timeout-minutes: 5
+        env:
+          NAME: ${{ needs.gate.outputs.name }}
+        run: |
+          docker run --rm -v "$PWD/scripts:/scripts:ro" -v "$RUNNER_TEMP/out:/out:ro" \
+            debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 \
+            bash /scripts/smoke-release.sh "$NAME"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release

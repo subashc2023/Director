@@ -119,6 +119,9 @@ room for new ones at once, but the file only shrinks with `VACUUM`.
    - When nothing the machine program's build reads has changed since the last published release,
      it reuses that release's machine builds, so a deploy marks machines Out of date only when
      their program changed. The release notes say which release they came from.
+   - Before the draft, `scripts/smoke-release.sh` runs the release in a plain Debian 13 container:
+     the Linux `director-machine version` must name its own sum, and `directord` must answer
+     `/api/health` within 30 s.
    - Its result is a draft GitHub release named `director-<version>-<commit>`, with
      `director-<version>-<commit>-linux-x86_64.tar.gz` and a `.sha256` beside it. Download both:
      `gh release download <name> -p '*linux-x86_64.tar.gz*'`.
