@@ -9,6 +9,10 @@ Status is **done** (built and merged, and deployed where the plan says so), **ac
 from `git log`. A done plan's own Status line may say "pushed" or "not deployed" for the day it was
 written.
 
+A plan's own Status is written when it's approved and when it ends, not at each step between. A
+deploy is a tag and a GitHub release (docs/hosting.md), not a commit to the plan.
+`scripts/check-plans.mjs`, run by `pnpm check`, fails when a plan has no row here.
+
 "Facts now" names where the plan's result is described today. ARCHITECTURE means
 [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md), by section; README is [README.md](../README.md);
 hosting and machines are [docs/hosting.md](../docs/hosting.md) and
@@ -17,14 +21,18 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | Plan | Status | Facts now |
 | --- | --- | --- |
 | [append-only-requests](append-only-requests.md) | done | ARCHITECTURE: The chat (the system prompt is an entry), Providers and models (Claude's thinking) |
-| [chat-attachments](chat-attachments.md) | active: approved 2026-11-21, built on branch `chat-attachments`, not merged or deployed | ARCHITECTURE: The chat (Files), Providers and models (Files), Security and access (files attached to chats), The web app; README; hosting (backups) |
+| [autopilot](autopilot.md) | done; deployed as director-0.1.0-97df016dff | ARCHITECTURE: The sentinel (Autopilot) |
+| [chat-attachments](chat-attachments.md) | done; deployed as director-0.1.0-7386cdb7fd | ARCHITECTURE: The chat (Files), Providers and models (Files), Security and access (files attached to chats), The web app; README; hosting (backups) |
+| [cheap-compaction](cheap-compaction.md) | done; deployed as director-0.1.0-be1a138f13 | ARCHITECTURE: The chat (compaction) |
 | [cleanup](cleanup.md) | done; deployed 2026-11-19 as director-0.1.0-08b6b987b1 | Each doc as it lands; this run restructured ARCHITECTURE and split the README |
+| [compaction-warnings](compaction-warnings.md) | done; deployed with cheap-compaction | ARCHITECTURE: The chat (the context window) |
 | [direct-providers](direct-providers.md) | done | ARCHITECTURE: Providers and models |
 | [director-chat](director-chat.md) | done | ARCHITECTURE: The chat, Turns |
 | [director-chats](director-chats.md) | done | ARCHITECTURE: Agents (allowance), The chat (star, archive, delete); README |
 | [director-rename](director-rename.md) | done | ARCHITECTURE: Agents |
 | [foreman](foreman.md) | done | ARCHITECTURE: Agents, Ledger |
 | [harness-core](harness-core.md) | done | ARCHITECTURE: The chat (system entry, compaction), Turns (retries, limits) |
+| [hire-asks](hire-asks.md) | done; deployed as director-0.1.0-008e447889 | ARCHITECTURE: The chat (a manager's notes), Tools and approvals (deny) |
 | [hire-new-folder](hire-new-folder.md) | done | ARCHITECTURE: Agents (hiring); docs/machines.md (New folder) |
 | [host-load-and-tenancy](host-load-and-tenancy.md) | done | ARCHITECTURE: Turns (event streams), Security and access; docs/hosting.md (the load line) |
 | [machine-downloads](machine-downloads.md) | done | docs/machines.md (Getting the program) |
@@ -42,6 +50,7 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [openrouter-supply](openrouter-supply.md) | done; the cleanup run cut it to a balance and key panel in Settings → Providers | ARCHITECTURE: Providers and models |
 | [organizations-and-machines](organizations-and-machines.md) | done | ARCHITECTURE: Accounts, orgs, teams, keys; Machines; docs/hosting.md; docs/machines.md |
 | [polish-run](polish-run.md) | done | README; ARCHITECTURE: Retired (the desktop app) |
+| [prompt-layers](prompt-layers.md) | done; deployed as director-0.1.0-15a1fd6321 | ARCHITECTURE: The chat (the system entry) |
 | [providers-and-tool-policy](providers-and-tool-policy.md) | done | ARCHITECTURE: Tools and approvals, Accounts, orgs, teams, keys (keys), Providers and models |
 | [reply-length](reply-length.md) | done | ARCHITECTURE: Providers and models |
 | [repo-cleanup](repo-cleanup.md) | active: approved 2026-11-25, being built on branch `repo-cleanup` | none yet |
@@ -50,15 +59,18 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [self-fix-loop](self-fix-loop.md) | done through step 5; step 7, the paid run, waits for the owner's OK | ARCHITECTURE: Agents (the team wiki's `director/self-fix`) |
 | [shared-machine-models](shared-machine-models.md) | done; deployed in the super-agent build (its own Status line, not edited, says not deployed) | ARCHITECTURE: Machines (sharing models); docs/machines.md |
 | [stop-cancels-the-call](stop-cancels-the-call.md) | done | ARCHITECTURE: Turns |
+| [storage-limits](storage-limits.md) | done; deployed as director-0.1.0-c413242976 | ARCHITECTURE: Accounts, orgs, teams, keys (Storage); hosting (disk) |
 | [streaming-and-parity](streaming-and-parity.md) | done | ARCHITECTURE: Providers and models |
 | [subscription-workers](subscription-workers.md) | done | ARCHITECTURE: Machines (harnesses); docs/machines.md (Claude Code and Codex) |
 | [summaries](summaries.md) | deferred: proposed, never approved | none; nothing is built |
 | [superagent](superagent.md) | done | ARCHITECTURE: Agents, Tools and approvals, The chat (recall) |
-| [team-view](team-view.md) | active: built on branch `team-view`, not merged or deployed | ARCHITECTURE: Agents (the team API, re-briefing with a model), The chat (archive any agent, `call_ms`), Tools and approvals (`tasks`, `screen_nanos`), The web app |
+| [team-view](team-view.md) | done; deployed as director-0.1.0-74833ea788 | ARCHITECTURE: Agents (the team API, re-briefing with a model), The chat (archive any agent, `call_ms`), Tools and approvals (`tasks`, `screen_nanos`), The web app |
 | [the-company](the-company.md) | done | ARCHITECTURE: Tools and approvals (asks go up), Agents |
 | [thinking-levels](thinking-levels.md) | done | ARCHITECTURE: Providers and models |
 | [tool-call-duration](tool-call-duration.md) | done | The code (`duration_ms` on a tool result, migration 14) and the plan |
 | [ui-polish](ui-polish.md) | done | ARCHITECTURE: The web app |
+| [ui-system](ui-system.md) | done; deployed as director-0.1.0-c39ead50aa | The code (`apps/web/app/app.css`'s tokens) and the plan |
+| [unified-director](unified-director.md) | done; deployed as director-0.1.0-2fc313afc3 | ARCHITECTURE: Agents, The chat (the system entry), The web app (the Agents page) |
 | [v1-roadmap](v1-roadmap.md) | done: phases A to E built, with deploy day's item 10 still waiting | The phase plans above |
 | [wake-timers](wake-timers.md) | done | ARCHITECTURE: Agents (waking later), Tools and approvals (`wake`) |
 | [workspace](workspace.md) | done | ARCHITECTURE: Accounts, orgs, teams, keys; The chat; The web app |

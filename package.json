@@ -8,6 +8,6 @@
   "scripts": {
     "daemon": "cargo run -p directord",
     "web": "pnpm --filter @director/web dev",
-    "check": "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && pnpm --filter @director/web check && pnpm --filter @director/web build"
+    "check": "node scripts/check-plans.mjs && cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && pnpm --filter @director/web check && pnpm --filter @director/web build"
   }
 }
