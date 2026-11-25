@@ -118,7 +118,8 @@ room for new ones at once, but the file only shrinks with `VACUUM`.
      container.
    - Its output is `target/release-linux/director-<version>-<commit>-linux-x86_64.tar.gz` and
      a `.sha256` beside it.
-   - It refuses a checkout with changes, since the name says which commit it is.
+   - It refuses a checkout with changes or untracked files, since the name says which commit it
+     is, and installs the web app's packages from the lockfile before building it.
 2. **Copy both files to the server and unpack the tarball.**
 3. **Run `sudo bash director-…/deploy/install.sh director.example.com`** once. It:
    - installs sqlite3, curl and Caddy;
@@ -159,7 +160,13 @@ Every later release goes in with step 4, which does the following:
 2. It takes a `pre-upgrade` snapshot.
 3. It switches to the new release.
 4. If `/api/health` doesn't answer within 30 s, it rolls back: the snapshot goes back in, since a
-   newer build may have migrated the database, and the previous release starts again.
+   newer build may have migrated the database, and the previous release starts again. The
+   database it replaces, with links to the files, is kept in `replaced-<time>` in the data folder.
+
+**Then record it.** Once the new release answers, run the `gh release create` line
+release-linux.ps1 printed, from the checkout it built. It makes a GitHub release named for the
+build, with a tag on its commit (pushed first), the tarball, its sum and notes listing the pull
+requests since the last one. The repo's Releases page is then the list of what the server has run.
 
 It keeps the last three releases. Stopping sends SIGTERM: turns stop, then the daemon exits.
 Requests that arrive during the restart wait, about 0.2 s, and are answered by the new daemon.
