@@ -104,6 +104,16 @@ fn joined(folders: &[String], requested: &str) -> Result<PathBuf, String> {
     })
 }
 
+/// Whether `path` is at or under `/proc`, `/sys` or `/dev`, by path components (`/process` is
+/// not). Refused on Linux, where a share of `/` would otherwise reach `/proc/<pid>/environ` of
+/// this program, past the environment allowlist.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn is_kernel_path(path: &Path) -> bool {
+    ["/proc", "/sys", "/dev"]
+        .iter()
+        .any(|root| path.starts_with(root))
+}
+
 /// `path` (resolved) relative to the folder it is in. Refused if it leads to a share or device,
 /// is or holds `data_dir`, or is in none of `folders`.
 fn inside_folders(
@@ -115,6 +125,12 @@ fn inside_folders(
     if !is_local(path) {
         return Err(format!(
             "{requested} leads to a network share or device path"
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    if is_kernel_path(path) {
+        return Err(format!(
+            "{requested} is in /proc, /sys or /dev, which no tool may touch"
         ));
     }
     if path.starts_with(data_dir) || data_dir.starts_with(path) {
@@ -309,6 +325,28 @@ mod tests {
                 assert!(status.success(), "mklink /J failed");
             }
         }
+    }
+
+    #[test]
+    fn kernel_paths_are_found_by_components() {
+        for refused in ["/proc", "/proc/1/environ", "/sys/x", "/dev/null", "/dev"] {
+            assert!(is_kernel_path(Path::new(refused)), "{refused}");
+        }
+        for allowed in ["/", "/home/x", "/process", "/devices", "/system/proc"] {
+            assert!(!is_kernel_path(Path::new(allowed)), "{allowed}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_root_share_still_refuses_proc_sys_and_dev() {
+        let folders = vec!["/".to_owned()];
+        let data = Path::new("/nonexistent-data-dir");
+        for requested in ["/proc/self/environ", "/sys", "/dev/null"] {
+            let err = resolve(&folders, data, requested).unwrap_err();
+            assert!(err.contains("/proc, /sys or /dev"), "{requested}: {err}");
+        }
+        assert!(resolve(&folders, data, "/etc/hostname").is_ok());
     }
 
     #[test]
