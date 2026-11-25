@@ -53,7 +53,7 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [prompt-layers](prompt-layers.md) | done; deployed as director-0.1.0-15a1fd6321 | ARCHITECTURE: The chat (the system entry) |
 | [providers-and-tool-policy](providers-and-tool-policy.md) | done | ARCHITECTURE: Tools and approvals, Accounts, orgs, teams, keys (keys), Providers and models |
 | [reply-length](reply-length.md) | done | ARCHITECTURE: Providers and models |
-| [repo-cleanup](repo-cleanup.md) | active: approved 2026-11-25; the trunk is `main`, the rest is being built on branch `repo-cleanup` | none yet |
+| [repo-cleanup](repo-cleanup.md) | done; open question 9 waits for the Next plans that need it | AGENTS.md (Landing); README (prerequisites); hosting (releases and tags, rollback); machines (The lock, Running it as its own user, Python and the terminal); `.github/workflows/` |
 | [restart-gap](restart-gap.md) | done | ARCHITECTURE: Turns (stopping the daemon); docs/hosting.md (upgrades) |
 | [robust-tools](robust-tools.md) | done, except the real Tavily search, which waits for the owner's OK | ARCHITECTURE: Tools and approvals, Machines; docs/machines.md |
 | [self-fix-loop](self-fix-loop.md) | done through step 5; step 7, the paid run, waits for the owner's OK | ARCHITECTURE: Agents (the team wiki's `director/self-fix`) |

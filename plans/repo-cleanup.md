@@ -1,7 +1,8 @@
 # The repo cleanup: a trunk named main, a check that runs, releases you can name
 
-Status: approved 2026-11-25 with every pick as written; being built on branch `repo-cleanup`,
-for a pull request to `main`. The trunk is `main` on GitHub since 2026-11-25 (step 1).
+Status: approved 2026-11-25 with every pick as written; done 2026-11-25. Steps 1 to 8 reached
+`main` in pull request #3; step 9, and the terminal fix it led to, on branch
+`terminal-session-kill`. Open question 9 still waits; only Next plans need it.
 
 You asked why the repo is still on `direct-providers`, and for a cleanup that sets it up for
 success, no holds barred. The 2026-11-19 cleanup (plans/cleanup.md) swept the code; this one is
@@ -367,3 +368,28 @@ One plan each, after CI exists, so each refactor is checked on all three platfor
   - **Step 8:** the service's PATH (service.rs) and the `/proc`, `/sys` and `/dev` refusal
     (fs_scope.rs, folders.rs, through which every share is resolved). The Linux-only tests run
     only on Linux, so CI is their first run.
+- 2026-11-25: pull request #3 passed CI on Ubuntu, macOS and Windows, the Linux-only tests
+  included, and was merged with your OK (8ad01ef).
+- 2026-11-25, step 9 on this Mac, on branch `terminal-session-kill`:
+  - **How it ran:** a local server with its own data folder; the machine joined it as `e2e-mac`
+    (`--no-lock`), with `harness add claude`, then `install`. This Mac has no model or API key,
+    so a scripted OpenAI-compatible server on localhost (`DIRECTOR_OLLAMA_URL`) made the
+    agent's tool calls. With no OpenRouter key the sentinel asks about each, so each was approved
+    through the API.
+  - **PATH:** the plist holds the install shell's PATH in place of launchd's
+    `/usr/bin:/bin:/usr/sbin:/sbin`. A `shell_run` through the service found `claude`
+    (`~/.local/bin`), `node` (`/opt/homebrew/bin`) and `python3`. This Mac has no Homebrew
+    Python, so the kernel ran `/usr/bin/python3` (Xcode's 3.9.6); the Homebrew half of the check
+    couldn't run here.
+  - **Claude Code:** a worker hired on the machine (haiku) answered in about 2 s.
+  - **Stopping:** `launchctl bootout` ended the program, the Python kernel and a `sleep` it
+    started, the terminal's zsh and a `shell_start` job. A `sleep 600 &` typed in the terminal
+    outlived them all: zsh's job control gives each job a process group of its own, and a
+    terminal was killed by its shell's group. Every way a terminal ends had that gap, not only a
+    stop. Windows' Job Object takes the whole tree, so it didn't.
+  - **Fixed:** on Unix a terminal is now killed by its session (`Tree::kill_session` in
+    process.rs: the shell's group, then every process whose session is the shell's, listed from
+    `/proc` on Linux and `proc_listallpids` on macOS). A pty.rs test starts a background job in
+    a job-control shell and sees it end with the terminal; it fails without the fix. Run again
+    with the fix, `bootout` left nothing running. A program that starts a session of its own
+    (`setsid`) still outlives its terminal.
