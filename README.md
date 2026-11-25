@@ -60,8 +60,8 @@ that runs on each computer, wired together end to end. They support these featur
 | `apps/web`               | The UI (React Router 8 in SPA mode, React 19, TypeScript).                   |
 | `apps/web/app/bindings`  | TypeScript types generated from the daemon's Rust API types. Don't edit.     |
 | `deploy/`                | Running the daemon as a service on a Debian server: units, Caddy, backups, install and upgrade (see [docs/hosting.md](docs/hosting.md)). |
-| `scripts/`               | `release-linux.ps1`: the Linux release that `deploy/upgrade.sh` installs.    |
-| `docs/`                  | Architecture and decisions, and `machine-isolation.md`.                      |
+| `scripts/`               | `release-linux.ps1` and `release-linux.sh`: the Linux release that `deploy/upgrade.sh` installs. `check-plans.mjs`: the plans index check. |
+| `docs/`                  | `ARCHITECTURE.md` (how it works, and why), `hosting.md` (running a server), `machines.md` (linking a computer) and `machine-isolation.md`. |
 | `docs/manual`            | The agents' manual: markdown the daemon compiles in and serves as the wiki's `director/` pages. |
 | `plans/`                 | One plan per significant change, with its progress. `plans/README.md` indexes them. |
 
