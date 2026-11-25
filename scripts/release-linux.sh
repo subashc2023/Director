@@ -12,7 +12,8 @@ name=${1:?usage: release-linux.sh director-<version>-<commit>}
 
 # One Rust for the whole release: the image's must be the one rust-toolchain.toml names. (From /,
 # where no rust-toolchain.toml picks another.)
-toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' /src/rust-toolchain.toml)
+# (Without carriage returns: on the Windows PC, /src may be a checkout with CRLF.)
+toolchain=$(tr -d '\r' < /src/rust-toolchain.toml | sed -n 's/^channel = "\(.*\)"$/\1/p')
 [[ -n $toolchain ]] || { echo "rust-toolchain.toml names no channel" >&2; exit 1; }
 rust=$(cd / && rustc -V)
 if [[ $rust != "rustc $toolchain "* ]]; then

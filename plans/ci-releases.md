@@ -259,3 +259,6 @@ in a pull request. Running the workflow, and deploying, wait for your OK.
     commit off `main`, failed CI and a released name; reusing deploy 24's builds for deploy 25;
     a pull request). Unpacking a reused release, and refusing one whose sum is wrong. Reuse over
     the 25 deploy intervals: 14 reused, 11 built, as planned.
+  - A review found two bugs, both fixed: the draft job would be skipped whenever the builds were
+    reused (a skipped job upstream makes the implied `success()` false), and release-linux.sh
+    read no Rust version from a CRLF checkout on the Windows PC.

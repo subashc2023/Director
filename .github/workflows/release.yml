@@ -196,7 +196,9 @@ jobs:
   draft:
     name: Draft release
     needs: [gate, linux]
-    if: github.event_name == 'workflow_dispatch'
+    # Stated in full: the implied success() is false when the Windows job was skipped, though
+    # linux doesn't need it to have run.
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.gate.result == 'success' && needs.linux.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # The only job that can write to the repo, and it runs nothing from the checkout or the build.
