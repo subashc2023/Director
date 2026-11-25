@@ -30,6 +30,7 @@ use crate::keys::Keys;
 use crate::machines;
 use crate::orgs;
 use crate::passkeys::{self, Passkeys};
+use crate::poison::exit_on_poison;
 use crate::storage;
 use crate::teams::{self, Team};
 
@@ -416,7 +417,7 @@ impl Auth {
     fn throttle(&self) -> std::sync::MutexGuard<'_, Throttle> {
         self.throttle
             .lock()
-            .expect("throttle is never held across a panic")
+            .unwrap_or_else(|_| exit_on_poison("the sign-in throttle lock"))
     }
 
     pub(crate) fn db(&self) -> &Db {

@@ -12,6 +12,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use crate::poison::exit_on_poison;
 use axum::body::Bytes;
 use director_machine::folders::SharedFolder;
 use director_machine::lock::LockState;
@@ -170,7 +171,7 @@ impl Relay {
         // Nothing that could panic runs while the lock is held.
         self.state
             .lock()
-            .expect("the relay's lock is never poisoned")
+            .unwrap_or_else(|_| exit_on_poison("the relay lock"))
     }
 
     /// Machine `machine`'s link opened, offering `offered`. A link it had open already is

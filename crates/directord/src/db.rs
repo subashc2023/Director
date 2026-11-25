@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension};
 
+use crate::poison::exit_on_poison;
+
 /// Schema migrations, applied in order; `PRAGMA user_version` counts how many have run.
 /// Append only: never edit or reorder an entry once it has shipped.
 const MIGRATIONS: &[&str] = &[
@@ -1629,7 +1631,8 @@ impl Db {
 
     /// Runs `f` with the connection on a blocking thread, so disk I/O never stalls the async
     /// runtime, and counts how long it waited for the connection, from the call to taking it
-    /// (`take_waits`). Panics if an earlier `f` panicked while holding the connection.
+    /// (`take_waits`). Exits the process if an earlier `f` panicked while holding the
+    /// connection (`poison`).
     pub async fn call<T, F>(&self, f: F) -> rusqlite::Result<T>
     where
         T: Send + 'static,
@@ -1641,7 +1644,7 @@ impl Db {
         tokio::task::spawn_blocking(move || {
             let mut conn = conn
                 .lock()
-                .expect("an earlier query panicked while holding the connection");
+                .unwrap_or_else(|_| exit_on_poison("the database connection"));
             let waited = u64::try_from(asked.elapsed().as_micros()).unwrap_or(u64::MAX);
             let bucket = WAIT_BUCKETS
                 .iter()

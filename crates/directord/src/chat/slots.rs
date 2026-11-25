@@ -49,7 +49,7 @@ impl Slots {
         let team = self
             .teams
             .lock()
-            .expect("the slots' lock is never poisoned")
+            .unwrap_or_else(|_| exit_on_poison("the slots lock"))
             .entry(team)
             .or_insert_with(|| TeamSlots {
                 turns: Arc::new(Semaphore::new(MAX_TEAM_TURNS)),
