@@ -54,9 +54,8 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// `run`: keeps a link open to the server until Ctrl+C, SIGTERM or SIGHUP, answering each request
 /// on its own task, and opens it again whenever it drops. After an update (`Op::Update`) it stops
-/// as on Ctrl+C,
-/// then starts the new program in its place (`update::restart`), or under the Windows task
-/// exits for the task's script to (`service::UPDATED_EXIT`).
+/// as on Ctrl+C, then starts the new program in its place (`update::restart`), or under the
+/// Windows task exits for the task's script to (`service::UPDATED_EXIT`).
 pub(crate) fn run() -> Result<(), String> {
     // Before anything it starts, which then is in the task's job too.
     #[cfg(windows)]
@@ -376,10 +375,10 @@ async fn serve_server(
 }
 
 /// What a stopping program leaves running: shells and MCP calls could run for minutes, so stop
-/// them. The rest finish, and their answers
-/// go nowhere: the server has reported each as possibly run. Background commands stop too, and
-/// are waited for: on Unix nothing else would kill what they started. The server finds them gone
-/// from the next link's first report. Everything the program started is gone when this returns.
+/// them. The rest finish, and their answers go nowhere: the server has reported each as possibly
+/// run. Background commands stop too, and are waited for: on Unix nothing else would kill what
+/// they started. The server finds them gone from the next link's first report. Everything the
+/// program started is gone when this returns.
 async fn stop_everything(shared: &Arc<Shared>, answering: &mut JoinSet<()>, servers: &Servers) {
     shared.stop_all();
     let jobs = Arc::clone(&shared.jobs);
@@ -517,7 +516,8 @@ async fn serve_link(
         CHECK_CONFIG_EVERY,
     );
     check_config.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // `Stopped` on a stop signal, `Updated` once an update is in place; otherwise why the link dropped.
+    // `Stopped` on a stop signal, `Updated` once an update is in place; otherwise why the link
+    // dropped.
     let read = async {
         // When the server was last heard from: the silence allowed runs from here, not from
         // each config check.
