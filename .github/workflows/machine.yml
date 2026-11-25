@@ -1,0 +1,49 @@
+# The machine program on macOS and Windows, where most of its platform code is (terminals,
+# services, shares): clippy and its tests. Linux is in ci.yml. macOS and Windows minutes count
+# several times over on a private repo, so this runs only on pull requests that touch the program,
+# weekly, and by hand.
+name: Machine program
+
+on:
+  pull_request:
+    paths:
+      - crates/director-machine/**
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .cargo/**
+      - .github/workflows/machine.yml
+  schedule:
+    - cron: "17 6 * * 1" # Mondays, 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  machine:
+    name: director-machine (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust, at the version rust-toolchain.toml names
+        run: rustup toolchain install && rustc -V
+      # Pull requests read the weekly run's cache; only that run writes it.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - run: cargo clippy -p director-machine --all-targets --locked -- -D warnings
+      - run: cargo test -p director-machine --locked
