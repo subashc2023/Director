@@ -1,8 +1,7 @@
 # The repo cleanup: a trunk named main, a check that runs, releases you can name
 
-Status: approved 2026-11-25 with every pick as written; being built on branch `repo-cleanup`.
-Nothing is pushed or changed on GitHub yet. It depends on 418684b (the macOS build fix), on branch
-`macos-openpty`, not merged.
+Status: approved 2026-11-25 with every pick as written; being built on branch `repo-cleanup`,
+for a pull request to `main`. The trunk is `main` on GitHub since 2026-11-25 (step 1).
 
 You asked why the repo is still on `direct-providers`, and for a cleanup that sets it up for
 success, no holds barred. The 2026-11-19 cleanup (plans/cleanup.md) swept the code; this one is
@@ -329,3 +328,42 @@ One plan each, after CI exists, so each refactor is checked on all three platfor
   it depends on is 418684b, on branch `macos-openpty`, not merged.
 - 2026-11-25: approved with every pick as written. Question 8 settled as above; question 9 waits,
   since only Next plans need it.
+- 2026-11-25, on branch `repo-cleanup` (not pushed):
+  - **Step 2:** rust-toolchain.toml (1.98.1), `.node-version` (26), `engines.node` (>=22.22.0);
+    release-linux.ps1 reads the version from rust-toolchain.toml.
+  - **Step 3:** two workflows rather than one: `ci.yml` (Ubuntu, `pnpm check`, every pull request
+    and push to `main`) and `machine.yml` (macOS and Windows, clippy and tests for
+    director-machine, on pull requests that touch it, weekly and by hand). Weekly, not nightly:
+    a nightly macOS run alone would use more than the free plan's monthly minutes, since macOS
+    minutes count ten times over. Nothing on GitHub yet, so neither has run.
+  - **Step 4:** 8 rows added and 2 corrected in plans/README.md; `scripts/check-plans.mjs` runs
+    first in `pnpm check`; AGENTS.md, README.md:63-64 and docs/machines.md (pick 6, plus the
+    lines for step 8) fixed. docs/machine-isolation.md didn't lean on the shell switch, so it is
+    unchanged. `.claude/worktrees/` is ignored, since release-linux.ps1 now refuses untracked
+    files.
+  - **Step 5, local half:** `pnpm install --frozen-lockfile` and the untracked-file refusal in
+    release-linux.ps1, which now prints the `gh release create` line; hosting.md says to run it
+    after a healthy deploy; upgrade.sh's rollback links the files aside.
+    The log names 41 builds: 17 in "deployed as" commit subjects, 9 more that plans call
+    deployed, and 15 test builds that stay untagged.
+  - **Step 1, with your OK:** 418684b pushed to `direct-providers` as a fast-forward, then the
+    branch renamed to `main` on GitHub, which made it the default; it is still the only branch.
+    This Mac's clone ran the four commands. The Windows PC and the self-fix loop's clone still
+    need them.
+  - **Step 5's tags, with your OK:** the 26 deployed builds are tagged `director-0.1.0-<commit>`
+    on their commits and pushed. The 15 test builds aren't tagged.
+  - **The ruleset isn't made.** On GitHub Free a private repo's rulesets aren't enforced, so CI
+    shows on each pull request without blocking a merge (pick 2).
+  - **Step 6:** `crates/directord/src/poison.rs`'s `exit_on_poison` logs and exits with 70 at
+    the database lock (db.rs) and the chat turns (chat.rs), and at seven more locks every request
+    shares: the key store, the sign-in throttle, the slots, the passkeys, the public limit and the
+    relay. Caches that only feed one page (arena, pricing, a machine's model list) still panic in
+    their request. A test poisons an in-memory database in a child process and sees it exit 70.
+  - **Step 7:** Ctrl+C already stopped everything the program started; SIGTERM and SIGHUP killed
+    it before any of that ran. `link/shutdown.rs` now listens for all three (and Windows' console
+    close and shutdown) from the start, and the three waits in link.rs take its notice, so a
+    signal between two waits isn't missed. A test runs a background command with a child, sends
+    SIGTERM, and finds the child gone. It fails without the listener.
+  - **Step 8:** the service's PATH (service.rs) and the `/proc`, `/sys` and `/dev` refusal
+    (fs_scope.rs, folders.rs, through which every share is resolved). The Linux-only tests run
+    only on Linux, so CI is their first run.
