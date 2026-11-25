@@ -105,21 +105,27 @@ room for new ones at once, but the file only shrinks with `VACUUM`.
 
 `deploy/` holds what runs Director as a service on a Debian server, with Caddy in front.
 
-1. **Build a release** on a computer with Docker: `scripts/release-linux.ps1`.
-   - It builds the web UI and `director-machine` for Windows on this computer, then `directord`
-     and `director-machine` for Linux in the official Rust image, pinned by digest.
-   - The Windows build needs Windows, and the Rust that `rust-toolchain.toml` names; the image must
-     have the same version, and the script checks both. Install it once by running
-     `rustup toolchain install` in the repo. The build links in the C runtime, so it runs without
-     the Visual C++ redistributable, and it goes in `downloads/` too.
-   - `director-machine` is built static (musl), so it runs on any x86_64 Linux. It goes in the
-     release's `downloads/` folder, which the server hands out (see [machines.md](machines.md)).
-     Each build fetches the musl target and its C compiler (Debian's `musl-tools`) into the
-     container.
-   - Its output is `target/release-linux/director-<version>-<commit>-linux-x86_64.tar.gz` and
-     a `.sha256` beside it.
-   - It refuses a checkout with changes or untracked files, since the name says which commit it
-     is, and installs the web app's packages from the lockfile before building it.
+1. **Build a release** with the Release workflow: `gh workflow run release.yml`, or Actions →
+   Release → Run workflow. It builds the tip of `main`; `-f commit=<sha>` builds an earlier commit
+   of `main`.
+   - It refuses a commit whose CI run on `main` hasn't passed.
+   - It builds the web UI and `directord`, and `director-machine` for Linux and Windows. The
+     Linux builds run in the official Rust image that `scripts/release-image` pins by digest,
+     which must have the Rust that `rust-toolchain.toml` names.
+   - `director-machine` for Linux is static (musl), so it runs on any x86_64 Linux. The Windows
+     build links in the C runtime, so it runs without the Visual C++ redistributable. Both go in
+     the release's `downloads/` folder, which the server hands out (see
+     [machines.md](machines.md)).
+   - When nothing the machine program's build reads has changed since the last published release,
+     it reuses that release's machine builds, so a deploy marks machines Out of date only when
+     their program changed. The release notes say which release they came from.
+   - Its result is a draft GitHub release named `director-<version>-<commit>`, with
+     `director-<version>-<commit>-linux-x86_64.tar.gz` and a `.sha256` beside it. Download both:
+     `gh release download <name> -p '*linux-x86_64.tar.gz*'`.
+   - **Without Actions,** `scripts/release-linux.ps1` builds the same tarball on a Windows computer
+     with Docker, into `target/release-linux/`. It needs the Rust that `rust-toolchain.toml`
+     names (run `rustup toolchain install` in the repo once), and refuses a checkout with changes
+     or untracked files, since the name says which commit it is.
 2. **Copy both files to the server and unpack the tarball.**
 3. **Run `sudo bash director-…/deploy/install.sh director.example.com`** once. It:
    - installs sqlite3, curl and Caddy;
@@ -163,10 +169,12 @@ Every later release goes in with step 4, which does the following:
    newer build may have migrated the database, and the previous release starts again. The
    database it replaces, with links to the files, is kept in `replaced-<time>` in the data folder.
 
-**Then record it.** Once the new release answers, run the `gh release create` line
-release-linux.ps1 printed, from the checkout it built. It makes a GitHub release named for the
-build, with a tag on its commit (pushed first), the tarball, its sum and notes listing the pull
-requests since the last one. The repo's Releases page is then the list of what the server has run.
+**Then publish it.** Once the new release answers, publish its draft:
+`gh release edit <name> --draft=false`. That makes the tag on its commit, so the repo's Releases
+page is the list of what the server has run, with notes listing the pull requests since the last
+one. Delete a draft that's never deployed (`gh release delete <name>`). A release from
+release-linux.ps1 has no draft: run the `gh release create` line it printed, from the checkout it
+built.
 
 It keeps the last three releases. Stopping sends SIGTERM: turns stop, then the daemon exits.
 Requests that arrive during the restart wait, about 0.2 s, and are answered by the new daemon.

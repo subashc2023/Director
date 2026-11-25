@@ -238,3 +238,24 @@ in a pull request. Running the workflow, and deploying, wait for your OK.
 - 2026-11-25: drafted from release-linux.ps1 and release-linux.sh, the two workflows,
   docs/hosting.md, docs/machines.md, and the machine-downloads and repo-cleanup plans. Approved
   the same day with every pick as written.
+- 2026-11-25: steps 1, 2 and 4 on branch `ci-releases`, with these changes from the steps above:
+  - **Step 1 took step 2's /machines.** release-linux.sh takes every machine build from
+    `/machines` and builds the Linux one only when none is given, in the same commit as the
+    shared scripts, since release-linux.ps1 changes its mount with it.
+  - **Five jobs, not four.** The draft is made by a job of its own, the only one with
+    `contents: write`. It runs nothing from the checkout or the build, so no build script or
+    package install runs with a token that can write releases.
+  - **A pull request that changes the build runs the workflow,** without the main and CI checks
+    and without a draft. `workflow_dispatch` only runs a workflow that's on `main`, so this is how
+    the workflow runs before it's merged, and how later changes to the build get checked.
+  - **The docs came before the first CI release,** for the same reason: step 3 needs the workflow
+    on `main`.
+  - **rust-toolchain.toml's comment is unchanged.** It still names release-linux.ps1, which is
+    still true through release-linux.sh, and changing the file starts the macOS and Windows
+    checks.
+  - Checked here, without Docker: release-linux.sh against stub tools (refusing a missing Windows
+    build and the wrong Rust; building the Linux program, or packing a reused one with no musl
+    install). The gate's script in a clone with a stub `gh` (main's tip; refusing a branch run, a
+    commit off `main`, failed CI and a released name; reusing deploy 24's builds for deploy 25;
+    a pull request). Unpacking a reused release, and refusing one whose sum is wrong. Reuse over
+    the 25 deploy intervals: 14 reused, 11 built, as planned.
