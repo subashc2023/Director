@@ -96,7 +96,9 @@ Then, on that computer:
 
 A whole drive is allowed: what you share is yours to choose. Chats' file tools and shell then
 reach everything on it that the program's user can, your home folder included when it's on that
-drive. A running `director-machine` applies a share change within 2 seconds, so an unshared
+drive. On Linux, `/proc`, `/sys` and `/dev` are never served, even under a share of `/`: `/proc`
+holds each program's environment, this one's included. A running `director-machine` applies a
+share change within 2 seconds, so an unshared
 folder stops being served at once; if `machine.json` doesn't parse, it serves nothing until it's
 fixed. The server, the token and the model server still need a restart.
 
@@ -307,6 +309,9 @@ director-machine install
   once (it may need an admin).
 - **macOS:** a launchd agent, `~/Library/LaunchAgents/com.director.machine.plist`, started now and
   at each login, and again after a failure. Its log: `~/Library/Logs/director-machine.log`.
+- On both, it runs with the PATH of the shell `install` ran in, so it finds the `claude`, `codex`,
+  `python3` and `npx` you do. A service manager's own PATH has none of Homebrew's. Run `install`
+  again after changing PATH.
 - **Windows:** a per-user scheduled task named `director-machine`, started now and at each logon,
   with no time limit and no administrator rights needed. It runs `director-machine-task.cmd`,
   which `install` writes beside the config, through `conhost.exe --headless`, so no window shows.
