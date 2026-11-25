@@ -268,4 +268,6 @@ in a pull request. Running the workflow, and deploying, wait for your OK.
   `scripts/smoke-release.sh` runs each release in a plain Debian 13 container, pinned by digest,
   before it's uploaded. The Linux `director-machine version` must name its own sum, and
   `directord` must answer `/api/health` within 30 s. Checked here with stub programs: a pass, a
-  wrong sum, a crash, a 500 and a damaged tarball.
+  wrong sum, a crash, a 500 and a damaged tarball. Its first real run found that directord
+  doesn't start without the system's CA certificates (its HTTP clients load them), so the
+  container installs `ca-certificates`, which the server has from install.sh's curl.

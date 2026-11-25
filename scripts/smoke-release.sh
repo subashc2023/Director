@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
-# Runs a release the way the server would, in a plain Debian 13 container with nothing installed,
-# with the tarball and its sum at /out (read-only). The Release workflow runs it after
-# release-linux.sh, so a release that can't start never becomes a draft.
+# Runs a release the way the server would, in a plain Debian 13 container, with the tarball and its
+# sum at /out (read-only). The Release workflow runs it after release-linux.sh, so a release that
+# can't start never becomes a draft.
 set -euo pipefail
 name=${1:?usage: smoke-release.sh director-<version>-<commit>}
 tarball=$name-linux-x86_64.tar.gz
+
+# The one package directord needs from the server: the CA certificates its HTTP clients load
+# when it starts. The server has them from install.sh's curl (libcurl4t64 recommends them).
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq --no-install-recommends ca-certificates > /dev/null
 (cd /out && sha256sum -c "$tarball.sha256")
 dir=$(mktemp -d)
 tar -xzf "/out/$tarball" -C "$dir"

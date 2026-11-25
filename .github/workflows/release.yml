@@ -187,8 +187,8 @@ jobs:
             ${{ runner.temp }}/cargo-registry
             ${{ runner.temp }}/target
           key: ${{ steps.cache.outputs.cache-primary-key }}
-      # Debian 13, as the server runs, with nothing installed: the machine program runs, and
-      # directord starts and answers /api/health.
+      # Debian 13, as the server runs, with only the CA certificates installed: the machine
+      # program runs, and directord starts and answers /api/health.
       - name: The release, run in plain Debian
         timeout-minutes: 5
         env:
