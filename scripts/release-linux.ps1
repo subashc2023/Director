@@ -5,17 +5,19 @@
 # Rust image on Debian trixie, pinned by digest, with release-linux.sh packing them with the UI,
 # deploy/ and the Windows build (both director-machine builds into downloads/).
 # deploy/upgrade.sh installs it.
-# It refuses a checkout with changes, since the name says which commit the release is.
+# It refuses a checkout with changes or untracked files, since the name says which commit the
+# release is.
 $ErrorActionPreference = "Stop"
 $image = "rust:1.98-trixie@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546"
-# The image's Rust version, which the Windows build uses too: one compiler for the whole release.
-$toolchain = "1.98.1"
 $repo = Split-Path $PSScriptRoot -Parent
 Set-Location $repo
+# The repo's Rust version (rust-toolchain.toml), which the image and the Windows build must both
+# have: one compiler for the whole release.
+$toolchain = (Select-String -Path rust-toolchain.toml -Pattern '^channel = "(.+)"$').Matches[0].Groups[1].Value
+if (-not $toolchain) { throw "rust-toolchain.toml names no channel" }
 
-# Changed files anywhere, and new ones in deploy/, which goes in whole.
-$changed = @(git status --porcelain --untracked-files=no) + @(git status --porcelain --untracked-files=all -- deploy)
-$changed = $changed | Where-Object { $_ }
+# Changed or untracked files anywhere: the web build and deploy/ would take in a new one.
+$changed = @(git status --porcelain --untracked-files=all) | Where-Object { $_ }
 if ($changed) { throw "commit your changes first: a release is named for the commit it's built from`n$($changed -join "`n")" }
 $commit = git rev-parse --short=10 HEAD
 $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
@@ -24,7 +26,7 @@ $name = "director-$version-$commit"
 
 $imageRust = docker run --rm $image rustc -V
 if ($LASTEXITCODE -ne 0) { throw "docker couldn't run the Rust image: is Docker running?" }
-if ($imageRust -notlike "rustc $toolchain *") { throw "the image has ${imageRust}: set `$toolchain to its version" }
+if ($imageRust -notlike "rustc $toolchain *") { throw "the image has ${imageRust}, and rust-toolchain.toml names ${toolchain}: pin an image with that version" }
 cargo "+$toolchain" -V | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "this needs Rust ${toolchain}: rustup toolchain install $toolchain --profile minimal" }
 # director-machine for Windows, with the C runtime linked in (+crt-static): the default build
@@ -41,6 +43,9 @@ if ($exe.IndexOf("VCRUNTIME140.dll", [System.StringComparison]::OrdinalIgnoreCas
     throw "director-machine.exe imports VCRUNTIME140.dll; it must link the C runtime in"
 }
 
+# The web build uses the lockfile's versions, not whatever node_modules holds.
+pnpm install --frozen-lockfile
+if ($LASTEXITCODE -ne 0) { throw "pnpm install failed: is pnpm-lock.yaml up to date?" }
 pnpm --filter @director/web build
 if ($LASTEXITCODE -ne 0) { throw "the web build failed" }
 
@@ -56,3 +61,8 @@ docker run --rm `
     -w /src $image bash scripts/release-linux.sh $name
 if ($LASTEXITCODE -ne 0) { throw "the Linux build failed" }
 Get-Item (Join-Path $out "$name-linux-x86_64.tar.gz*") | Select-Object Name, Length
+# Once it's deployed and healthy, a GitHub release records it: a tag on this commit, with the
+# tarball and its sum.
+$sha = git rev-parse HEAD
+Write-Host "Once it's deployed and healthy, record it (the commit must be pushed first):"
+Write-Host "  gh release create $name `"$out\$name-linux-x86_64.tar.gz`" `"$out\$name-linux-x86_64.tar.gz.sha256`" --target $sha --title $name --generate-notes"

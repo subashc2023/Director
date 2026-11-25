@@ -33,6 +33,7 @@ mod orgs;
 mod passkeys;
 mod picking;
 mod pins;
+mod poison;
 mod pricing;
 mod providers;
 mod public_limit;

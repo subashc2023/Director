@@ -104,6 +104,9 @@ install -d -o director -g director -m 0700 "$aside"
 for file in director.db director.db-wal director.db-shm; do
   if [[ -e $data/$file ]]; then mv -- "$data/$file" "$aside/"; fi
 done
+# The files too, as restore.sh does. Linked, not copied: no room is taken, and the startup sweep
+# can't take the ones uploaded since the snapshot from the database set aside.
+if [[ -d $data/files ]]; then cp -al -- "$data/files" "$aside/files"; fi
 install -o director -g director -m 0600 "$snapshot" "$data/director.db"
 switch_to "$previous"
 # The failed build may have used up the daemon's start limit, which would refuse this start.

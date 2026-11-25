@@ -30,6 +30,7 @@ use webauthn_rs::prelude::{
 
 use crate::auth::{self, Auth, Caller, UserId};
 use crate::http::ApiError;
+use crate::poison::exit_on_poison;
 
 /// How long a ceremony may take, from its start to its finish.
 const PENDING_FOR: Duration = Duration::from_secs(5 * 60);
@@ -212,13 +213,13 @@ impl Passkeys {
     fn adding(&self) -> MutexGuard<'_, Pending<Adding>> {
         self.adding
             .lock()
-            .expect("the passkeys' lock is never poisoned")
+            .unwrap_or_else(|_| exit_on_poison("the passkeys lock"))
     }
 
     fn signing_in(&self) -> MutexGuard<'_, Pending<SigningIn>> {
         self.signing_in
             .lock()
-            .expect("the passkeys' lock is never poisoned")
+            .unwrap_or_else(|_| exit_on_poison("the passkeys lock"))
     }
 }
 

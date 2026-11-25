@@ -72,6 +72,7 @@ use crate::machines::{self, Machines, ModelAccess, OnMachine};
 use crate::money::UsdNanos;
 use crate::notes;
 use crate::pins;
+use crate::poison::exit_on_poison;
 use crate::providers::{self, Base, NotReady, ProviderDef};
 use crate::sentinel::{self, DENIALS_IN_A_ROW, Sentinel, Stage, Verdict};
 use crate::sessions::{
@@ -322,8 +323,9 @@ impl Chat {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Turns> {
-        // Nothing runs while holding the lock that could panic.
-        self.turns.lock().expect("chat turn lock poisoned")
+        self.turns
+            .lock()
+            .unwrap_or_else(|_| exit_on_poison("the chat turn lock"))
     }
 
     /// Tells the session list streams that a session's `running` or `paused` may have changed.

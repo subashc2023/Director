@@ -16,12 +16,13 @@ use director_machine::protocol::{
 use director_machine::{harness_runs, mcp};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
+use shutdown::watch_for_shutdown;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode, header};
@@ -30,6 +31,7 @@ use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use update::{Updating, start_update};
 
+mod shutdown;
 mod update;
 
 /// Longest wait before opening the link again after failures.
@@ -50,10 +52,10 @@ const CONFIG_BROKEN: &str = "director-machine can't read its config (machine.jso
 /// The link: a WebSocket over TLS, or over plain TCP to this computer.
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// `run`: keeps a link open to the server until Ctrl+C, answering each request on its own task,
-/// and opens it again whenever it drops. After an update (`Op::Update`) it stops as on Ctrl+C,
-/// then starts the new program in its place (`update::restart`), or under the Windows task
-/// exits for the task's script to (`service::UPDATED_EXIT`).
+/// `run`: keeps a link open to the server until Ctrl+C, SIGTERM or SIGHUP, answering each request
+/// on its own task, and opens it again whenever it drops. After an update (`Op::Update`) it stops
+/// as on Ctrl+C, then starts the new program in its place (`update::restart`), or under the
+/// Windows task exits for the task's script to (`service::UPDATED_EXIT`).
 pub(crate) fn run() -> Result<(), String> {
     // Before anything it starts, which then is in the task's job too.
     #[cfg(windows)]
@@ -111,9 +113,11 @@ pub(crate) fn run() -> Result<(), String> {
         token: config.token.clone(),
         client: client()?,
         updating: Arc::default(),
+        shutdown: Arc::default(),
     };
     // The runtime is gone before a restart: its threads end, and nothing it ran is left.
     let after = runtime()?.block_on(async {
+        watch_for_shutdown(&started.shutdown);
         let servers = Servers::new(mcp::PROBE_WAIT, mcp_servers::RESTART_EVERY);
         servers.apply(&config.mcp);
         let harnesses = Harnesses::new();
@@ -155,6 +159,8 @@ struct Started {
     token: String,
     client: reqwest::Client,
     updating: Arc<Updating>,
+    /// Told when the program is asked to stop (`watch_for_shutdown`).
+    shutdown: Arc<Notify>,
 }
 
 /// What `run` does once it stops serving.
@@ -311,7 +317,7 @@ async fn serve_server(
         let opened = tokio::select! {
             opened = open_link(&started.link, &config.token) => opened,
             () = started.updating.installed.notified() => break After::Restart,
-            _ = tokio::signal::ctrl_c() => break After::Exit,
+            () = started.shutdown.notified() => break After::Exit,
         };
         match opened {
             Ok(socket) => {
@@ -360,27 +366,33 @@ async fn serve_server(
         tokio::select! {
             () = tokio::time::sleep(jittered(backoff)) => {}
             () = started.updating.installed.notified() => break After::Restart,
-            _ = tokio::signal::ctrl_c() => break After::Exit,
+            () = started.shutdown.notified() => break After::Exit,
         }
         backoff = (backoff * 2).min(MAX_BACKOFF);
     };
-    // What a link that dropped left running: shells and MCP calls could run for minutes, so stop
-    // them. The rest finish, and their answers go nowhere: the server has reported each as
-    // possibly run. Background commands stop too, and are waited for: on Unix nothing else would
-    // kill what they started. The server finds them gone from the next link's first report.
+    stop_everything(&shared, &mut answering, &servers).await;
+    after
+}
+
+/// What a stopping program leaves running: shells and MCP calls could run for minutes, so stop
+/// them. The rest finish, and their answers go nowhere: the server has reported each as possibly
+/// run. Background commands stop too, and are waited for: on Unix nothing else would kill what
+/// they started. The server finds them gone from the next link's first report. Everything the
+/// program started is gone when this returns.
+async fn stop_everything(shared: &Arc<Shared>, answering: &mut JoinSet<()>, servers: &Servers) {
     shared.stop_all();
     let jobs = Arc::clone(&shared.jobs);
     let _ = tokio::task::spawn_blocking(move || jobs.stop_all()).await;
     while answering.join_next().await.is_some() {}
     servers.stop_all().await;
-    after
 }
 
 /// How serving a link ended.
 enum Ended {
-    /// Ctrl+C: the answers to what was running are written, and the link is closed.
+    /// Told to stop (`shutdown_signal`): the answers to what was running are written, and the
+    /// link is closed.
     Stopped,
-    /// An update put the new program in place: as for Ctrl+C, then it starts.
+    /// An update put the new program in place: as for a stop, then it starts.
     Updated,
     /// It dropped, for this reason.
     Lost(String),
@@ -504,7 +516,8 @@ async fn serve_link(
         CHECK_CONFIG_EVERY,
     );
     check_config.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // `Stopped` on Ctrl+C, `Updated` once an update is in place; otherwise why the link dropped.
+    // `Stopped` on a stop signal, `Updated` once an update is in place; otherwise why the link
+    // dropped.
     let read = async {
         // When the server was last heard from: the silence allowed runs from here, not from
         // each config check.
@@ -557,7 +570,7 @@ async fn serve_link(
                     continue;
                 }
                 () = started.updating.installed.notified() => return Ok(Ended::Updated),
-                _ = tokio::signal::ctrl_c() => return Ok(Ended::Stopped),
+                () = started.shutdown.notified() => return Ok(Ended::Stopped),
             };
             let message = match next {
                 Ok(None) | Ok(Some(Ok(Message::Close(_)))) => {
@@ -1112,5 +1125,138 @@ mod tests {
             let wait = jittered(Duration::from_secs(8));
             assert!(wait >= Duration::from_secs(4) && wait <= Duration::from_secs(8));
         }
+    }
+
+    /// What the program run by `a_stop_signal_leaves_nothing_the_program_started_running` does:
+    /// serves `dir/work`, starts a background command that has a child, says the child's id, and
+    /// waits to be stopped as `serve_server` does.
+    #[cfg(unix)]
+    fn serve_until_stopped(dir: &Path) {
+        let work = dunce::canonicalize(dir.join("work")).unwrap();
+        let shared = Arc::new(Shared::new(
+            dir.join("data"),
+            Roots::Under(vec![work.clone()]),
+        ));
+        let job = Op::Run {
+            call_id: "job-1".to_owned(),
+            folders: vec![text(&work).to_owned()],
+            tool: "shell_start".to_owned(),
+            arguments: serde_json::json!({ "command": "sleep 300 & echo $! > pid.txt; wait" })
+                .to_string(),
+            ask: false,
+            approved: true,
+        };
+        assert!(matches!(protocol::serve(job, &shared), Answer::Ran(_)));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let pid = loop {
+            match std::fs::read_to_string(work.join("pid.txt")) {
+                Ok(pid) if !pid.trim().is_empty() => break pid.trim().to_owned(),
+                _ => {
+                    assert!(Instant::now() < deadline, "the job wrote no pid");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        };
+        runtime().unwrap().block_on(async {
+            let stop = Arc::default();
+            watch_for_shutdown(&stop);
+            // Said once the signals are listened for: the test sends one on seeing it.
+            println!("grandchild {pid}");
+            std::io::Write::flush(&mut std::io::stdout()).unwrap();
+            let waiting = tokio::time::timeout(Duration::from_secs(60), stop.notified());
+            assert!(waiting.await.is_ok(), "no stop signal came within 60 s");
+            stop_everything(&shared, &mut JoinSet::new(), &no_mcp()).await;
+        });
+    }
+
+    /// The program told SIGTERM (`launchctl bootout`, logging out) stops like Ctrl+C: what it
+    /// started, which leads a process group of its own and so isn't signalled by the OS, is gone
+    /// once it has exited. The test runs itself again as that program (`SHUTDOWN_DIR` names the
+    /// folder it works in).
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_signal_leaves_nothing_the_program_started_running() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        const SHUTDOWN_DIR: &str = "DIRECTOR_TEST_SHUTDOWN_DIR";
+        const LIMIT: Duration = Duration::from_secs(30);
+
+        if let Some(dir) = std::env::var_os(SHUTDOWN_DIR) {
+            serve_until_stopped(Path::new(&dir));
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("work")).unwrap();
+        let name = module_path!().split_once("::").unwrap().1;
+        let mut program = Command::new(std::env::current_exe().unwrap())
+            .args([
+                &format!("{name}::a_stop_signal_leaves_nothing_the_program_started_running"),
+                "--exact",
+                "--nocapture",
+            ])
+            .env(SHUTDOWN_DIR, dir.path())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (lines_tx, lines) = std::sync::mpsc::channel();
+        let stdout = program.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = lines_tx.send(line);
+            }
+        });
+        let deadline = Instant::now() + LIMIT;
+        let grandchild: libc::pid_t = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match lines.recv_timeout(left) {
+                Ok(line) => {
+                    if let Some(pid) = line.strip_prefix("grandchild ") {
+                        break pid.parse().unwrap();
+                    }
+                }
+                Err(_) => {
+                    let _ = program.kill();
+                    panic!("the program didn't start its command within 30 s");
+                }
+            }
+        };
+        let gone = |pid: libc::pid_t| {
+            // SAFETY: signal 0 only checks that the process exists.
+            let missing = unsafe { libc::kill(pid, 0) == -1 };
+            missing && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        };
+        assert!(!gone(grandchild), "the command's child isn't running");
+
+        // SAFETY: signals the program this test started and still holds.
+        unsafe { libc::kill(program.id() as libc::pid_t, libc::SIGTERM) };
+        let deadline = Instant::now() + LIMIT;
+        let status = loop {
+            if let Some(status) = program.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = program.kill();
+                // SAFETY: the id is of the process this test started.
+                unsafe { libc::kill(grandchild, libc::SIGKILL) };
+                panic!("the program didn't exit within 30 s of SIGTERM");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        // A zombie awaiting its reaper still answers `kill`: it is given a moment.
+        let deadline = Instant::now() + LIMIT;
+        while !gone(grandchild) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let left = !gone(grandchild);
+        if left {
+            // SAFETY: the id is of the process this test started.
+            unsafe { libc::kill(grandchild, libc::SIGKILL) };
+        }
+        assert!(status.success(), "the program exited with {status}");
+        assert!(
+            !left,
+            "the command's child still runs after the program exited"
+        );
     }
 }

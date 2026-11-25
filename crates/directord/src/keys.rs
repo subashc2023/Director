@@ -21,6 +21,7 @@ use aws_lc_rs::aead::{AES_256_GCM, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
 use rusqlite::params;
 
 use crate::db::Db;
+use crate::poison::exit_on_poison;
 use crate::providers::{self, KeySource};
 use crate::secret::Secret;
 use crate::teams::Team;
@@ -179,13 +180,18 @@ impl Keys {
     pub async fn reload(&self) -> rusqlite::Result<()> {
         let _write = self.writes.lock().await;
         let saved = read_saved(&self.db, &self.master).await?;
-        *self.saved.write().expect("key store lock poisoned") = saved;
+        *self
+            .saved
+            .write()
+            .unwrap_or_else(|_| exit_on_poison("the key store lock")) = saved;
         Ok(())
     }
 
     fn saved(&self) -> std::sync::RwLockReadGuard<'_, SavedKeys> {
         // Nothing runs while holding the lock that could panic.
-        self.saved.read().expect("key store lock poisoned")
+        self.saved
+            .read()
+            .unwrap_or_else(|_| exit_on_poison("the key store lock"))
     }
 
     /// The key `team` uses for slot `name` right now: its saved one, else the deployment's when
@@ -242,7 +248,7 @@ impl Keys {
         let secret = Secret::new(key.to_owned());
         self.saved
             .write()
-            .expect("key store lock poisoned")
+            .unwrap_or_else(|_| exit_on_poison("the key store lock"))
             .entry(team.id)
             .or_default()
             .insert(name.to_owned(), Saved::Open(secret));
@@ -265,7 +271,7 @@ impl Keys {
         if let Some(slots) = self
             .saved
             .write()
-            .expect("key store lock poisoned")
+            .unwrap_or_else(|_| exit_on_poison("the key store lock"))
             .get_mut(&team.id)
         {
             slots.remove(name);

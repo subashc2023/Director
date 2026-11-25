@@ -287,6 +287,12 @@ pub fn resolve_folder(raw: &str) -> Result<PathBuf, String> {
     if !is_local(&path) {
         return Err(format!("{raw} leads to a network share or device path"));
     }
+    #[cfg(target_os = "linux")]
+    if fs_scope::is_kernel_path(&path) {
+        return Err(format!(
+            "{raw} is in /proc, /sys or /dev, which no folder may hold"
+        ));
+    }
     if !path.is_dir() {
         return Err(format!("{raw} is not a folder"));
     }

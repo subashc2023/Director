@@ -13,6 +13,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use axum::http::HeaderMap;
+
+use crate::poison::exit_on_poison;
 // Tokio's, so a test can let time pass on its paused clock.
 use tokio::time::Instant;
 
@@ -109,7 +111,10 @@ impl PublicLimit {
     /// Counts a request from `address` at `now`. `Err`: refused, with how long until one would
     /// pass.
     pub fn take(&self, address: Address, now: Instant) -> Result<(), Duration> {
-        let mut table = self.table.lock().expect("never held across a panic");
+        let mut table = self
+            .table
+            .lock()
+            .unwrap_or_else(|_| exit_on_poison("the public limit lock"));
         if !table.buckets.contains_key(&address) && table.buckets.len() >= MAX_ADDRESSES {
             table.make_room(now)?;
         }

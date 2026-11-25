@@ -37,7 +37,8 @@ The chat's file tools, its `shell_run`, its Python and its terminal run on that 
 - **Environment:** a command gets only an allowlisted environment, so the computer's API keys don't
   reach it.
 - **Shell switch:** `director-machine shell off`, run on that computer, refuses every shell call
-  there, whatever the server asks; the file tools still work. `shell on` undoes it, `status`
+  there, whatever the server asks; the file tools still work. It limits what runs without you; it
+  isn't a wall against the server (see The lock). `shell on` undoes it, `status`
   shows it, and a running `director-machine` applies either within 2 seconds. The server still
   offers `shell_run` to chats on that machine; its calls are refused with how to turn it on.
 - **Stopping:** Stop, its timeout or the command ending kills it with everything it started.
@@ -95,7 +96,9 @@ Then, on that computer:
 
 A whole drive is allowed: what you share is yours to choose. Chats' file tools and shell then
 reach everything on it that the program's user can, your home folder included when it's on that
-drive. A running `director-machine` applies a share change within 2 seconds, so an unshared
+drive. On Linux, `/proc`, `/sys` and `/dev` are never served, even under a share of `/`: `/proc`
+holds each program's environment, this one's included. A running `director-machine` applies a
+share change within 2 seconds, so an unshared
 folder stops being served at once; if `machine.json` doesn't parse, it serves nothing until it's
 fixed. The server, the token and the model server still need a restart.
 
@@ -278,7 +281,12 @@ at the computer, so a stolen login or a compromised server can't open it.
   is whatever the server sent, and a compromised server could send one that ignores the lock.
   Update installs the server's build too, though only while the machine is unlocked, as its
   shell could anyway. On a machine that must hold against its server, build the program from
-  source, or keep a copy you checked, and turn its shell off.
+  source, or keep a copy you checked.
+- **A machine trusts its server with whatever it shares.** Turning the shell off doesn't change
+  that: the file tools still write in every shared folder, and a server could write code that
+  runs later, as you, such as a git hook, a project's own scripts or, under a shared home folder,
+  a shell's startup file. Share only folders you'd let the server change, run the program as its
+  own user (below) so its writes can't reach yours, or don't link the machine.
 
 ## Running it as its own user
 
@@ -301,6 +309,9 @@ director-machine install
   once (it may need an admin).
 - **macOS:** a launchd agent, `~/Library/LaunchAgents/com.director.machine.plist`, started now and
   at each login, and again after a failure. Its log: `~/Library/Logs/director-machine.log`.
+- On both, it runs with the PATH of the shell `install` ran in, so it finds the `claude`, `codex`,
+  `python3` and `npx` you do. A service manager's own PATH has none of Homebrew's. Run `install`
+  again after changing PATH.
 - **Windows:** a per-user scheduled task named `director-machine`, started now and at each logon,
   with no time limit and no administrator rights needed. It runs `director-machine-task.cmd`,
   which `install` writes beside the config, through `conhost.exe --headless`, so no window shows.

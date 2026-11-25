@@ -311,6 +311,15 @@ mod tests {
     use super::*;
     use crate::support::{folders, text};
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_in_proc_sys_or_dev_cant_be_shared() {
+        for given in ["/proc", "/sys", "/dev"] {
+            let err = join_shares(&[given], false).unwrap_err();
+            assert!(err.contains("/proc, /sys or /dev"), "{given}: {err}");
+        }
+    }
+
     #[test]
     fn join_shares_what_it_is_given_else_the_home_folder() {
         let (_dir, [a, b, _]) = folders();
