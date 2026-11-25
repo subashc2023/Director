@@ -108,9 +108,10 @@ room for new ones at once, but the file only shrinks with `VACUUM`.
 1. **Build a release** on a computer with Docker: `scripts/release-linux.ps1`.
    - It builds the web UI and `director-machine` for Windows on this computer, then `directord`
      and `director-machine` for Linux in the official Rust image, pinned by digest.
-   - The Windows build needs Windows, and Rust at the image's version. Install that version once
-     with `rustup toolchain install 1.98.1 --profile minimal`. The build links in the C runtime,
-     so it runs without the Visual C++ redistributable, and it goes in `downloads/` too.
+   - The Windows build needs Windows, and the Rust that `rust-toolchain.toml` names; the image must
+     have the same version, and the script checks both. Install it once by running
+     `rustup toolchain install` in the repo. The build links in the C runtime, so it runs without
+     the Visual C++ redistributable, and it goes in `downloads/` too.
    - `director-machine` is built static (musl), so it runs on any x86_64 Linux. It goes in the
      release's `downloads/` folder, which the server hands out (see [machines.md](machines.md)).
      Each build fetches the musl target and its C compiler (Debian's `musl-tools`) into the

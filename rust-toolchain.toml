@@ -1,0 +1,6 @@
+# The Rust every build uses: the release image's version (scripts/release-linux.ps1 checks the
+# image against this). rustup installs it on the first build.
+[toolchain]
+channel = "1.98.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

@@ -8,10 +8,12 @@
 # It refuses a checkout with changes, since the name says which commit the release is.
 $ErrorActionPreference = "Stop"
 $image = "rust:1.98-trixie@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546"
-# The image's Rust version, which the Windows build uses too: one compiler for the whole release.
-$toolchain = "1.98.1"
 $repo = Split-Path $PSScriptRoot -Parent
 Set-Location $repo
+# The repo's Rust version (rust-toolchain.toml), which the image and the Windows build must both
+# have: one compiler for the whole release.
+$toolchain = (Select-String -Path rust-toolchain.toml -Pattern '^channel = "(.+)"$').Matches[0].Groups[1].Value
+if (-not $toolchain) { throw "rust-toolchain.toml names no channel" }
 
 # Changed files anywhere, and new ones in deploy/, which goes in whole.
 $changed = @(git status --porcelain --untracked-files=no) + @(git status --porcelain --untracked-files=all -- deploy)
@@ -24,7 +26,7 @@ $name = "director-$version-$commit"
 
 $imageRust = docker run --rm $image rustc -V
 if ($LASTEXITCODE -ne 0) { throw "docker couldn't run the Rust image: is Docker running?" }
-if ($imageRust -notlike "rustc $toolchain *") { throw "the image has ${imageRust}: set `$toolchain to its version" }
+if ($imageRust -notlike "rustc $toolchain *") { throw "the image has ${imageRust}, and rust-toolchain.toml names ${toolchain}: pin an image with that version" }
 cargo "+$toolchain" -V | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "this needs Rust ${toolchain}: rustup toolchain install $toolchain --profile minimal" }
 # director-machine for Windows, with the C runtime linked in (+crt-static): the default build

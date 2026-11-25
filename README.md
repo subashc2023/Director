@@ -67,7 +67,9 @@ that runs on each computer, wired together end to end. They support these featur
 
 ## Prerequisites
 
-Rust 1.90+, Node 22+, and pnpm (version pinned in `package.json`).
+Rust 1.98.1 (`rust-toolchain.toml` names it, and rustup installs it on the first build), Node
+22.22 or later (`.node-version` names the one CI uses), and pnpm (its version is in
+`package.json`).
 
 ```bash
 pnpm install

@@ -2,6 +2,9 @@
   "name": "director",
   "private": true,
   "packageManager": "pnpm@12.3.4",
+  "engines": {
+    "node": ">=22.22.0"
+  },
   "scripts": {
     "daemon": "cargo run -p directord",
     "web": "pnpm --filter @director/web dev",
