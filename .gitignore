@@ -6,3 +6,6 @@ node_modules/
 .env
 apps/web/build/
 apps/web/.react-router/
+# Claude Code's worktrees and personal settings (release-linux.ps1 refuses untracked files).
+/.claude/worktrees/
+/.claude/settings.local.json
