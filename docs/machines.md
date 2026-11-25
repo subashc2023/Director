@@ -46,7 +46,8 @@ The chat's file tools, its `shell_run`, its Python and its terminal run on that 
   or later on the computer's PATH) and a terminal per chat (PowerShell, or your `$SHELL`). At
   most 4 of each run on a computer. Each ends after a day unused, when its chat is archived or
   deleted, when the machine locks or its shell is turned off, and when `director-machine` stops.
-  An older `director-machine` refuses them, asking to be updated.
+  A terminal's end takes the jobs its shell put in the background too; only a program that starts
+  a session of its own (`setsid`) outlives it. An older `director-machine` refuses them, asking to be updated.
 
 **Getting the program.** A server installed from a release offers its own builds, matching its
 version.

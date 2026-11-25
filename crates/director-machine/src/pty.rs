@@ -1,8 +1,8 @@
 //! A program in a pseudo-terminal, for `terminal_send` (`plans/robust-tools.md`, §1): it reads
 //! what is typed as a person's keys and draws on a screen, so REPLs, prompts, `ssh` and full-screen
 //! programs work, which `shell`'s pipes can't drive. ConPTY on Windows (10 1809 or later) and
-//! `openpty` on Unix, through the crates already in the build. Its process tree is killed as a
-//! shell command's is (`Tree`). Its output is read on a thread of its own, all the time: a console
+//! `openpty` on Unix, through the crates already in the build. Its process tree is killed whole
+//! (`Tree`): on Unix its session, so its shell's background jobs too. Its output is read on a thread of its own, all the time: a console
 //! whose output isn't read stops its program.
 
 use std::ffi::OsString;
@@ -101,8 +101,11 @@ impl Pty {
         self.process.exited()
     }
 
-    /// Kills the program and everything it started.
+    /// Kills the program and everything it started, the jobs it put in the background too.
     pub fn kill(&self) {
+        #[cfg(unix)]
+        self.tree.kill_session();
+        #[cfg(windows)]
         self.tree.kill();
         self.process.kill();
     }
@@ -575,6 +578,43 @@ mod tests {
             assert!(
                 started.elapsed() < Duration::from_secs(10),
                 "{pid} outlived its terminal"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_kill_ends_the_jobs_its_shell_put_in_the_background() {
+        // `set -m` turns job control on, as an interactive shell has it: each job runs in a
+        // process group of its own, which closing the terminal doesn't signal.
+        let dir = tempfile::tempdir().unwrap();
+        let script = "set -m; sleep 60 & echo job $! shell $$ up; wait";
+        let env = crate::process::allowed_env();
+        let pty = Pty::spawn("/bin/sh", &["-c", script], dir.path(), &env, SIZE).unwrap();
+        let seen = read_until(&pty, " up");
+        let pids: Vec<u32> = seen
+            .rsplit("job ")
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .filter_map(|word| word.parse().ok())
+            .collect();
+        let [job, shell] = pids[..] else {
+            panic!("no pids in {seen:?}")
+        };
+        // SAFETY: getpgid only reads the job's process group.
+        let group = unsafe { libc::getpgid(job as libc::pid_t) };
+        assert_ne!(
+            group, shell as libc::pid_t,
+            "the job is in the shell's group"
+        );
+        drop(pty);
+        let started = Instant::now();
+        while alive(job) {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the background job {job} outlived its terminal"
             );
             std::thread::sleep(Duration::from_millis(20));
         }
