@@ -81,7 +81,7 @@ pub(crate) fn install() -> Result<(), String> {
         }
         "linux" => {
             let unit = systemd_dir()?.join(UNIT_NAME);
-            write_file(&unit, &systemd_unit(exe, config))?;
+            write_file(&unit, &systemd_unit(exe, config, install_path().as_deref()))?;
             command("systemctl", &["--user", "daemon-reload"])?;
             command("systemctl", &["--user", "enable", "--now", UNIT_NAME])?;
             println!(
@@ -95,7 +95,10 @@ pub(crate) fn install() -> Result<(), String> {
         "macos" => {
             let plist = agent_path()?;
             let log = home()?.join("Library/Logs/director-machine.log");
-            write_file(&plist, &launchd_plist(exe, config, plain_path(&log)?))?;
+            write_file(
+                &plist,
+                &launchd_plist(exe, config, plain_path(&log)?, install_path().as_deref()),
+            )?;
             let domain = format!("gui/{}", user_id()?);
             // Loaded already, from an earlier install: it is replaced.
             let _ = command(
@@ -176,12 +179,24 @@ pub(crate) fn uninstall() -> Result<(), String> {
     }
 }
 
-/// The unit `install` writes on Linux: `run` with the config at `config`, restarted 10 s after a
-/// failure.
-fn systemd_unit(exe: &str, config: &str) -> String {
+/// The installing shell's `PATH`, for the service to run with: a service manager starts it with a
+/// bare one, without Homebrew, `npx` or the user's `claude`. None if it is unset, isn't Unicode or
+/// holds a control character (a line break would end a unit file's line).
+fn install_path() -> Option<String> {
+    std::env::var("PATH")
+        .ok()
+        .filter(|path| !path.is_empty() && !path.chars().any(char::is_control))
+}
+
+/// The unit `install` writes on Linux: `run` with the config at `config` and `path` as its PATH
+/// (if any), restarted 10 s after a failure.
+fn systemd_unit(exe: &str, config: &str, path: Option<&str>) -> String {
     // `$` starts a variable in a command line only.
     let exe = systemd_quote(&exe.replace('$', "$$"));
     let config = systemd_quote(&format!("DIRECTOR_MACHINE_CONFIG={config}"));
+    let path = path
+        .map(|path| format!("Environment={}\n", systemd_quote(&format!("PATH={path}"))))
+        .unwrap_or_default();
     format!(
         "[Unit]\n\
          Description=Director machine: serves this computer to a Director server\n\
@@ -189,6 +204,7 @@ fn systemd_unit(exe: &str, config: &str) -> String {
          [Service]\n\
          ExecStart={exe} run\n\
          Environment={config}\n\
+         {path}\
          Restart=on-failure\n\
          RestartSec=10\n\
          \n\
@@ -206,10 +222,18 @@ fn systemd_quote(value: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-/// The agent `install` writes on macOS: `run` with the config at `config`, its output in `log`,
-/// started again only after an exit that isn't 0.
-fn launchd_plist(exe: &str, config: &str, log: &str) -> String {
+/// The agent `install` writes on macOS: `run` with the config at `config` and `path` as its PATH
+/// (if any), its output in `log`, started again only after an exit that isn't 0.
+fn launchd_plist(exe: &str, config: &str, log: &str, path: Option<&str>) -> String {
     let [exe, config, log] = [exe, config, log].map(xml_escape);
+    let path = path
+        .map(|path| {
+            format!(
+                "\t\t<key>PATH</key>\n\t\t<string>{}</string>\n",
+                xml_escape(path)
+            )
+        })
+        .unwrap_or_default();
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -226,7 +250,7 @@ fn launchd_plist(exe: &str, config: &str, log: &str) -> String {
 	<dict>
 		<key>DIRECTOR_MACHINE_CONFIG</key>
 		<string>{config}</string>
-	</dict>
+{path}	</dict>
 	<key>RunAtLoad</key>
 	<true/>
 	<key>KeepAlive</key>
@@ -619,6 +643,11 @@ mod tests {
         let unit = systemd_unit(
             "/home/ann/bin/director-machine",
             "/home/ann/.config/director/machine.json",
+            Some("/opt/homebrew/bin:/usr/bin"),
+        );
+        assert!(
+            unit.contains("\nEnvironment=\"PATH=/opt/homebrew/bin:/usr/bin\"\n"),
+            "{unit}"
         );
         assert!(
             unit.contains("\nExecStart=\"/home/ann/bin/director-machine\" run\n"),
@@ -636,7 +665,12 @@ mod tests {
         );
         assert!(unit.contains("\nWantedBy=default.target\n"), "{unit}");
         // A path's quotes, backslashes, specifiers and (in the command) variables stay literal.
-        let odd = systemd_unit(r#"/opt/my "odd" \dir/100%/$HOME/dm"#, "/c/50%/$x.json");
+        let odd = systemd_unit(
+            r#"/opt/my "odd" \dir/100%/$HOME/dm"#,
+            "/c/50%/$x.json",
+            None,
+        );
+        assert!(!odd.contains("PATH="), "{odd}");
         assert!(
             odd.contains(r#"ExecStart="/opt/my \"odd\" \\dir/100%%/$$HOME/dm" run"#),
             "{odd}"
@@ -653,8 +687,10 @@ mod tests {
             "/Users/ann/bin/director-machine",
             "/Users/ann/.config/director/machine.json",
             "/Users/ann/Library/Logs/director-machine.log",
+            Some("/opt/homebrew/bin:/usr/bin"),
         );
         for part in [
+            "<key>PATH</key>\n\t\t<string>/opt/homebrew/bin:/usr/bin</string>",
             "<key>Label</key>\n\t<string>com.director.machine</string>",
             "<string>/Users/ann/bin/director-machine</string>\n\t\t<string>run</string>",
             "<key>DIRECTOR_MACHINE_CONFIG</key>\n\t\t<string>/Users/ann/.config/director/machine.json</string>",
@@ -664,7 +700,22 @@ mod tests {
         ] {
             assert!(plist.contains(part), "{part}\n{plist}");
         }
-        let odd = launchd_plist("/Apps/R&D <x>/dm", "/c/'q'.json", "/l");
+        let odd = launchd_plist(
+            "/Apps/R&D <x>/dm",
+            "/c/'q'.json",
+            "/l",
+            Some(r#"/a&b:/c"d:/100%"#),
+        );
+        assert!(
+            odd.contains("<string>/a&amp;b:/c&quot;d:/100%</string>"),
+            "{odd}"
+        );
+        let unit = systemd_unit("/dm", "/c", Some(r#"/a&b:/c"d:/100%"#));
+        assert!(
+            unit.contains(r#"Environment="PATH=/a&b:/c\"d:/100%%""#),
+            "{unit}"
+        );
+        assert!(!launchd_plist("/dm", "/c", "/l", None).contains("PATH"));
         assert!(
             odd.contains("<string>/Apps/R&amp;D &lt;x&gt;/dm</string>"),
             "{odd}"
