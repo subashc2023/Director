@@ -422,20 +422,21 @@ mod sys {
         (rows, cols): (u16, u16),
     ) -> io::Result<Spawned> {
         let (mut master, mut slave) = (-1, -1);
-        let size = libc::winsize {
+        let mut size = libc::winsize {
             ws_row: rows,
             ws_col: cols,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
         // SAFETY: openpty fills two fds this function then owns; the rest are null or a local.
+        // The last two are `*mut` on macOS and `*const` on Linux; `*mut` fits both.
         let opened = unsafe {
             libc::openpty(
                 &mut master,
                 &mut slave,
                 std::ptr::null_mut(),
-                std::ptr::null(),
-                &size,
+                std::ptr::null_mut(),
+                &raw mut size,
             )
         };
         if opened != 0 {
