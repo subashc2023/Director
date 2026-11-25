@@ -1,8 +1,8 @@
 //! How this program starts and stops the programs it runs for a chat or its owner (shell
 //! commands, Python kernels, MCP servers, coding CLIs): what they inherit (`allowed_env`), how
 //! they start (`sandboxed`), and how everything they started is killed (`Tree`, `KillOnDrop`).
-//! A terminal's shell starts in `pty`, which has its own way of starting (`setsid`) and uses `Tree`
-//! to stop it.
+//! A terminal's shell starts in `pty`, which has its own way of starting (`setsid`) and stops it
+//! with `Tree::kill_session` on Unix, background jobs included.
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -198,6 +198,67 @@ impl Tree {
             libc::kill(-self.group, libc::SIGKILL);
         }
     }
+
+    /// `kill`, and every other process in the session the group's leader also leads (`setsid`,
+    /// as a terminal's shell does), whatever its group: a shell with job control puts each job in
+    /// a group of its own. A process that started a session of its own is out of reach.
+    pub(crate) fn kill_session(&self) {
+        self.kill();
+        let mut killed = Vec::new();
+        // A process can start another between the listing and its kill; a few passes take those.
+        for _ in 0..4 {
+            let found: Vec<libc::pid_t> = all_pids()
+                .into_iter()
+                // SAFETY: getsid only reads a process's session; -1 (gone) matches no session.
+                .filter(|pid| !killed.contains(pid) && unsafe { libc::getsid(*pid) } == self.group)
+                .collect();
+            if found.is_empty() {
+                return;
+            }
+            for pid in &found {
+                // SAFETY: signals a process of that session. A failure (it's gone) is fine.
+                unsafe {
+                    libc::kill(*pid, libc::SIGKILL);
+                }
+            }
+            killed.extend(found);
+        }
+    }
+}
+
+/// Every running process's id.
+#[cfg(target_os = "linux")]
+fn all_pids() -> Vec<libc::pid_t> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .collect()
+}
+
+/// Every running process's id.
+#[cfg(target_os = "macos")]
+fn all_pids() -> Vec<libc::pid_t> {
+    // SAFETY: a null buffer asks only for the count.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    let Ok(count) = usize::try_from(count) else {
+        return Vec::new();
+    };
+    // Room for the processes started since the count.
+    let mut pids: Vec<libc::pid_t> = vec![0; count + 64];
+    let bytes = libc::c_int::try_from(pids.len() * size_of::<libc::pid_t>()).unwrap_or(0);
+    // SAFETY: `pids` holds `bytes` bytes, which the call fills with at most that many.
+    let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    pids.truncate(usize::try_from(listed).unwrap_or(0));
+    pids
+}
+
+/// Every running process's id: none on a Unix this program doesn't list them on, where
+/// `kill_session` takes only the leader's group.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn all_pids() -> Vec<libc::pid_t> {
+    Vec::new()
 }
 
 /// A process tree, killed when dropped, however its owner ends.
