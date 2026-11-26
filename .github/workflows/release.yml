@@ -1,0 +1,240 @@
+# Builds a release in CI, as scripts/release-linux.ps1 does on the Windows PC (plans/ci-releases.md).
+# `gh workflow run release.yml` builds the tip of main, and `-f commit=<sha>` a commit of main whose
+# CI passed. The result is a draft GitHub release with the tarball and its sum; publishing it once
+# the deploy is healthy makes the tag (docs/hosting.md). A pull request that changes the build runs
+# it too, without making a release.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: A commit of main (its tip if empty)
+        required: false
+        default: ""
+  pull_request:
+    paths:
+      - scripts/release-image
+      - scripts/release-linux.sh
+      - scripts/build-machine-windows.ps1
+      - scripts/smoke-release.sh
+      - .github/workflows/release.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+# bash -eo pipefail, so a failed command in a pipe fails the step.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  gate:
+    name: Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      sha: ${{ steps.gate.outputs.sha }}
+      name: ${{ steps.gate.outputs.name }}
+      reuse_from: ${{ steps.gate.outputs.reuse_from }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          COMMIT: ${{ inputs.commit }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          if [[ $EVENT == workflow_dispatch ]]; then
+            # A run started on a branch would use that branch's copy of this file.
+            [[ $GITHUB_REF == refs/heads/main ]] || fail "run it on main, not $GITHUB_REF_NAME"
+            sha=$(git rev-parse --verify --quiet "${COMMIT:-origin/main}^{commit}") || fail "no commit $COMMIT"
+            git merge-base --is-ancestor "$sha" origin/main || fail "$sha isn't on main"
+            # CI's run of exactly this commit, pushed to main.
+            passed=$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?head_sha=$sha&branch=main&event=push&status=success" --jq .total_count)
+            [[ $passed -gt 0 ]] || fail "CI hasn't passed on $sha"
+          else
+            sha=$PR_HEAD
+          fi
+          git checkout --quiet --detach "$sha"
+          version=$(cargo +stable metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "directord") | .version')
+          name=director-$version-$(git rev-parse --short=10 "$sha")
+          if git rev-parse --verify --quiet "refs/tags/$name" > /dev/null; then fail "$name is already released"; fi
+          # An unchanged machine program keeps its bytes, so machines don't all go Out of date: when
+          # nothing its builds read changed since the last published release, they're reused.
+          base=$(gh release list --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // empty')
+          reuse_from= builds="built new"
+          if [[ -n $base ]] && git diff --quiet "refs/tags/$base" "$sha" -- \
+              crates/director-machine Cargo.toml Cargo.lock rust-toolchain.toml .cargo \
+              scripts/release-image scripts/release-linux.sh scripts/build-machine-windows.ps1 \
+              .github/workflows/release.yml; then
+            reuse_from=$base builds="reused from $base"
+          fi
+          { echo "sha=$sha"; echo "name=$name"; echo "reuse_from=$reuse_from"; } >> "$GITHUB_OUTPUT"
+          echo "$name: machine builds $builds" >> "$GITHUB_STEP_SUMMARY"
+
+  windows:
+    name: director-machine (Windows)
+    needs: gate
+    if: needs.gate.outputs.reuse_from == ''
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          persist-credentials: false
+      - name: Rust, at the version rust-toolchain.toml names
+        run: rustup toolchain install && rustc -V
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ". -> target/release-windows"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: ./scripts/build-machine-windows.ps1 -Out "$env:RUNNER_TEMP\machines"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: machine-windows
+          path: ${{ runner.temp }}/machines/
+          if-no-files-found: error
+          retention-days: 1
+
+  linux:
+    name: Linux release
+    needs: [gate, windows]
+    # After the Windows build, or without it when the machine builds are reused.
+    if: ${{ !cancelled() && needs.gate.result == 'success' && (needs.windows.result == 'success' || needs.windows.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          cache: true
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+      - name: The web build, from the lockfile
+        run: pnpm install --frozen-lockfile && pnpm --filter @director/web build
+      - name: The Windows build
+        if: needs.gate.outputs.reuse_from == ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: machine-windows
+          path: ${{ runner.temp }}/machines
+      - name: The machine builds of ${{ needs.gate.outputs.reuse_from }}
+        if: needs.gate.outputs.reuse_from != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BASE: ${{ needs.gate.outputs.reuse_from }}
+        run: |
+          cd "$RUNNER_TEMP"
+          gh release download "$BASE" -p "$BASE-linux-x86_64.tar.gz*" -D base
+          (cd base && sha256sum -c "$BASE-linux-x86_64.tar.gz.sha256")
+          tar -xzf "base/$BASE-linux-x86_64.tar.gz" -C base "$BASE/downloads"
+          mkdir -p machines && cp "base/$BASE/downloads/"* machines/
+          sha256sum machines/*
+      # The crates and the build, kept between releases as the Windows PC's Docker volumes keep
+      # them. Only main writes the cache.
+      - id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/cargo-registry
+            ${{ runner.temp }}/target
+          key: release-linux-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'scripts/release-image') }}
+          restore-keys: release-linux-
+      - name: The release, in the pinned image
+        env:
+          NAME: ${{ needs.gate.outputs.name }}
+        run: |
+          mkdir -p "$RUNNER_TEMP"/{cargo-registry,target,out}
+          docker run --rm \
+            -v "$PWD:/src:ro" \
+            -v "$RUNNER_TEMP/cargo-registry:/usr/local/cargo/registry" \
+            -v "$RUNNER_TEMP/target:/target" \
+            -v "$RUNNER_TEMP/out:/out" \
+            -v "$RUNNER_TEMP/machines:/machines:ro" \
+            -w /src "$(cat scripts/release-image)" bash scripts/release-linux.sh "$NAME"
+          tar -tzvf "$RUNNER_TEMP/out/$NAME-linux-x86_64.tar.gz" | grep -E "/(directord|downloads/.+)$"
+      - if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/cargo-registry
+            ${{ runner.temp }}/target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      # Debian 13, as the server runs, with only the CA certificates installed: the machine
+      # program runs, and directord starts and answers /api/health.
+      - name: The release, run in plain Debian
+        timeout-minutes: 5
+        env:
+          NAME: ${{ needs.gate.outputs.name }}
+        run: |
+          docker run --rm -v "$PWD/scripts:/scripts:ro" -v "$RUNNER_TEMP/out:/out:ro" \
+            debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 \
+            bash /scripts/smoke-release.sh "$NAME"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          retention-days: 1
+
+  draft:
+    name: Draft release
+    needs: [gate, linux]
+    # Stated in full: the implied success() is false when the Windows job was skipped, though
+    # linux doesn't need it to have run.
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.gate.result == 'success' && needs.linux.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The only job that can write to the repo, and it runs nothing from the checkout or the build.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NAME: ${{ needs.gate.outputs.name }}
+          SHA: ${{ needs.gate.outputs.sha }}
+          BASE: ${{ needs.gate.outputs.reuse_from }}
+        run: |
+          # A draft has no tag, so the gate couldn't see one.
+          if gh release view "$NAME" > /dev/null 2>&1; then
+            echo "::error::$NAME already has a release, perhaps a draft"; exit 1
+          fi
+          if [[ -n $BASE ]]; then
+            notes="The machine builds are $BASE's: the machine program is unchanged since."
+          else
+            notes="The machine builds are new."
+          fi
+          gh release create "$NAME" release/* --draft --target "$SHA" --title "$NAME" --notes "$notes" --generate-notes
+          echo "Draft: $(gh release view "$NAME" --json url --jq .url)" >> "$GITHUB_STEP_SUMMARY"

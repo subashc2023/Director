@@ -272,7 +272,7 @@ One plan each, after CI exists, so each refactor is checked on all three platfor
     team-stream.ts:39).
   - The `ShellContext` in shell-state.tsx split by concern.
   - app.css (4,130 lines) split by area.
-- **Releases built in CI,** from pick 4.
+- **Releases built in CI,** from pick 4: plans/ci-releases.md.
 - **Signed releases,** if pick 6 goes the other way.
 
 ## Considered, and left alone
