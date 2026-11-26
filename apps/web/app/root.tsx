@@ -8,6 +8,7 @@ import {
   ScrollRestoration,
 } from "react-router";
 import type { Route } from "./+types/root";
+import { Dialogs } from "./dialogs";
 // Imported for its side effect too: it puts the saved theme on <html> before the first render.
 import "./prefs";
 import "./app.css";
@@ -35,7 +36,12 @@ export function Layout({ children }: { children: ReactNode }) {
 }
 
 export default function App() {
-  return <Outlet />;
+  return (
+    <>
+      <Outlet />
+      <Dialogs />
+    </>
+  );
 }
 
 export function HydrateFallback() {
