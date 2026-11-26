@@ -24,7 +24,7 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [autopilot](autopilot.md) | done; deployed as director-0.1.0-97df016dff | ARCHITECTURE: The sentinel (Autopilot) |
 | [chat-attachments](chat-attachments.md) | done; deployed as director-0.1.0-7386cdb7fd | ARCHITECTURE: The chat (Files), Providers and models (Files), Security and access (files attached to chats), The web app; README; hosting (backups) |
 | [cheap-compaction](cheap-compaction.md) | done; deployed as director-0.1.0-be1a138f13 | ARCHITECTURE: The chat (compaction) |
-| [ci-releases](ci-releases.md) | active: steps 1–6 merged and deployed as director-0.1.0-2331e1f6b6; step 7 on branch `mac-build` | hosting (On a Linux server); machines (Getting the program) |
+| [ci-releases](ci-releases.md) | done; deployed as director-0.1.0-021b1c3950. Three checks wait: reusing machine builds, a Mac's download, release-linux.ps1 on the Windows PC | hosting (On a Linux server); machines (Getting the program) |
 | [cleanup](cleanup.md) | done; deployed 2026-11-19 as director-0.1.0-08b6b987b1 | Each doc as it lands; this run restructured ARCHITECTURE and split the README |
 | [compaction-warnings](compaction-warnings.md) | done; deployed with cheap-compaction | ARCHITECTURE: The chat (the context window) |
 | [direct-providers](direct-providers.md) | done | ARCHITECTURE: Providers and models |

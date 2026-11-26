@@ -1,7 +1,9 @@
 # Releases built in CI
 
-Status: approved 2026-11-25 with every pick as written; being built on branch `ci-releases`.
-Nothing is pushed or run on GitHub yet.
+Status: approved 2026-11-25 with every pick as written; done 2026-11-26. Steps 1 to 7 reached
+`main` in pull requests 5, 6 and 7, and director-0.1.0-021b1c3950 is deployed and published.
+Three checks wait for later (Progress): the first reuse of machine builds, a Mac's download from
+the server, and a run of release-linux.ps1 on the Windows PC.
 
 The repo cleanup tagged each deploy, and its pick 4 left building releases in CI to a plan of its
 own. This is that plan. Today a release needs the Windows PC. This plan moves the build to GitHub
@@ -317,3 +319,14 @@ in a pull request. Running the workflow, and deploying, wait for your OK.
     unnoticed, is why the script pins and checks it.
   - **Left:** once a release with it is deployed, a Mac downloads it from the server, and
     `director-machine version` names `macos-aarch64` and the sum the server lists.
+- 2026-11-26: pull request 7 was merged (021b1c3), and its release, `director-0.1.0-021b1c3950`,
+  took 16 min: Windows in 3 min, the Mac in 2, and Linux in 13 without a cache. It built
+  every machine program, since the last release had no Mac build. The Linux cache saved this time
+  (440 MiB). The tarball's Mac build ran here: it needs macOS 11, its signature verified, and
+  `version` named `macos-aarch64` and the file's sum. Deployed from this Mac over SSH and
+  published as the latest release; the server's copy has the same sum. Left for later:
+  - **A Mac's download from the server.** It needs a sign-in or a join code: yours, when you next
+    add a Mac.
+  - **The first reuse of machine builds** (pick 4): the next release whose machine program hasn't
+    changed.
+  - **release-linux.ps1 on the Windows PC** (step 1), once its clone has the rename commands.
