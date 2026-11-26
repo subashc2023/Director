@@ -1,6 +1,7 @@
 # One definition per tool
 
-Status: drafted 2026-11-26; not approved.
+Status: approved 2026-11-26 with every pick as written; being built on branch
+`tool-definitions`.
 
 The repo cleanup's Next plans list says adding a tool means editing the `Tool` enum, `TOOLSETS`,
 `WRITING_TOOLS`, `SUMMARIES`, a `*_specs` function and the dispatch, and that a mismatch shows
@@ -223,4 +224,4 @@ Nothing here needs a deploy. The `tasks` icon shows in the Tools tab with the ne
 ## Progress
 
 - 2026-11-26: drafted from tools.rs, chat/tool_calls.rs and a search of every other file that
-  names a tool. Not approved.
+  names a tool. Approved the same day with every pick as written.
