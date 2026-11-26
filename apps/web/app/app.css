@@ -1568,13 +1568,22 @@ main[data-fill] {
   color: var(--fg-muted);
 }
 
-/* A row with a name on the left and its controls on the right: "All tools", a toolset, a tool. */
+/*
+ * A row with a name on the left and its controls on the right: "All tools", a toolset, a tool.
+ * When both don't fit, the controls wrap under the name, still on the right, rather than squeeze
+ * the name to a letter or two a line.
+ */
 .tool-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-4);
+  gap: var(--space-2) var(--space-4);
   min-width: 0;
+}
+
+.tool-head > .segmented {
+  margin-left: auto;
 }
 
 .tool-head.all {
