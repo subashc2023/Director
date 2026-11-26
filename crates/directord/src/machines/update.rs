@@ -22,7 +22,8 @@ pub enum Program {
     /// Its program doesn't say which build it is, so this server can't update it: it couldn't
     /// read its own file (it logs why).
     Unknown,
-    /// This server offers no build for it: macOS, Linux on ARM, or a server without downloads.
+    /// This server offers no build for it: Linux on ARM, an Intel Mac, a Mac when its release has
+    /// no Mac build, or a server without downloads.
     NoBuild,
 }
 
@@ -67,17 +68,21 @@ pub enum DownloadTarget {
     /// For x86_64 Windows.
     #[serde(rename = "windows-x86_64")]
     WindowsX86_64,
+    /// For macOS on Apple silicon.
+    #[serde(rename = "macos-aarch64")]
+    MacosAarch64,
 }
 
 impl DownloadTarget {
     /// In the order `MachineList::downloads` lists them.
-    pub const ALL: [Self; 2] = [Self::LinuxX86_64, Self::WindowsX86_64];
+    pub const ALL: [Self; 3] = [Self::LinuxX86_64, Self::WindowsX86_64, Self::MacosAarch64];
 
     /// Its name, as in its URL and in a machine's `Build::target`.
     fn name(self) -> &'static str {
         match self {
             Self::LinuxX86_64 => "linux-x86_64",
             Self::WindowsX86_64 => "windows-x86_64",
+            Self::MacosAarch64 => "macos-aarch64",
         }
     }
 
@@ -86,6 +91,7 @@ impl DownloadTarget {
         match self {
             Self::LinuxX86_64 => "linux",
             Self::WindowsX86_64 => "windows",
+            Self::MacosAarch64 => "macos",
         }
     }
 
@@ -94,13 +100,14 @@ impl DownloadTarget {
         match self {
             Self::LinuxX86_64 => "director-machine-linux-x86_64",
             Self::WindowsX86_64 => "director-machine-windows-x86_64.exe",
+            Self::MacosAarch64 => "director-machine-macos-aarch64",
         }
     }
 
     /// The name it downloads as: the program the join command runs.
     fn saved_as(self) -> &'static str {
         match self {
-            Self::LinuxX86_64 => "director-machine",
+            Self::LinuxX86_64 | Self::MacosAarch64 => "director-machine",
             Self::WindowsX86_64 => "director-machine.exe",
         }
     }
@@ -372,7 +379,7 @@ mod tests {
             ),
             ("linux", None, Program::Unknown),
             ("windows", None, Program::Unknown),
-            // Nothing offered for its target, however it reports.
+            // Nothing offered for its target, however it reports: this release has no Mac build.
             (
                 "macos",
                 Some(build("macos-aarch64", "aa")),
@@ -401,6 +408,21 @@ mod tests {
         );
         assert_eq!(program_of("windows", None, &linux), Program::NoBuild);
         assert_eq!(program_of("linux", None, &[]), Program::NoBuild);
+        // A release with a Mac build: a Mac on Apple silicon compares with it, an Intel Mac has
+        // none.
+        let with_mac = [
+            download(DownloadTarget::LinuxX86_64, "aa"),
+            download(DownloadTarget::MacosAarch64, "cc"),
+        ];
+        for (build, program) in [
+            (Some(build("macos-aarch64", "cc")), Program::Same),
+            (Some(build("macos-aarch64", "aa")), Program::Differs),
+            (Some(build("macos-x86_64", "cc")), Program::NoBuild),
+            (None, Program::Unknown),
+        ] {
+            let shown = program_of("macos", build.as_ref(), &with_mac);
+            assert_eq!(shown, program, "{build:?}");
+        }
         // A target's name is its URL's, and starts with its OS.
         for target in DownloadTarget::ALL {
             assert_eq!(serde_json::to_value(target).unwrap(), target.name());

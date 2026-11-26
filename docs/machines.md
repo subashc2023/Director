@@ -73,9 +73,10 @@ version.
 - **A program from the server is the server's choice** (see [The lock](#the-lock)).
 
 **For the operator.** A release's `downloads/` folder, beside `directord`, holds the builds:
-`director-machine-linux-x86_64` and `director-machine-windows-x86_64.exe`. The server offers
-whichever are there:
-- at `/api/machines/download/linux-x86_64` and `/api/machines/download/windows-x86_64`;
+`director-machine-linux-x86_64`, `director-machine-windows-x86_64.exe` and
+`director-machine-macos-aarch64` (no release carries the Mac one yet). The server offers whichever
+are there:
+- at `/api/machines/download/<target>`: `linux-x86_64`, `windows-x86_64` or `macos-aarch64`;
 - to a signed-in account, or, without a login, to a join code that's neither used nor expired,
   sent as `Authorization: Bearer <code>`. The download doesn't use the code up.
 

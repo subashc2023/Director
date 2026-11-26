@@ -4,4 +4,4 @@
  * A `director-machine` build this server offers (`GET /api/machines/download/{target}`): a file
  * in a release's `downloads/` folder, beside the running `directord`.
  */
-export type DownloadTarget = "linux-x86_64" | "windows-x86_64";
+export type DownloadTarget = "linux-x86_64" | "windows-x86_64" | "macos-aarch64";

@@ -271,3 +271,22 @@ in a pull request. Running the workflow, and deploying, wait for your OK.
   wrong sum, a crash, a 500 and a damaged tarball. Its first real run found that directord
   doesn't start without the system's CA certificates (its HTTP clients load them), so the
   container installs `ca-certificates`, which the server has from install.sh's curl.
+- 2026-11-25: the Release run after that fix passed: the tarball's sum matched, the Linux
+  `director-machine version` named its own sum, and `directord` answered within a second.
+- 2026-11-25: step 6 on branch `mac-target`, on top of `ci-releases`, since this plan is only
+  there.
+  - `macos-aarch64` is what `director-machine` calls itself on an Apple silicon Mac (OS and
+    architecture, as Rust names them), so an update compares it as it does the others. Its file is
+    `director-machine-macos-aarch64` and it downloads as `director-machine`: step 7 packs it under
+    that name.
+  - The page guesses it for any Mac browser, since they all say "Intel Mac OS X" and every new Mac
+    since 2023 is Apple silicon. The label says Apple silicon, so an Intel Mac's owner sees it
+    isn't theirs. Its join command is Linux's.
+  - docs/machines.md's paragraph for the operator lists the file. Where a Mac gets it waits for
+    step 7.
+  - Checked here: the tests, then a server on another port with this Mac's debug build in
+    `downloads/`. It listed `macos-aarch64`, the page put it first for this browser, and the
+    command's download line fetched it with the join code. `./director-machine version` named
+    `macos-aarch64` and the file's sum. curl left no quarantine mark and the linker signs the
+    build (ad hoc), so it ran without Gatekeeper stepping in. A browser's download is
+    quarantined, which step 7's docs should cover.

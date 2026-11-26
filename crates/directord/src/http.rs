@@ -1676,13 +1676,15 @@ mod tests {
         );
     }
 
-    /// A folder holding both `director-machine` builds, as a release's `downloads/` does.
-    fn both_builds() -> tempfile::TempDir {
+    /// A folder holding every `director-machine` build, as a release's `downloads/` does.
+    fn all_builds() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let linux = dir.path().join("director-machine-linux-x86_64");
         std::fs::write(linux, "linux build").unwrap();
         let windows = dir.path().join("director-machine-windows-x86_64.exe");
         std::fs::write(windows, "windows build").unwrap();
+        let mac = dir.path().join("director-machine-macos-aarch64");
+        std::fs::write(mac, "mac build").unwrap();
         dir
     }
 
@@ -1691,8 +1693,8 @@ mod tests {
     /// public limit, 10 a minute, and every request here is this computer's: stay under it.)
     #[tokio::test]
     async fn machine_builds_are_listed_and_download_for_a_login() {
-        let both = both_builds();
-        let state = state_offering(&[], None, SignUpRule::Closed, Some(both.path()));
+        let builds = all_builds();
+        let state = state_offering(&[], None, SignUpRule::Closed, Some(builds.path()));
         let app = router(state, None).unwrap();
         let cookie = sign_up_as(&app, EMAIL).await;
         let login = [("cookie", cookie.as_str())];
@@ -1701,11 +1703,12 @@ mod tests {
         let (status, _, body) =
             send_with(&app, Method::GET, "/api/machines", HOST, &login, None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        let offered = json!(["linux-x86_64", "windows-x86_64"]);
+        let offered = json!(["linux-x86_64", "windows-x86_64", "macos-aarch64"]);
         assert_eq!(json_of(&body)["downloads"], offered);
         for (target, bytes, name) in [
             ("linux-x86_64", "linux build", "director-machine"),
             ("windows-x86_64", "windows build", "director-machine.exe"),
+            ("macos-aarch64", "mac build", "director-machine"),
         ] {
             let uri = format!("/api/machines/download/{target}");
             let (status, headers, body) =
@@ -1730,11 +1733,10 @@ mod tests {
             assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
         }
 
-        // A folder without the Windows build offers Linux alone; without the folder, none.
+        // A folder with only the Linux build offers it alone; without the folder, none.
         let linux_only = tempfile::tempdir().unwrap();
         let linux = linux_only.path().join("director-machine-linux-x86_64");
         std::fs::write(linux, "linux build").unwrap();
-        let uri = "/api/machines/download/windows-x86_64";
         for (downloads, offered) in [
             (Some(linux_only.path()), json!(["linux-x86_64"])),
             (None, json!([])),
@@ -1743,8 +1745,11 @@ mod tests {
             let app = signed_in_over(router(state, None).unwrap()).await;
             let (_, body) = send(&app, Method::GET, "/api/machines", HOST, None).await;
             assert_eq!(json_of(&body)["downloads"], offered, "{downloads:?}");
-            let (status, _) = send(&app, Method::GET, uri, HOST, None).await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{downloads:?}");
+            for target in ["windows-x86_64", "macos-aarch64"] {
+                let uri = format!("/api/machines/download/{target}");
+                let (status, _) = send(&app, Method::GET, &uri, HOST, None).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{downloads:?} {target}");
+            }
         }
     }
 
@@ -1753,8 +1758,8 @@ mod tests {
     /// code it then joins with. (Under the public limit, as above.)
     #[tokio::test]
     async fn machine_builds_download_without_a_login_for_a_live_join_code() {
-        let both = both_builds();
-        let state = state_offering(&[], None, SignUpRule::Closed, Some(both.path()));
+        let builds = all_builds();
+        let state = state_offering(&[], None, SignUpRule::Closed, Some(builds.path()));
         let db = state.db.clone();
         let app = router(state, None).unwrap();
         let cookie = sign_up_as(&app, EMAIL).await;
@@ -1818,7 +1823,7 @@ mod tests {
     /// one address don't run into sign-ins' limit.
     #[tokio::test]
     async fn a_machine_downloads_its_update_with_its_token_alone() {
-        let both = both_builds();
+        let builds = all_builds();
         let token = "cd".repeat(32);
         let add_machine = |db: Db| {
             let token_hash = auth::hash_token(&token);
@@ -1839,7 +1844,7 @@ mod tests {
         let machine = [("authorization", bearer.as_str())];
 
         // On a server without a public URL: the token gets each build, and nothing else does.
-        let state = state_offering(&[], None, SignUpRule::Closed, Some(both.path()));
+        let state = state_offering(&[], None, SignUpRule::Closed, Some(builds.path()));
         let db = state.db.clone();
         let app = router(state, None).unwrap();
         // First: with sign-up closed, only the first account may sign up.
@@ -1848,6 +1853,7 @@ mod tests {
         for (target, bytes) in [
             ("linux-x86_64", "linux build"),
             ("windows-x86_64", "windows build"),
+            ("macos-aarch64", "mac build"),
         ] {
             let uri = format!("/api/machine/download/{target}");
             let (status, _, body) = send_with(&app, Method::GET, &uri, HOST, &machine, None).await;
@@ -1871,7 +1877,7 @@ mod tests {
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{headers:?}");
         }
         for uri in [
-            "/api/machine/download/macos-aarch64",
+            "/api/machine/download/linux-aarch64",
             "/api/machine/download/..%2Fdirector-machine-linux-x86_64",
         ] {
             let (status, _, _) = send_with(&app, Method::GET, uri, HOST, &machine, None).await;
@@ -1881,7 +1887,7 @@ mod tests {
         // Behind the proxy, one address downloads past the public limit, and its sign-ins
         // aren't held up by it.
         let hosted = Some(PublicUrl::parse(PUBLIC_URL).unwrap());
-        let state = state_offering(&[], hosted, SignUpRule::Closed, Some(both.path()));
+        let state = state_offering(&[], hosted, SignUpRule::Closed, Some(builds.path()));
         add_machine(state.db.clone()).await;
         let app = router(state, None).unwrap();
         let from = [
@@ -1910,12 +1916,12 @@ mod tests {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
 
-        let both = both_builds();
+        let builds = all_builds();
         let linux = director_machine::update::sha256_of_file(
-            &both.path().join("director-machine-linux-x86_64"),
+            &builds.path().join("director-machine-linux-x86_64"),
         )
         .unwrap();
-        let state = state_offering(&[], None, SignUpRule::Closed, Some(both.path()));
+        let state = state_offering(&[], None, SignUpRule::Closed, Some(builds.path()));
         let db = state.db.clone();
         let app = router(state, None).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
