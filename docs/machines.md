@@ -64,7 +64,12 @@ version.
   certificates (the `ca-certificates` package, which a minimal container may lack). It resolves
   names from `/etc/resolv.conf` itself, so a server reached by an mDNS `.local` name won't
   resolve.
-- **From source,** for a Mac, an ARM computer, or a server that offers no builds:
+- **macOS (Apple silicon):** the build runs on macOS 11 or later and uses only the system's
+  libraries. It's signed by no developer, only ad hoc. The command's download runs as it is, since
+  curl doesn't mark what it saves. A copy downloaded in a browser is marked, and macOS won't run it
+  until you clear the mark: `xattr -d com.apple.quarantine director-machine`, then
+  `chmod +x director-machine`.
+- **From source,** for an Intel Mac, Linux on ARM, or a server that offers no builds:
 
   ```bash
   cargo build --release -p director-machine
@@ -74,8 +79,8 @@ version.
 
 **For the operator.** A release's `downloads/` folder, beside `directord`, holds the builds:
 `director-machine-linux-x86_64`, `director-machine-windows-x86_64.exe` and
-`director-machine-macos-aarch64` (no release carries the Mac one yet). The server offers whichever
-are there:
+`director-machine-macos-aarch64`. The server offers whichever are there (a release built without
+GitHub Actions has no Mac build):
 - at `/api/machines/download/<target>`: `linux-x86_64`, `windows-x86_64` or `macos-aarch64`;
 - to a signed-in account, or, without a login, to a join code that's neither used nor expired,
   sent as `Authorization: Bearer <code>`. The download doesn't use the code up.

@@ -290,3 +290,30 @@ in a pull request. Running the workflow, and deploying, wait for your OK.
     `macos-aarch64` and the file's sum. curl left no quarantine mark and the linker signs the
     build (ad hoc), so it ran without Gatekeeper stepping in. A browser's download is
     quarantined, which step 7's docs should cover.
+- 2026-11-25: steps 3 and 5. Pull requests 5 and 6 were merged (e9cc72c, 2331e1f), and the first
+  CI release, `director-0.1.0-2331e1f6b6`, built 2331e1f in 18 min: Windows in 9 min and Linux in
+  9 min, both without a cache, and the smoke test passed. No GitHub release existed, so it built
+  every machine program. Its sum and layout checked out on this Mac. It was published as the
+  latest release, which made the tag, but the deploy hadn't run: it went in on 2026-11-26, from
+  this Mac over SSH, since the Windows PC was away. One fault: the Linux cache didn't save.
+  The build container runs as root, tar couldn't read some of the crates it unpacked, and the
+  save only warned. The Windows cache saved.
+- 2026-11-25: step 7 on branch `mac-build`:
+  - **The Linux cache:** the runner takes the container's files back before the save. A pull
+    request never saves, so the next release on `main` shows it.
+  - **The Mac build:** `scripts/build-machine-macos.sh`, run by a `macos-latest` job and skipped
+    with the Windows one when the builds are reused. It refuses a library outside the system's,
+    a linker signature that doesn't verify, and a build that needs a macOS other than 11 (which
+    it pins), and checks that `version` names `macos-aarch64` and the file's sum. On this Mac:
+    47 s, Security, CoreFoundation, libiconv and libSystem only, signed ad hoc.
+  - **A change to pick 4:** builds are reused only from a release that has the Mac build. One
+    from release-linux.ps1 has none, and reusing its builds would leave Macs without one until
+    the machine program changed. The gate reads the last release's tarball for it. Checked with a
+    stub `gh`: the published release (no Mac build, so build), the same with one (reuse), a Mac
+    file outside `downloads/` (build), and a release that can't be downloaded (the gate stops).
+  - **Docs:** docs/machines.md says what a Mac does with the build, including a browser's
+    quarantine mark; docs/hosting.md says the release has it and when it doesn't.
+  - A review found no bugs. Its one risk, that a runner image could raise the macOS floor
+    unnoticed, is why the script pins and checks it.
+  - **Left:** once a release with it is deployed, a Mac downloads it from the server, and
+    `director-machine version` names `macos-aarch64` and the sum the server lists.

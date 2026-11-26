@@ -1,4 +1,5 @@
-# Builds a release in CI, as scripts/release-linux.ps1 does on the Windows PC (plans/ci-releases.md).
+# Builds a release in CI, as scripts/release-linux.ps1 does on the Windows PC, plus the Mac build that
+# only a Mac can make (plans/ci-releases.md).
 # `gh workflow run release.yml` builds the tip of main, and `-f commit=<sha>` a commit of main whose
 # CI passed. The result is a draft GitHub release with the tarball and its sum; publishing it once
 # the deploy is healthy makes the tag (docs/hosting.md). A pull request that changes the build runs
@@ -17,6 +18,7 @@ on:
       - scripts/release-image
       - scripts/release-linux.sh
       - scripts/build-machine-windows.ps1
+      - scripts/build-machine-macos.sh
       - scripts/smoke-release.sh
       - .github/workflows/release.yml
 
@@ -84,8 +86,16 @@ jobs:
           if [[ -n $base ]] && git diff --quiet "refs/tags/$base" "$sha" -- \
               crates/director-machine Cargo.toml Cargo.lock rust-toolchain.toml .cargo \
               scripts/release-image scripts/release-linux.sh scripts/build-machine-windows.ps1 \
+              scripts/build-machine-macos.sh \
               .github/workflows/release.yml; then
-            reuse_from=$base builds="reused from $base"
+            # Only from a release with every build: one from release-linux.ps1 has no Mac build.
+            gh release download "$base" -p "$base-linux-x86_64.tar.gz" -D "$RUNNER_TEMP/base"
+            files=$(tar -tzf "$RUNNER_TEMP/base/$base-linux-x86_64.tar.gz")
+            if grep -qxF "$base/downloads/director-machine-macos-aarch64" <<< "$files"; then
+              reuse_from=$base builds="reused from $base"
+            else
+              builds="built new, since $base has no Mac build"
+            fi
           fi
           { echo "sha=$sha"; echo "name=$name"; echo "reuse_from=$reuse_from"; } >> "$GITHUB_OUTPUT"
           echo "$name: machine builds $builds" >> "$GITHUB_STEP_SUMMARY"
@@ -118,11 +128,36 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  macos:
+    name: director-machine (macOS)
+    needs: gate
+    if: needs.gate.outputs.reuse_from == ''
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          persist-credentials: false
+      - name: Rust, at the version rust-toolchain.toml names
+        run: rustup toolchain install && rustc -V
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ". -> target/release-macos"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: ./scripts/build-machine-macos.sh "$RUNNER_TEMP/machines"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: machine-macos
+          path: ${{ runner.temp }}/machines/
+          if-no-files-found: error
+          retention-days: 1
+
   linux:
     name: Linux release
-    needs: [gate, windows]
-    # After the Windows build, or without it when the machine builds are reused.
-    if: ${{ !cancelled() && needs.gate.result == 'success' && (needs.windows.result == 'success' || needs.windows.result == 'skipped') }}
+    needs: [gate, windows, macos]
+    # After the Windows and Mac builds, or without them when the machine builds are reused.
+    if: ${{ !cancelled() && needs.gate.result == 'success' && (needs.windows.result == 'success' || needs.windows.result == 'skipped') && (needs.macos.result == 'success' || needs.macos.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -143,6 +178,12 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: machine-windows
+          path: ${{ runner.temp }}/machines
+      - name: The Mac build
+        if: needs.gate.outputs.reuse_from == ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: machine-macos
           path: ${{ runner.temp }}/machines
       - name: The machine builds of ${{ needs.gate.outputs.reuse_from }}
         if: needs.gate.outputs.reuse_from != ''
@@ -179,6 +220,8 @@ jobs:
             -v "$RUNNER_TEMP/out:/out" \
             -v "$RUNNER_TEMP/machines:/machines:ro" \
             -w /src "$(cat scripts/release-image)" bash scripts/release-linux.sh "$NAME"
+          # The container wrote as root, and the cache can only save what the runner can read.
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP"/{cargo-registry,target,out}
           tar -tzvf "$RUNNER_TEMP/out/$NAME-linux-x86_64.tar.gz" | grep -E "/(directord|downloads/.+)$"
       - if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -207,8 +250,8 @@ jobs:
   draft:
     name: Draft release
     needs: [gate, linux]
-    # Stated in full: the implied success() is false when the Windows job was skipped, though
-    # linux doesn't need it to have run.
+    # Stated in full: the implied success() is false when the Windows and Mac jobs were skipped,
+    # though linux doesn't need them to have run.
     if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.gate.result == 'success' && needs.linux.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
