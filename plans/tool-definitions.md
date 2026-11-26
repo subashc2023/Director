@@ -225,3 +225,16 @@ Nothing here needs a deploy. The `tasks` icon shows in the Tools tab with the ne
 
 - 2026-11-26: drafted from tools.rs, chat/tool_calls.rs and a search of every other file that
   names a tool. Approved the same day with every pick as written.
+- 2026-11-26: steps 1 to 3 on branch `tool-definitions` (e27606f, cbad333, db9dc8a), with these
+  changes from the steps above:
+  - **The rows skip rustfmt** (`#[rustfmt::skip]` on `TOOLS`, the repo's first). rustfmt puts each
+    argument of a call on a line of its own once they pass 60 characters, which would make each
+    row seven lines.
+  - **`infos()` went.** Once `toolsets()` read the rows, only its test called it.
+  - **The infos test is now `every_tool_keeps_its_name_and_has_a_short_summary`,** since it no
+    longer lists writes.
+  - **The checklist names two more places:** `gate`'s list of machine variants, and
+    `MOST_DIRECTOR_TOOL_CHARS` (chat/prompt.rs), which a new tool's definition can push past.
+  - **Deliberate breakages,** each failing a test: without the `tasks` icon, the icon test fails.
+    With `files_read` marked as writing, the writes test fails, and so did the hard-coded writes
+    list before step 3.
