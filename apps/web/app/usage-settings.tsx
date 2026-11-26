@@ -14,6 +14,7 @@ import type { TeamSpend } from "./bindings/TeamSpend";
 import type { Use } from "./bindings/Use";
 import { ledgerTokens, timeAgo } from "./format";
 import { deleteQuestion, tree } from "./chat-menu";
+import { confirmDialog } from "./dialogs";
 import { formatUsd } from "./money";
 import { useShell } from "./shell-state";
 import { Loaded, useAction, useLoad } from "./load";
@@ -138,10 +139,10 @@ function BiggestChats({ rows, onDeleted }: { rows: ChatSize[]; onDeleted: () => 
   });
   const all = sessions.status === "ready" ? sessions.data : [];
 
-  function remove(row: ChatSize) {
+  async function remove(row: ChatSize) {
     const chat = all.find((session) => session.id === row.session_id);
     const question = chat === undefined ? `Delete "${row.title}"? This can't be undone.` : deleteQuestion(chat, all);
-    if (!window.confirm(question)) return;
+    if (!(await confirmDialog({ message: question, action: "Delete", danger: true }))) return;
     void action.run(async () => {
       await api<void>(`/sessions/${row.session_id}`, { method: "DELETE" });
       // The open chat went with it: show a new one instead.
@@ -178,7 +179,7 @@ function BiggestChats({ rows, onDeleted }: { rows: ChatSize[]; onDeleted: () => 
                 <td className="num">{formatBytes(row.bytes)}</td>
                 <td>{timeAgo(row.updated_at)}</td>
                 <td>
-                  <button type="button" className="danger" disabled={action.pending} onClick={() => remove(row)}>
+                  <button type="button" className="danger" disabled={action.pending} onClick={() => void remove(row)}>
                     Delete
                   </button>
                 </td>
@@ -203,8 +204,9 @@ function BiggestChats({ rows, onDeleted }: { rows: ChatSize[]; onDeleted: () => 
 function DeletedPages({ org, onPurged }: { org: OrgWiki; onPurged: () => void }) {
   const action = useAction(onPurged);
 
-  function purge(page: DeletedPage) {
-    if (!window.confirm(`Delete ${page.path}'s history? This can't be undone.`)) return;
+  async function purge(page: DeletedPage) {
+    const message = `Delete ${page.path}'s history? This can't be undone.`;
+    if (!(await confirmDialog({ message, action: "Delete", danger: true }))) return;
     const query = `path=${encodeURIComponent(page.path)}&revision=${page.revision}&purge=true`;
     void action.run(() => api<void>(`/teams/${page.team_id}/wiki/page?${query}`, { method: "DELETE" }));
   }
@@ -235,7 +237,7 @@ function DeletedPages({ org, onPurged }: { org: OrgWiki; onPurged: () => void })
                 <td className="num">{formatBytes(page.bytes)}</td>
                 <td>{timeAgo(page.deleted_at)}</td>
                 <td>
-                  <button type="button" className="danger" disabled={action.pending} onClick={() => purge(page)}>
+                  <button type="button" className="danger" disabled={action.pending} onClick={() => void purge(page)}>
                     Delete history
                   </button>
                 </td>

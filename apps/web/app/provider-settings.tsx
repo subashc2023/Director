@@ -3,6 +3,7 @@ import { api, json } from "./api";
 import type { KeyInfo } from "./bindings/KeyInfo";
 import type { ProviderInfo } from "./bindings/ProviderInfo";
 import type { ServiceInfo } from "./bindings/ServiceInfo";
+import { confirmDialog } from "./dialogs";
 import { Loaded, useAction, useLoad } from "./load";
 import { OpenRouterPanel } from "./openrouter-panel";
 import { useShell } from "./shell-state";
@@ -111,9 +112,10 @@ function KeyForm({
     return null;
   });
   const removal = useAction(onChange);
-  function remove() {
+  async function remove() {
     const after = info.in_environment ? ` ${info.name} will be used again.` : "";
-    if (!window.confirm(`Remove the ${provider} ${info.label}?${after}`)) return;
+    const message = `Remove the ${provider} ${info.label}?${after}`;
+    if (!(await confirmDialog({ message, action: "Remove", danger: true }))) return;
     void removal.run(() => api<KeyInfo>(path, { method: "DELETE" }));
   }
   const saved = info.source === "saved" || info.source === "unreadable";
@@ -139,7 +141,7 @@ function KeyForm({
           Save
         </button>
         {saved && (
-          <button type="button" disabled={removal.pending} onClick={remove}>
+          <button type="button" disabled={removal.pending} onClick={() => void remove()}>
             Remove
           </button>
         )}

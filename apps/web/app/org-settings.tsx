@@ -12,6 +12,7 @@ import type { TeamMachine } from "./bindings/TeamMachine";
 import type { TeamName } from "./bindings/TeamName";
 import type { User } from "./bindings/User";
 import { CopyField } from "./copy";
+import { confirmDialog } from "./dialogs";
 import { Loaded, useAction, useLoad } from "./load";
 import { useShell } from "./shell-state";
 import { formatDateTime } from "./format";
@@ -106,16 +107,17 @@ function OrgSection({ org, me, onChange }: { org: Org; me: number; onChange: () 
   const action = useAction(onChange);
   const base = `/orgs/${org.id}`;
 
-  function leave() {
-    if (!window.confirm(`Leave ${org.name}? Your chats in its teams won't run until you move them.`)) return;
+  async function leave() {
+    const message = `Leave ${org.name}? Your chats in its teams won't run until you move them.`;
+    if (!(await confirmDialog({ message, action: "Leave", danger: true }))) return;
     void action.run(() => api<void>(`${base}/members/${me}`, { method: "DELETE" }));
   }
 
-  function remove() {
+  async function remove() {
     const warning =
       `Delete ${org.name}? Its keys and invites are deleted, and its chats move to their owners' ` +
       "personal teams. This can't be undone.";
-    if (!window.confirm(warning)) return;
+    if (!(await confirmDialog({ message: warning, action: "Delete", danger: true }))) return;
     void action.run(() => api<void>(base, { method: "DELETE" }));
   }
 
@@ -180,11 +182,11 @@ function OrgSection({ org, me, onChange }: { org: Org; me: number; onChange: () 
       )}
       {manages && <Invites org={org} />}
       <div className="row org-leave">
-        <button type="button" onClick={leave} disabled={action.pending}>
+        <button type="button" onClick={() => void leave()} disabled={action.pending}>
           Leave {org.name}
         </button>
         {owns && (
-          <button type="button" onClick={remove} disabled={action.pending}>
+          <button type="button" onClick={() => void remove()} disabled={action.pending}>
             Delete {org.name}
           </button>
         )}
@@ -218,10 +220,9 @@ function MemberRow({
     void action.run(() => api<void>(path, json("PATCH", input)));
   }
 
-  function remove() {
-    if (!window.confirm(`Remove ${member.name} from ${org.name}? Their chats in its teams won't run until moved.`)) {
-      return;
-    }
+  async function remove() {
+    const message = `Remove ${member.name} from ${org.name}? Their chats in its teams won't run until moved.`;
+    if (!(await confirmDialog({ message, action: "Remove", danger: true }))) return;
     void action.run(() => api<void>(path, { method: "DELETE" }));
   }
 
@@ -253,7 +254,7 @@ function MemberRow({
       </td>
       <td>
         {canChange && !self && (
-          <button type="button" onClick={remove} disabled={action.pending}>
+          <button type="button" onClick={() => void remove()} disabled={action.pending}>
             Remove
           </button>
         )}
@@ -270,9 +271,9 @@ function TeamRow({ org, team, me, onChange }: { org: Org; team: OrgTeam; me: num
   const outside = org.members.filter((member) => !team.members.includes(member.user_id));
   const inIt = team.members.includes(me);
 
-  function remove() {
+  async function remove() {
     const warning = `Delete ${team.name}? Its keys are deleted, and its chats move to their owners' personal teams.`;
-    if (!window.confirm(warning)) return;
+    if (!(await confirmDialog({ message: warning, action: "Delete", danger: true }))) return;
     void action.run(() => api<void>(path, { method: "DELETE" }));
   }
 
@@ -281,7 +282,12 @@ function TeamRow({ org, team, me, onChange }: { org: Org; team: OrgTeam; me: num
       <div className="row">
         <strong>{team.name}</strong>
         {manages && (
-          <button type="button" aria-label={`Delete ${team.name}`} onClick={remove} disabled={action.pending}>
+          <button
+            type="button"
+            aria-label={`Delete ${team.name}`}
+            onClick={() => void remove()}
+            disabled={action.pending}
+          >
             Delete
           </button>
         )}
