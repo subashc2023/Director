@@ -123,7 +123,10 @@ function Grid({
     sessions.status === "ready" && view?.session != null && teamRootOf(sessions.data, view.session.id) !== undefined;
   const matches = useMatches();
   const handle = pageHandle(matches.at(-1)?.handle);
-  const title = view?.session?.title ?? handle.title ?? "Director";
+  // The list's copy first: a rename (chat-menu.tsx) refreshes the list, not the open chat's own.
+  const openId = view?.session?.id;
+  const listed = sessions.status === "ready" ? sessions.data.find((s) => s.id === openId) : undefined;
+  const title = listed?.title ?? view?.session?.title ?? handle.title ?? "Director";
   const project = view?.session ? projectName(view.session) : null;
   useAttention(waiting);
 

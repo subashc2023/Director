@@ -1,4 +1,4 @@
-import { Archive, Ellipsis, Star, StarOff, Trash } from "lucide-react";
+import { Archive, Ellipsis, Pencil, Star, StarOff, Trash } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { api, json } from "./api";
@@ -34,8 +34,8 @@ export function deleteQuestion(chat: Session, all: Session[]): string {
 
 /**
  * The menu of a chat or an agent, in the chat list and on the Agents page and team view's cards:
- * Archive or Unarchive for any, which stops it and what is below it; Star and Delete only for a
- * chat you started, whose hires go with it. Delete asks first.
+ * Archive or Unarchive for any, which stops it and what is below it; Star, Rename and Delete only
+ * for a chat you started, whose hires go with it. Rename asks for the title, Delete asks first.
  */
 export function ChatMenu({ chat, all }: { chat: Session; all: Session[] }) {
   const { refreshSessions } = useShell();
@@ -71,9 +71,15 @@ export function ChatMenu({ chat, all }: { chat: Session; all: Session[] }) {
       setError(errorText(cause));
     }
   }
-  const mark = (fields: Pick<SessionUpdate, "starred" | "archived">) => {
+  const mark = (fields: Pick<SessionUpdate, "starred" | "archived" | "title">) => {
     const update: SessionUpdate = { model: null, hidden_toolsets: null, tool_policies: null, provider: null, ...fields };
     return act(() => api<Session>(`/sessions/${chat.id}`, json("PATCH", update)));
+  };
+  const rename = () => {
+    const title = window.prompt("Rename chat", chat.title);
+    // Cancelled, or left as it was.
+    if (title === null || title.trim() === chat.title) return;
+    void mark({ title });
   };
   const remove = () => {
     if (!window.confirm(deleteQuestion(chat, all))) return;
@@ -94,6 +100,12 @@ export function ChatMenu({ chat, all }: { chat: Session; all: Session[] }) {
           <button type="button" onClick={() => void mark({ starred: !chat.starred })}>
             {chat.starred ? <StarOff size={ICON_SIZE.menu} aria-hidden="true" /> : <Star size={ICON_SIZE.menu} aria-hidden="true" />}
             {chat.starred ? "Unstar" : "Star"}
+          </button>
+        )}
+        {yours && (
+          <button type="button" onClick={rename}>
+            <Pencil size={ICON_SIZE.menu} aria-hidden="true" />
+            Rename
           </button>
         )}
         <button type="button" onClick={() => void mark({ archived: !chat.archived })}>

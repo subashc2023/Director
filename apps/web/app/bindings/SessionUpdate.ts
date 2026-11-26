@@ -74,4 +74,9 @@ archived?: boolean,
  * whole tree; 400 for a hire. Applies to the calls of each agent's next reply (a CLI
  * worker's next turn): a call already waiting stays with whoever holds it.
  */
-autopilot?: boolean, };
+autopilot?: boolean, 
+/**
+ * Left out: unchanged. Renames a chat nobody hired, without moving it in time
+ * (`check_title`); 400 for a hire, which keeps the title its hirer gave it.
+ */
+title?: string, };

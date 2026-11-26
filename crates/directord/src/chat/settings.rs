@@ -473,8 +473,8 @@ impl Chat {
     }
 
     /// Changes the session's provider, model, thinking level, reply limit, folders, team, tool
-    /// settings (a hire's: a chat with the Director has the Director's) and/or an agent's budget;
-    /// applies from its next model call. A new provider or
+    /// settings (a hire's: a chat with the Director has the Director's), an agent's budget and/or
+    /// a chat's title; applies from its next model call. A new provider or
     /// model is checked against the other as they will be after the change: an OpenRouter session
     /// can't take `claude-haiku-5-5`, nor move to OpenRouter while it keeps that model. A new
     /// provider must be one the session's team may use (`Inference::base_for`).
@@ -505,6 +505,13 @@ impl Chat {
             archived: update.archived,
             autopilot: update.autopilot,
         };
+        let title = update
+            .title
+            .as_deref()
+            .map(sessions::check_title)
+            .transpose()
+            .map_err(SessionError::Invalid)?;
+        let renamed = title.is_some();
         if let Some(budget) = budget {
             sessions::check_budget(budget).map_err(SessionError::Invalid)?;
         }
@@ -716,7 +723,14 @@ impl Chat {
                     }
                     sessions::mark(&tx, user, id, marks)?;
                 }
-                // Starring, archiving or Autopilot alone leaves `updated_at`, and the chat's place.
+                if let Some(title) = &title {
+                    if current.parent_id.is_some() {
+                        return Ok(Err(HIRE_KEEPS_ITS_TITLE.into()));
+                    }
+                    sessions::rename(&tx, user, id, title)?;
+                }
+                // Starring, archiving, Autopilot or a title alone leaves `updated_at`, and the
+                // chat's place.
                 let session = match changes == sessions::Changes::default() {
                     true => sessions::get(&tx, user, id)?,
                     false => sessions::update(&tx, user, id, &changes)?,
@@ -736,7 +750,11 @@ impl Chat {
         if marks.archived == Some(true) {
             self.stop(user, id).await?;
             self.end_sessions(id).await?;
-        } else if marks.starred.is_some() || marks.archived.is_some() || marks.autopilot.is_some() {
+        } else if marks.starred.is_some()
+            || marks.archived.is_some()
+            || marks.autopilot.is_some()
+            || renamed
+        {
             self.list_changed();
         }
         session.running = self.lock().is_busy(id);
@@ -2751,6 +2769,63 @@ mod tests {
         );
         let (_, body) = patch(SESSION, json!({ "starred": false })).await;
         assert_eq!(body["starred"], false);
+    }
+
+    /// A chat is renamed in place, its title checked; a hire keeps the title its hirer gave it.
+    #[tokio::test]
+    async fn a_chat_is_renamed_in_place_and_a_hire_keeps_its_title() {
+        let h = harness(vec![]).await;
+        let app = app(&h);
+        make_foreman(&h, SESSION, 1).await;
+        let worker = hire(&h, SESSION, "worker", 1).await;
+        h.db.call(|conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET updated_at = '2026-01-01T00:00:00.000Z'",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        let patch = |id: i64, fields: Value| {
+            let app = app.clone();
+            async move {
+                call(
+                    &app,
+                    Method::PATCH,
+                    &format!("/sessions/{id}"),
+                    Some(fields),
+                )
+                .await
+            }
+        };
+        let (status, body) = patch(SESSION, json!({ "title": "  Trip plans " })).await;
+        assert_eq!(
+            (status, &body["title"], &body["updated_at"]),
+            (
+                StatusCode::OK,
+                &json!("Trip plans"),
+                &json!("2026-01-01T00:00:00.000Z")
+            )
+        );
+        let (status, body) = patch(SESSION, json!({ "title": " " })).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("the title is blank"))
+        );
+        let (status, body) = patch(worker, json!({ "title": "Mine now" })).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (StatusCode::BAD_REQUEST, Some(HIRE_KEEPS_ITS_TITLE))
+        );
+        let (_, list) = call(&app, Method::GET, "/sessions", None).await;
+        let titles: Vec<(i64, &str)> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| (s["id"].as_i64().unwrap(), s["title"].as_str().unwrap()))
+            .collect();
+        assert!(titles.contains(&(SESSION, "Trip plans")), "{titles:?}");
+        assert!(titles.contains(&(worker, "hired")), "{titles:?}");
     }
 
     /// Autopilot is chosen when a chat starts and changed on it later, without moving it in

@@ -550,11 +550,13 @@ turned on at the computer, so a stolen login or a compromised server can't open 
     context estimate counts an image as 1,600 tokens, a PDF its bytes ÷ 25 (at least 4,000) and
     text its characters ÷ 4. The compaction's transcript and the history tools name a message's files
     (`Attached: a.png, b.pdf`); a hire is told none of them, so a brief must carry what it needs.
-- **Star, archive and delete** (migration 43; migration 60 for archiving a hire). Starring and
-  delete are for a chat nobody hired, whose hires go with it (400 on a hire, whose spend counts
-  against every budget above it, so deleting one would hand that money back unseen). Archive is
-  for any agent. `PATCH /api/sessions/:id` stars or archives (`starred_at`, `archived_at`,
-  neither moving `updated_at`), and the list puts starred chats first and archived ones last.
+- **Star, rename, archive and delete** (migration 43; migration 60 for archiving a hire).
+  Starring and delete are for a chat nobody hired, whose hires go with it (400 on a hire, whose
+  spend counts against every budget above it, so deleting one would hand that money back
+  unseen). So is renaming, since a hire's hirer named it and finds it by that name. Archive is
+  for any agent. `PATCH /api/sessions/:id` stars, archives or renames (`starred_at`,
+  `archived_at`; `title`, trimmed, one line of 1 to 80 characters), none moving `updated_at`,
+  and the list puts starred chats first and archived ones last.
   Archiving stops the agent and every agent below it as Stop does (a running turn ends and
   reports "stopped" to its hirer), and only the agent is marked. It comes back on Unarchive, on
   the user's next word in it or in any agent below it (`sessions::attended` clears the mark up
@@ -1034,7 +1036,7 @@ Config changes its own.
   Director's (no folder), a group for each machine with one for each project in it, and Archived
   (`chat-groups.ts`). Hires aren't listed; a chat's dot stands for its whole tree, working,
   asking, paused or waiting (a timer or a background command), in the words the Agents page uses
-  (`status.ts`), and an archived agent adds nothing to it. Its menu stars, archives or deletes it
+  (`status.ts`), and an archived agent adds nothing to it. Its menu stars, renames, archives or deletes it
   (`chat-menu.tsx`, the same menu as the cards'). The bottom-right
   corner holds the open chat's Memory and Tools switches: a draft's Memory is its own to set and a
   chat keeps the one it started with; Tools shows or hides every toolset (`right-sidebar.tsx`). Replies, stored

@@ -404,6 +404,10 @@ pub struct SessionUpdate {
     /// worker's next turn): a call already waiting stays with whoever holds it.
     #[ts(optional)]
     pub autopilot: Option<bool>,
+    /// Left out: unchanged. Renames a chat nobody hired, without moving it in time
+    /// (`check_title`); 400 for a hire, which keeps the title its hirer gave it.
+    #[ts(optional)]
+    pub title: Option<String>,
 }
 
 /// A field whose `null` isn't the same as leaving it out: `Some(None)` for `null`, `None` (by
@@ -762,6 +766,32 @@ pub fn title_from(text: &str) -> String {
         Some((end, _)) => format!("{}…", line[..end].trim_end()),
         None => line.to_owned(),
     }
+}
+
+/// A title typed for a chat, trimmed: one line of 1 to `TITLE_MAX_CHARS` characters. The error
+/// is a message for the client.
+pub fn check_title(title: &str) -> Result<String, String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err("the title is blank".into());
+    }
+    if title.chars().any(char::is_control) {
+        return Err("the title must be one line of text".into());
+    }
+    if title.chars().count() > TITLE_MAX_CHARS {
+        return Err(format!("the title is at most {TITLE_MAX_CHARS} characters"));
+    }
+    Ok(title.to_owned())
+}
+
+/// Renames `user`'s session `id` to `title` (`check_title`), leaving `updated_at`, and so the
+/// chat's place in the list, as it was.
+pub fn rename(conn: &Connection, user: UserId, id: i64, title: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE chat_sessions SET title = ?3 WHERE id = ?1 AND user_id = ?2",
+        params![id, user.0, title],
+    )?;
+    Ok(())
 }
 
 /// Who a new session belongs to: its account, and the team (one of the account's) whose keys pay
@@ -1826,6 +1856,25 @@ pub mod tests {
             title_from(&spaced),
             format!("{}…", "a".repeat(TITLE_MAX_CHARS - 1))
         );
+    }
+
+    #[test]
+    fn a_typed_title_is_trimmed_and_one_line_of_at_most_80_characters() {
+        assert_eq!(check_title("  Trip plans \n").unwrap(), "Trip plans");
+        let exact = "é".repeat(TITLE_MAX_CHARS);
+        assert_eq!(check_title(&exact).unwrap(), exact);
+        assert_eq!(
+            check_title(&format!("{exact}é")).unwrap_err(),
+            "the title is at most 80 characters"
+        );
+        assert_eq!(check_title(" \t ").unwrap_err(), "the title is blank");
+        for split in ["one\ntwo", "one\rtwo", "tab\there"] {
+            assert_eq!(
+                check_title(split).unwrap_err(),
+                "the title must be one line of text",
+                "{split:?}"
+            );
+        }
     }
 
     #[tokio::test]
