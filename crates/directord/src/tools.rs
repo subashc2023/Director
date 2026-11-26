@@ -2184,6 +2184,21 @@ impl Tool {
             }
         }
     }
+
+    /// Whether a machine's tool may change the disk: a file tool says, and a command, a cell,
+    /// keys typed into a terminal or an MCP tool may change anything. `None` for a tool the
+    /// daemon runs (`chat::daemon_tool`), which is what sends a call to the machine or not.
+    pub fn writes(&self) -> Option<bool> {
+        match self {
+            Tool::File(file) => Some(file.writes()),
+            Tool::Shell(_)
+            | Tool::Start(_)
+            | Tool::Mcp { .. }
+            | Tool::Python(_)
+            | Tool::Terminal(_) => Some(true),
+            _ => None,
+        }
+    }
 }
 
 /// A call's `limit`: `default` when it gives none, else 1 to `max`.
@@ -3105,38 +3120,82 @@ mod tests {
         assert_eq!(cut("abc", 4), "abc");
     }
 
+    /// Arguments that make a valid call of tool `name`.
+    fn valid_arguments(name: &str) -> &'static str {
+        match name {
+            "files_list" | "files_read" => r#"{"path":"."}"#,
+            "files_search" | "history_search" | "wiki_search" => r#"{"pattern":"x"}"#,
+            "wiki_read" | "wiki_delete" => r#"{"path":"index"}"#,
+            "wiki_write" => r#"{"path":"index","content":""}"#,
+            "wiki_edit" => r#"{"path":"index","old_text":"x","new_text":"y"}"#,
+            "notes_read" => r#"{"name":"memory"}"#,
+            "notes_write" => r#"{"name":"memory","text":""}"#,
+            "notes_edit" => r#"{"name":"memory","old_text":"x","new_text":"y"}"#,
+            "history_read" => r#"{"from":1}"#,
+            "files_write" => r#"{"path":"a","content":""}"#,
+            "files_edit" => r#"{"path":"a","old_text":"x","new_text":"y"}"#,
+            "models_pick" => r#"{"task":"agent"}"#,
+            "shell_run" => r#"{"command":"git status"}"#,
+            "agents_delegate" => r#"{"brief":"x","budget_usd":1}"#,
+            "agents_decide" => r#"{"agent":2,"call":"c","decision":"pass"}"#,
+            "wake_after" => r#"{"minutes":5,"note":"x"}"#,
+            "shell_start" => r#"{"command":"cargo build"}"#,
+            "shell_stop" => r#"{"job":1}"#,
+            "web_fetch" => r#"{"url":"https://example.com/"}"#,
+            "web_search" => r#"{"query":"x"}"#,
+            "llm_map" => r#"{"prompt":"p","items":["a"]}"#,
+            "python_run" => r#"{"code":"1"}"#,
+            "terminal_send" => r#"{"keys":["ls"]}"#,
+            "tasks_update" => r#"{"tasks":[]}"#,
+            _ => "{}",
+        }
+    }
+
     #[test]
     fn every_spec_is_parseable_by_name() {
         // The model is told these names; `parse` must know each of them.
         for spec in specs() {
-            let args = match spec.name.as_str() {
-                "files_list" | "files_read" => r#"{"path":"."}"#,
-                "files_search" | "history_search" | "wiki_search" => r#"{"pattern":"x"}"#,
-                "wiki_read" | "wiki_delete" => r#"{"path":"index"}"#,
-                "wiki_write" => r#"{"path":"index","content":""}"#,
-                "wiki_edit" => r#"{"path":"index","old_text":"x","new_text":"y"}"#,
-                "notes_read" => r#"{"name":"memory"}"#,
-                "notes_write" => r#"{"name":"memory","text":""}"#,
-                "notes_edit" => r#"{"name":"memory","old_text":"x","new_text":"y"}"#,
-                "history_read" => r#"{"from":1}"#,
-                "files_write" => r#"{"path":"a","content":""}"#,
-                "files_edit" => r#"{"path":"a","old_text":"x","new_text":"y"}"#,
-                "models_pick" => r#"{"task":"agent"}"#,
-                "shell_run" => r#"{"command":"git status"}"#,
-                "agents_delegate" => r#"{"brief":"x","budget_usd":1}"#,
-                "agents_decide" => r#"{"agent":2,"call":"c","decision":"pass"}"#,
-                "wake_after" => r#"{"minutes":5,"note":"x"}"#,
-                "shell_start" => r#"{"command":"cargo build"}"#,
-                "shell_stop" => r#"{"job":1}"#,
-                "web_fetch" => r#"{"url":"https://example.com/"}"#,
-                "web_search" => r#"{"query":"x"}"#,
-                "llm_map" => r#"{"prompt":"p","items":["a"]}"#,
-                "python_run" => r#"{"code":"1"}"#,
-                "terminal_send" => r#"{"keys":["ls"]}"#,
-                "tasks_update" => r#"{"tasks":[]}"#,
-                _ => "{}",
-            };
+            let args = valid_arguments(&spec.name);
             assert!(Tool::parse(&spec.name, args).is_ok(), "{}", spec.name);
+        }
+    }
+
+    /// The Tools tab marks a tool that writes (`WRITING_TOOLS`); a machine's tool must write as
+    /// it says when it runs (`Tool::writes`).
+    #[test]
+    fn a_machine_tool_writes_as_its_info_says() {
+        let mut machine_tools = 0;
+        for spec in specs() {
+            let tool = Tool::parse(&spec.name, valid_arguments(&spec.name)).unwrap();
+            if let Some(writes) = tool.writes() {
+                let listed = WRITING_TOOLS.contains(&spec.name.as_str());
+                assert_eq!(writes, listed, "{}", spec.name);
+                machine_tools += 1;
+            }
+        }
+        // The five file tools, the shell's run and start, Python and the terminal.
+        assert_eq!(machine_tools, 9);
+    }
+
+    /// The web app gives each toolset an icon (`TOOLSET_ICONS` in apps/web/app/icons.ts); one it
+    /// doesn't know gets the wrench, so a new toolset needs its line there.
+    #[test]
+    fn every_toolset_has_an_icon_in_the_web_app() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/web/app/icons.ts");
+        let icons = std::fs::read_to_string(path)
+            .unwrap_or_else(|err| panic!("this test reads the web app's icons from {path}: {err}"));
+        let table = icons
+            .split_once("const TOOLSET_ICONS")
+            .and_then(|(_, rest)| rest.split_once("\n};"))
+            .map(|(table, _)| table)
+            .expect("icons.ts has its TOOLSET_ICONS table");
+        for set in TOOLSETS {
+            let key = format!("\n  {}: ", set.id);
+            assert!(
+                table.contains(&key),
+                "no icon for the {} toolset in {path}",
+                set.id
+            );
         }
     }
 

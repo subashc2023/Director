@@ -196,28 +196,28 @@ async fn run_tool(
         Gate::Done(step) => return Ok(step),
         Gate::Open { name, policy, tool } => (name, policy, tool),
     };
-    // What a machine tool needs: whether it may change the disk (a shell or an MCP tool may
-    // change anything), how long its machine has to answer, and whether Stop cuts it.
-    let (writes, timeout, stoppable) = match &tool {
-        Tool::File(file) => (file.writes(), machines::TOOL_TIMEOUT, false),
-        Tool::Shell(shell) => (true, shell.timeout + machines::SHELL_MARGIN, true),
-        // Run by `start_job`, once reviewed: it answers at once.
-        Tool::Start(_) => (true, machines::TOOL_TIMEOUT, false),
-        Tool::Mcp { .. } => (true, machines::MCP_TIMEOUT, true),
-        Tool::Python(python) => (true, python.timeout + machines::SHELL_MARGIN, true),
-        Tool::Terminal(sent) => (true, sent.wait + machines::TERMINAL_MARGIN, true),
-        _ => {
-            return reviewed_daemon_tool(
-                chat,
-                session,
-                settings,
-                call,
-                (policy, tool),
-                approved,
-                stop,
-            )
-            .await;
-        }
+    // What a machine tool needs: whether it may change the disk (`Tool::writes`), how long its
+    // machine has to answer, and whether Stop cuts it.
+    let Some(writes) = tool.writes() else {
+        return reviewed_daemon_tool(
+            chat,
+            session,
+            settings,
+            call,
+            (policy, tool),
+            approved,
+            stop,
+        )
+        .await;
+    };
+    let (timeout, stoppable) = match &tool {
+        // A background command is run by `start_job`, once reviewed: it answers at once.
+        Tool::File(_) | Tool::Start(_) => (machines::TOOL_TIMEOUT, false),
+        Tool::Shell(shell) => (shell.timeout + machines::SHELL_MARGIN, true),
+        Tool::Mcp { .. } => (machines::MCP_TIMEOUT, true),
+        Tool::Python(python) => (python.timeout + machines::SHELL_MARGIN, true),
+        Tool::Terminal(sent) => (sent.wait + machines::TERMINAL_MARGIN, true),
+        _ => unreachable!("`Tool::writes` is `None` for a tool the daemon runs"),
     };
     let machine = MachineTool {
         name,
