@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { downloadPath, guessTarget, joinLines } from "../app/machine-downloads.ts";
 
-const BOTH = ["linux-x86_64", "windows-x86_64"];
+const ALL = ["linux-x86_64", "windows-x86_64", "macos-aarch64"];
 const ORIGIN = "https://director.example.com";
 const CODE = "ab".repeat(32);
 
@@ -17,13 +17,16 @@ const tests = {
       mac: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.0 Safari/605.1.15",
       iphone: "Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.0 Mobile/15E148 Safari/604.1",
     };
-    assert.equal(guessTarget(agents.windows, BOTH), "windows-x86_64");
-    assert.equal(guessTarget(agents.linux, BOTH), "linux-x86_64");
-    for (const name of ["armLinux", "android", "mac", "iphone"]) {
-      assert.equal(guessTarget(agents[name], BOTH), null, name);
+    assert.equal(guessTarget(agents.windows, ALL), "windows-x86_64");
+    assert.equal(guessTarget(agents.linux, ALL), "linux-x86_64");
+    // Its browser says Intel, but Macs are Apple silicon now.
+    assert.equal(guessTarget(agents.mac, ALL), "macos-aarch64");
+    for (const name of ["armLinux", "android", "iphone"]) {
+      assert.equal(guessTarget(agents[name], ALL), null, name);
     }
     // A build the server doesn't offer is never the guess.
     assert.equal(guessTarget(agents.windows, ["linux-x86_64"]), null);
+    assert.equal(guessTarget(agents.mac, ["linux-x86_64", "windows-x86_64"]), null);
     assert.equal(guessTarget(agents.linux, []), null);
   },
 
@@ -47,6 +50,16 @@ const tests = {
     assert.equal(
       download,
       `curl -fLo director-machine -H "Authorization: Bearer ${CODE}" ${ORIGIN}/api/machines/download/linux-x86_64 && chmod +x director-machine`,
+    );
+    assert.equal(join, `./director-machine join ${ORIGIN} ${CODE}`);
+  },
+
+  "macOS: the same lines as Linux, with the Mac build"() {
+    const [download, join, ...rest] = joinLines("macos-aarch64", ORIGIN, CODE).split("\n");
+    assert.deepEqual(rest, []);
+    assert.equal(
+      download,
+      `curl -fLo director-machine -H "Authorization: Bearer ${CODE}" ${ORIGIN}/api/machines/download/macos-aarch64 && chmod +x director-machine`,
     );
     assert.equal(join, `./director-machine join ${ORIGIN} ${CODE}`);
   },
