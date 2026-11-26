@@ -69,6 +69,7 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [the-company](the-company.md) | done | ARCHITECTURE: Tools and approvals (asks go up), Agents |
 | [thinking-levels](thinking-levels.md) | done | ARCHITECTURE: Providers and models |
 | [tool-call-duration](tool-call-duration.md) | done | The code (`duration_ms` on a tool result, migration 14) and the plan |
+| [tool-definitions](tool-definitions.md) | deferred: proposed, never approved | none; nothing is built |
 | [ui-polish](ui-polish.md) | done | ARCHITECTURE: The web app |
 | [ui-system](ui-system.md) | done; deployed as director-0.1.0-c39ead50aa | The code (`apps/web/app/app.css`'s tokens) and the plan |
 | [unified-director](unified-director.md) | done; deployed as director-0.1.0-2fc313afc3 | ARCHITECTURE: Agents, The chat (the system entry), The web app (the Agents page) |
