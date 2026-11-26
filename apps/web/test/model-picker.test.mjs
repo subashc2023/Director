@@ -7,6 +7,7 @@ import {
   levelChoices,
   levelLabel,
   machineLabel,
+  modelAlias,
   modelMachines,
   modelSource,
   moreRows,
@@ -187,6 +188,24 @@ const tests = {
         ["gone", true],
       ],
     );
+  },
+
+  "a Claude model's alias is its tier and version, from any provider's id"() {
+    assert.equal(modelAlias("claude-opus-5-5"), "Opus 5.5");
+    assert.equal(modelAlias("claude-haiku-4-5-20251001"), "Haiku 4.5");
+    assert.equal(modelAlias("anthropic/claude-fable-5.2"), "Fable 5.2");
+    assert.equal(modelAlias("claude-sonnet-4"), "Sonnet 4");
+    assert.equal(modelAlias("claude-3-5-sonnet-20241022"), "Sonnet 3.5");
+    assert.equal(modelAlias("opus"), "Opus");
+  },
+
+  "any other alias is its id without the author and the date"() {
+    assert.equal(modelAlias("gpt-6.1-terra"), "gpt-6.1-terra");
+    assert.equal(modelAlias("gpt-5.4-nano-2026-03-17"), "gpt-5.4-nano");
+    assert.equal(modelAlias("openai/gpt-4o-2024-05-13"), "gpt-4o");
+    assert.equal(modelAlias("qwen3:8b"), "qwen3:8b");
+    assert.equal(modelAlias("claude-x-20261007"), "claude-x");
+    assert.equal(modelAlias("claude-opus-5-5-thinking"), "claude-opus-5-5-thinking");
   },
 
   "search matches names and ids, in any case"() {

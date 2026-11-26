@@ -163,6 +163,26 @@ export function chipName(provider: string | null, name: string): string {
   return vendorEnd > 0 ? name.slice(vendorEnd + 2) : name;
 }
 
+const CLAUDE_TIERS = new Set(["opus", "sonnet", "haiku", "fable"]);
+const capitalized = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
+
+/**
+ * A model's short name in the chat list, from its id alone: an OpenRouter author and a date at the
+ * end go, and a Claude model is its tier and version ("claude-opus-5-5" is "Opus 5.5", Claude
+ * Code's "opus" is "Opus"). Other ids as they are, which are short already ("gpt-6.1", "qwen3:8b").
+ */
+export function modelAlias(model: string): string {
+  const slug = (model.split("/").at(-1) ?? model).replace(/-(\d{8}|\d{4}-\d{1,2}-\d{1,2})$/, "");
+  if (CLAUDE_TIERS.has(slug)) return capitalized(slug);
+  // The tier then the version, or (before Claude 4) the version then the tier.
+  const claude =
+    /^claude-(?<tier>[a-z]+)-(?<major>\d+)(?:[-.](?<minor>\d))?$/.exec(slug) ??
+    /^claude-(?<major>\d+)(?:[-.](?<minor>\d))?-(?<tier>[a-z]+)$/.exec(slug);
+  const { tier, major, minor } = claude?.groups ?? {};
+  if (tier === undefined || major === undefined || !CLAUDE_TIERS.has(tier)) return slug;
+  return `${capitalized(tier)} ${minor === undefined ? major : `${major}.${minor}`}`;
+}
+
 /**
  * The levels the Thinking side menu offers after Default, strongest first: the model's, and a
  * picked level it doesn't list (set before a model change or through the API) first, so the
