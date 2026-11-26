@@ -109,16 +109,17 @@ room for new ones at once, but the file only shrinks with `VACUUM`.
    Release → Run workflow. It builds the tip of `main`; `-f commit=<sha>` builds an earlier commit
    of `main`.
    - It refuses a commit whose CI run on `main` hasn't passed.
-   - It builds the web UI and `directord`, and `director-machine` for Linux and Windows. The
-     Linux builds run in the official Rust image that `scripts/release-image` pins by digest,
-     which must have the Rust that `rust-toolchain.toml` names.
+   - It builds the web UI and `directord`, and `director-machine` for Linux, Windows and Apple
+     silicon Macs. The Linux builds run in the official Rust image that `scripts/release-image`
+     pins by digest, which must have the Rust that `rust-toolchain.toml` names.
    - `director-machine` for Linux is static (musl), so it runs on any x86_64 Linux. The Windows
-     build links in the C runtime, so it runs without the Visual C++ redistributable. Both go in
+     build links in the C runtime, so it runs without the Visual C++ redistributable. The Mac
+     build (`scripts/build-machine-macos.sh`) uses only the system's libraries. All three go in
      the release's `downloads/` folder, which the server hands out (see
      [machines.md](machines.md)).
    - When nothing the machine program's build reads has changed since the last published release,
-     it reuses that release's machine builds, so a deploy marks machines Out of date only when
-     their program changed. The release notes say which release they came from.
+     and that release has all three builds, it reuses them, so a deploy marks machines Out of
+     date only when their program changed. The release notes say which release they came from.
    - Before the draft, `scripts/smoke-release.sh` runs the release in a plain Debian 13 container:
      the Linux `director-machine version` must name its own sum, and `directord` must answer
      `/api/health` within 30 s.
@@ -128,7 +129,8 @@ room for new ones at once, but the file only shrinks with `VACUUM`.
    - **Without Actions,** `scripts/release-linux.ps1` builds the same tarball on a Windows computer
      with Docker, into `target/release-linux/`. It needs the Rust that `rust-toolchain.toml`
      names (run `rustup toolchain install` in the repo once), and refuses a checkout with changes
-     or untracked files, since the name says which commit it is.
+     or untracked files, since the name says which commit it is. Its release has no Mac build,
+     since only a Mac can make one, so the server offers Macs nothing until the next CI release.
 2. **Copy both files to the server and unpack the tarball.**
 3. **Run `sudo bash director-…/deploy/install.sh director.example.com`** once. It:
    - installs sqlite3, curl and Caddy;
