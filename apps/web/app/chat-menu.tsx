@@ -1,12 +1,16 @@
-import { Archive, Ellipsis, Star, StarOff, Trash } from "lucide-react";
+import { Archive, Ellipsis, Pencil, Star, StarOff, Trash } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { api, json } from "./api";
 import type { Session } from "./bindings/Session";
 import type { SessionUpdate } from "./bindings/SessionUpdate";
+import { confirmDialog, textDialog } from "./dialogs";
 import { ICON_SIZE } from "./icons";
 import { errorText } from "./load";
 import { useShell } from "./shell-state";
+
+/** How long a title can be: `TITLE_MAX_CHARS` in sessions.rs. */
+const TITLE_MAX = 80;
 
 /** A chat and how deep it is under the chat nobody hired at its tree's top. */
 type Row = { session: Session; depth: number };
@@ -34,8 +38,8 @@ export function deleteQuestion(chat: Session, all: Session[]): string {
 
 /**
  * The menu of a chat or an agent, in the chat list and on the Agents page and team view's cards:
- * Archive or Unarchive for any, which stops it and what is below it; Star and Delete only for a
- * chat you started, whose hires go with it. Delete asks first.
+ * Archive or Unarchive for any, which stops it and what is below it; Star, Rename and Delete only
+ * for a chat you started, whose hires go with it. Rename asks for the title, Delete asks first.
  */
 export function ChatMenu({ chat, all }: { chat: Session; all: Session[] }) {
   const { refreshSessions } = useShell();
@@ -69,15 +73,27 @@ export function ChatMenu({ chat, all }: { chat: Session; all: Session[] }) {
       refreshSessions();
     } catch (cause) {
       setError(errorText(cause));
+      // Rename and Delete close the menu to ask first; it opens again to show what went wrong.
+      if (menu.current?.matches(":popover-open") === false) menu.current.showPopover();
     }
   }
-  const mark = (fields: Pick<SessionUpdate, "starred" | "archived">) => {
+  const mark = (fields: Pick<SessionUpdate, "starred" | "archived" | "title">) => {
     const update: SessionUpdate = { model: null, hidden_toolsets: null, tool_policies: null, provider: null, ...fields };
     return act(() => api<Session>(`/sessions/${chat.id}`, json("PATCH", update)));
   };
-  const remove = () => {
-    if (!window.confirm(deleteQuestion(chat, all))) return;
-    void act(async () => {
+  // Each closes the menu first, which puts focus back on its button, where the dialog returns it.
+  const rename = async () => {
+    menu.current?.hidePopover();
+    const question = { title: "Rename chat", value: chat.title, action: "Rename", maxLength: TITLE_MAX };
+    const title = await textDialog(question);
+    // Cancelled, or left as it was.
+    if (title === null || title.trim() === chat.title) return;
+    await mark({ title });
+  };
+  const remove = async () => {
+    menu.current?.hidePopover();
+    if (!(await confirmDialog({ message: deleteQuestion(chat, all), action: "Delete", danger: true }))) return;
+    await act(async () => {
       await api<void>(`/sessions/${chat.id}`, { method: "DELETE" });
       // The open chat went with it: show a new one instead.
       if (tree(all, chat).some(({ session }) => pathname === `/chat/${session.id}`)) void navigate("/chat");
@@ -96,12 +112,18 @@ export function ChatMenu({ chat, all }: { chat: Session; all: Session[] }) {
             {chat.starred ? "Unstar" : "Star"}
           </button>
         )}
+        {yours && (
+          <button type="button" onClick={() => void rename()}>
+            <Pencil size={ICON_SIZE.menu} aria-hidden="true" />
+            Rename
+          </button>
+        )}
         <button type="button" onClick={() => void mark({ archived: !chat.archived })}>
           <Archive size={ICON_SIZE.menu} aria-hidden="true" />
           {chat.archived ? "Unarchive" : "Archive"}
         </button>
         {yours && (
-          <button type="button" onClick={remove}>
+          <button type="button" onClick={() => void remove()}>
             <Trash size={ICON_SIZE.menu} aria-hidden="true" />
             Delete
           </button>

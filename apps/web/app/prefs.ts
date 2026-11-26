@@ -231,6 +231,14 @@ if (typeof document !== "undefined") {
   apply(current);
   // On "system", follow the device when it switches between light and dark.
   window.matchMedia(PREFERS_DARK).addEventListener("change", () => apply(current));
+  // Crossing 720px changes the layout, as loading does (`narrowed`): narrowing closes both
+  // sidebars, which would otherwise overlay the page and each other; widening brings back the
+  // wide layout's.
+  window.matchMedia(NARROW).addEventListener("change", () => {
+    const { leftOpen, rightOpen } = stored;
+    current = isNarrow() ? narrowed(current) : { ...current, leftOpen, rightOpen };
+    for (const listener of listeners) listener();
+  });
 }
 
 export function setPrefs(patch: Partial<Prefs>) {

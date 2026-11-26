@@ -1568,13 +1568,22 @@ main[data-fill] {
   color: var(--fg-muted);
 }
 
-/* A row with a name on the left and its controls on the right: "All tools", a toolset, a tool. */
+/*
+ * A row with a name on the left and its controls on the right: "All tools", a toolset, a tool.
+ * When both don't fit, the controls wrap under the name, still on the right, rather than squeeze
+ * the name to a letter or two a line.
+ */
 .tool-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-4);
+  gap: var(--space-2) var(--space-4);
   min-width: 0;
+}
+
+.tool-head > .segmented {
+  margin-left: auto;
 }
 
 .tool-head.all {
@@ -1697,6 +1706,48 @@ main[data-fill] {
   align-items: center;
   gap: var(--space-2) var(--space-3);
   min-width: 0;
+}
+
+/*
+ * The app's own confirm() and prompt() (dialogs.tsx). The form fills it, so a click on the dialog
+ * itself is on the backdrop.
+ */
+
+dialog.ask {
+  width: min(28rem, calc(100vw - 2rem));
+  padding: 0;
+  color: var(--fg);
+  background: var(--raised);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+}
+
+dialog.ask::backdrop {
+  background: var(--backdrop);
+}
+
+dialog.ask form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+  padding: var(--space-8);
+}
+
+dialog.ask h2 {
+  margin: 0;
+  font-size: var(--text-lg);
+}
+
+dialog.ask p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.ask-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-4);
 }
 
 /* The settings dialog */

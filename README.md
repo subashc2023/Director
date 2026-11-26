@@ -35,7 +35,7 @@ that runs on each computer, wired together end to end. They support these featur
   you hold plus paused chats shows on the Agents item in the left strip, in the tab's title ("(2)
   Director") and, where the browser supports it, on the installed app's icon. Agents file what gets
   in their way as papercuts/ pages in the wiki. Stop on an agent stops and pauses everything below
-  it too. Chats can be starred, archived and deleted; a deleted chat's spend still counts. Agents
+  it too. Chats can be starred, renamed, archived and deleted; a deleted chat's spend still counts. Agents
   can also search and read the web (search with a Tavily key), run one prompt over many items on a
   cheap model, keep a Python session and drive a terminal on your machines, and compact their own
   context.

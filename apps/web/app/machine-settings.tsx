@@ -8,6 +8,7 @@ import type { MachineUpdate } from "./bindings/MachineUpdate";
 import type { Program } from "./bindings/Program";
 import type { UpdateProgram } from "./bindings/UpdateProgram";
 import { CopyField } from "./copy";
+import { confirmDialog } from "./dialogs";
 import { downloadPath, guessTarget, joinLines, TARGET_LABELS } from "./machine-downloads";
 import { LockButton, timeLeft } from "./machine-lock";
 import { HARNESS_LABELS } from "./harnesses";
@@ -50,7 +51,8 @@ async function updateProgram(machine: Machine): Promise<boolean> {
     await ask(false);
   } catch (cause) {
     if (!(cause instanceof ApiError && cause.status === 409)) throw cause;
-    if (!window.confirm(`${cause.message}. Update anyway?`)) return false;
+    const anyway = await confirmDialog({ message: `${cause.message}. Update anyway?`, action: "Update", danger: true });
+    if (!anyway) return false;
     await ask(true);
   }
   const deadline = Date.now() + BACK_WITHIN_MS;
@@ -195,7 +197,7 @@ function MachineRow({
 
   async function remove() {
     const warning = `Remove ${machine.name}? It disconnects now. Your chats lose its folders, and every chat on its models, teammates' too, needs another.`;
-    if (!window.confirm(warning)) return;
+    if (!(await confirmDialog({ message: warning, action: "Remove", danger: true }))) return;
     setPending(true);
     setError(null);
     try {

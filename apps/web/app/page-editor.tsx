@@ -3,6 +3,7 @@ import { Link } from "react-router";
 import { api, json } from "./api";
 import type { WikiPage } from "./bindings/WikiPage";
 import type { WikiRevisions } from "./bindings/WikiRevisions";
+import { confirmDialog } from "./dialogs";
 import { formatDateTime } from "./format";
 import { errorText, Loaded, useLoad } from "./load";
 import { Markdown } from "./markdown-view";
@@ -63,7 +64,8 @@ export function PageEditor({
     }
   };
   const removePage = async (how: PageRemoval, withHistory: boolean) => {
-    if (current === null || !window.confirm(how.confirm)) return;
+    if (current === null) return;
+    if (!(await confirmDialog({ message: how.confirm, action: how.label, danger: true }))) return;
     try {
       const purging = withHistory ? "&purge=true" : "";
       await api(`${base}/page?${query}&revision=${current.revision}${purging}`, { method: "DELETE" });
