@@ -21,9 +21,10 @@ if [[ $rust != "rustc $toolchain "* ]]; then
   exit 1
 fi
 
-# /machines holds the machine builds, named as in downloads/: the Windows one always, and the
-# Linux one only when the Release workflow reuses an earlier release's builds (the machine program
-# is unchanged since it). Without it, the Linux one is built here.
+# /machines holds the machine builds, named as in downloads/: the Windows one always; the Mac one
+# from the Release workflow (release-linux.ps1 has no Mac to build it on); and the Linux one only
+# when the workflow reuses an earlier release's builds (the machine program is unchanged since
+# it). Without it, the Linux one is built here.
 linux=director-machine-linux-x86_64
 [[ -f /machines/director-machine-windows-x86_64.exe ]] || { echo "no Windows build in /machines" >&2; exit 1; }
 [[ -f /src/apps/web/build/client/index.html ]] || { echo "no web build in apps/web/build/client" >&2; exit 1; }
