@@ -179,6 +179,8 @@ jobs:
             -v "$RUNNER_TEMP/out:/out" \
             -v "$RUNNER_TEMP/machines:/machines:ro" \
             -w /src "$(cat scripts/release-image)" bash scripts/release-linux.sh "$NAME"
+          # The container wrote as root, and the cache can only save what the runner can read.
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP"/{cargo-registry,target,out}
           tar -tzvf "$RUNNER_TEMP/out/$NAME-linux-x86_64.tar.gz" | grep -E "/(directord|downloads/.+)$"
       - if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
