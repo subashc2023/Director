@@ -88,7 +88,14 @@ jobs:
               scripts/release-image scripts/release-linux.sh scripts/build-machine-windows.ps1 \
               scripts/build-machine-macos.sh \
               .github/workflows/release.yml; then
-            reuse_from=$base builds="reused from $base"
+            # Only from a release with every build: one from release-linux.ps1 has no Mac build.
+            gh release download "$base" -p "$base-linux-x86_64.tar.gz" -D "$RUNNER_TEMP/base"
+            files=$(tar -tzf "$RUNNER_TEMP/base/$base-linux-x86_64.tar.gz")
+            if grep -qxF "$base/downloads/director-machine-macos-aarch64" <<< "$files"; then
+              reuse_from=$base builds="reused from $base"
+            else
+              builds="built new, since $base has no Mac build"
+            fi
           fi
           { echo "sha=$sha"; echo "name=$name"; echo "reuse_from=$reuse_from"; } >> "$GITHUB_OUTPUT"
           echo "$name: machine builds $builds" >> "$GITHUB_STEP_SUMMARY"
