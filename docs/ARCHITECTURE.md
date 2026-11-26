@@ -721,6 +721,10 @@ lowercase letters, and `mcp` is left for MCP servers' tools, `mcp__<server>__<to
   isn't counted in the account's stored bytes (at most about 12 KB a chat).
 - `mcp__<server>`: the tools of an MCP server on the chat's machine (see Machines).
 
+Each built-in tool's name, toolset, summary, whether it writes, and its machine's name are one
+row of `tools::TOOLS` (`plans/tool-definitions.md`). tools.rs's first comment lists everything
+else a new tool takes.
+
 Every call of a chat carries its tools' definitions, so a test (`chat/prompt.rs`) holds the
 Director's, with every built-in toolset on, to 29,000 characters. A new tool or a longer
 description that passes it raises the number in the same change, with the reason.

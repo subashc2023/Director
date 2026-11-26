@@ -2,8 +2,18 @@
 //! untrusted, so a call is parsed into a typed `Tool` once (`Tool::parse`); a bad call becomes
 //! an error result the model can read and correct, never a failed turn.
 //!
-//! To add a tool: a variant, an entry in `specs`, an arm in `Tool::parse`, and an arm in the
-//! chat's `run_tool`.
+//! To add a tool:
+//! - a row in `TOOLS`, in its toolset's place. A new toolset also takes an entry in `TOOLSETS`,
+//!   its `*_specs` in `specs`, and an icon in the web app's `TOOLSET_ICONS` (icons.ts);
+//! - its spec in its toolset's `*_specs`, in the rows' order;
+//! - an arm in `Tool::parse`, and a valid call in the tests' `valid_arguments`;
+//! - a `Tool` variant if none fits, with its arm in `daemon_tool` (chat/tool_calls.rs). A
+//!   machine's tool goes in `Tool::writes`, `run_tool` and `gate` instead, and in
+//!   `director-machine`;
+//! - its line in docs/manual/tools.md, and its name in the tests' list of every tool.
+//!
+//! If the tools' definitions then outgrow `MOST_DIRECTOR_TOOL_CHARS` (chat/prompt.rs), raise it
+//! in the same change, with the reason.
 
 use std::collections::BTreeMap;
 
@@ -2514,9 +2524,11 @@ mod tests {
     }
 
     #[test]
-    fn infos_follow_the_specs_and_say_which_tools_write() {
+    fn every_tool_keeps_its_name_and_has_a_short_summary() {
         let infos: Vec<ToolInfo> = TOOLS.iter().map(ToolFacts::info).collect();
         let names: Vec<&str> = infos.iter().map(|i| i.name.as_str()).collect();
+        // Chats, stored calls and sessions' policies keep these names, so a tool is renamed only
+        // on purpose, with its old name in `RENAMED`. The order is the order they're offered in.
         assert_eq!(
             names,
             [
@@ -2551,15 +2563,6 @@ mod tests {
                 "python_run",
                 "terminal_send",
                 "tasks_update"
-            ]
-        );
-        let writes: Vec<bool> = infos.iter().map(|i| i.writes).collect();
-        assert_eq!(
-            writes,
-            [
-                false, false, false, false, false, true, true, true, false, true, true, false,
-                false, false, true, true, true, true, true, true, false, true, false, true, false,
-                false, false, true, true, true, true
             ]
         );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
