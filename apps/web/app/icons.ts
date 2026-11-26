@@ -7,6 +7,7 @@ import {
   Globe,
   History,
   Layers,
+  ListChecks,
   Network,
   NotebookPen,
   Plug,
@@ -37,6 +38,7 @@ const TOOLSET_ICONS: Partial<Record<string, LucideIcon>> = {
   llm: Layers,
   python: Code,
   terminal: Terminal,
+  tasks: ListChecks,
 };
 
 /** A toolset's icon: Plug for an MCP server, and the wrench for an id the table above doesn't know yet. */

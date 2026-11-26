@@ -2,8 +2,18 @@
 //! untrusted, so a call is parsed into a typed `Tool` once (`Tool::parse`); a bad call becomes
 //! an error result the model can read and correct, never a failed turn.
 //!
-//! To add a tool: a variant, an entry in `specs`, an arm in `Tool::parse`, and an arm in the
-//! chat's `run_tool`.
+//! To add a tool:
+//! - a row in `TOOLS`, in its toolset's place. A new toolset also takes an entry in `TOOLSETS`,
+//!   its `*_specs` in `specs`, and an icon in the web app's `TOOLSET_ICONS` (icons.ts);
+//! - its spec in its toolset's `*_specs`, in the rows' order;
+//! - an arm in `Tool::parse`, and a valid call in the tests' `valid_arguments`;
+//! - a `Tool` variant if none fits, with its arm in `daemon_tool` (chat/tool_calls.rs). A
+//!   machine's tool goes in `Tool::writes`, `run_tool` and `gate` instead, and in
+//!   `director-machine`;
+//! - its line in docs/manual/tools.md, and its name in the tests' list of every tool.
+//!
+//! If the tools' definitions then outgrow `MOST_DIRECTOR_TOOL_CHARS` (chat/prompt.rs), raise it
+//! in the same change, with the reason.
 
 use std::collections::BTreeMap;
 
@@ -742,11 +752,11 @@ pub enum Policy {
     Deny,
 }
 
-/// A group of tools a session shows to the model or hides as one. Every tool is in exactly one.
+/// A group of tools a session shows to the model or hides as one. Every tool is in exactly one
+/// (`ToolFacts::toolset`).
 struct Toolset {
     id: &'static str,
     label: &'static str,
-    tools: &'static [&'static str],
     /// Offered only while the session holds a folder.
     needs_folder: bool,
     /// Offered only to an agent that hires: a foreman or a manager (`agents::hires`).
@@ -755,12 +765,11 @@ struct Toolset {
     directors_only: bool,
 }
 
-/// In offer order: `specs` lists the tools in the same order.
+/// In offer order: `TOOLS` and `specs` list the tools in the same order.
 const TOOLSETS: &[Toolset] = &[
     Toolset {
         id: "history",
         label: "History",
-        tools: &["history_search", "history_read"],
         needs_folder: false,
         hirers_only: false,
         directors_only: false,
@@ -768,14 +777,6 @@ const TOOLSETS: &[Toolset] = &[
     Toolset {
         id: "wiki",
         label: "Wiki",
-        tools: &[
-            "wiki_list",
-            "wiki_read",
-            "wiki_search",
-            "wiki_write",
-            "wiki_edit",
-            "wiki_delete",
-        ],
         needs_folder: false,
         hirers_only: false,
         directors_only: false,
@@ -783,7 +784,6 @@ const TOOLSETS: &[Toolset] = &[
     Toolset {
         id: "notes",
         label: "Notes",
-        tools: &["notes_read", "notes_write", "notes_edit"],
         needs_folder: false,
         hirers_only: false,
         directors_only: true,
@@ -791,13 +791,6 @@ const TOOLSETS: &[Toolset] = &[
     Toolset {
         id: "files",
         label: "Files",
-        tools: &[
-            "files_list",
-            "files_read",
-            "files_search",
-            "files_write",
-            "files_edit",
-        ],
         needs_folder: true,
         hirers_only: false,
         directors_only: false,
@@ -805,7 +798,6 @@ const TOOLSETS: &[Toolset] = &[
     Toolset {
         id: "shell",
         label: "Shell",
-        tools: &["shell_run", "shell_start", "shell_stop"],
         needs_folder: true,
         hirers_only: false,
         directors_only: false,
@@ -813,7 +805,6 @@ const TOOLSETS: &[Toolset] = &[
     Toolset {
         id: "agents",
         label: "Agents",
-        tools: &["agents_delegate", "agents_overview", "agents_decide"],
         needs_folder: false,
         hirers_only: true,
         directors_only: false,
@@ -822,7 +813,6 @@ const TOOLSETS: &[Toolset] = &[
     Toolset {
         id: "models",
         label: "Models",
-        tools: &["models_pick"],
         needs_folder: false,
         hirers_only: false,
         directors_only: false,
@@ -830,7 +820,6 @@ const TOOLSETS: &[Toolset] = &[
     Toolset {
         id: "wake",
         label: "Wake",
-        tools: &["wake_after"],
         needs_folder: false,
         hirers_only: false,
         directors_only: false,
@@ -839,7 +828,6 @@ const TOOLSETS: &[Toolset] = &[
     Toolset {
         id: "context",
         label: "Context",
-        tools: &["context_compact"],
         needs_folder: false,
         hirers_only: false,
         directors_only: false,
@@ -847,7 +835,6 @@ const TOOLSETS: &[Toolset] = &[
     Toolset {
         id: "web",
         label: "Web",
-        tools: &["web_search", "web_fetch"],
         needs_folder: false,
         hirers_only: false,
         directors_only: false,
@@ -855,7 +842,6 @@ const TOOLSETS: &[Toolset] = &[
     Toolset {
         id: "llm",
         label: "LLM",
-        tools: &["llm_map"],
         needs_folder: false,
         hirers_only: false,
         directors_only: false,
@@ -863,7 +849,6 @@ const TOOLSETS: &[Toolset] = &[
     Toolset {
         id: "python",
         label: "Python",
-        tools: &["python_run"],
         needs_folder: true,
         hirers_only: false,
         directors_only: false,
@@ -871,7 +856,6 @@ const TOOLSETS: &[Toolset] = &[
     Toolset {
         id: "terminal",
         label: "Terminal",
-        tools: &["terminal_send"],
         needs_folder: true,
         hirers_only: false,
         directors_only: false,
@@ -880,12 +864,99 @@ const TOOLSETS: &[Toolset] = &[
     Toolset {
         id: "tasks",
         label: "Tasks",
-        tools: &["tasks_update"],
         needs_folder: false,
         hirers_only: false,
         directors_only: false,
     },
 ];
+
+/// What a client and the daemon know of a built-in tool besides its spec: a row of `TOOLS`.
+struct ToolFacts {
+    name: &'static str,
+    /// The id of its toolset, which its name starts with.
+    toolset: &'static str,
+    /// The few words a client shows for it. The model reads its spec's `description` instead,
+    /// which also carries the rules for calling it.
+    summary: &'static str,
+    /// Changes state when it runs; else it only reads.
+    writes: bool,
+    /// For a tool a machine runs, the machine's own name for it (`director_machine::protocol`):
+    /// what `Op::Run` carries, so every `director-machine` already installed keeps working, and
+    /// what the sentinel is shown, since its prompt and its evaluation name these.
+    machine: Option<&'static str>,
+}
+
+impl ToolFacts {
+    fn info(&self) -> ToolInfo {
+        ToolInfo {
+            name: self.name.to_owned(),
+            summary: self.summary.to_owned(),
+            writes: self.writes,
+        }
+    }
+}
+
+const READS: bool = false;
+const WRITES: bool = true;
+
+/// A row of `TOOLS`.
+const fn tool(
+    name: &'static str,
+    toolset: &'static str,
+    summary: &'static str,
+    writes: bool,
+    machine: Option<&'static str>,
+) -> ToolFacts {
+    ToolFacts {
+        name,
+        toolset,
+        summary,
+        writes,
+        machine,
+    }
+}
+
+/// Every built-in tool, in offer order: by toolset in `TOOLSETS` order, as `specs` lists them.
+/// One line each: name, toolset, summary, whether it writes, and its machine's name.
+#[rustfmt::skip]
+const TOOLS: &[ToolFacts] = &[
+    tool("history_search", "history", "Search what was compacted", READS, None),
+    tool("history_read", "history", "Read earlier messages", READS, None),
+    tool("wiki_list", "wiki", "List the team's wiki pages", READS, None),
+    tool("wiki_read", "wiki", "Read a wiki page", READS, None),
+    tool("wiki_search", "wiki", "Search the team's wiki", READS, None),
+    tool("wiki_write", "wiki", "Create or replace a wiki page", WRITES, None),
+    tool("wiki_edit", "wiki", "Replace text in a wiki page", WRITES, None),
+    tool("wiki_delete", "wiki", "Delete a wiki page", WRITES, None),
+    tool("notes_read", "notes", "Read a note", READS, None),
+    tool("notes_write", "notes", "Replace a note", WRITES, None),
+    tool("notes_edit", "notes", "Replace text in a note", WRITES, None),
+    tool("files_list", "files", "List folder contents", READS, Some("list_dir")),
+    tool("files_read", "files", "Read a file", READS, Some("read_file")),
+    tool("files_search", "files", "Find text matching a pattern", READS, Some("search")),
+    tool("files_write", "files", "Create or overwrite a file", WRITES, Some("write_file")),
+    tool("files_edit", "files", "Replace text in a file", WRITES, Some("edit_file")),
+    tool("shell_run", "shell", "Run a command", WRITES, Some("shell")),
+    tool("shell_start", "shell", "Start a command in the background", WRITES, Some("shell_start")),
+    tool("shell_stop", "shell", "Stop a background command", WRITES, None),
+    tool("agents_delegate", "agents", "Hire or brief an agent", WRITES, None),
+    tool("agents_overview", "agents", "See machines, models and agents", READS, None),
+    tool("agents_decide", "agents", "Answer an agent's ask", WRITES, None),
+    tool("models_pick", "models", "Find the best value models", READS, None),
+    tool("wake_after", "wake", "Set a timer to be woken", WRITES, None),
+    tool("context_compact", "context", "Compact the conversation", READS, None),
+    tool("web_search", "web", "Search the web", READS, None),
+    tool("web_fetch", "web", "Read a web page", READS, None),
+    tool("llm_map", "llm", "Run a prompt on many items", WRITES, None),
+    tool("python_run", "python", "Run Python, keeping variables", WRITES, None),
+    tool("terminal_send", "terminal", "Type into a terminal", WRITES, None),
+    tool("tasks_update", "tasks", "Update the task list", WRITES, None),
+];
+
+/// Built-in tool `name`'s row, if there is such a tool.
+fn facts(name: &str) -> Option<&'static ToolFacts> {
+    TOOLS.iter().find(|facts| facts.name == name)
+}
 
 /// The toolsets that reach past a chat, which a No memory chat hides (`sessions::Session::memory`):
 /// other chats, the team's wiki and the Director's notes. Sorted, as stored lists are.
@@ -914,25 +985,10 @@ pub fn canonical(name: &str) -> &str {
         .map_or(name, |(_, new)| new)
 }
 
-/// Each tool a machine runs, and the machine's own name for it (`director_machine::protocol`):
-/// what `Op::Run` carries, so every `director-machine` already installed keeps working, and what
-/// the sentinel is shown, since its prompt and its evaluation name these.
-const MACHINE_TOOLS: [(&str, &str); 7] = [
-    ("files_list", "list_dir"),
-    ("files_read", "read_file"),
-    ("files_search", "search"),
-    ("files_write", "write_file"),
-    ("files_edit", "edit_file"),
-    ("shell_run", "shell"),
-    ("shell_start", "shell_start"),
-];
-
-/// The machine's own name for tool `tool` (`MACHINE_TOOLS`); `None` for a tool the daemon runs.
+/// The machine's own name for tool `tool` (`ToolFacts::machine`); `None` for a tool the daemon
+/// runs.
 pub fn machine_name(tool: &str) -> Option<&'static str> {
-    MACHINE_TOOLS
-        .iter()
-        .find(|(name, _)| *name == tool)
-        .map(|(_, machine)| *machine)
+    facts(tool).and_then(|facts| facts.machine)
 }
 
 /// Every built-in tool's policy until a session sets another. `shell_run` is allowed too: the
@@ -1013,9 +1069,9 @@ impl ToolSettings {
             .iter()
             .filter(|(name, _)| name.starts_with(MCP_PREFIX))
             .map(|(name, policy)| (name.clone(), *policy));
-        specs()
+        TOOLS
             .iter()
-            .map(|spec| (spec.name.clone(), self.policy(&spec.name)))
+            .map(|facts| (facts.name.to_owned(), self.policy(facts.name)))
             .chain(mcp)
             .collect()
     }
@@ -1823,63 +1879,6 @@ fn tasks_specs() -> Vec<ToolSpec> {
     }]
 }
 
-/// The tools that change state when they run. Every other tool only reads.
-const WRITING_TOOLS: [&str; 17] = [
-    "wiki_write",
-    "wiki_edit",
-    "wiki_delete",
-    "notes_write",
-    "notes_edit",
-    "files_write",
-    "files_edit",
-    "shell_run",
-    "shell_start",
-    "shell_stop",
-    "agents_delegate",
-    "agents_decide",
-    "wake_after",
-    "llm_map",
-    "python_run",
-    "terminal_send",
-    "tasks_update",
-];
-
-/// The few words a client shows for each tool. The model reads the tool's `description`
-/// instead, which also carries the rules for calling it.
-const SUMMARIES: [(&str, &str); 31] = [
-    ("history_search", "Search what was compacted"),
-    ("history_read", "Read earlier messages"),
-    ("wiki_list", "List the team's wiki pages"),
-    ("wiki_read", "Read a wiki page"),
-    ("wiki_search", "Search the team's wiki"),
-    ("wiki_write", "Create or replace a wiki page"),
-    ("wiki_edit", "Replace text in a wiki page"),
-    ("wiki_delete", "Delete a wiki page"),
-    ("notes_read", "Read a note"),
-    ("notes_write", "Replace a note"),
-    ("notes_edit", "Replace text in a note"),
-    ("files_list", "List folder contents"),
-    ("files_read", "Read a file"),
-    ("files_search", "Find text matching a pattern"),
-    ("files_write", "Create or overwrite a file"),
-    ("files_edit", "Replace text in a file"),
-    ("shell_run", "Run a command"),
-    ("shell_start", "Start a command in the background"),
-    ("shell_stop", "Stop a background command"),
-    ("agents_delegate", "Hire or brief an agent"),
-    ("agents_overview", "See machines, models and agents"),
-    ("agents_decide", "Answer an agent's ask"),
-    ("models_pick", "Find the best value models"),
-    ("wake_after", "Set a timer to be woken"),
-    ("context_compact", "Compact the conversation"),
-    ("web_search", "Search the web"),
-    ("web_fetch", "Read a web page"),
-    ("llm_map", "Run a prompt on many items"),
-    ("python_run", "Run Python, keeping variables"),
-    ("terminal_send", "Type into a terminal"),
-    ("tasks_update", "Update the task list"),
-];
-
 /// What a client shows about a tool, in the order the model is offered them.
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
@@ -1889,21 +1888,6 @@ pub struct ToolInfo {
     pub summary: String,
     /// Changes state when it runs.
     pub writes: bool,
-}
-
-pub fn infos() -> Vec<ToolInfo> {
-    specs()
-        .into_iter()
-        .map(|spec| ToolInfo {
-            summary: SUMMARIES
-                .iter()
-                .find(|(name, _)| *name == spec.name)
-                .map(|(_, summary)| (*summary).to_owned())
-                .expect("every tool has a summary"),
-            writes: WRITING_TOOLS.contains(&spec.name.as_str()),
-            name: spec.name,
-        })
-        .collect()
 }
 
 /// A toolset and its tools, for a client.
@@ -1931,9 +1915,10 @@ pub fn toolsets() -> Vec<ToolsetInfo> {
             needs_folder: set.needs_folder,
             hirers_only: set.hirers_only,
             directors_only: set.directors_only,
-            tools: infos()
-                .into_iter()
-                .filter(|info| set.tools.contains(&info.name.as_str()))
+            tools: TOOLS
+                .iter()
+                .filter(|facts| facts.toolset == set.id)
+                .map(ToolFacts::info)
                 .collect(),
         })
         .collect()
@@ -1943,10 +1928,7 @@ pub fn toolsets() -> Vec<ToolsetInfo> {
 /// taken as one by its syntax (`mcp_toolset`): what a machine offers changes, and a chat's
 /// machine decides whether it is offered.
 pub fn toolset_of(tool: &str) -> Option<&str> {
-    let built_in: Option<&str> = TOOLSETS
-        .iter()
-        .find(|set| set.tools.contains(&tool))
-        .map(|set| set.id);
+    let built_in: Option<&str> = facts(tool).map(|facts| facts.toolset);
     built_in.or_else(|| mcp_toolset(tool))
 }
 
@@ -2020,7 +2002,7 @@ fn shown(name: &str) -> String {
 
 /// The message for a name that isn't a tool.
 pub fn unknown_tool(name: &str) -> String {
-    let known: Vec<String> = specs().into_iter().map(|spec| spec.name).collect();
+    let known: Vec<&str> = TOOLS.iter().map(|facts| facts.name).collect();
     format!(
         "unknown tool {:?}; the tools are {}",
         shown(name),
@@ -2182,6 +2164,21 @@ impl Tool {
                     None => Err(unknown_tool(name)),
                 }
             }
+        }
+    }
+
+    /// Whether a machine's tool may change the disk: a file tool says, and a command, a cell,
+    /// keys typed into a terminal or an MCP tool may change anything. `None` for a tool the
+    /// daemon runs (`chat::daemon_tool`), which is what sends a call to the machine or not.
+    pub fn writes(&self) -> Option<bool> {
+        match self {
+            Tool::File(file) => Some(file.writes()),
+            Tool::Shell(_)
+            | Tool::Start(_)
+            | Tool::Mcp { .. }
+            | Tool::Python(_)
+            | Tool::Terminal(_) => Some(true),
+            _ => None,
         }
     }
 }
@@ -2527,9 +2524,11 @@ mod tests {
     }
 
     #[test]
-    fn infos_follow_the_specs_and_say_which_tools_write() {
-        let infos = infos();
+    fn every_tool_keeps_its_name_and_has_a_short_summary() {
+        let infos: Vec<ToolInfo> = TOOLS.iter().map(ToolFacts::info).collect();
         let names: Vec<&str> = infos.iter().map(|i| i.name.as_str()).collect();
+        // Chats, stored calls and sessions' policies keep these names, so a tool is renamed only
+        // on purpose, with its old name in `RENAMED`. The order is the order they're offered in.
         assert_eq!(
             names,
             [
@@ -2566,15 +2565,6 @@ mod tests {
                 "tasks_update"
             ]
         );
-        let writes: Vec<bool> = infos.iter().map(|i| i.writes).collect();
-        assert_eq!(
-            writes,
-            [
-                false, false, false, false, false, true, true, true, false, true, true, false,
-                false, false, true, true, true, true, true, true, false, true, false, true, false,
-                false, false, true, true, true, true
-            ]
-        );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
         // The model sees the output's shape; descriptions don't spend tokens restating the format.
         assert!(specs().iter().all(|s| !s.description.contains("JSON")));
@@ -2582,13 +2572,6 @@ mod tests {
         for info in &infos {
             let length = info.summary.chars().count();
             assert!((1..=40).contains(&length), "{}: {length}", info.name);
-        }
-        // Neither list can name a tool that doesn't exist.
-        for name in WRITING_TOOLS
-            .into_iter()
-            .chain(SUMMARIES.map(|(name, _)| name))
-        {
-            assert!(names.contains(&name), "{name}");
         }
     }
 
@@ -2895,18 +2878,19 @@ mod tests {
 
     #[test]
     fn every_tool_is_in_exactly_one_toolset_in_offer_order() {
-        for spec in specs() {
-            let owners = TOOLSETS
-                .iter()
-                .filter(|set| set.tools.contains(&spec.name.as_str()))
-                .count();
-            assert_eq!(owners, 1, "{}", spec.name);
-        }
-        for set in TOOLSETS {
-            for tool in set.tools {
-                assert!(specs().iter().any(|spec| spec.name == *tool), "{tool}");
-            }
-        }
+        // One row per spec, in the same order, and no name twice.
+        let rows: Vec<&str> = TOOLS.iter().map(|facts| facts.name).collect();
+        let spec_names: Vec<String> = specs().into_iter().map(|spec| spec.name).collect();
+        assert_eq!(rows, spec_names);
+        let mut unique = rows.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), rows.len());
+        // The rows run toolset by toolset, in `TOOLSETS` order, and every toolset has a tool.
+        let mut runs: Vec<&str> = TOOLS.iter().map(|facts| facts.toolset).collect();
+        runs.dedup();
+        let ids: Vec<&str> = TOOLSETS.iter().map(|set| set.id).collect();
+        assert_eq!(runs, ids);
         let listed: Vec<String> = toolsets()
             .into_iter()
             .flat_map(|set| set.tools.into_iter().map(|tool| tool.name))
@@ -2924,15 +2908,17 @@ mod tests {
         for set in TOOLSETS {
             assert!(set.id.chars().all(|c| c.is_ascii_lowercase()), "{}", set.id);
             assert_ne!(set.id, "mcp");
-            for tool in set.tools {
-                let verb = tool
-                    .strip_prefix(set.id)
-                    .and_then(|rest| rest.strip_prefix('_'));
-                assert!(
-                    verb.is_some_and(|verb| !verb.is_empty() && !verb.starts_with('_')),
-                    "{tool}"
-                );
-            }
+        }
+        for facts in TOOLS {
+            let verb = facts
+                .name
+                .strip_prefix(facts.toolset)
+                .and_then(|rest| rest.strip_prefix('_'));
+            assert!(
+                verb.is_some_and(|verb| !verb.is_empty() && !verb.starts_with('_')),
+                "{}",
+                facts.name
+            );
         }
         for (old, new) in RENAMED {
             assert_eq!(canonical(old), new);
@@ -3105,38 +3091,82 @@ mod tests {
         assert_eq!(cut("abc", 4), "abc");
     }
 
+    /// Arguments that make a valid call of tool `name`.
+    fn valid_arguments(name: &str) -> &'static str {
+        match name {
+            "files_list" | "files_read" => r#"{"path":"."}"#,
+            "files_search" | "history_search" | "wiki_search" => r#"{"pattern":"x"}"#,
+            "wiki_read" | "wiki_delete" => r#"{"path":"index"}"#,
+            "wiki_write" => r#"{"path":"index","content":""}"#,
+            "wiki_edit" => r#"{"path":"index","old_text":"x","new_text":"y"}"#,
+            "notes_read" => r#"{"name":"memory"}"#,
+            "notes_write" => r#"{"name":"memory","text":""}"#,
+            "notes_edit" => r#"{"name":"memory","old_text":"x","new_text":"y"}"#,
+            "history_read" => r#"{"from":1}"#,
+            "files_write" => r#"{"path":"a","content":""}"#,
+            "files_edit" => r#"{"path":"a","old_text":"x","new_text":"y"}"#,
+            "models_pick" => r#"{"task":"agent"}"#,
+            "shell_run" => r#"{"command":"git status"}"#,
+            "agents_delegate" => r#"{"brief":"x","budget_usd":1}"#,
+            "agents_decide" => r#"{"agent":2,"call":"c","decision":"pass"}"#,
+            "wake_after" => r#"{"minutes":5,"note":"x"}"#,
+            "shell_start" => r#"{"command":"cargo build"}"#,
+            "shell_stop" => r#"{"job":1}"#,
+            "web_fetch" => r#"{"url":"https://example.com/"}"#,
+            "web_search" => r#"{"query":"x"}"#,
+            "llm_map" => r#"{"prompt":"p","items":["a"]}"#,
+            "python_run" => r#"{"code":"1"}"#,
+            "terminal_send" => r#"{"keys":["ls"]}"#,
+            "tasks_update" => r#"{"tasks":[]}"#,
+            _ => "{}",
+        }
+    }
+
     #[test]
     fn every_spec_is_parseable_by_name() {
         // The model is told these names; `parse` must know each of them.
         for spec in specs() {
-            let args = match spec.name.as_str() {
-                "files_list" | "files_read" => r#"{"path":"."}"#,
-                "files_search" | "history_search" | "wiki_search" => r#"{"pattern":"x"}"#,
-                "wiki_read" | "wiki_delete" => r#"{"path":"index"}"#,
-                "wiki_write" => r#"{"path":"index","content":""}"#,
-                "wiki_edit" => r#"{"path":"index","old_text":"x","new_text":"y"}"#,
-                "notes_read" => r#"{"name":"memory"}"#,
-                "notes_write" => r#"{"name":"memory","text":""}"#,
-                "notes_edit" => r#"{"name":"memory","old_text":"x","new_text":"y"}"#,
-                "history_read" => r#"{"from":1}"#,
-                "files_write" => r#"{"path":"a","content":""}"#,
-                "files_edit" => r#"{"path":"a","old_text":"x","new_text":"y"}"#,
-                "models_pick" => r#"{"task":"agent"}"#,
-                "shell_run" => r#"{"command":"git status"}"#,
-                "agents_delegate" => r#"{"brief":"x","budget_usd":1}"#,
-                "agents_decide" => r#"{"agent":2,"call":"c","decision":"pass"}"#,
-                "wake_after" => r#"{"minutes":5,"note":"x"}"#,
-                "shell_start" => r#"{"command":"cargo build"}"#,
-                "shell_stop" => r#"{"job":1}"#,
-                "web_fetch" => r#"{"url":"https://example.com/"}"#,
-                "web_search" => r#"{"query":"x"}"#,
-                "llm_map" => r#"{"prompt":"p","items":["a"]}"#,
-                "python_run" => r#"{"code":"1"}"#,
-                "terminal_send" => r#"{"keys":["ls"]}"#,
-                "tasks_update" => r#"{"tasks":[]}"#,
-                _ => "{}",
-            };
+            let args = valid_arguments(&spec.name);
             assert!(Tool::parse(&spec.name, args).is_ok(), "{}", spec.name);
+        }
+    }
+
+    /// The Tools tab marks a tool that writes (`ToolFacts::writes`); a machine's tool must write
+    /// as it says when it runs (`Tool::writes`).
+    #[test]
+    fn a_machine_tool_writes_as_its_info_says() {
+        let mut machine_tools = 0;
+        for spec in specs() {
+            let tool = Tool::parse(&spec.name, valid_arguments(&spec.name)).unwrap();
+            if let Some(writes) = tool.writes() {
+                let listed = facts(&spec.name).unwrap().writes;
+                assert_eq!(writes, listed, "{}", spec.name);
+                machine_tools += 1;
+            }
+        }
+        // The five file tools, the shell's run and start, Python and the terminal.
+        assert_eq!(machine_tools, 9);
+    }
+
+    /// The web app gives each toolset an icon (`TOOLSET_ICONS` in apps/web/app/icons.ts); one it
+    /// doesn't know gets the wrench, so a new toolset needs its line there.
+    #[test]
+    fn every_toolset_has_an_icon_in_the_web_app() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/web/app/icons.ts");
+        let icons = std::fs::read_to_string(path)
+            .unwrap_or_else(|err| panic!("this test reads the web app's icons from {path}: {err}"));
+        let table = icons
+            .split_once("const TOOLSET_ICONS")
+            .and_then(|(_, rest)| rest.split_once("\n};"))
+            .map(|(table, _)| table)
+            .expect("icons.ts has its TOOLSET_ICONS table");
+        for set in TOOLSETS {
+            let key = format!("\n  {}: ", set.id);
+            assert!(
+                table.contains(&key),
+                "no icon for the {} toolset in {path}",
+                set.id
+            );
         }
     }
 
