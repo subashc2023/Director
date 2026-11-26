@@ -293,8 +293,9 @@ in a pull request. Running the workflow, and deploying, wait for your OK.
 - 2026-11-25: steps 3 and 5. Pull requests 5 and 6 were merged (e9cc72c, 2331e1f), and the first
   CI release, `director-0.1.0-2331e1f6b6`, built 2331e1f in 18 min: Windows in 9 min and Linux in
   9 min, both without a cache, and the smoke test passed. No GitHub release existed, so it built
-  every machine program. Its sum and layout checked out on this Mac. You deployed it, and it was
-  published as the latest release, which made the tag. One fault: the Linux cache didn't save.
+  every machine program. Its sum and layout checked out on this Mac. It was published as the
+  latest release, which made the tag, but the deploy hadn't run: it went in on 2026-11-26, from
+  this Mac over SSH, since the Windows PC was away. One fault: the Linux cache didn't save.
   The build container runs as root, tar couldn't read some of the crates it unpacked, and the
   save only warned. The Windows cache saved.
 - 2026-11-25: step 7 on branch `mac-build`:
