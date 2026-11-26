@@ -250,8 +250,8 @@ jobs:
   draft:
     name: Draft release
     needs: [gate, linux]
-    # Stated in full: the implied success() is false when the Windows job was skipped, though
-    # linux doesn't need it to have run.
+    # Stated in full: the implied success() is false when the Windows and Mac jobs were skipped,
+    # though linux doesn't need them to have run.
     if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.gate.result == 'success' && needs.linux.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10

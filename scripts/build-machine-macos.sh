@@ -8,8 +8,14 @@ out=${1:?usage: build-machine-macos.sh <out folder>}
 cd "$(dirname "$0")/.."
 [[ $(uname -sm) == "Darwin arm64" ]] || { echo "this builds on an Apple silicon Mac, not $(uname -sm)" >&2; exit 1; }
 
+# The oldest macOS it runs on, for Rust and the C it compiles (aws-lc-sys) alike: docs/machines.md
+# names it. Rust's own default, pinned so a runner image's setting can't change it.
+export MACOSX_DEPLOYMENT_TARGET=11.0
 cargo build --release --locked -p director-machine --target aarch64-apple-darwin --target-dir target/release-macos
 exe=target/release-macos/aarch64-apple-darwin/release/director-machine
+loads=$(otool -l "$exe")
+minos=$(awk '$1 == "minos" { print $2; exit }' <<< "$loads")
+[[ $minos == "$MACOSX_DEPLOYMENT_TARGET" ]] || { echo "it needs macOS $minos, not $MACOSX_DEPLOYMENT_TARGET" >&2; exit 1; }
 
 # Every Mac has the system's libraries and frameworks. Anything else, such as Homebrew's, would
 # have to be on each Mac it's handed to: refuse it. (otool on its own line, so set -e stops here
