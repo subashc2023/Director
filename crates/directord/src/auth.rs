@@ -157,11 +157,15 @@ pub enum SignInAnswer {
     SignedIn { user: User },
     /// The account has passkeys, so no cookie yet: sign `options` with one
     /// (`navigator.credentials.get`), then `POST /api/auth/signin/passkey` with `attempt`, within
-    /// 5 minutes.
+    /// 10 minutes. The attempt is spent only by that post, so a cancelled passkey sheet can be
+    /// tried again.
     Passkey {
         attempt: String,
         #[ts(type = "{ publicKey: PublicKeyCredentialRequestOptionsJSON }")]
         options: RequestChallengeResponse,
+        /// Who keeps the account's passkeys, when their browsers said: "Bitwarden", "iCloud
+        /// Keychain". For help when this device can't reach any.
+        providers: Vec<String>,
     },
 }
 
@@ -748,13 +752,24 @@ async fn sign_in(
     auth.throttle().clear(&email);
 
     // With passkeys, the password was only the first step.
-    let passkeys = auth
+    let (passkeys, providers) = auth
         .db
-        .call(move |conn| passkeys::stored(conn, UserId(user_id)))
+        .call(move |conn| {
+            let user = UserId(user_id);
+            Ok((
+                passkeys::stored(conn, user)?,
+                passkeys::providers(conn, user)?,
+            ))
+        })
         .await?;
     if !passkeys.is_empty() {
         let (attempt, options) = auth.passkeys.start_sign_in(UserId(user_id), &passkeys)?;
-        return Ok(Json(SignInAnswer::Passkey { attempt, options }).into_response());
+        let answer = SignInAnswer::Passkey {
+            attempt,
+            options,
+            providers,
+        };
+        return Ok(Json(answer).into_response());
     }
     let (token, token_hash) = new_token()?;
     let user_agent = user_agent(&headers);

@@ -2533,6 +2533,7 @@ mod tests {
             "registration": adding["registration"],
             "name": "Soft",
             "credential": soft.register(&adding["options"]),
+            "aaguid": "d548826e79b4db40a3d811116f7e8349",
         });
         let (status, _, body) = send_with(
             app,
@@ -2600,6 +2601,8 @@ mod tests {
             (&json!("localhost"), &json!("required"))
         );
         assert_eq!(options["allowCredentials"][0]["id"], soft.id());
+        // For help when this device can't reach it: who keeps it, as its browser said.
+        assert_eq!(step["providers"], json!(["Bitwarden"]));
         // Another passkey opens nothing, and spends the attempt.
         let stranger = SoftPasskey::new("http://localhost:7777").sign(&step["options"]);
         let (status, headers, _) = passkey_step(&app, &step["attempt"], stranger).await;

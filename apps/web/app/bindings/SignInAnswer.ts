@@ -4,4 +4,9 @@ import type { User } from "./User";
 /**
  * What a correct password gets (`POST /api/auth/signin`).
  */
-export type SignInAnswer = { "step": "signed_in", user: User, } | { "step": "passkey", attempt: string, options: { publicKey: PublicKeyCredentialRequestOptionsJSON }, };
+export type SignInAnswer = { "step": "signed_in", user: User, } | { "step": "passkey", attempt: string, options: { publicKey: PublicKeyCredentialRequestOptionsJSON }, 
+/**
+ * Who keeps the account's passkeys, when their browsers said: "Bitwarden", "iCloud
+ * Keychain". For help when this device can't reach any.
+ */
+providers: Array<string>, };

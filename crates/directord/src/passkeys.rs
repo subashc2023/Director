@@ -4,8 +4,9 @@
 //! A passkey is made by the user's authenticator (Face ID, Windows Hello, a phone, a security
 //! key) for this server's domain alone, and every use asks the user to verify themselves (a PIN
 //! or a biometric). The server keeps its public key. A ceremony begun and not finished is kept in
-//! memory (`Pending`) under a random 256-bit token, usable once within 5 minutes, one per account
-//! and at most 256 of each kind at a time; a restart forgets them.
+//! memory (`Pending`) under a random 256-bit token, usable once within 5 minutes (10 for a
+//! sign-in, which may wait while the user turns their passkey provider on), one per account and
+//! at most 256 of each kind at a time; a restart forgets them.
 //!
 //! The relying party is the server's public URL; on a server without one, `localhost` on any
 //! port, which browsers treat as secure. A server reached by an IP address, a Tailscale name or
@@ -33,8 +34,11 @@ use crate::device;
 use crate::http::ApiError;
 use crate::poison::exit_on_poison;
 
-/// How long a ceremony may take, from its start to its finish.
-const PENDING_FOR: Duration = Duration::from_secs(5 * 60);
+/// How long adding a passkey may take, from its start to its finish.
+const ADDING_FOR: Duration = Duration::from_secs(5 * 60);
+/// How long a sign-in's passkey step may take: long enough to turn on a password manager as
+/// the phone's passkey provider and come back (`plans/sign-in-anywhere.md`, piece 2).
+const SIGNING_IN_FOR: Duration = Duration::from_secs(10 * 60);
 /// Most ceremonies of one kind waiting at once, one per account; past it, 503.
 const MAX_PENDING: usize = 256;
 /// Longest passkey name, in characters.
@@ -182,14 +186,14 @@ impl Passkeys {
         }
         Self {
             site,
-            adding: Mutex::new(Pending::default()),
-            signing_in: Mutex::new(Pending::default()),
+            adding: Mutex::new(Pending::new(ADDING_FOR)),
+            signing_in: Mutex::new(Pending::new(SIGNING_IN_FOR)),
         }
     }
 
     /// Begins `user`'s sign-in step, their password having checked out: what the browser signs
     /// with one of `passkeys` (theirs, at least one), and the attempt `finish_sign_in` takes
-    /// within 5 minutes. 503 where the server can no longer offer passkeys.
+    /// within 10 minutes. 503 where the server can no longer offer passkeys.
     pub fn start_sign_in(
         &self,
         user: UserId,
@@ -270,25 +274,27 @@ pub fn sign_in_refused() -> ApiError {
     )
 }
 
-/// Ceremonies begun and not finished, under random tokens: the newest of each account's.
+/// Ceremonies begun and not finished, under random tokens: the newest of each account's, for
+/// `lasts` each.
 struct Pending<T> {
     by_token: HashMap<String, (Instant, UserId, T)>,
-}
-
-impl<T> Default for Pending<T> {
-    fn default() -> Self {
-        Self {
-            by_token: HashMap::new(),
-        }
-    }
+    lasts: Duration,
 }
 
 impl<T> Pending<T> {
+    fn new(lasts: Duration) -> Self {
+        Self {
+            by_token: HashMap::new(),
+            lasts,
+        }
+    }
+
     /// Keeps `user`'s `value` from `now` under a new token, in place of any earlier one of
     /// theirs, so one account can't use up every place; 503 when `MAX_PENDING` are waiting.
     fn put(&mut self, user: UserId, value: T, now: Instant) -> Result<String, ApiError> {
+        let lasts = self.lasts;
         self.by_token
-            .retain(|_, (at, of, _)| *of != user && now.duration_since(*at) < PENDING_FOR);
+            .retain(|_, (at, of, _)| *of != user && now.duration_since(*at) < lasts);
         if self.by_token.len() >= MAX_PENDING {
             return Err(ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -300,10 +306,10 @@ impl<T> Pending<T> {
         Ok(token)
     }
 
-    /// The value under `token`, once, if it was kept less than `PENDING_FOR` before `now`.
+    /// The value under `token`, once, if it was kept less than `lasts` before `now`.
     fn take(&mut self, token: &str, now: Instant) -> Option<T> {
         let (at, _, value) = self.by_token.remove(token)?;
-        (now.duration_since(at) < PENDING_FOR).then_some(value)
+        (now.duration_since(at) < self.lasts).then_some(value)
     }
 }
 
@@ -561,6 +567,26 @@ pub fn count(conn: &Connection, user: UserId) -> rusqlite::Result<i64> {
     )
 }
 
+/// The providers `user`'s passkeys are in, as far as their browsers said, each once, oldest
+/// passkey first: for the sign-in help (`plans/sign-in-anywhere.md`, piece 2).
+pub fn providers(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<String>> {
+    let aaguids = conn
+        .prepare_cached("SELECT aaguid FROM passkeys WHERE user_id = ?1 ORDER BY id")?
+        .query_map([user.0], |row| row.get::<_, Option<String>>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut names: Vec<String> = Vec::new();
+    for name in aaguids
+        .iter()
+        .flatten()
+        .filter_map(|aaguid| provider(aaguid))
+    {
+        if !names.iter().any(|known| known == name) {
+            names.push(name.to_owned());
+        }
+    }
+    Ok(names)
+}
+
 /// `directord passkeys-off <email>`: the way back in for an account that lost every passkey,
 /// the server's owner above all (a reset link is for other accounts). Removes the account's
 /// passkeys and its logins, so it signs in with its password alone. How many of each it
@@ -661,8 +687,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_pending_ceremony_works_once_within_five_minutes_and_at_most_256_wait() {
-        let mut pending = Pending::default();
+    fn a_pending_ceremony_works_once_within_its_time_and_at_most_256_wait() {
+        let mut pending = Pending::new(ADDING_FOR);
         let start = Instant::now();
         let ann = UserId(1);
         let token = pending.put(ann, 1, start).unwrap();
@@ -670,13 +696,10 @@ mod tests {
         assert_eq!(pending.take(&token, start), Some(1));
         assert_eq!(pending.take(&token, start), None, "used once");
         let late = pending.put(ann, 2, start).unwrap();
-        assert_eq!(pending.take(&late, start + PENDING_FOR), None, "expired");
+        assert_eq!(pending.take(&late, start + ADDING_FOR), None, "expired");
         let just_in_time = pending.put(ann, 3, start).unwrap();
         assert_eq!(
-            pending.take(
-                &just_in_time,
-                start + PENDING_FOR - Duration::from_millis(1)
-            ),
+            pending.take(&just_in_time, start + ADDING_FOR - Duration::from_millis(1)),
             Some(3)
         );
         // One account's newest alone waits, so it can't fill every place.
@@ -696,7 +719,7 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
         // Expired ones make room.
-        assert!(pending.put(UserId(99), 0, start + PENDING_FOR).is_ok());
+        assert!(pending.put(UserId(99), 0, start + ADDING_FOR).is_ok());
     }
 
     #[test]
@@ -922,6 +945,35 @@ mod tests {
             assert_eq!(parse_aaguid(aaguid).as_deref(), Some(aaguid));
             assert_eq!(PROVIDERS.iter().filter(|(a, _)| *a == aaguid).count(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn the_sign_in_help_names_each_known_provider_once() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let named = db
+            .call(|conn| {
+                let ann = crate::sessions::tests::insert_user(conn, "ann@example.com");
+                let bob = crate::sessions::tests::insert_user(conn, "bob@example.com");
+                let keys = [
+                    (ann, Some("d548826e-79b4-db40-a3d8-11116f7e8349")),
+                    (ann, None),
+                    (ann, Some("fbfc3007-154e-4ecc-8c0b-6e020557d7bd")),
+                    (ann, Some("d548826e-79b4-db40-a3d8-11116f7e8349")),
+                    (ann, Some("01234567-89ab-cdef-0123-456789abcdef")),
+                    (bob, Some("bada5566-a7aa-401f-bd96-45619a55120d")),
+                ];
+                for (n, (user, aaguid)) in keys.into_iter().enumerate() {
+                    conn.execute(
+                        "INSERT INTO passkeys (user_id, name, credential_id, passkey, aaguid)
+                         VALUES (?1, 'Key', ?2, '{}', ?3)",
+                        params![user.0, vec![n as u8], aaguid],
+                    )?;
+                }
+                providers(conn, ann)
+            })
+            .await
+            .unwrap();
+        assert_eq!(named, ["Bitwarden", "iCloud Keychain"]);
     }
 
     #[tokio::test]
