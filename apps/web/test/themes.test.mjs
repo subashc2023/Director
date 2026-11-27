@@ -1,6 +1,6 @@
 // Guards the theme data and app.css.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { ACCENTS, PALETTES, themeTokens } from "../app/themes.ts";
 import { cssProblems, themeProblems } from "../app/theme-check.ts";
@@ -70,9 +70,17 @@ test("spacing and type take a step: a raw length is named; tokens, 0, 1px, em an
   assert.deepEqual(cssProblems(fine, known), []);
 });
 
-test("app.css has no colour literals, uses only known variables, and takes every spacing and type step from a token", () => {
+test("the stylesheets have no colour literals, use only known variables, and take every spacing and type step from a token", () => {
   const tokenNames = Object.keys(themeTokens(PALETTES[0], ACCENTS[0]));
-  const css = readFileSync(new URL("../app/app.css", import.meta.url), "utf8");
-  const problems = cssProblems(css, [...tokenNames, ...LAYOUT_VARS]);
+  const app = readFileSync(new URL("../app/app.css", import.meta.url), "utf8");
+  // app.css only lists the files of styles/, in the cascade's order.
+  const files = [...app.matchAll(/^@import "\.\/(styles\/[\w-]+\.css)";$/gm)].map((match) => match[1]);
+  assert.ok(files.length > 1, "app.css imports the files of styles/");
+  assert.equal(app.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^@import "[^"]+";$/gm, "").trim(), "", "app.css holds only imports");
+  assert.deepEqual([...files].sort(), readdirSync(new URL("../app/styles/", import.meta.url)).map((name) => `styles/${name}`).sort());
+  const problems = files.flatMap((file) => {
+    const css = readFileSync(new URL(`../app/${file}`, import.meta.url), "utf8");
+    return cssProblems(css, [...tokenNames, ...LAYOUT_VARS]).map((problem) => `${file} ${problem}`);
+  });
   assert.equal(problems.length, 0, `${problems.length} problem(s)\n  ${problems.join("\n  ")}`);
 });

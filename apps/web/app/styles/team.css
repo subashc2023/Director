@@ -1,0 +1,727 @@
+/*
+ * The team page (team-view.tsx, routes/team.tsx): the timeline on top; below, the agents as cards
+ * over the chosen agent's chat, then Tasks, then Events, a column each. A narrow page puts Tasks
+ * over Events. Dividers (team-dividers.tsx) set the timeline's height and share out the room below;
+ * the least sizes here mirror theirs.
+ */
+
+.team-page {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  container-type: inline-size;
+}
+
+.team-lower {
+  display: grid;
+  flex: 1;
+  grid-template-columns:
+    minmax(16rem, var(--team-cols-1)) minmax(10rem, var(--team-cols-2))
+    minmax(10rem, var(--team-cols-3));
+  grid-template-rows: minmax(0, 1fr);
+  min-height: 0;
+}
+
+/* Placed, so the dividers over their borders take no cell. */
+.team-chat {
+  grid-area: 1 / 1;
+}
+
+.team-tasks {
+  grid-area: 1 / 2;
+}
+
+.team-events {
+  grid-area: 1 / 3;
+}
+
+.team-chat,
+.team-column {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.team-chat,
+.team-tasks {
+  border-right: 1px solid var(--line);
+}
+
+.team-column {
+  background: var(--surface);
+}
+
+@container (width < 64rem) {
+  .team-lower {
+    grid-template-columns: minmax(0, var(--team-side-1)) minmax(12rem, var(--team-side-2));
+    grid-template-rows: minmax(0, var(--team-stack-1)) minmax(0, var(--team-stack-2));
+  }
+
+  .team-chat {
+    grid-row: 1 / -1;
+  }
+
+  .team-tasks {
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .team-events {
+    grid-area: 2 / 2;
+  }
+}
+
+/*
+ * A divider, over the border before the pane it's placed in and reaching 5px into it, as a
+ * sidebar's edge does: that side has no scrollbar. Each layout shows its own.
+ */
+.split {
+  z-index: 2;
+  touch-action: none;
+}
+
+.split[aria-orientation="vertical"] {
+  grid-row: 1 / -1;
+  justify-self: start;
+  width: var(--space-3);
+  margin-left: -1px;
+  cursor: col-resize;
+}
+
+.split[aria-orientation="horizontal"] {
+  height: var(--space-3);
+  margin-top: -1px;
+  cursor: row-resize;
+}
+
+.split-teamColumns-0 {
+  grid-column: 2;
+}
+
+.split-teamColumns-1 {
+  grid-column: 3;
+}
+
+.split-teamSide-0 {
+  grid-column: 2;
+}
+
+.split-teamStack-0 {
+  grid-area: 2 / 2;
+  align-self: start;
+}
+
+/* At the names' right edge, where it stays as the chart scrolls: a flex item taking no width. */
+.split-labels {
+  position: sticky;
+  left: var(--team-labels-w, 13rem);
+  flex: none;
+  margin-right: calc(1px - var(--space-3));
+}
+
+/* Under the timeline, a flex item taking no height. */
+.split-timeline {
+  flex: none;
+  margin-bottom: calc(1px - var(--space-3));
+}
+
+.split:is(.split-teamSide-0, .split-teamStack-0) {
+  display: none;
+}
+
+@container (width < 64rem) {
+  .split:is(.split-teamColumns-0, .split-teamColumns-1) {
+    display: none;
+  }
+
+  .split:is(.split-teamSide-0, .split-teamStack-0) {
+    display: block;
+  }
+}
+
+.split:hover,
+.split:focus-visible,
+.split[data-dragging] {
+  background: linear-gradient(var(--accent), var(--accent)) left / 2px 100% no-repeat;
+  outline: none;
+}
+
+.split[aria-orientation="horizontal"]:is(:hover, :focus-visible, [data-dragging]) {
+  background: linear-gradient(var(--accent), var(--accent)) top / 100% 2px no-repeat;
+}
+
+.team-wait {
+  flex: none;
+  margin: 0;
+  padding: var(--space-3) var(--space-6);
+  border-bottom: 1px solid var(--line);
+}
+
+/* The top bar's way between a chat and its team. */
+.team-link {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-3);
+  margin-left: auto;
+  padding: var(--space-2) var(--space-5);
+  font-size: var(--text-sm);
+}
+
+/* The phone's panel picker; the wide layout shows every panel. */
+.team-page > .segmented {
+  display: none;
+}
+
+.team-timeline {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  max-height: var(--team-timeline-h);
+  min-width: 0;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+}
+
+.tl-head {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3) var(--space-7);
+  padding: var(--space-3) var(--space-6);
+  border-bottom: 1px solid var(--line);
+}
+
+.tl-head h2 {
+  margin: 0;
+  font-size: var(--text-md);
+}
+
+.tl-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-5);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tl-legend li {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.tl-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  background: var(--fg-muted);
+}
+
+.tl-body {
+  display: flex;
+  min-height: 0;
+  overflow: auto;
+}
+
+.tl-labels {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  flex: none;
+  width: var(--team-labels-w, 13rem);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  background: var(--surface);
+  border-right: 1px solid var(--line);
+}
+
+.tl-label {
+  height: 24px;
+  border-left: 3px solid var(--line-strong);
+}
+
+:is(.tl-label, .chip)[data-hue="1"] {
+  border-left-color: var(--hue-1);
+}
+
+:is(.tl-label, .chip)[data-hue="2"] {
+  border-left-color: var(--hue-2);
+}
+
+:is(.tl-label, .chip)[data-hue="3"] {
+  border-left-color: var(--hue-3);
+}
+
+:is(.tl-label, .chip)[data-hue="4"] {
+  border-left-color: var(--hue-4);
+}
+
+.tl-label button {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  height: 100%;
+  padding: 0 var(--space-3);
+  overflow: hidden;
+  text-align: left;
+  white-space: nowrap;
+  background: none;
+  border: 0;
+}
+
+.tl-label button:hover {
+  background: var(--surface-2);
+}
+
+/* The chosen agent is tinted with the accent, on its label, its row and its card; hover stays grey. */
+.tl-label button[aria-current] {
+  background: var(--accent-tint);
+}
+
+.tl-label button[aria-current] .tl-title {
+  color: var(--fg);
+}
+
+.tl-label button:focus-visible {
+  outline-offset: -2px;
+}
+
+.tl-archived {
+  display: block;
+  padding: 0 var(--space-4);
+  font-size: var(--text-sm);
+  line-height: 24px;
+}
+
+.tl-indent {
+  flex: none;
+}
+
+.tl-kind {
+  flex: none;
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.tl-title {
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--text-sm);
+  color: var(--fg-muted);
+  text-overflow: ellipsis;
+}
+
+.tl-chart {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+
+.tl-chart svg {
+  display: block;
+}
+
+.tl-row {
+  fill: transparent;
+  cursor: pointer;
+}
+
+.tl-row:hover {
+  fill: var(--surface-2);
+}
+
+.tl-row.chosen {
+  fill: var(--accent-tint);
+}
+
+.tl-gap {
+  fill: var(--surface-2);
+}
+
+.tl-axis line {
+  stroke: var(--line);
+}
+
+.tl-axis text {
+  fill: var(--fg-muted);
+  font-size: var(--text-xs);
+}
+
+/*
+ * A row's bars are its project's colour, and grey for the Director, which has none. Shape says what
+ * each is: a model call is a solid bar, a tool run a paler one, a review a thinner band, a wait a
+ * line. Three colours are kept for what is worth a look: red failed or was denied, cyan runs now,
+ * and the accent was left to someone to decide. The legend's swatches are grey, as no one project's.
+ */
+.tl-seg {
+  fill: var(--fg-muted);
+  cursor: pointer;
+}
+
+.tl-seg[data-hue="1"] {
+  fill: var(--hue-1);
+}
+
+.tl-seg[data-hue="2"] {
+  fill: var(--hue-2);
+}
+
+.tl-seg[data-hue="3"] {
+  fill: var(--hue-3);
+}
+
+.tl-seg[data-hue="4"] {
+  fill: var(--hue-4);
+}
+
+.tl-seg.tl-tool {
+  fill-opacity: 0.45;
+}
+
+.tl-swatch.tl-tool {
+  opacity: 0.45;
+}
+
+.tl-swatch.tl-review {
+  height: 5px;
+}
+
+.tl-seg.tl-wait {
+  fill: var(--fg-muted);
+  fill-opacity: 0.5;
+}
+
+.tl-swatch.tl-wait {
+  height: 2px;
+}
+
+.tl-seg.tl-live {
+  fill: var(--info);
+  fill-opacity: 0.6;
+}
+
+.tl-swatch.tl-live {
+  background: var(--info);
+}
+
+.tl-seg.tl-error,
+.tl-swatch.tl-error {
+  fill: var(--danger);
+  background: var(--danger);
+}
+
+.tl-seg.tl-asked,
+.tl-swatch.tl-asked {
+  fill: var(--accent);
+  background: var(--accent);
+}
+
+/* A call whose start was inferred: dashed, not as solid as a measured one. */
+.tl-seg.tl-about {
+  fill-opacity: 0.6;
+  stroke: var(--fg-muted);
+  stroke-dasharray: 2 2;
+}
+
+/* A brief or an answer between two rows: a line joining them, its end on the row it reached. */
+.handoff line {
+  stroke: var(--fg-muted);
+  pointer-events: none;
+}
+
+/* An ask goes up for an answer: dashed, in the accent, as a call left to someone is. */
+.handoff.ask line {
+  stroke: var(--accent);
+  stroke-dasharray: 3 2;
+}
+
+.handoff .from {
+  fill: var(--surface);
+  stroke: var(--fg-muted);
+}
+
+.handoff .to {
+  fill: var(--fg-muted);
+}
+
+.handoff.ask .to {
+  fill: var(--accent);
+}
+
+.tl-tip {
+  position: fixed;
+  z-index: 3;
+  width: max-content;
+  max-width: 20rem;
+  padding: var(--space-3) var(--space-5);
+  font-size: var(--text-sm);
+  background: var(--raised);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  pointer-events: none;
+}
+
+/* The agents as cards in a strip; the chosen one is ringed in the accent. */
+.team-cards {
+  display: flex;
+  flex: none;
+  gap: var(--space-5);
+  margin: 0;
+  padding: var(--space-5) var(--space-6);
+  overflow-x: auto;
+  list-style: none;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+}
+
+.team-card {
+  flex: 0 0 13rem;
+  padding: var(--space-4) var(--space-5);
+}
+
+/* "Manager · harbor-docs" wraps rather than lose the project's name. */
+.team-card .card-name {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.team-card[data-chosen] {
+  background: var(--accent-tint);
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
+.team-card.archived {
+  opacity: 0.65;
+}
+
+.team-card .card-state {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.team-list {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-5);
+  min-height: 0;
+  padding: var(--space-5) var(--space-6);
+  overflow: auto;
+}
+
+.team-totals {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-6);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.event-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3) var(--space-5);
+}
+
+.chip {
+  padding: var(--space-1) var(--space-4);
+  font-size: var(--text-sm);
+  border-left: 3px solid var(--line-strong);
+}
+
+.chip[aria-pressed="true"] {
+  background: var(--accent-tint);
+  border-color: var(--accent);
+}
+
+.event-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/*
+ * An event: a first line of the time, the agent and (at the right) what it took; under it what it
+ * is and the rest, at the row's full width, so a narrow column doesn't break words apart.
+ */
+.event {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-4) 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.event-top {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  align-items: center;
+}
+
+.event-top time {
+  white-space: nowrap;
+}
+
+/* At most three lines: the chat has the whole of it. */
+.event-body {
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+}
+
+.event-label {
+  font-weight: 600;
+}
+
+.event-icon {
+  margin-right: var(--space-3);
+  vertical-align: -0.15em;
+  color: var(--fg-muted);
+}
+
+/* A failed call: the word and the icon take the error colour, and the name stays as the others'. */
+.event-failed {
+  font-weight: 600;
+  color: var(--danger);
+}
+
+.event[data-error] .event-icon {
+  color: var(--danger);
+}
+
+.event-meta {
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.event-review {
+  padding-left: var(--space-3);
+  border-left: 2px solid var(--accent);
+}
+
+.task-list {
+  margin: 0;
+  padding: 0 0 0 var(--space-7);
+  list-style: none;
+}
+
+.team-list > .task-list {
+  padding-left: 0;
+}
+
+.task-list li {
+  margin: var(--space-3) 0;
+}
+
+.task-line {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+}
+
+.task-line svg {
+  flex: none;
+  margin-top: 0.2em;
+}
+
+.task-list li[data-status="working"] > .task-line svg {
+  color: var(--info);
+}
+
+.task-list li[data-status="done"] > .task-line svg {
+  color: var(--success);
+}
+
+.task-list li[data-status="done"] .task-title {
+  color: var(--fg-muted);
+}
+
+.task-list li[data-status="dropped"] > .task-line {
+  color: var(--fg-muted);
+  text-decoration: line-through;
+}
+
+.task-agent {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  margin: var(--space-2) 0;
+}
+
+/* In the team view the config line stays under the box, with a rule over it. */
+.composer.in-team .config-line {
+  padding: var(--space-3) 0;
+  border-top: 1px solid var(--line);
+}
+
+@media (max-width: 719.98px) {
+  .team-page > .segmented {
+    display: flex;
+    flex: none;
+    padding: var(--space-3) var(--space-6);
+    background: var(--surface);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .team-page > .segmented label {
+    flex: 1;
+    text-align: center;
+  }
+
+  .team-lower {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .team-chat,
+  .team-column {
+    flex: 1;
+    border-right: 0;
+  }
+
+  .team-page .split {
+    display: none;
+  }
+
+  .team-page[data-panel="team"] :is(.chat, .team-column),
+  .team-page[data-panel="chat"] :is(.team-timeline, .team-cards, .team-column),
+  .team-page[data-panel="tasks"] :is(.team-timeline, .team-chat, .team-events),
+  .team-page[data-panel="events"] :is(.team-timeline, .team-chat, .team-tasks) {
+    display: none;
+  }
+
+  .team-page[data-panel="team"] .team-timeline {
+    max-height: none;
+  }
+
+  .team-page[data-panel="team"] :is(.team-lower, .team-chat) {
+    flex: none;
+  }
+
+  .tl-legend {
+    display: none;
+  }
+
+  .tl-labels {
+    width: 8rem;
+  }
+
+  .split-labels {
+    display: none;
+  }
+
+}

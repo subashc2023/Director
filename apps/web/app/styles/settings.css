@@ -1,0 +1,600 @@
+/* The settings dialog */
+
+dialog.settings {
+  width: min(64rem, calc(100vw - 2rem));
+  max-width: none;
+  height: min(60rem, calc(100dvh - 4rem));
+  max-height: none;
+  padding: 0;
+  color: var(--fg);
+  background: var(--raised);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+}
+
+dialog.settings::backdrop {
+  background: var(--backdrop);
+}
+
+.settings-frame {
+  display: grid;
+  grid-template-columns: 12rem minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-areas:
+    "head head"
+    "nav panel";
+  height: 100%;
+}
+
+.settings-head {
+  grid-area: head;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-5) var(--space-5) var(--space-5) var(--space-8);
+  border-bottom: 1px solid var(--line);
+}
+
+.settings-head h2 {
+  margin: 0;
+  font-size: var(--text-lg);
+}
+
+.settings-head .icon-btn {
+  width: 2.25rem;
+  height: 2.25rem;
+  padding: 0;
+}
+
+.settings-nav {
+  grid-area: nav;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-6);
+  border-right: 1px solid var(--line);
+}
+
+.settings-nav button {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: var(--space-4) var(--space-5);
+  text-align: left;
+  color: var(--fg-muted);
+  background: none;
+  border: 0;
+}
+
+.settings-nav button:hover {
+  color: var(--fg);
+  background: var(--surface-2);
+}
+
+.settings-nav button[aria-current] {
+  color: var(--fg);
+  background: var(--accent-tint);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+/* Positioned, so visually hidden text inside it can't stretch the dialog's own scroll area. */
+.settings-panel {
+  position: relative;
+  grid-area: panel;
+  min-height: 0;
+  padding: var(--space-8) var(--space-8);
+  overflow: auto;
+}
+
+.settings-panel section + section {
+  margin-top: var(--space-9);
+}
+
+.settings-panel h3 {
+  margin: 0 0 var(--space-5);
+}
+
+/* One form per key: its name and use, where the key in use comes from, then the field. */
+.key-form {
+  gap: var(--space-3);
+}
+
+:is(.key-form, .openrouter-panel) + .key-form {
+  margin-top: var(--space-8);
+}
+
+.key-form p {
+  margin: 0;
+}
+
+/* The Organizations tab: per org, its members, its teams (each with who is in it), and invites. */
+.settings-panel h4 {
+  margin: var(--space-7) 0 var(--space-4);
+  font-size: var(--text-md);
+}
+
+/* The By model / By chat toggle stands where a table's heading would. */
+.settings-panel .breakdown {
+  margin: var(--space-7) 0 var(--space-4);
+}
+
+/* Settings → Usage's storage: a part's name and figures on a line, its bar under them. */
+.storage-use {
+  margin: var(--space-4) 0;
+}
+
+.storage-figures {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-6);
+}
+
+.storage-bar {
+  height: 8px;
+  margin-top: var(--space-2);
+  overflow: hidden;
+  background: var(--surface-2);
+}
+
+.storage-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+
+/* From 80% of the limit. */
+.storage-bar.near > span {
+  background: var(--danger);
+}
+
+/* The account menu's Usage item, from 80% of the chats' limit. */
+.storage-warning {
+  margin-left: auto;
+  padding-left: var(--space-6);
+  font-size: var(--text-sm);
+  color: var(--danger);
+}
+
+.team {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-5) 0;
+  border-top: 1px solid var(--line);
+}
+
+.team-members {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-7);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.team-members li {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.team-picks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-7);
+  margin: 0;
+  padding: var(--space-4) var(--space-5);
+  border: 1px solid var(--line);
+}
+
+.org-leave {
+  margin-top: var(--space-7);
+}
+
+/* Which team a tab or page shows: the Providers tab's keys, the Usage page's spend. */
+.team-select {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  margin-bottom: var(--space-7);
+}
+
+.card.invite h2 {
+  margin: var(--space-4) 0 0;
+  font-size: var(--text-md);
+}
+
+/* The Models tab's tree: a checkbox, a name and a count per node, nested under its parent. */
+.tree-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-width: 0;
+  padding: var(--space-2) 0;
+}
+
+.tree-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tree-count {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-3);
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.tree-model {
+  cursor: pointer;
+}
+
+.tree-children {
+  margin-left: var(--space-4);
+  padding-left: var(--space-6);
+  border-left: 1px solid var(--line);
+}
+
+.tree-node > summary {
+  cursor: pointer;
+}
+
+/* The disclosure arrow: a corner of a box, pointing right and turning down when open. */
+.tree-node > summary::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-right: 2px solid var(--fg-muted);
+  border-bottom: 2px solid var(--fg-muted);
+  transform: rotate(-45deg);
+}
+
+.tree-node[open] > summary::before {
+  transform: rotate(45deg);
+}
+
+@media (max-width: 719.98px) {
+  .settings-frame {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto minmax(0, 1fr);
+    grid-template-areas:
+      "head"
+      "nav"
+      "panel";
+  }
+
+  /* Four tabs in a row: text only, and scrolling if a phone is still too narrow for them. */
+  .settings-nav {
+    flex-direction: row;
+    padding: var(--space-4);
+    overflow-x: auto;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .settings-nav button {
+    padding: var(--space-4);
+    white-space: nowrap;
+  }
+
+  .settings-nav svg {
+    display: none;
+  }
+
+  .settings-panel {
+    padding: var(--space-7);
+  }
+}
+
+.setting {
+  margin: 0 0 var(--space-8);
+  padding: 0;
+  border: 0;
+}
+
+.setting legend,
+.setting > label {
+  display: block;
+  padding: 0;
+  margin-bottom: var(--space-4);
+  font-weight: 600;
+}
+
+/* Radio groups drawn as buttons and swatches. The radio itself stays for the keyboard. */
+:is(.segmented, .palettes, .accents) label {
+  position: relative;
+  cursor: pointer;
+}
+
+:is(.segmented, .palettes, .accents) input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  opacity: 0;
+}
+
+:is(.segmented, .accents) label:has(input:focus-visible),
+.palettes label:has(input:focus-visible) .preview {
+  outline: 2px solid var(--fg);
+  outline-offset: 3px;
+}
+
+.segmented {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.segmented label {
+  padding: var(--space-3) var(--space-7);
+  background: var(--control);
+  border: 1px solid var(--line-strong);
+}
+
+/*
+ * What is chosen is the accent's: its tint as the fill, the accent as the edge. The accent's own
+ * fill stays for the one primary action and for what waits for you. (A tool's policy, below, is
+ * the exception: it shows what differs from the default.)
+ */
+.segmented label:has(input:checked) {
+  color: var(--fg);
+  background: var(--accent-tint);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+
+/* Joined buttons, small enough to sit at the end of a sidebar row. */
+.segmented.compact {
+  flex: none;
+  flex-wrap: nowrap;
+  gap: 0;
+}
+
+.segmented.compact label {
+  /* --space-3, not the table's 8px: a tool's name beside it keeps its room. */
+  padding: 1px var(--space-3);
+  font-size: var(--text-xs);
+}
+
+.segmented.compact label + label {
+  margin-left: -1px;
+}
+
+.segmented.compact label:has(input:checked) {
+  z-index: 1;
+}
+
+/* A tool's policy shows what differs from the default: Allow is quiet, Ask and Deny outlined. */
+.segmented.policy label {
+  color: var(--fg-muted);
+}
+
+.segmented.policy label:has(input:checked) {
+  color: var(--fg);
+  background: var(--control);
+  border-color: var(--line-strong);
+}
+
+.segmented.policy label[data-id="ask"]:has(input:checked) {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.segmented.policy label[data-id="deny"]:has(input:checked) {
+  border-color: var(--danger);
+  box-shadow: inset 0 0 0 1px var(--danger);
+}
+
+.palettes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-7);
+}
+
+.palettes label {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  font-size: var(--text-sm);
+}
+
+.preview {
+  position: relative;
+  display: block;
+  width: 6.5rem;
+  height: 4rem;
+  overflow: hidden;
+  border: 1px solid;
+}
+
+.palettes label:has(input:checked) .preview {
+  box-shadow: 0 0 0 2px var(--raised), 0 0 0 4px var(--accent);
+}
+
+.preview-bar {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 1rem;
+  border-bottom: 1px solid;
+}
+
+.preview-text {
+  position: absolute;
+  top: 1.6rem;
+  left: 0.6rem;
+  width: 3.75rem;
+  height: 0.3rem;
+}
+
+.preview-text.short {
+  top: 2.25rem;
+  width: 2.5rem;
+}
+
+.preview-dot {
+  position: absolute;
+  right: 0.6rem;
+  bottom: 0.6rem;
+  width: 0.8rem;
+  height: 0.8rem;
+}
+
+.accents {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+}
+
+.accents label {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-6) var(--space-2) var(--space-3);
+  font-size: var(--text-sm);
+  background: var(--control);
+  border: 1px solid var(--line-strong);
+}
+
+.accents label:has(input:checked) {
+  background: var(--accent-tint);
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.accent-dot {
+  width: 1rem;
+  height: 1rem;
+}
+
+.range-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+}
+
+.range-row input {
+  flex: 1;
+  max-width: 20rem;
+}
+
+/* Lists, tables and facts on the plain pages */
+
+.list {
+  margin: var(--space-8) 0 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--line);
+}
+
+.list li {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-7);
+  padding: var(--space-5) 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.list time {
+  color: var(--fg-muted);
+}
+
+section h2 {
+  margin: var(--space-9) 0 var(--space-4);
+  font-size: var(--text-lg);
+}
+
+/*
+ * A wide table scrolls sideways, with a shadow at each edge that has more past it. The shadows
+ * stay put (scroll); covers in the colour behind the table (--table-bg) travel with the content
+ * (local) and hide the shadow at an edge it has reached.
+ */
+.table-scroll {
+  --table-bg: var(--bg);
+  overflow-x: auto;
+  background:
+    linear-gradient(to right, var(--table-bg) 30%, transparent) left / 2.5rem 100% no-repeat local,
+    linear-gradient(to left, var(--table-bg) 30%, transparent) right / 2.5rem 100% no-repeat local,
+    radial-gradient(farthest-side at 0 50%, var(--line-strong), transparent) left / 0.75rem 100% no-repeat scroll,
+    radial-gradient(farthest-side at 100% 50%, var(--line-strong), transparent) right / 0.75rem 100% no-repeat scroll;
+}
+
+dialog.settings .table-scroll {
+  --table-bg: var(--raised);
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+th,
+td {
+  padding: var(--space-3) var(--space-5);
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--line);
+}
+
+thead th {
+  color: var(--fg-muted);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+tbody th {
+  font-weight: 400;
+}
+
+tfoot :is(th, td) {
+  font-weight: 600;
+  border-bottom: 0;
+}
+
+.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.tag {
+  margin-left: var(--space-3);
+  padding: 1px var(--space-3);
+  font-size: var(--text-sm);
+  color: var(--fg-muted);
+  border: 1px solid var(--line-strong);
+}
+
+/* Settings → Machines: what a machine shares. Paths wrap rather than widen the table. */
+.share-list {
+  margin: var(--space-2) 0 0;
+  padding: 0;
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+
+.facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4) var(--space-9);
+  margin: var(--space-6) 0;
+}
+
+.facts dt {
+  color: var(--fg-muted);
+  font-size: var(--text-sm);
+}
+
+.facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.facts .strong {
+  font-size: var(--text-xl);
+}
