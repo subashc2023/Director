@@ -10,9 +10,11 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-/// The authenticator data's flags: user present, user verified, credential data included.
+/// The authenticator data's flags: user present, user verified, backup eligible and backed up,
+/// credential data included.
 const PRESENT: u8 = 0x01;
 const VERIFIED: u8 = 0x04;
+const BACKED_UP: u8 = 0x08 | 0x10;
 const ATTESTED: u8 = 0x40;
 
 pub struct SoftPasskey {
@@ -23,6 +25,8 @@ pub struct SoftPasskey {
     pub origin: String,
     /// Whether it says the user verified themselves.
     pub verifies: bool,
+    /// Whether it says it syncs, as a passkey in iCloud Keychain or a password manager does.
+    pub synced: bool,
 }
 
 impl SoftPasskey {
@@ -41,6 +45,7 @@ impl SoftPasskey {
             counter: 0,
             origin: origin.to_owned(),
             verifies: true,
+            synced: false,
         }
     }
 
@@ -146,8 +151,9 @@ impl SoftPasskey {
     /// The RP id's hash, the flags (with `extra`), and the counter.
     fn auth_data(&self, rp_id: &str, extra: u8) -> Vec<u8> {
         let verified = if self.verifies { VERIFIED } else { 0 };
+        let synced = if self.synced { BACKED_UP } else { 0 };
         let mut data = Sha256::digest(rp_id.as_bytes()).to_vec();
-        data.push(PRESENT | verified | extra);
+        data.push(PRESENT | verified | synced | extra);
         data.extend(self.counter.to_be_bytes());
         data
     }

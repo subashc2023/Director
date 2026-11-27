@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
@@ -29,6 +29,7 @@ use webauthn_rs::prelude::{
 };
 
 use crate::auth::{self, Auth, Caller, UserId};
+use crate::device;
 use crate::http::ApiError;
 use crate::poison::exit_on_poison;
 
@@ -38,6 +39,29 @@ const PENDING_FOR: Duration = Duration::from_secs(5 * 60);
 const MAX_PENDING: usize = 256;
 /// Longest passkey name, in characters.
 const NAME_MAX_CHARS: usize = 100;
+/// The columns `info_from_row` reads, in its order.
+const INFO_COLUMNS: &str = "id, name, created_at, last_used_at, aaguid, synced, added_user_agent, \
+     used_user_agent, phone_used_at";
+
+/// Passkey providers by the AAGUID their passkeys report when they're made, for the settings'
+/// labels and the sign-in help (`plans/sign-in-anywhere.md`, piece 1). From the community list,
+/// passkeydeveloper/passkey-authenticator-aaguids; a provider missing here shows as "Passkey".
+const PROVIDERS: [(&str, &str); 11] = [
+    (
+        "ea9b8d66-4d01-1d21-3ce4-b6b48cb575d4",
+        "Google Password Manager",
+    ),
+    ("fbfc3007-154e-4ecc-8c0b-6e020557d7bd", "iCloud Keychain"),
+    ("dd4ec289-e01d-41c9-bb89-70fa845d4bf2", "iCloud Keychain"),
+    ("d548826e-79b4-db40-a3d8-11116f7e8349", "Bitwarden"),
+    ("bada5566-a7aa-401f-bd96-45619a55120d", "1Password"),
+    ("531126d6-e717-415c-9320-3d9aa6981239", "Dashlane"),
+    ("53414d53-554e-4700-0000-000000000000", "Samsung Pass"),
+    ("adce0002-35bc-c60a-648b-0b25f1f05503", "Chrome on Mac"),
+    ("08987058-cadc-4b81-b6e1-30de50dcbe96", "Windows Hello"),
+    ("9ddd1817-af5a-4672-a2b9-3e3dd95000a9", "Windows Hello"),
+    ("6028b017-b1d4-4c02-b4b3-afcdafc96bb2", "Windows Hello"),
+];
 
 /// The server's passkeys: where they're made for, and the ceremonies in progress.
 pub struct Passkeys {
@@ -71,6 +95,17 @@ pub struct PasskeyInfo {
     pub created_at: String,
     /// When it last signed in; `None`: never.
     pub last_used_at: Option<String>,
+    /// Who keeps it, as its browser said when it was made: "iCloud Keychain", "Bitwarden".
+    /// `None`: unknown.
+    pub provider: Option<String>,
+    /// Whether it syncs to its provider's other devices (its backup flag), as of its last use.
+    pub synced: bool,
+    /// The device it was added on: "Mac · Safari". `None`: unknown.
+    pub added_on: Option<String>,
+    /// The device it last signed in on. `None`: never, or unknown.
+    pub last_used_on: Option<String>,
+    /// Whether it was added or has signed in on a phone or tablet.
+    pub on_phone: bool,
 }
 
 /// `POST /api/me/passkeys`.
@@ -105,6 +140,11 @@ pub struct FinishPasskey {
     /// What `navigator.credentials.create` made, as JSON.
     #[ts(type = "RegistrationResponseJSON")]
     pub credential: RegisterPublicKeyCredential,
+    /// The AAGUID in its authenticator data, in hex, which names its provider. Only a label: a
+    /// browser that gets it wrong mislabels its own passkey.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub aaguid: Option<String>,
 }
 
 /// `DELETE /api/me/passkeys/:id`.
@@ -330,6 +370,7 @@ async fn finish_adding(
     State(auth): State<Arc<Auth>>,
     Extension(user): Extension<UserId>,
     Extension(Caller(caller)): Extension<Caller>,
+    headers: HeaderMap,
     Json(input): Json<FinishPasskey>,
 ) -> Result<(StatusCode, Json<PasskeyInfo>), ApiError> {
     let name = parse_name(&input.name)?;
@@ -347,6 +388,9 @@ async fn finish_adding(
         .map_err(refused)?;
     let json = serde_json::to_string(&passkey).expect("a passkey always serializes");
     let credential_id = passkey.cred_id().clone();
+    let synced = backed_up(&passkey);
+    let aaguid = input.aaguid.as_deref().and_then(parse_aaguid);
+    let user_agent = auth::user_agent(&headers);
     // The login this request came with stays: it just proved the password and the passkey.
     let keep = caller.map_or(-1, |login| login.id);
     let added = auth
@@ -359,10 +403,21 @@ async fn finish_adding(
                 |row| row.get::<_, bool>(0),
             )?;
             let inserted = tx.query_row(
-                "INSERT INTO passkeys (user_id, name, credential_id, passkey)
-                 VALUES (?1, ?2, ?3, ?4)
-                 RETURNING id, name, created_at, last_used_at",
-                params![user.0, name, credential_id, json],
+                &format!(
+                    "INSERT INTO passkeys
+                         (user_id, name, credential_id, passkey, aaguid, synced, added_user_agent)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     RETURNING {INFO_COLUMNS}"
+                ),
+                params![
+                    user.0,
+                    name,
+                    credential_id,
+                    json,
+                    aaguid,
+                    synced,
+                    user_agent
+                ],
                 info_from_row,
             );
             let info = match inserted {
@@ -433,20 +488,68 @@ fn user_handle(conn: &Connection, user: UserId) -> rusqlite::Result<Uuid> {
 
 /// `user`'s passkeys as the settings list them, oldest first.
 fn infos(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<PasskeyInfo>> {
-    conn.prepare_cached(
-        "SELECT id, name, created_at, last_used_at FROM passkeys WHERE user_id = ?1 ORDER BY id",
-    )?
+    conn.prepare_cached(&format!(
+        "SELECT {INFO_COLUMNS} FROM passkeys WHERE user_id = ?1 ORDER BY id"
+    ))?
     .query_map([user.0], info_from_row)?
     .collect()
 }
 
 fn info_from_row(row: &rusqlite::Row) -> rusqlite::Result<PasskeyInfo> {
+    let aaguid: Option<String> = row.get(4)?;
+    let added_user_agent: Option<String> = row.get(6)?;
+    let used_user_agent: Option<String> = row.get(7)?;
+    let phone_used_at: Option<String> = row.get(8)?;
     Ok(PasskeyInfo {
         id: row.get(0)?,
         name: row.get(1)?,
         created_at: row.get(2)?,
         last_used_at: row.get(3)?,
+        provider: aaguid.as_deref().and_then(provider).map(str::to_owned),
+        synced: row.get(5)?,
+        added_on: added_user_agent.as_deref().and_then(device::label),
+        last_used_on: used_user_agent.as_deref().and_then(device::label),
+        on_phone: phone_used_at.is_some()
+            || added_user_agent.as_deref().is_some_and(device::is_phone),
     })
+}
+
+/// The provider whose passkeys report `aaguid` (as `parse_aaguid` writes it), when it's one
+/// `PROVIDERS` knows.
+pub fn provider(aaguid: &str) -> Option<&'static str> {
+    PROVIDERS
+        .iter()
+        .find(|(known, _)| *known == aaguid)
+        .map(|(_, name)| *name)
+}
+
+/// An AAGUID as the browser sends it, 32 hex digits with or without dashes, lowercase and dashed;
+/// `None` for anything else, or all zeros (no provider said).
+fn parse_aaguid(raw: &str) -> Option<String> {
+    let hex: String = raw.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32
+        || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+        || hex.bytes().all(|b| b == b'0')
+    {
+        return None;
+    }
+    let hex = hex.to_ascii_lowercase();
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
+}
+
+/// Whether `passkey` said it's backed up or synced when it was made. webauthn-rs keeps the flag
+/// in the credential, which only its serialized form shows.
+fn backed_up(passkey: &Passkey) -> bool {
+    serde_json::to_value(passkey).expect("a passkey always serializes")["cred"]["backup_state"]
+        .as_bool()
+        .unwrap_or(false)
 }
 
 /// How many passkeys `user` has: with any, signing in takes one after the password.
@@ -490,12 +593,14 @@ pub fn stored(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<Passkey>>
         .collect()
 }
 
-/// Records that `user` signed in with the passkey `result` names: when, and its signature
-/// counter when that moved. False when that passkey is gone, removed since the sign-in began.
+/// Records that `user` signed in with the passkey `result` names, from `user_agent`: when, from
+/// where, whether it syncs now, and its signature counter when that moved. False when that
+/// passkey is gone, removed since the sign-in began.
 pub fn mark_used(
     conn: &Connection,
     user: UserId,
     result: &AuthenticationResult,
+    user_agent: Option<&str>,
 ) -> rusqlite::Result<bool> {
     let row: Option<(i64, String)> = conn
         .query_row(
@@ -516,9 +621,14 @@ pub fn mark_used(
             params![id, json],
         )?;
     }
+    let phone = user_agent.is_some_and(device::is_phone);
     conn.execute(
-        "UPDATE passkeys SET last_used_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1",
-        [id],
+        "UPDATE passkeys SET last_used_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+             synced = ?2, used_user_agent = ?3,
+             phone_used_at = CASE WHEN ?4 THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 ELSE phone_used_at END
+         WHERE id = ?1",
+        params![id, result.backup_state(), user_agent, phone],
     )?;
     Ok(true)
 }
@@ -766,17 +876,108 @@ mod tests {
             passkeys.finish_sign_in(&attempt, &answer).is_err(),
             "used once"
         );
-        let (used, not_theirs, last_used) = db
+        let (used, not_theirs, listed) = db
             .call(move |conn| {
-                let used = mark_used(conn, ann, &result)?;
-                let not_theirs = mark_used(conn, bob, &result)?;
-                let last_used: Option<String> =
-                    conn.query_row("SELECT last_used_at FROM passkeys", [], |row| row.get(0))?;
-                Ok((used, not_theirs, last_used))
+                let used = mark_used(conn, ann, &result, Some(IPHONE))?;
+                let not_theirs = mark_used(conn, bob, &result, Some(IPHONE))?;
+                Ok((used, not_theirs, infos(conn, ann)?))
             })
             .await
             .unwrap();
         assert!(used && !not_theirs);
-        assert!(last_used.is_some());
+        let info = &listed[0];
+        assert!(info.last_used_at.is_some());
+        assert_eq!(info.last_used_on.as_deref(), Some("iPhone · Safari"));
+        assert!(info.on_phone && !info.synced);
+        assert_eq!(
+            (info.provider.as_deref(), info.added_on.as_deref()),
+            (None, None)
+        );
+    }
+
+    const IPHONE: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) \
+        AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1";
+
+    #[test]
+    fn an_aaguid_names_its_provider() {
+        let bitwarden = "d548826e-79b4-db40-a3d8-11116f7e8349";
+        for raw in [bitwarden, "D548826E79B4DB40A3D811116F7E8349"] {
+            assert_eq!(parse_aaguid(raw).as_deref(), Some(bitwarden), "{raw}");
+        }
+        assert_eq!(provider(bitwarden), Some("Bitwarden"));
+        let unknown = parse_aaguid("0123456789abcdef0123456789abcdef").unwrap();
+        assert_eq!(provider(&unknown), None);
+        let zeros = "0".repeat(32);
+        for bad in [
+            "",
+            "not hex",
+            "d548826e",
+            &zeros,
+            "g548826e79b4db40a3d811116f7e8349",
+        ] {
+            assert_eq!(parse_aaguid(bad), None, "{bad:?}");
+        }
+        // The table is written as `parse_aaguid` writes, once each.
+        for (aaguid, _) in PROVIDERS {
+            assert_eq!(parse_aaguid(aaguid).as_deref(), Some(aaguid));
+            assert_eq!(PROVIDERS.iter().filter(|(a, _)| *a == aaguid).count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_synced_passkey_says_so_when_added_and_when_used() {
+        let passkeys = Passkeys::new(None);
+        let webauthn = passkeys.webauthn().unwrap();
+        let mut synced = director_machine::lock::soft::SoftPasskey::new("http://localhost:7777");
+        synced.synced = true;
+        let device_bound = director_machine::lock::soft::SoftPasskey::new("http://localhost:7777");
+        let mut made = Vec::new();
+        for soft in [&synced, &device_bound] {
+            let (options, state) = webauthn
+                .start_passkey_registration(Uuid::new_v4(), "ann@example.com", "Ann", None)
+                .unwrap();
+            let credential =
+                serde_json::from_value(soft.register(&serde_json::to_value(&options).unwrap()))
+                    .unwrap();
+            made.push(
+                webauthn
+                    .finish_passkey_registration(&credential, &state)
+                    .unwrap(),
+            );
+        }
+        assert!(backed_up(&made[0]) && !backed_up(&made[1]));
+
+        // Its use refreshes the column, which a passkey added before migration 63 starts without.
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let json = serde_json::to_string(&made[0]).unwrap();
+        let id = made[0].cred_id().clone();
+        let ann = db
+            .call(move |conn| {
+                let ann = crate::sessions::tests::insert_user(conn, "ann@example.com");
+                conn.execute(
+                    "INSERT INTO passkeys (user_id, name, credential_id, passkey)
+                     VALUES (?1, 'Phone', ?2, ?3)",
+                    params![ann.0, id, json],
+                )?;
+                Ok(ann)
+            })
+            .await
+            .unwrap();
+        let (attempt, options) = passkeys.start_sign_in(ann, &made[..1]).unwrap();
+        let options = serde_json::to_value(&options).unwrap();
+        let answer: PublicKeyCredential = serde_json::from_value(synced.sign(&options)).unwrap();
+        let (_, result) = passkeys.finish_sign_in(&attempt, &answer).unwrap();
+        let mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 \
+                   (KHTML, like Gecko) Version/18.1 Safari/605.1.15";
+        let listed = db
+            .call(move |conn| {
+                assert!(mark_used(conn, ann, &result, Some(mac))?);
+                infos(conn, ann)
+            })
+            .await
+            .unwrap();
+        assert!(listed[0].synced);
+        assert_eq!(listed[0].last_used_on.as_deref(), Some("Mac · Safari"));
+        assert!(!listed[0].on_phone, "a Mac isn't a phone");
     }
 }

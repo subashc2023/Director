@@ -2763,6 +2763,7 @@ mod tests {
                 "registration": adding["registration"],
                 "name": name,
                 "credential": soft.register(&adding["options"]),
+                "aaguid": "D548826E79B4DB40A3D811116F7E8349",
             })
         };
         // A blank name is refused before the request is used up.
@@ -2786,6 +2787,11 @@ mod tests {
         assert_eq!(
             (&added["name"], &added["last_used_at"]),
             (&json!("Phone"), &json!(null))
+        );
+        // The browser's AAGUID names who keeps it; a soft passkey doesn't sync.
+        assert_eq!(
+            (&added["provider"], &added["synced"]),
+            (&json!("Bitwarden"), &json!(false))
         );
         // Used once.
         let (status, _, _) = call(

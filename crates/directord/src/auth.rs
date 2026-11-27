@@ -791,7 +791,7 @@ async fn sign_in_passkey(
         .call(move |conn| {
             let tx = conn.transaction()?;
             // Removed since the sign-in began: it opens nothing.
-            if !passkeys::mark_used(&tx, user_id, &result)? {
+            if !passkeys::mark_used(&tx, user_id, &result, user_agent.as_deref())? {
                 return Ok(None);
             }
             insert_login(&tx, user_id.0, &token_hash, user_agent.as_deref())?;
@@ -1304,8 +1304,8 @@ pub(crate) fn is_token_shaped(token: &str) -> bool {
     token.len() == TOKEN_BYTES * 2 && token.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// The User-Agent header cut to 300 characters, for the list of signed-in devices.
-fn user_agent(headers: &HeaderMap) -> Option<String> {
+/// The User-Agent header cut to 300 characters, for the lists of signed-in devices and passkeys.
+pub(crate) fn user_agent(headers: &HeaderMap) -> Option<String> {
     let value = headers.get(header::USER_AGENT)?.to_str().ok()?;
     Some(value.chars().take(USER_AGENT_MAX_CHARS).collect())
 }

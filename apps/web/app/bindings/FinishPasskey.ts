@@ -15,4 +15,9 @@ name: string,
 /**
  * What `navigator.credentials.create` made, as JSON.
  */
-credential: RegistrationResponseJSON, };
+credential: RegistrationResponseJSON, 
+/**
+ * The AAGUID in its authenticator data, in hex, which names its provider. Only a label: a
+ * browser that gets it wrong mislabels its own passkey.
+ */
+aaguid?: string | null, };

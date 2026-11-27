@@ -1468,6 +1468,19 @@ const MIGRATIONS: &[&str] = &[
     BEGIN
         SELECT RAISE(ABORT, 'a stored file is never changed');
     END;",
+    // 63: where each passkey lives and where it's used (`plans/sign-in-anywhere.md`, piece 1):
+    // the AAGUID its browser reported when it was added (lowercase and dashed; NULL when there
+    // was none, or all zeros), whether it syncs (its backup flag, refreshed at each sign-in, and
+    // read here from the stored credential for passkeys added before), the User-Agents it was
+    // added and last used from, and when it was last used on a phone or tablet. Only adds.
+    "ALTER TABLE passkeys ADD COLUMN aaguid TEXT;
+    ALTER TABLE passkeys ADD COLUMN synced INTEGER NOT NULL DEFAULT 0 CHECK (synced IN (0, 1));
+    ALTER TABLE passkeys ADD COLUMN added_user_agent TEXT;
+    ALTER TABLE passkeys ADD COLUMN used_user_agent TEXT;
+    ALTER TABLE passkeys ADD COLUMN phone_used_at TEXT;
+    UPDATE passkeys SET synced = 1
+        WHERE CASE WHEN json_valid(passkey) THEN json_extract(passkey, '$.cred.backup_state')
+            ELSE 0 END = 1;",
 ];
 
 /// The schema version this build writes: the number of migrations.

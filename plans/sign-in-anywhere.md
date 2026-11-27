@@ -281,14 +281,14 @@ machine lock, the boundary for running anything on a machine, doesn't change.
 `POST /api/me/passkeys/finish` also takes the AAGUID the browser reports.
 `GET /api/machine/passkeys` leaves out waiting passkeys.
 
-**Schema (migration 63):**
+**Schema (migrations 63 to 65, one for each of the first three parts):**
 
-- `passkeys`: `provider` (the AAGUID), `synced`, `added_on` and `last_used_on` (device labels),
-  `phone_used_at`, `waiting_since` (empty once trusted) and `added_how` (the device, address and
-  sign-in shown next to Keep).
-- `logins`: `method` (`password`, `passkey`, `device` or `email`; older rows stay full),
-  `passkey_id` and `ends_at` (a limited login's fixed end).
-- `users`: `email_sign_in`, on by default.
+- 63, `passkeys`: `aaguid`, `synced`, `added_user_agent` and `used_user_agent` (labelled when
+  read, so a better label reaches old rows), and `phone_used_at`.
+- 64, `passkeys`: `waiting_since` (empty once trusted) and `added_how` (the device, address and
+  sign-in shown next to Keep). `logins`: `method` (`password`, `passkey`, `device` or `email`;
+  older rows stay full), `passkey_id` and `ends_at` (a limited login's fixed end).
+- 65, `users`: `email_sign_in`, on by default.
 
 **Dependency:** `lettre`, for SMTP over rustls without OpenSSL, pinned with `=` at step 9. Mail
 services (Postmark, Resend, SES, Fastmail, Gmail) all speak SMTP, so Director ties itself to none.
