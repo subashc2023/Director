@@ -27,6 +27,7 @@ mod keys;
 mod ledger;
 mod load;
 mod machines;
+mod mail;
 mod money;
 mod notes;
 mod openai;
@@ -92,8 +93,9 @@ const DEFAULT_MODEL: &str = "anthropic/claude-haiku-5.5";
 const SETTLE: Duration = Duration::from_millis(100);
 
 /// The daemon takes no arguments. Its commands, run by hand: `sentinel-eval`, a paid
-/// measurement (`sentinel_eval`), and `passkeys-off <email>`, the way back in for an account
-/// that lost its passkeys (`passkeys::turn_off`).
+/// measurement (`sentinel_eval`), `passkeys-off <email>`, the way back in for an account
+/// that lost its passkeys (`passkeys::turn_off`), and `mail-test <address>`, which checks the
+/// mail settings (`mail`).
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -106,9 +108,10 @@ async fn main() -> ExitCode {
             }
         }
         Some((command, [email])) if command == "passkeys-off" => passkeys_off(email).await,
+        Some((command, [address])) if command == "mail-test" => mail_test(address).await,
         Some(_) => Err(
-            "takes no arguments, `sentinel-eval <cases.jsonl> [<results.jsonl>]`, or \
-                        `passkeys-off <email>`"
+            "takes no arguments, `sentinel-eval <cases.jsonl> [<results.jsonl>]`, \
+                        `passkeys-off <email>`, or `mail-test <address>`"
                 .into(),
         ),
     };
@@ -562,6 +565,33 @@ fn load_dotenv(path: &Path) -> Result<(), BoxError> {
 
 /// `passkeys-off <email>`, run on the server with the daemon's settings: the account signs in
 /// with its password alone from now on (`passkeys::turn_off`). The daemon may be running.
+/// `directord mail-test <address>`: sends one message with the server's mail settings
+/// (`mail::Mailer::from_env`), to check them before a sign-in needs them.
+async fn mail_test(address: &str) -> Result<(), BoxError> {
+    load_dotenv(Path::new(DOTENV_PATH))?;
+    let public_url = match env_or("DIRECTOR_PUBLIC_URL", "")?.as_str() {
+        "" => None,
+        raw => {
+            Some(http::PublicUrl::parse(raw).map_err(|why| format!("DIRECTOR_PUBLIC_URL {why}"))?)
+        }
+    };
+    let mailer = mail::Mailer::from_env(public_url.as_ref().map(|url| url.origin()))?
+        .ok_or("DIRECTOR_SMTP_URL isn't set, so the server sends no mail")?;
+    mailer
+        .send(
+            address,
+            "Director's mail works",
+            format!(
+                "This message came from Director at {}, through `directord mail-test`: \
+                 sign-ins can be approved by email now.",
+                mailer.link("/")
+            ),
+        )
+        .await?;
+    println!("Sent to {address}.");
+    Ok(())
+}
+
 async fn passkeys_off(email: &str) -> Result<(), BoxError> {
     load_dotenv(Path::new(DOTENV_PATH))?;
     // Where `run` keeps it. Opening a path with no database would make an empty one.
