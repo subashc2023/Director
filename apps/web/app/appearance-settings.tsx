@@ -1,4 +1,5 @@
 import { CHAT_WIDTH, setPrefs, shownMode, usePrefs, type Theme, type ToolStyle, type UserStyle } from "./prefs";
+import { Segmented } from "./segmented";
 import { ACCENTS, PALETTES, type Palette, type ThemeMode } from "./themes";
 
 const MODES: { id: Theme; label: string }[] = [
@@ -8,13 +9,19 @@ const MODES: { id: Theme; label: string }[] = [
 ];
 
 const TOOL_STYLE_OPTIONS: { id: ToolStyle; label: string }[] = [
-  { id: "fill", label: "Whole block" },
-  { id: "outline", label: "Outline only" },
+  { id: "quiet", label: "Quiet" },
+  { id: "block", label: "Green block" },
+  { id: "outline", label: "Outlines" },
+];
+
+const TINT_OPTIONS: { id: "tinted" | "plain"; label: string }[] = [
+  { id: "tinted", label: "Tinted" },
+  { id: "plain", label: "Plain" },
 ];
 
 const USER_STYLE_OPTIONS: { id: UserStyle; label: string }[] = [
-  { id: "bubble", label: "Blue bubble" },
-  { id: "outline", label: "Accent outline" },
+  { id: "bubble", label: "Filled" },
+  { id: "outline", label: "Outline" },
 ];
 
 /** Settings of this device, not of the account: they live in the browser and apply at once. */
@@ -25,9 +32,8 @@ export function AppearanceSettings() {
   return (
     <>
       <p className="muted small">Saved on this device.</p>
-      <Segmented
+      <Choice
         legend="Mode"
-        name="theme"
         options={MODES}
         value={prefs.theme}
         onChange={(theme) => setPrefs({ theme })}
@@ -51,16 +57,20 @@ export function AppearanceSettings() {
           ))}
         </div>
       </fieldset>
-      <Segmented
-        legend="Tool calls: green or red"
-        name="tool-style"
+      <Choice
+        legend="Backgrounds"
+        options={TINT_OPTIONS}
+        value={prefs.tinted ? "tinted" : "plain"}
+        onChange={(value) => setPrefs({ tinted: value === "tinted" })}
+      />
+      <Choice
+        legend="Tool calls that worked"
         options={TOOL_STYLE_OPTIONS}
         value={prefs.toolStyle}
         onChange={(toolStyle) => setPrefs({ toolStyle })}
       />
-      <Segmented
+      <Choice
         legend="Your messages"
-        name="user-style"
         options={USER_STYLE_OPTIONS}
         value={prefs.userStyle}
         onChange={(userStyle) => setPrefs({ userStyle })}
@@ -84,16 +94,14 @@ export function AppearanceSettings() {
   );
 }
 
-/** A setting with a few choices, drawn as a row of buttons. */
-function Segmented<T extends string>({
+/** A setting with a few choices, under its name. */
+function Choice<T extends string>({
   legend,
-  name,
   options,
   value,
   onChange,
 }: {
   legend: string;
-  name: string;
   options: readonly { id: T; label: string }[];
   value: T;
   onChange: (value: T) => void;
@@ -101,14 +109,7 @@ function Segmented<T extends string>({
   return (
     <fieldset className="setting">
       <legend>{legend}</legend>
-      <div className="segmented">
-        {options.map((option) => (
-          <label key={option.id}>
-            <input type="radio" name={name} checked={value === option.id} onChange={() => onChange(option.id)} />
-            {option.label}
-          </label>
-        ))}
-      </div>
+      <Segmented label={legend} options={options} value={value} onChange={onChange} />
     </fieldset>
   );
 }

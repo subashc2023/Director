@@ -7,7 +7,8 @@ import { Conversation } from "../conversation";
 import { RouteError } from "../load";
 import { useShell } from "../shell-state";
 import { PaneDivider, TimelineDivider } from "../team-dividers";
-import { Segmented, TeamCards, TeamEvents, TeamTasks, TeamTimeline } from "../team-view";
+import { Segmented } from "../segmented";
+import { TeamCards, TeamEvents, TeamTasks, TeamTimeline } from "../team-view";
 import { useTeam, type TeamWindow } from "../team-stream";
 import type { Route } from "./+types/team";
 
@@ -19,11 +20,11 @@ export function clientLoader({ params }: Route.ClientLoaderArgs): Promise<Sessio
 
 /** The panels of the team page on a phone, where one shows at a time. */
 type Panel = "team" | "chat" | "tasks" | "events";
-const PANELS: readonly { id: Panel; text: string }[] = [
-  { id: "team", text: "Team" },
-  { id: "chat", text: "Chat" },
-  { id: "tasks", text: "Tasks" },
-  { id: "events", text: "Events" },
+const PANELS: readonly { id: Panel; label: string }[] = [
+  { id: "team", label: "Team" },
+  { id: "chat", label: "Chat" },
+  { id: "tasks", label: "Tasks" },
+  { id: "events", label: "Events" },
 ];
 
 /**
@@ -52,7 +53,7 @@ export default function Team({ loaderData }: Route.ComponentProps) {
   };
   return (
     <div className="team-page" data-panel={panel}>
-      <Segmented label="Panel" options={PANELS} value={panel} onChange={setPanel} />
+      <Segmented compact label="Panel" options={PANELS} value={panel} onChange={setPanel} />
       {state === null ? (
         error === null ? (
           <p className="team-wait muted small">Loading the team…</p>

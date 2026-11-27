@@ -11,8 +11,8 @@ import {
 import { readShares } from "./split";
 
 /**
- * Per-device preferences, kept in localStorage: the theme, how tool calls and the user's own
- * messages show, the chat width, which sidebars are open, how wide, which right-hand tab is
+ * Per-device preferences, kept in localStorage: the theme, whether its backgrounds lean toward the
+ * accent, how tool calls and the user's own messages show, the chat width, which sidebars are open, how wide, which right-hand tab is
  * showing, which chat groups are folded, and how the team page's panes share it.
  * Storage can be blocked or hold junk, so every read and write is guarded and falls back to the
  * defaults.
@@ -23,10 +23,14 @@ export type Theme = "system" | ThemeMode;
 /** A stored tab that is gone (the Context tab, now part of Config) falls back to the default. */
 export const RIGHT_TABS = ["config", "tools", "tasks"] as const;
 export type RightTab = (typeof RIGHT_TABS)[number];
-/** How a finished tool call shows whether it worked: a green or red block, or only its border. */
-export const TOOL_STYLES = ["fill", "outline"] as const;
+/**
+ * How a tool call shows how it went. A running one is cyan and a failed one red, as a block or
+ * ("outline") only a border. One that worked is plain ("quiet"), or green as those are. A stored
+ * "fill", the default before "quiet", is no longer a choice, so it becomes the default.
+ */
+export const TOOL_STYLES = ["quiet", "block", "outline"] as const;
 export type ToolStyle = (typeof TOOL_STYLES)[number];
-/** How the user's own messages show: a blue bubble, or outlined in the accent. */
+/** How the user's own messages show: filled with the accent, or outlined in it. */
 export const USER_STYLES = ["bubble", "outline"] as const;
 export type UserStyle = (typeof USER_STYLES)[number];
 
@@ -38,6 +42,8 @@ export interface Prefs {
   accent: string;
   toolStyle: ToolStyle;
   userStyle: UserStyle;
+  /** Whether the backgrounds lean toward the accent (`themeTokens`). */
+  tinted: boolean;
   /** In rem. */
   chatWidth: number;
   leftOpen: boolean;
@@ -57,6 +63,8 @@ export interface Prefs {
   teamStack: number[];
   /** The most of the team page's height the timeline takes, as a share. */
   teamTimeline: number;
+  /** In rem: how wide the timeline's column of agent names is. */
+  teamLabels: number;
 }
 
 export const CHAT_WIDTH = { min: 36, max: 96, step: 4 } as const;
@@ -69,6 +77,14 @@ export const TEAM_SPLITS = { teamColumns: "team-cols", teamSide: "team-side", te
 export type TeamSplit = keyof typeof TEAM_SPLITS;
 /** How small and big dragging the divider under the team page's timeline can make it, as a share. */
 export const TEAM_TIMELINE = { min: 0.1, max: 0.85 } as const;
+
+/** In rem: how narrow and wide dragging the edge of the timeline's agent names can make them. */
+export const TEAM_LABELS = { min: 8, max: 28 } as const;
+
+/** `rem` held to the names' bounds, to a hundredth of a rem. */
+export function clampTeamLabels(rem: number): number {
+  return Math.min(TEAM_LABELS.max, Math.max(TEAM_LABELS.min, Math.round(rem * 100) / 100));
+}
 
 /** `share` held to the timeline's bounds, to a thousandth. */
 export function clampTeamTimeline(share: number): number {
@@ -86,8 +102,9 @@ const DEFAULTS: Prefs = {
   lightPalette: DEFAULT_LIGHT,
   darkPalette: DEFAULT_DARK,
   accent: DEFAULT_ACCENT,
-  toolStyle: "fill",
+  toolStyle: "quiet",
   userStyle: "bubble",
+  tinted: true,
   chatWidth: 48,
   leftOpen: true,
   rightOpen: false,
@@ -100,6 +117,7 @@ const DEFAULTS: Prefs = {
   teamSide: [0.6, 0.4],
   teamStack: [0.5, 0.5],
   teamTimeline: 0.42,
+  teamLabels: 13,
 };
 
 const STORAGE_KEY = "director.prefs";
@@ -159,6 +177,7 @@ function parse(text: string | null): Prefs {
     accent,
     toolStyle,
     userStyle,
+    tinted,
     chatWidth,
     leftOpen,
     rightOpen,
@@ -170,6 +189,7 @@ function parse(text: string | null): Prefs {
     teamSide,
     teamStack,
     teamTimeline,
+    teamLabels,
   } = stored;
   return {
     theme: isTheme(theme) ? theme : DEFAULTS.theme,
@@ -178,6 +198,7 @@ function parse(text: string | null): Prefs {
     accent: isAccent(accent) ? accent : DEFAULTS.accent,
     toolStyle: isToolStyle(toolStyle) ? toolStyle : DEFAULTS.toolStyle,
     userStyle: isUserStyle(userStyle) ? userStyle : DEFAULTS.userStyle,
+    tinted: typeof tinted === "boolean" ? tinted : DEFAULTS.tinted,
     chatWidth:
       typeof chatWidth === "number" && chatWidth >= CHAT_WIDTH.min && chatWidth <= CHAT_WIDTH.max
         ? chatWidth
@@ -195,6 +216,10 @@ function parse(text: string | null): Prefs {
       typeof teamTimeline === "number" && teamTimeline >= TEAM_TIMELINE.min && teamTimeline <= TEAM_TIMELINE.max
         ? teamTimeline
         : DEFAULTS.teamTimeline,
+    teamLabels:
+      typeof teamLabels === "number" && teamLabels >= TEAM_LABELS.min && teamLabels <= TEAM_LABELS.max
+        ? teamLabels
+        : DEFAULTS.teamLabels,
   };
 }
 
@@ -245,7 +270,7 @@ function apply(prefs: Prefs) {
   if (palette === undefined || accent === undefined) throw new Error(`Unknown theme ${mode}/${id}/${prefs.accent}`);
   const root = document.documentElement;
   root.style.colorScheme = mode;
-  for (const [name, value] of Object.entries(themeTokens(palette, accent))) {
+  for (const [name, value] of Object.entries(themeTokens(palette, accent, prefs.tinted))) {
     root.style.setProperty(`--${name}`, value);
   }
   root.dataset.toolStyle = prefs.toolStyle;
@@ -255,6 +280,7 @@ function apply(prefs: Prefs) {
   previewSidebarWidth("right", prefs.rightWidth);
   for (const split of Object.keys(TEAM_SPLITS) as TeamSplit[]) previewTeamShares(split, prefs[split]);
   previewTeamTimeline(prefs.teamTimeline);
+  previewTeamLabels(prefs.teamLabels);
 }
 
 /**
@@ -278,6 +304,11 @@ export function previewTeamShares(split: TeamSplit, shares: readonly number[]) {
 /** Shows the team page's timeline taking at most `share` of it, without storing it. */
 export function previewTeamTimeline(share: number) {
   document.documentElement.style.setProperty("--team-timeline-h", `${Math.round(share * 1000) / 10}%`);
+}
+
+/** Shows the timeline's agent names `rem` wide, without storing it. */
+export function previewTeamLabels(rem: number) {
+  document.documentElement.style.setProperty("--team-labels-w", `${rem}rem`);
 }
 
 // Runs when the app's first module loads, before React renders, so the right theme is in place

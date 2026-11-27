@@ -4,6 +4,7 @@ import type { Policy } from "./bindings/Policy";
 import type { ToolsetInfo } from "./bindings/ToolsetInfo";
 import { MCP_PREFIX, policyOf, useShell, type ChatView } from "./shell-state";
 import { Loaded, type Loadable } from "./load";
+import { Segmented } from "./segmented";
 import { Switch } from "./switch";
 import { ICON_SIZE, toolsetIcon } from "./icons";
 
@@ -92,7 +93,7 @@ export function ToolsTab({ view }: { view: ChatView }) {
       {view.sharedTools && <p className="muted small">For every chat with the Director.</p>}
       <div className="tool-head all">
         <strong>All tools</strong>
-        <PolicyPicker name="policy-all" label="All tools" value={shared(allNames)} onChange={(p) => setPolicy(allNames, p)} />
+        <PolicyPicker label="All tools" value={shared(allNames)} onChange={(p) => setPolicy(allNames, p)} />
       </div>
       {toolsets.map((toolset) => {
         const names = toolset.tools.map((tool) => tool.name);
@@ -115,7 +116,6 @@ export function ToolsTab({ view }: { view: ChatView }) {
                 )}
               </Switch>
               <PolicyPicker
-                name={`policy-set-${toolset.id}`}
                 label={toolset.label}
                 value={shared(names)}
                 onChange={(p) => setPolicy(names, p)}
@@ -134,7 +134,6 @@ export function ToolsTab({ view }: { view: ChatView }) {
                     </span>
                     {toolset.tools.length > 1 && (
                       <PolicyPicker
-                        name={`policy-${tool.name}`}
                         label={tool.name}
                         value={policyOf(view.toolPolicies, tool.name)}
                         onChange={(p) => setPolicy([tool.name], p)}
@@ -171,25 +170,8 @@ function ToolName({ name }: { name: string }) {
 }
 
 /** Allow / ask / deny as one radio group; `value` null selects none (the tools below differ). */
-function PolicyPicker({
-  name,
-  label,
-  value,
-  onChange,
-}: {
-  name: string;
-  label: string;
-  value: Policy | null;
-  onChange: (policy: Policy) => void;
-}) {
+function PolicyPicker({ label, value, onChange }: { label: string; value: Policy | null; onChange: (policy: Policy) => void }) {
   return (
-    <div className="segmented compact policy" role="radiogroup" aria-label={`${label}: when the model calls it`}>
-      {POLICIES.map((policy) => (
-        <label key={policy.id} data-policy={policy.id}>
-          <input type="radio" name={name} checked={value === policy.id} onChange={() => onChange(policy.id)} />
-          {policy.label}
-        </label>
-      ))}
-    </div>
+    <Segmented compact className="policy" label={`${label}: when the model calls it`} options={POLICIES} value={value} onChange={onChange} />
   );
 }

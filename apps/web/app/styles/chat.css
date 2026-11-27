@@ -1,0 +1,1269 @@
+/* Chat */
+
+.chat {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+/*
+ * The chat's column, as wide as its messages and composer and as tall as the page, is a heavy
+ * tint of the background over the backdrop's grid, which shows on either side. Under everything
+ * else in the chat (the isolation above keeps it over the backdrop).
+ */
+.chat::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  width: min(var(--chat-width), 100%);
+  margin: 0 auto;
+  background: var(--bg);
+  opacity: 0.9;
+}
+
+/* The transcript's scroll area, with the rail over its left side. */
+.chat-main {
+  position: relative;
+  container-type: inline-size;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.chat-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+/*
+ * The rail (message-rail.tsx): a short line per user message, stacked around the middle of the
+ * transcript, 8px left of the chat's column. Where that doesn't fit (51rem is the column and 24px
+ * either side), the rail sits at the left edge and the transcript's left padding makes room for
+ * it. With more lines than fit it scrolls, without a scrollbar. The message being read has the
+ * long accent line.
+ */
+.rail {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: max(4px, calc((100% - var(--chat-width)) / 2 - 24px));
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  width: 16px;
+  pointer-events: none;
+}
+
+.rail nav {
+  position: relative;
+  max-height: calc(100% - 32px);
+  overflow-y: auto;
+  scrollbar-width: none;
+  pointer-events: auto;
+}
+
+.rail-line {
+  display: block;
+  width: 100%;
+  height: 10px;
+  padding: 0 0 0 var(--space-2);
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+
+.rail-line::before {
+  content: "";
+  display: block;
+  width: 6px;
+  height: 2px;
+  background: var(--line-strong);
+}
+
+.rail-line:hover::before {
+  width: 10px;
+  background: var(--fg);
+}
+
+.rail-line[aria-current]::before {
+  width: 10px;
+  background: var(--accent);
+}
+
+/* Inside the line, which the rail's scrolling would otherwise cut off. */
+.rail-line:focus-visible {
+  outline-offset: -2px;
+}
+
+/* A line's preview, beside it: the first words of its message. */
+.rail-peek {
+  position: absolute;
+  left: calc(100% + 8px);
+  z-index: 1;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  width: max-content;
+  max-width: min(20rem, calc(100vw - 64px));
+  padding: var(--space-2) var(--space-4);
+  font-size: var(--text-sm);
+  color: var(--fg);
+  background: var(--raised);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+@container (width < 51rem) {
+  .chat-main .chat-column {
+    padding-left: var(--space-9);
+  }
+}
+
+/* A touch screen (TOUCH_SCREEN in conversation.tsx): lines a finger can hit. */
+@media (hover: none) and (pointer: coarse) {
+  .rail-line {
+    height: 20px;
+  }
+}
+
+.chat-column {
+  width: min(var(--chat-width), 100%);
+  margin: 0 auto;
+  padding: var(--space-7);
+}
+
+.transcript {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-7);
+}
+
+/*
+ * A user message, then the Director's reply. Under both, the actions are 4px below the message and
+ * the next message is 16px below the actions.
+ */
+.turn {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-7);
+  /* Where the rail's jump leaves it: the column's padding above it, as at the top. */
+  scroll-margin-top: 16px;
+}
+
+.msg {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/*
+ * The user's message: filled with the accent (`bubble`, deepened on a dark palette), or, with
+ * data-user-style="outline" on <html>, only outlined in it. A message being edited holds a text
+ * field, so it is always outlined.
+ */
+.msg.user {
+  align-self: flex-end;
+  max-width: 85%;
+  padding: var(--space-4) var(--space-6);
+  color: var(--on-bubble);
+  background: var(--bubble);
+  border: 1px solid var(--accent);
+}
+
+/* The browser's highlight could match the fill: selected text inverts instead. */
+:root:not([data-user-style="outline"]) .msg.user:not(.editing)::selection {
+  color: var(--bubble);
+  background: var(--on-bubble);
+}
+
+:root[data-user-style="outline"] .msg.user,
+.msg.user.editing {
+  color: inherit;
+  background: var(--surface);
+  border-color: var(--accent);
+}
+
+/* The daemon's word, and below it another agent's: neither is yours, so neither has the accent's edge. */
+.notice {
+  padding: var(--space-3) var(--space-6);
+  border-left: 3px solid var(--line-strong);
+  color: var(--fg-muted);
+  font-style: italic;
+}
+
+/* A user message on the right, with its actions under it. */
+.user-message {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--space-2);
+  align-self: flex-end;
+  max-width: 85%;
+}
+
+.user-message .msg.user {
+  max-width: 100%;
+}
+
+/* A brief or a report from another agent: a card, not the user's bubble, that names its sender. */
+.msg.agent {
+  padding: var(--space-4) var(--space-6);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--line-strong);
+}
+
+.agent-from {
+  display: block;
+  font-weight: 600;
+  white-space: normal;
+}
+
+.agent-body {
+  margin-top: var(--space-3);
+}
+
+.call-link {
+  flex: none;
+  font-size: var(--text-sm);
+}
+
+.paused-note {
+  margin: 0 0 var(--space-4);
+}
+
+.budget-form {
+  display: flex;
+  gap: var(--space-3);
+}
+
+.budget-form input {
+  max-width: 8rem;
+}
+
+/* Settings → Director's context limits: each label, its field and its Save to a row, aligned;
+   then what compacts, set apart as the settings are. */
+.context-limits {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 8rem) max-content;
+  gap: var(--space-3) var(--space-4);
+  align-items: center;
+  margin-bottom: var(--space-8);
+}
+
+.context-limits .budget-form {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: center;
+}
+
+.context-limits input {
+  width: 100%;
+}
+
+.agent-list {
+  margin: 0;
+  padding-left: var(--space-7);
+}
+
+.msg.user.editing {
+  width: 85%;
+  white-space: normal;
+}
+
+.msg.user.editing .msg-actions {
+  justify-content: flex-end;
+  margin-top: var(--space-4);
+}
+
+/*
+ * The Director's reply: all of a turn's model calls in one column on the page itself, with no box
+ * around them or line between them. Only thinking and tool calls are boxes. Its actions sit under
+ * it, as a user message's do.
+ */
+.reply {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.reply-body,
+.msg.assistant {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+/*
+ * Markdown (markdown-view.tsx): replies, agents' briefs and reports, and wiki pages. The blocks
+ * are spaced here, so the text's own line breaks don't count, except in code blocks. The whole
+ * page is monospace, so code is told apart by its box. A table or a long code line scrolls
+ * sideways in its own box rather than widening the page.
+ */
+.md {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* :where, so the spacing below outranks this reset. */
+.md :where(p, ul, ol, li, blockquote, hr, h3, h4, h5, h6, pre, .code-block, .table-scroll) {
+  margin: 0;
+}
+
+.md * + :is(p, ul, ol, blockquote, hr, .code-block, .table-scroll),
+.md .loose > li + li {
+  margin-top: var(--space-5);
+}
+
+.md * + :is(h3, h4, h5, h6) {
+  margin-top: var(--space-7);
+}
+
+/* A tight list's items sit line under line, nested lists too. */
+.md .tight * + :is(p, ul, ol) {
+  margin-top: 0;
+}
+
+.md h3 {
+  font-size: var(--text-lg);
+}
+
+.md h4 {
+  font-size: var(--text-lg);
+}
+
+.md :is(h5, h6) {
+  font-size: var(--text-md);
+}
+
+.md :is(ul, ol) {
+  padding-left: 1.5em;
+}
+
+.md li.task {
+  list-style: none;
+}
+
+.md li.task input {
+  margin: 0 var(--space-4) 0 0;
+  vertical-align: middle;
+}
+
+.md blockquote {
+  padding-left: var(--space-6);
+  color: var(--fg-muted);
+  border-left: 3px solid var(--line-strong);
+}
+
+.md hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+
+.md :not(pre) > code {
+  padding: 0 var(--space-2);
+  background: var(--surface-2);
+}
+
+.md .code-block {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
+
+.md .code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  padding: var(--space-1) var(--space-1) 0 var(--space-5);
+  font-size: var(--text-sm);
+  color: var(--fg-muted);
+}
+
+.md pre {
+  padding: var(--space-1) var(--space-5) var(--space-5);
+  overflow-x: auto;
+  white-space: pre;
+  overflow-wrap: normal;
+}
+
+/*
+ * Cells wrap only between words, and a body cell is no narrower than its text up to 20 characters
+ * (markdown-view.tsx), so a wide table scrolls rather than squeezing its columns.
+ */
+.md table {
+  width: auto;
+  overflow-wrap: normal;
+}
+
+.md thead th {
+  color: inherit;
+  font-weight: 600;
+}
+
+.md :is(th, td).align-center {
+  text-align: center;
+}
+
+.md :is(th, td).align-right {
+  text-align: right;
+}
+
+/* Small buttons under a message: copy, edit, retry, versions. */
+.msg-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+}
+
+.msg-actions button {
+  min-height: 26px;
+}
+
+.msg-actions button:not(.icon-btn) {
+  padding: var(--space-1) var(--space-4);
+}
+
+/*
+ * Muted, except the edit form's Send: on the accent fill it keeps --on-accent, the pair the
+ * theme check guards.
+ */
+.msg-actions button:not(.primary) {
+  color: var(--fg-muted);
+}
+
+/*
+ * Under a message the buttons are bare: no fill or border until hovered. The edit form's Cancel
+ * and Send stay buttons.
+ */
+:is(.user-message, .reply) > .msg-actions button {
+  background: none;
+  border-color: transparent;
+}
+
+:is(.user-message, .reply) > .msg-actions button:enabled:hover {
+  color: var(--fg);
+  background: var(--surface-2);
+}
+
+.icon {
+  display: block;
+  flex: none;
+}
+
+/* No icon shrinks in a tight flex row (Settings' Organizations did). */
+svg.lucide {
+  flex: none;
+}
+
+.versions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--fg-muted);
+}
+
+.split-button {
+  display: inline-flex;
+}
+
+.split-button > button:nth-child(2) {
+  border-left: 0;
+}
+
+/* A menu placed under its button when it opens (CopyMenu sets top and left). */
+.menu.anchored {
+  inset: auto;
+  font-size: var(--text-md);
+}
+
+/*
+ * A touch screen (TOUCH_SCREEN in conversation.tsx; keep the two queries the same): holding a
+ * message opens its actions in a sheet, so the browser's own long press (selecting text, the
+ * callout) is off on message text, and the buttons under messages are visually hidden. They stay
+ * for screen readers, and show when a keyboard focuses them. The version arrows stay.
+ */
+@media (hover: none) and (pointer: coarse) {
+  .msg.user:not(.editing),
+  .msg.assistant > .text,
+  .msg.assistant > .thinking > div {
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
+  /* The .visually-hidden rule, until focused. A message of files alone has no text to hold, so
+     its buttons stay. */
+  .user-message:not(.files-only) .msg-actions .icon-btn:not(:focus-visible),
+  .reply-actions:not(:focus-within) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+
+/* A message's actions on a touch screen: a sheet along the bottom of the screen. */
+dialog.sheet {
+  inset: auto 0 0;
+  width: 100%;
+  max-width: none;
+  max-height: 85dvh;
+  margin: 0;
+  padding: 0;
+  color: var(--fg);
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-bottom: 0;
+  box-shadow: var(--shadow);
+}
+
+dialog.sheet[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+dialog.sheet::backdrop {
+  background: var(--backdrop);
+}
+
+/* The message's text, selectable here since holding the message itself doesn't select it. */
+.sheet-text {
+  max-height: 40dvh;
+  padding: var(--space-7);
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--line);
+}
+
+.sheet-actions {
+  display: flex;
+  flex-direction: column;
+  padding: var(--space-4);
+}
+
+.sheet-actions button {
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  min-height: 48px;
+  padding: 0 var(--space-6);
+  text-align: left;
+  background: none;
+  border: 0;
+}
+
+.sheet-actions p {
+  margin: var(--space-2) var(--space-6) var(--space-4);
+}
+
+/* A reply's thinking: a box of its own, folded to its "Thinking" line until opened. */
+.thinking {
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.thinking > div {
+  margin-top: var(--space-2);
+}
+
+.thinking summary {
+  cursor: pointer;
+  font-size: var(--text-sm);
+}
+
+/* Messages sent while a turn runs, above the message box until the turn takes them. */
+.queued {
+  list-style: none;
+  margin: 0 0 var(--space-3);
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.queued li {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: var(--space-2) var(--space-4);
+  border: 1px dashed var(--line);
+}
+
+.queued-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Files on their way into a message, a chip each, above its text (or under it while it's edited). */
+.file-chips {
+  list-style: none;
+  margin: 0 0 var(--space-3);
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  max-width: 100%;
+  padding: var(--space-1) var(--space-1) var(--space-1) var(--space-3);
+  border: 1px solid var(--line);
+  color: inherit;
+  font-size: var(--text-sm);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.file-chip.refused {
+  border-color: var(--danger);
+}
+
+a.file-chip:hover {
+  background: var(--surface-2);
+}
+
+.file-chip img {
+  width: 2rem;
+  height: 2rem;
+  object-fit: cover;
+}
+
+.file-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* While files are dragged over the message box, it shows where they'll go. */
+.composer.dropping {
+  outline: 2px dashed var(--accent);
+  outline-offset: -2px;
+}
+
+/* A sent message's files, under its text: thumbnails (at most 240px) and chips. */
+.msg-files {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.file-thumb img {
+  display: block;
+  max-width: 240px;
+  max-height: 240px;
+  border: 1px solid var(--line);
+}
+
+/* The next request's body, as JSON: scrolls rather than stretching the sidebar. */
+.raw-request {
+  max-height: 24rem;
+  overflow: auto;
+  margin: 0;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  font-size: var(--text-xs);
+}
+
+/* Where the conversation compacts, and the button that compacts it now. */
+.compact-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+}
+
+/* What the model was told besides the conversation: the system prompt, a change to it, a summary. */
+.context-entry {
+  padding: var(--space-2) var(--space-4);
+  border: 1px dashed var(--line);
+}
+
+.context-entry summary {
+  cursor: pointer;
+  font-size: var(--text-sm);
+}
+
+.context-entry .context-text {
+  margin-top: var(--space-2);
+  max-height: 24rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--text-sm);
+}
+
+.context-entry .problem {
+  margin-top: var(--space-2);
+  color: var(--fg-muted);
+  font-size: var(--text-sm);
+}
+
+/*
+ * "Thinking" written in a gradient of the accent, which flows while the thinking streams in.
+ * It sits in a span so the summary's marker keeps its own colour. The gradient is two widths wide
+ * and starts and ends on the same colour, so moving it by its width loops without a jump.
+ */
+.glow {
+  color: transparent;
+  font-weight: 600;
+  background: linear-gradient(90deg, var(--accent), var(--fg-muted), var(--accent)) 0 0 / 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+}
+
+.streaming .glow {
+  animation: glow-flow 3s linear infinite;
+}
+
+@keyframes glow-flow {
+  from {
+    background-position: 200% 0;
+  }
+  to {
+    background-position: 0 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .streaming .glow {
+    animation: none;
+  }
+}
+
+/*
+ * A tool call: a wrench, its name, arguments and status on one line; an arrow, its result and how
+ * long the tool ran on the next. Each line is cut to fit; `whole` (opened, or waiting for approval) wraps both in full,
+ * one argument a line. Colour is for the calls worth a look: a running one is `info` and a failed
+ * one red, a tinted block and border. One that worked is plain, with a green arrow at its result;
+ * data-tool-style on <html> makes it green too ("block"), or leaves every call its border only
+ * ("outline").
+ */
+.call {
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  white-space: normal;
+}
+
+:root:is([data-tool-style="block"], [data-tool-style="outline"]) .call.ok {
+  border-color: var(--success);
+}
+
+:root[data-tool-style="block"] .call.ok {
+  background: var(--success-tint);
+}
+
+.call.failed {
+  border-color: var(--danger);
+  background: var(--danger-tint);
+}
+
+.call.running {
+  border-color: var(--info);
+  background: var(--info-tint);
+}
+
+:root[data-tool-style="outline"] .call:is(.failed, .running) {
+  background: var(--surface-2);
+}
+
+.call.asking {
+  border-color: var(--accent);
+}
+
+.call-line {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-4);
+}
+
+/* Level with the line's first row of text, which `whole` may wrap into several. */
+.call-line > .icon {
+  align-self: flex-start;
+  margin-top: 0.2em;
+  color: var(--fg-muted);
+}
+
+.call-reply > .icon {
+  margin-top: var(--space-1);
+  color: var(--fg-muted);
+}
+
+.call.ok .call-reply > .icon {
+  color: var(--success);
+}
+
+.call.failed .call-reply > .icon {
+  color: var(--danger);
+}
+
+/* A name the model made up can be long: it wraps rather than push the status out. */
+.call-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+
+.call-args,
+.call-result {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.call-result {
+  font-size: var(--text-sm);
+}
+
+.call.whole :is(.call-args, .call-result) {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.call.whole .arg {
+  display: block;
+}
+
+.call-status,
+.call-time {
+  flex: none;
+  color: var(--fg-muted);
+  font-size: var(--text-sm);
+}
+
+/* "ok" is said in grey on a plain call: its arrow is the green. */
+:root:is([data-tool-style="block"], [data-tool-style="outline"]) .call-status.ok {
+  color: var(--success);
+  font-weight: 600;
+}
+
+.call-status.error {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.call-toggle {
+  flex: none;
+  align-self: center;
+  padding: var(--space-1);
+  border-color: transparent;
+  color: var(--fg-muted);
+  background: transparent;
+}
+
+.call.whole .call-toggle .icon {
+  transform: rotate(180deg);
+}
+
+/*
+ * A call asking for approval shows its arguments whole, between its name and "needs your
+ * approval". Where the transcript is too narrow for the three side by side (a phone; below 40rem,
+ * files_write's arguments would get under half the row), the arguments go under the name, indented
+ * like the review's text, and the status stays on the right: beside the name, or on a line of its
+ * own where even those two don't fit.
+ */
+@container (width < 40rem) {
+  .call.asking > .call-line {
+    flex-wrap: wrap;
+    row-gap: 0;
+  }
+
+  .call.asking .call-args {
+    order: 1;
+    flex-basis: 100%;
+    padding-left: var(--space-8);
+  }
+
+  .call.asking .call-status {
+    margin-left: auto;
+  }
+}
+
+/*
+ * The sentinel's review, under the call: a shield and its verdict; then, unless it allowed the
+ * call, what the call would do and why, indented under the verdict (the icon and the gap).
+ */
+.call-review {
+  margin-top: var(--space-1);
+  font-size: var(--text-sm);
+}
+
+.call-review .call-line > .icon,
+.call-review-label {
+  color: var(--fg-muted);
+}
+
+.call-review-why {
+  margin: 0 0 0 var(--space-8);
+}
+
+.call-review-why p {
+  margin: var(--space-1) 0;
+}
+
+.approve {
+  display: flex;
+  gap: var(--space-4);
+  margin: var(--space-4) 0 var(--space-2);
+}
+
+/* The composer: a floating card on a draft, a textarea on the bottom bar once docked. */
+
+.chat-draft {
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-7);
+  overflow: auto;
+}
+
+/* Under an empty draft, while the account has no chats: what's left to set up (first-run.ts). */
+.first-run {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4) var(--space-8);
+  width: min(var(--chat-width), 100%);
+  margin: var(--space-6) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.composer.card {
+  width: min(var(--chat-width), 100%);
+  padding: var(--space-7);
+}
+
+.composer.card .config-line {
+  margin-top: var(--space-5);
+}
+
+.composer.docked {
+  width: min(var(--chat-width), 100%);
+  margin: 0 auto;
+  padding: 0 var(--space-7);
+}
+
+/*
+ * The message box fits its text: one line when empty, growing up to 40% of the screen, then
+ * scrolling. A browser without field-sizing keeps the three rows composer.tsx sets.
+ */
+.composer textarea {
+  field-sizing: content;
+  max-height: 40dvh;
+}
+
+/* The textarea sits flush on the bottom bar's line. */
+.composer.docked textarea {
+  border-bottom: 0;
+  resize: none;
+}
+
+.composer.docked .error {
+  margin: var(--space-2) 0;
+}
+
+.config-line {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+/*
+ * The folder and model chips shrink together, down to what each must show (below), before
+ * anything else gives. On the floating card, Send then wraps under them; docked, the bar's one
+ * row holds them (on a phone, with the level left to the menu). With less room than even that
+ * (both sidebars open on a small window), the chips are cut at the group's edge rather than
+ * pushing Send out of the bar; the padding and clip margin keep focus rings whole.
+ */
+.config-chips {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: var(--space-4);
+  min-width: 0;
+  margin-block: calc(-1 * var(--space-2));
+  padding-block: var(--space-2);
+  overflow: clip;
+  overflow-clip-margin: 3px;
+}
+
+.composer.card .config-line {
+  flex-wrap: wrap;
+  row-gap: var(--space-4);
+}
+
+.send {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+/* In Send's place when the model's provider has no key (composer.tsx). */
+.key-note {
+  margin: 0 0 0 auto;
+  text-align: end;
+}
+
+/*
+ * The model dropdown (model-menu.tsx). Its button shows the model and thinking level; the popover
+ * is see-through and holds the list and, beside it, a side menu, each a menu panel. Where the two
+ * don't fit side by side, the side menu takes the list's place (the list is hidden). The widths
+ * here are in SIDE_BY_SIDE_PX. The folder dropdown (folder-menu.tsx) is built the same way, with
+ * one panel.
+ */
+.model-button,
+.folder-button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-4);
+  white-space: nowrap;
+  background: none;
+  border-color: transparent;
+}
+
+.model-button .model-name,
+.folder-button .folder-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/*
+ * A label longer than a cut-short chip shows (`cuttable` in format.ts) may break anywhere but
+ * shows one line, so the chip's smallest width is six characters and the ellipsis, not the whole
+ * label, and it is never cut to nothing. A shorter label stays as it is: a floor would pad it.
+ */
+.model-button .model-name[data-long],
+.folder-button .folder-label[data-long] {
+  display: -webkit-box;
+  min-width: 7ch;
+  white-space: normal;
+  word-break: break-all;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
+}
+
+.model-button svg,
+.folder-button svg {
+  flex: none;
+}
+
+.model-menu,
+.folder-menu {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: 0;
+  overflow: visible;
+  color: var(--fg);
+  background: none;
+  border: 0;
+}
+
+.model-menu:popover-open,
+.folder-menu:popover-open {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-2);
+}
+
+/*
+ * model-menu.tsx caps each panel: no taller than the room above the button (and 70dvh, 32rem), no
+ * wider than the room right of it (and 26rem).
+ */
+.menu-panel {
+  display: flex;
+  flex-direction: column;
+  width: max-content;
+  min-width: 16rem;
+  padding: var(--space-2);
+  overflow: auto;
+  font-size: var(--text-md);
+  background: var(--raised);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+}
+
+.menu-panel[hidden] {
+  display: none;
+}
+
+/* The search stays put; the models or folders under it scroll. */
+.menu-panel.more,
+.menu-panel.folders {
+  width: 23rem;
+  overflow: hidden;
+}
+
+.menu-panel hr {
+  width: 100%;
+  margin: var(--space-2) 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+
+.menu-row {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-4);
+  width: 100%;
+  padding: var(--space-3) var(--space-5);
+  text-align: left;
+  background: none;
+  border: 0;
+}
+
+.menu-row:is(:hover, [aria-expanded="true"]) {
+  background: var(--surface-2);
+}
+
+.menu-row:focus-visible {
+  outline-offset: -2px;
+}
+
+.menu-row[aria-disabled="true"] {
+  color: var(--fg-muted);
+  cursor: default;
+}
+
+.menu-row .row-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.menu-row .tick {
+  flex: none;
+  color: var(--accent);
+  visibility: hidden;
+}
+
+/* The model in use, or a folder the chat holds. */
+.menu-row:is([aria-current="true"], [aria-pressed="true"]) .tick {
+  visibility: visible;
+}
+
+/* Where a recent folder is, after its name; the name keeps the room. */
+.menu-row .row-path {
+  flex: 0 1 auto;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.menu-search {
+  flex: none;
+  margin: var(--space-2);
+}
+
+/* Settings → Machines: the join command, whole, to select or copy. */
+.join-command {
+  display: block;
+  padding: var(--space-4) var(--space-5);
+  /* A download line, then the join: one line each. */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: all;
+  border: 1px solid var(--line-strong);
+}
+
+/* The folder menu's first row: which machine the folders are on. */
+.menu-machine {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-3);
+  margin: var(--space-2) var(--space-2) 0 var(--space-5);
+}
+
+.menu-machine select {
+  flex: 1;
+  min-width: 0;
+}
+
+.menu-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.menu-heading {
+  margin: var(--space-5) var(--space-5) var(--space-1);
+  font-size: var(--text-xs);
+  color: var(--fg-muted);
+}
+
+.menu-note {
+  margin: var(--space-2) var(--space-5);
+}
+
+/* A folder's full path, and the daemon's messages that quote them, wrap rather than widen. */
+.menu-panel.folders :is(.menu-heading, .menu-note) {
+  overflow-wrap: anywhere;
+}
+
+.more-row {
+  display: flex;
+  align-items: center;
+}
+
+.more-row .menu-row {
+  flex: 1;
+  min-width: 0;
+}
+
+.pin-toggle,
+.row-open {
+  display: inline-flex;
+  flex: none;
+  padding: var(--space-3) var(--space-4);
+  color: var(--fg-muted);
+  background: none;
+  border: 0;
+}
+
+.pin-toggle:hover,
+.row-open:hover {
+  color: var(--fg);
+}
+
+.pin-toggle[aria-pressed="true"] {
+  color: var(--accent);
+}

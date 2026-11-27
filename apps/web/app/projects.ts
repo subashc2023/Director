@@ -6,7 +6,7 @@ import type { BoardAgent } from "./bindings/BoardAgent";
  * own. Pure, with type-only imports, so `node --test` runs it; `routes/agents.tsx` draws it.
  */
 
-/** One of the four `glow-*` colours: the left edge of a project's cards. */
+/** One of the four `hue-*` colours (themes.ts): the left edge of a project's cards. */
 export type Hue = 1 | 2 | 3 | 4;
 
 const HUES: readonly Hue[] = [1, 2, 3, 4];

@@ -67,6 +67,7 @@ const tool = (session, seconds, ms, callId, fields = {}) =>
     tool: "shell",
     head: "ls",
     is_error: false,
+    error: null,
     spend: null,
     ...fields,
   });
@@ -104,7 +105,7 @@ test("a measured call starts ms before its reply; an inferred one says about", (
   assert.ok(inferred.lines.includes("about 6 s"));
 });
 
-test("a review and a tool run end at their rows; a failed tool is an error", () => {
+test("a review and a tool run end at their rows; a failed tool, or a call denied, is an error, and one left to someone is asked", () => {
   const { segments } = timeline({
     agents: agents.map((a) => member(a)),
     events: [
@@ -113,11 +114,16 @@ test("a review and a tool run end at their rows; a failed tool is an error", () 
     ],
   });
   const [r] = only(segments, "review");
-  assert.equal(r.tone, "reviewer");
+  assert.equal(r.tone, "review");
   assert.equal(r.start, T0 + 10_200);
   const [t] = only(segments, "tool");
   assert.equal(t.tone, "error");
   assert.equal(t.start, T0 + 12_000);
+  const tones = (what) =>
+    only(timeline({ agents: agents.map((a) => member(a)), events: [review(2, 11, 800, "a", what)] }).segments, "review").map((s) => s.tone);
+  assert.deepEqual(tones({ stage: "rule", verdict: "deny", screen_p: null }), ["error"]);
+  assert.deepEqual(tones({ stage: "unreviewed", verdict: "ask_user", screen_p: null }), ["asked"]);
+  assert.deepEqual(tones({ stage: "screen", verdict: "allow", screen_p: 0.1 }), ["review"]);
 });
 
 test("a gap of over two seconds before a tool is a wait, for a decision when the review left it", () => {
@@ -131,6 +137,7 @@ test("a gap of over two seconds before a tool is a wait, for a decision when the
   const waits = only(timeline({ agents: agents.map((a) => member(a)), events }).segments, "wait");
   assert.equal(waits.length, 1);
   assert.equal(waits[0].lines[0], "Waiting for a decision");
+  assert.equal(waits[0].tone, "asked");
   assert.equal(waits[0].start, T0 + 10_500);
   assert.equal(waits[0].end, T0 + 69_800);
   // Under two seconds is no wait, and neither is a tool with no review.
@@ -288,22 +295,33 @@ test("a review's words for each stage", () => {
   assert.equal(reviewWords({ ...base, stage: "allowance" }, "you"), "Run anyway · you allowed it");
 });
 
-test("a chat you started asks you; the filters pick calls, tools, sentinel rows, messages and one agent", () => {
+test("a chat you started asks you; the filters pick what failed, calls, tools, sentinel rows, messages and one agent", () => {
   const events = [
     review(1, 5, 300, "x", { stage: "unreviewed", verdict: "ask_user", screen_p: null, cost: 0, screen_cost: null }),
     tool(1, 6, 100, "x"),
     call(2, 7, 1000),
     message(2, 8, 1, "brief"),
+    tool(3, 9, 40, "y", { is_error: true, error: "shell: no such folder" }),
   ];
   const rows = eventRows(events, agents);
-  assert.equal(rows.find((r) => r.kind === "tool").review, "Not reviewed · asked you");
+  assert.equal(rows.find((r) => r.kind === "tool" && !r.error).review, "Not reviewed · asked you");
   const shown = (filter, who = null) => rows.filter((r) => showsRow(r, filter, who)).map((r) => r.kind);
-  assert.deepEqual(shown("all"), ["message", "call", "tool"]);
+  assert.deepEqual(shown("all"), ["tool", "message", "call", "tool"]);
   assert.deepEqual(shown("calls"), ["call"]);
-  assert.deepEqual(shown("tools"), ["tool"]);
+  assert.deepEqual(shown("tools"), ["tool", "tool"]);
+  // What failed, with why: the tool's own name isn't said twice.
+  assert.deepEqual(rows.filter((r) => showsRow(r, "failed", null)).map((r) => [r.label, r.error, r.reason]), [["shell", true, "no such folder"]]);
+  assert.equal(rows.find((r) => r.kind === "tool" && !r.error).reason, null);
   assert.deepEqual(shown("sentinel"), ["tool"]);
   assert.deepEqual(shown("messages"), ["message"]);
   assert.deepEqual(shown("all", 2), ["message", "call"]);
+});
+
+test("a model is named as the chat list names it, with its id kept for the tooltip", () => {
+  const [row] = eventRows([call(2, 7, 1000, { model: "anthropic/claude-sonnet-4.5" })], agents);
+  assert.deepEqual([row.label, row.full], ["Sonnet 4.5", "anthropic/claude-sonnet-4.5"]);
+  const [segment] = timeline({ agents: agents.map((a) => member(a)), events: [call(2, 7, 1000, { model: "anthropic/claude-sonnet-4.5" })] }).segments;
+  assert.equal(segment.lines[0], "Model call · Sonnet 4.5");
 });
 
 test("the totals line names models, Jev's screens, the reviews Jev passed on and paid tool work", () => {
@@ -365,4 +383,21 @@ test("the stream appends events, and starts over on a fresh connection or a move
   assert.equal(mergeTeam(first, later, true).events.length, 1);
   assert.equal(mergeTeam(first, team("b", [call(1, 3, 5)]), false).events.length, 1);
   assert.equal(mergeTeam(null, later, false), later);
+});
+
+test("a tool's arguments read as a line: named values, one value alone, cut text closed, other text as written", async () => {
+  const { argsLine } = await import("../app/tool-args.ts");
+  assert.equal(argsLine('{"to":"worker","title":"Draft","tasks":[{"title":"a"}],"lines":3}'), "to: worker, title: Draft, tasks: title: a, lines: 3");
+  // A value that is a list or an object reads without JSON's punctuation; an empty one as JSON writes it.
+  assert.equal(argsLine('{"tasks":[{"title":"Fix anchors","status":"done"},{"title":"Rebuild","status":"done"}]}'), "title: Fix anchors, status: done; title: Rebuild, status: done");
+  assert.equal(argsLine('{"paths":["a.md","b.md"],"deep":false,"only":[],"with":{}}'), "paths: a.md, b.md, deep: false, only: [], with: {}");
+  assert.equal(argsLine('{"command":"ls -la"}'), "ls -la");
+  // The daemon cuts arguments at 500 characters: inside a string, and inside an array of objects.
+  assert.equal(argsLine('{"path":"notes/a.md","content":"# 0.2\\n\\nServ'), "path: notes/a.md, content: # 0.2\n\nServ…");
+  assert.equal(argsLine('{"n":2,"tasks":[{"title":"Draft the cha'), "n: 2, tasks: title: Draft the cha…");
+  for (const text of ["ls", "", "[1,2]", '{"path":"a\\']) assert.equal(argsLine(text), text);
+  // The Events tab and the timeline's tip both word a tool's arguments so.
+  const events = [tool(1, 5, 20, "a", { head: '{"path":"RELEASE.md"}', is_error: true })];
+  const row = eventRows(events, [])[0];
+  assert.deepEqual([row.label, row.head, row.error], ["shell", "RELEASE.md", true]);
 });

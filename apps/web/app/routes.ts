@@ -7,6 +7,8 @@ export default [
   route("invite", "routes/invite.tsx"),
   route("reset", "routes/reset.tsx"),
   route("approve", "routes/approve.tsx"),
+  // Every token and control on one page, to look over a theme: in development only.
+  ...(import.meta.env.DEV ? [route("style", "routes/style.tsx")] : []),
   layout("routes/shell.tsx", [
     index("routes/home.tsx"),
     route("chat", "routes/chat.tsx"),

@@ -163,15 +163,13 @@ function Grid({
           </span>
         )}
         {shown && (
-          <span className="when">
-            <time dateTime={shown.created_at} title={formatDateTime(shown.created_at)}>
-              Created {timeAgo(shown.created_at)}
-            </time>
-            {" · "}
-            <time dateTime={shown.updated_at} title={formatDateTime(shown.updated_at)}>
-              updated {timeAgo(shown.updated_at)}
-            </time>
-          </span>
+          <time
+            className="when"
+            dateTime={shown.updated_at}
+            title={`Updated ${formatDateTime(shown.updated_at)}\nCreated ${formatDateTime(shown.created_at)}`}
+          >
+            Updated {timeAgo(shown.updated_at)}
+          </time>
         )}
         {view?.session && (onTeam || hasTeam) && (
           <Link className="button team-link" to={`/${onTeam ? "chat" : "team"}/${view.session.id}`}>

@@ -1,5 +1,5 @@
-import { Ban, Circle, CircleCheck, LoaderCircle } from "lucide-react";
-import { memo, useEffect, useId, useMemo, useRef, useState, type MouseEvent, type PointerEvent } from "react";
+import { Ban, Circle, CircleCheck, FoldVertical, Info, LoaderCircle, MessageSquare, Shield, Sparkles, type LucideIcon } from "lucide-react";
+import { memo, useEffect, useMemo, useRef, useState, type MouseEvent, type PointerEvent } from "react";
 import { Link } from "react-router";
 import type { BoardAgent } from "./bindings/BoardAgent";
 import type { TaskStatus } from "./bindings/TaskStatus";
@@ -7,9 +7,12 @@ import type { Team } from "./bindings/Team";
 import { ChatMenu } from "./chat-menu";
 import { folderName } from "./folder-picker";
 import { formatDuration } from "./format";
+import { ICON_SIZE, toolIcon } from "./icons";
+import { modelAlias } from "./model-picker";
 import { formatCost, formatUsd } from "./money";
 import { archivedIds, projectHue } from "./projects";
 import { useShell } from "./shell-state";
+import { Segmented } from "./segmented";
 import { boardDot } from "./status";
 import { StatusDot } from "./status-dot";
 import {
@@ -31,38 +34,15 @@ import {
   xAt,
   type Axis,
   type EventFilter,
+  type EventKind,
   type EventRow,
   type Segment,
   type SegmentKind,
   type TaskBranch,
   type Timeline,
 } from "./team";
+import { LabelsDivider } from "./team-dividers";
 import type { TeamState, TeamWindow } from "./team-stream";
-
-/** One of a few choices, side by side: the app's compact segmented control, as the Usage tab's. */
-export function Segmented<T extends string>({
-  label,
-  options,
-  value,
-  onChange,
-}: {
-  label: string;
-  options: readonly { id: T; text: string }[];
-  value: T;
-  onChange: (id: T) => void;
-}) {
-  const name = useId();
-  return (
-    <div className="segmented compact" role="radiogroup" aria-label={label}>
-      {options.map((option) => (
-        <label key={option.id}>
-          <input type="radio" name={name} checked={option.id === value} onChange={() => onChange(option.id)} />
-          {option.text}
-        </label>
-      ))}
-    </div>
-  );
-}
 
 const ROW_H = 24;
 const AXIS_H = 22;
@@ -75,19 +55,20 @@ const BAND: Record<SegmentKind, readonly [top: number, height: number]> = {
   wait: [11, 2],
 };
 
-const WINDOWS: readonly { id: TeamWindow; text: string }[] = [
-  { id: "run", text: "This run" },
-  { id: "all", text: "All" },
+const WINDOWS: readonly { id: TeamWindow; label: string }[] = [
+  { id: "run", label: "This run" },
+  { id: "all", label: "All" },
 ];
 
+/** A row's bars are its project's colour; these say what the shapes, and the three other colours, mean. */
 const LEGEND = [
   ["call", "Model"],
   ["tool", "Tool"],
-  ["rule", "Rules"],
-  ["jev", "Jev"],
-  ["reviewer", "Reviewer"],
-  ["unreviewed", "Not reviewed"],
+  ["review", "Review"],
   ["wait", "Waiting"],
+  ["live", "Running"],
+  ["error", "Failed"],
+  ["asked", "Asked"],
 ] as const;
 
 const clock = (t: number, seconds: boolean) =>
@@ -162,7 +143,7 @@ export function TeamTimeline({
     <section className="team-timeline" aria-label="Timeline">
       <header className="tl-head">
         <h2>Timeline</h2>
-        <Segmented label="Window" options={WINDOWS} value={window} onChange={onWindow} />
+        <Segmented compact label="Window" options={WINDOWS} value={window} onChange={onWindow} />
         <ul className="tl-legend small muted" aria-hidden="true">
           {LEGEND.map(([tone, text]) => (
             <li key={tone}>
@@ -201,6 +182,7 @@ export function TeamTimeline({
             ),
           )}
         </ol>
+        <LabelsDivider />
         <div className="tl-chart" ref={chart}>
           <svg
             width={width}
@@ -211,7 +193,7 @@ export function TeamTimeline({
             onPointerLeave={() => setTip(null)}
             onClick={click}
           >
-            <Chart built={built} segments={segments} axis={axis} chosen={chosen} height={height} />
+            <Chart built={built} segments={segments} hues={hues} axis={axis} chosen={chosen} height={height} />
           </svg>
           {tip !== null && (
             <div
@@ -253,12 +235,15 @@ function StatusDotOf({ agent, titles }: { agent: BoardAgent; titles: ReadonlyMap
 const Chart = memo(function Chart({
   built,
   segments,
+  hues,
   axis,
   chosen,
   height,
 }: {
   built: Timeline;
   segments: readonly Segment[];
+  /** Each agent's project folder: its row's colour. */
+  hues: ReadonlyMap<number, string | null>;
   axis: Axis;
   chosen: number;
   height: number;
@@ -314,6 +299,7 @@ const Chart = memo(function Chart({
             height={band}
             data-seg={index}
             data-agent={segment.agent}
+            data-hue={hueOf(hues.get(segment.agent))}
           />
         );
       })}
@@ -365,7 +351,7 @@ export function TeamCards({ state, chosen }: { state: TeamState; chosen: number 
             <div className="card-head">
               <span className="card-name">
                 {kindOf(agent)}
-                {path !== null && <span className="muted"> · {folderName(path)}</span>}
+                {path !== null && <span className="card-project muted">{folderName(path)}</span>}
               </span>
               {chat !== undefined && <ChatMenu chat={chat} all={chats} />}
             </div>
@@ -376,7 +362,9 @@ export function TeamCards({ state, chosen }: { state: TeamState; chosen: number 
               {dot !== null && <StatusDot dot={dot} />}
               {archived.has(agent.id) ? "Archived" : (dot?.label ?? "Idle")}
             </div>
-            <div className="card-meta muted small">{agent.model}</div>
+            <div className="card-meta muted small" title={agent.model}>
+              {modelAlias(agent.model)}
+            </div>
             {steps !== null && <div className="small">{steps}</div>}
             {agent.spent !== null && <div className="muted small">{formatUsd(agent.spent)}</div>}
           </li>
@@ -467,12 +455,13 @@ function TaskList({ branch, top = false }: { branch: TaskBranch; top?: boolean }
   );
 }
 
-const FILTERS: readonly { id: EventFilter; text: string }[] = [
-  { id: "all", text: "All" },
-  { id: "calls", text: "Calls" },
-  { id: "tools", text: "Tools" },
-  { id: "sentinel", text: "Sentinel" },
-  { id: "messages", text: "Messages" },
+const FILTERS: readonly { id: EventFilter; label: string }[] = [
+  { id: "all", label: "All" },
+  { id: "failed", label: "Failed" },
+  { id: "calls", label: "Calls" },
+  { id: "tools", label: "Tools" },
+  { id: "sentinel", label: "Sentinel" },
+  { id: "messages", label: "Messages" },
 ];
 /** Rows drawn at first, and added by each "More". */
 const PAGE = 200;
@@ -499,7 +488,7 @@ function Events({ state, chosen, onChoose }: { state: TeamState; chosen: number;
         ))}
       </ul>
       <div className="event-filters">
-        <Segmented label="Events" options={FILTERS} value={filter} onChange={setFilter} />
+        <Segmented compact label="Events" options={FILTERS} value={filter} onChange={setFilter} />
         {chosenAgent !== undefined && (
           <button type="button" className="chip" aria-pressed={only} onClick={() => setOnly(!only)}>
             Only {tagOf(chosenAgent)}
@@ -522,6 +511,20 @@ function Events({ state, chosen, onChoose }: { state: TeamState; chosen: number;
   );
 }
 
+/** What kind of event a row is, at a glance; a tool's row takes its toolset's icon. */
+const KIND_ICONS: Record<Exclude<EventKind, "tool">, LucideIcon> = {
+  call: Sparkles,
+  compaction: FoldVertical,
+  message: MessageSquare,
+  notice: Info,
+  review: Shield,
+};
+
+/**
+ * One event: on its first line the time, whose it is and what it took; under it what it is and
+ * the rest (the arguments, the tokens, the message), then the sentinel's review. A failed tool
+ * call says "Failed" in the error colour, then why; its name stays as the others'.
+ */
 const EventItem = memo(function EventItem({
   row,
   agents,
@@ -536,19 +539,29 @@ const EventItem = memo(function EventItem({
   const agent = agents.find((candidate) => candidate.id === row.session);
   const spend = row.spend.map((part) => (part.who === "Model" ? formatCost(part.nanos) : `${part.who} ${formatCost(part.nanos)}`));
   const meta = [...(row.ms === null ? [] : [`${row.about ? "about " : ""}${formatDuration(row.ms)}`]), ...spend];
+  const { tools } = useShell();
+  const Icon = row.kind === "tool" ? toolIcon(row.label, tools.status === "ready" ? tools.data : []) : KIND_ICONS[row.kind];
   return (
     <li className="event" data-kind={row.kind} data-error={row.error ? "" : undefined}>
-      <time className="muted small" dateTime={row.at}>
-        {new Date(row.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
-      </time>
-      <button type="button" className="chip" data-hue={hue} onClick={() => onChoose(row.session)}>
-        {agent === undefined ? `#${row.session}` : tagOf(agent)}
-      </button>
-      <div className="event-main">
-        <span className="event-label">{row.label}</span> {row.head !== "" && <span className="muted">{row.head}</span>}
-        {row.review !== null && <div className="event-review small">{row.review}</div>}
-        {meta.length > 0 && <div className="muted small">{meta.join(" · ")}</div>}
+      <div className="event-top">
+        <time className="muted small" dateTime={row.at}>
+          {new Date(row.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
+        </time>
+        <button type="button" className="chip" data-hue={hue} onClick={() => onChoose(row.session)}>
+          {agent === undefined ? `#${row.session}` : tagOf(agent)}
+        </button>
+        {meta.length > 0 && <span className="event-meta muted small">{meta.join(" · ")}</span>}
       </div>
+      <div className="event-body">
+        <Icon className="event-icon" size={ICON_SIZE.inline} aria-hidden="true" />
+        <span className="event-label" title={row.full ?? undefined}>
+          {row.label}
+        </span>
+        {row.error && <span className="event-failed"> Failed</span>}
+        {row.reason !== null && <span> {row.reason}</span>}
+        {row.head !== "" && <span className="muted"> {row.head}</span>}
+      </div>
+      {row.review !== null && <div className="event-review small">{row.review}</div>}
     </li>
   );
 });

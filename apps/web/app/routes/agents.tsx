@@ -15,8 +15,10 @@ import { archivedIds, type Card, cards, projectHue, share } from "../projects";
 import { boardDot, PAUSED } from "../status";
 import { StatusDot } from "../status-dot";
 import { Loaded, useAction, useLoad } from "../load";
+import { modelAlias } from "../model-picker";
 import { formatUsd } from "../money";
 import { useShell } from "../shell-state";
+import { WARN_FROM } from "../storage";
 import type { UsableTeam } from "../teams";
 import { wikiHref } from "../wiki-list";
 
@@ -223,7 +225,9 @@ function AgentCard({ card, all, titles }: { card: Card; all: BoardAgent[]; title
       <Link className="card-title" to={`/team/${agent.id}`}>
         {agent.title}
       </Link>
-      <div className="card-meta muted small">{[kind, agent.model, who].join(" · ")}</div>
+      <div className="card-meta muted small" title={agent.model}>
+        {[kind, modelAlias(agent.model), who].join(" · ")}
+      </div>
       <BudgetLine agent={agent} />
       <ContextLine agent={agent} />
       {held.length > 0 && <div className="small">Holds asks from {held.map((other) => other.title).join(", ")}</div>}
@@ -250,6 +254,9 @@ function AgentCard({ card, all, titles }: { card: Card; all: BoardAgent[]; title
   );
 }
 
+/** A meter's fill: the accent, and red from `WARN_FROM` percent of its limit, as the storage bars are. */
+const fillClass = (used: number) => (used * 100 >= WARN_FROM ? "fill near" : "fill");
+
 /** An agent's spend, against its budget (a chat you started: its allowance per message) when it has one. */
 function BudgetLine({ agent }: { agent: BoardAgent }) {
   if (agent.spent === null) return null;
@@ -260,7 +267,7 @@ function BudgetLine({ agent }: { agent: BoardAgent }) {
       <span>{label}</span>
       {used !== null && (
         <span className="bar" aria-hidden="true">
-          <span className={used >= 1 ? "fill spent" : "fill"} style={{ width: `${used * 100}%` }} />
+          <span className={fillClass(used)} style={{ width: `${used * 100}%` }} />
         </span>
       )}
     </div>
@@ -276,8 +283,8 @@ function ContextLine({ agent }: { agent: BoardAgent }) {
     <div className="card-meter small">
       {context !== null && <span>context {used === null ? compactTokens(context.tokens) : `${Math.round(used * 100)}%`}</span>}
       {used !== null && (
-        <span className="bar context" aria-hidden="true">
-          <span className="fill" style={{ width: `${used * 100}%` }} />
+        <span className="bar" aria-hidden="true">
+          <span className={fillClass(used)} style={{ width: `${used * 100}%` }} />
         </span>
       )}
       {cache !== null && <span className="muted">cache {cache}%</span>}

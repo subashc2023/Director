@@ -18,6 +18,7 @@ import { confirmDialog } from "./dialogs";
 import { formatUsd } from "./money";
 import { useShell } from "./shell-state";
 import { Loaded, useAction, useLoad } from "./load";
+import { Segmented } from "./segmented";
 import { formatBytes, percentFull, useText, WARN_FROM } from "./storage";
 import type { UsableTeam } from "./teams";
 import { SpendCells } from "./usage";
@@ -389,14 +390,7 @@ function Breakdown({ ledger }: { ledger: Ledger }) {
   const [by, setBy] = useState<(typeof BREAKDOWNS)[number]["id"]>("model");
   return (
     <>
-      <div className="segmented compact breakdown" role="radiogroup" aria-label="Break down">
-        {BREAKDOWNS.map((option) => (
-          <label key={option.id}>
-            <input type="radio" name="ledger-breakdown" checked={by === option.id} onChange={() => setBy(option.id)} />
-            {option.label}
-          </label>
-        ))}
-      </div>
+      <Segmented compact className="breakdown" label="Break down" options={BREAKDOWNS} value={by} onChange={setBy} />
       {by === "model" ? <Models rows={ledger.models} /> : <Demand rows={ledger.demand} />}
     </>
   );

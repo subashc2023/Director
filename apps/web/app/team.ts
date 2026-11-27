@@ -7,8 +7,10 @@ import type { TeamTotals } from "./bindings/TeamTotals";
 import type { TeamWhat } from "./bindings/TeamWhat";
 import { compactTokens, formatDuration } from "./format.ts";
 import { ROLE_NAMES } from "./labels.ts";
+import { modelAlias } from "./model-picker.ts";
 import { formatCost } from "./money.ts";
 import { archivedIds } from "./projects.ts";
+import { argsLine } from "./tool-args.ts";
 
 /**
  * The team view's data work (`plans/team-view.md`, Part 2): a tree's agents as timeline rows, its
@@ -99,7 +101,7 @@ export function reviewWords(review: Review, asked: string): string {
     case "screen":
       return `${jev} · ${outcome("ran")}`;
     case "review": {
-      const model = review.model === null ? "" : ` ${review.model}`;
+      const model = review.model === null ? "" : ` ${modelAlias(review.model)}`;
       const who = review.screen_p === null ? `Reviewer${model}` : `${jev} → reviewer${model}`;
       return [who, ...(review.risk === null ? [] : [`${review.risk} risk`]), outcome("allowed")].join(" · ");
     }
@@ -110,21 +112,17 @@ export function reviewWords(review: Review, asked: string): string {
   }
 }
 
-/** The colour of a review's segment: rules; Jev alone; Jev, then the reasoning reviewer; not reviewed. */
-export type ReviewTone = "rule" | "jev" | "reviewer" | "unreviewed";
+/**
+ * What a segment is drawn as. Most take their kind and their row's project colour; the three worth
+ * a look have a colour of their own: "error" (a tool failed, a review denied the call), "asked"
+ * (a review left the call to someone, and the wait for their answer) and "live" (running now).
+ */
+export type Tone = SegmentKind | "error" | "asked";
 
-function reviewTone(review: Review): ReviewTone {
-  switch (review.stage) {
-    case "rule":
-      return "rule";
-    case "screen":
-      return "jev";
-    case "review":
-      return "reviewer";
-    case "unreviewed":
-    case "allowance":
-      return "unreviewed";
-  }
+/** Who reviewed a call is in the segment's words; its colour says only how it came out. */
+function reviewTone(review: Review): Tone {
+  if (review.verdict === "deny") return "error";
+  return review.verdict === "ask_user" || review.stage === "unreviewed" ? "asked" : "review";
 }
 
 // ---- The timeline ----
@@ -153,8 +151,7 @@ export interface Segment {
   /** Epoch milliseconds. */
   start: number;
   end: number;
-  /** Its colour: a review's tone, "error" for a tool that failed, else its kind. */
-  tone: ReviewTone | "error" | SegmentKind;
+  tone: Tone;
   /** Its start was inferred, not measured: the tooltip says "about". */
   about: boolean;
   /** The tooltip, a line each: what it was, the model, tokens, cost, how long. */
@@ -203,7 +200,7 @@ function tokenParts(what: Call): string[] {
 function callLines(what: Call, ms: number | null, measured: boolean): string[] {
   const tokens = tokenParts(what);
   return [
-    `Model call · ${what.model}`,
+    `Model call · ${modelAlias(what.model)}`,
     ...(tokens.length === 0 ? [] : [tokens.join(", ")]),
     ...(ms === null ? [] : [`${measured ? "" : "about "}${formatDuration(ms)}`]),
     ...(what.cost === null ? [] : [formatCost(what.cost)]),
@@ -272,7 +269,7 @@ export function timeline(team: Pick<Team, "agents" | "events">): Timeline {
             end: at,
             tone: "call",
             about: !event.measured,
-            lines: [`Compaction · ${what.model}`, ...times(event.ms), ...(what.cost === null ? [] : [formatCost(what.cost)])],
+            lines: [`Compaction · ${modelAlias(what.model)}`, ...times(event.ms), ...(what.cost === null ? [] : [formatCost(what.cost)])],
           });
         }
         busy.push({ start, end: at });
@@ -286,7 +283,13 @@ export function timeline(team: Pick<Team, "agents" | "events">): Timeline {
             end: at,
             tone: what.is_error ? "error" : "tool",
             about: false,
-            lines: [`Tool · ${what.tool}`, ...(what.head === "" ? [] : [what.head]), ...times(event.ms), ...(what.spend === null ? [] : [formatCost(what.spend)])],
+            lines: [
+              `Tool · ${what.tool}`,
+              ...(what.head === "" ? [] : [argsLine(what.head)]),
+              ...(what.is_error ? [`Failed${failureOf(what) === null ? "" : `: ${failureOf(what)}`}`] : []),
+              ...times(event.ms),
+              ...(what.spend === null ? [] : [formatCost(what.spend)]),
+            ],
           });
         }
         busy.push({ start, end: at });
@@ -339,7 +342,7 @@ export function timeline(team: Pick<Team, "agents" | "events">): Timeline {
           agent,
           start: begin,
           end: start,
-          tone: "wait",
+          tone: left ? "asked" : "wait",
           about: false,
           lines: [left ? "Waiting for a decision" : "Waiting", formatDuration(start - begin)],
         });
@@ -365,7 +368,7 @@ function liveOf(team: Pick<Team, "agents">, rowOf: ReadonlyMap<number, number>, 
     const call = events[index]?.what;
     const done = events.length - index - 1;
     const running = call?.kind === "call" ? call.tools[done] : undefined;
-    return [{ agent: agent.id, start, label: running === undefined ? `Calling ${agent.model}` : `Running ${running}` }];
+    return [{ agent: agent.id, start, label: running === undefined ? `Calling ${modelAlias(agent.model)}` : `Running ${running}` }];
   });
 }
 
@@ -489,20 +492,25 @@ export interface EventRow {
   /** When it ended, or happened. */
   at: string;
   kind: EventKind;
-  /** What it is: the model, the tool, who a message is from. */
+  /** What it is: the model by its short name (`modelAlias`), the tool, who a message is from. */
   label: string;
-  /** The rest in a line: the tokens, the arguments, the message's first line. */
+  /** A model's whole id, for the label's tooltip; null for the rest. */
+  full: string | null;
+  /** The rest in a line: the tokens, the arguments as `argsLine` words them, the message's first line. */
   head: string;
   ms: number | null;
   /** `ms` was inferred (a call without a measured time). */
   about: boolean;
   /** The sentinel's review of a tool call, in words. */
   review: string | null;
+  /** A tool call that failed: the row says so in a word, and its name stays the text's colour. */
   error: boolean;
+  /** Why it failed, in a line; null when it worked, or the daemon didn't say. */
+  reason: string | null;
   spend: Spend[];
 }
 
-export type EventFilter = "all" | "calls" | "tools" | "sentinel" | "messages";
+export type EventFilter = "all" | "failed" | "calls" | "tools" | "sentinel" | "messages";
 
 /** Whether `row` shows under `filter`, and, when `only` is an agent's id, only if it is that agent's. */
 export function showsRow(row: EventRow, filter: EventFilter, only: number | null): boolean {
@@ -510,6 +518,8 @@ export function showsRow(row: EventRow, filter: EventFilter, only: number | null
   switch (filter) {
     case "all":
       return true;
+    case "failed":
+      return row.error;
     case "calls":
       return row.kind === "call" || row.kind === "compaction";
     case "tools":
@@ -537,6 +547,16 @@ function sentinelSpend(review: Review): Spend[] {
   ];
 }
 
+/**
+ * Why a tool failed, in a line, without its own name in front: tools start their errors with it
+ * ("shell: no such folder"), and the row has just said it.
+ */
+export function failureOf(what: Pick<Tool, "tool" | "error">): string | null {
+  if (what.error == null) return null;
+  const named = `${what.tool}: `;
+  return what.error.startsWith(named) ? what.error.slice(named.length) : what.error;
+}
+
 function callHead(what: Call): string {
   return [...tokenParts(what), ...(what.tools.length === 0 ? [] : [`→ ${what.tools.join(", ")}`])].join(" · ");
 }
@@ -560,7 +580,7 @@ export function eventRows(events: readonly TeamEvent[], agents: readonly BoardAg
   const rows: EventRow[] = [];
   for (const event of events) {
     const { what } = event;
-    const base = { session: event.session, at: event.at, ms: event.ms, about: event.ms !== null && !event.measured, review: null, error: false, spend: [] };
+    const base = { session: event.session, at: event.at, ms: event.ms, about: event.ms !== null && !event.measured, review: null, error: false, reason: null, full: null, spend: [] };
     switch (what.kind) {
       case "message":
         rows.push({
@@ -576,7 +596,8 @@ export function eventRows(events: readonly TeamEvent[], agents: readonly BoardAg
           ...base,
           key: `c${what.entry}`,
           kind: "call",
-          label: what.model,
+          label: modelAlias(what.model),
+          full: what.model,
           head: callHead(what),
           spend: what.cost === null ? [] : [{ who: "Model", nanos: what.cost }],
         });
@@ -586,7 +607,8 @@ export function eventRows(events: readonly TeamEvent[], agents: readonly BoardAg
           ...base,
           key: `z${what.entry}`,
           kind: "compaction",
-          label: `Compaction · ${what.model}`,
+          label: `Compaction · ${modelAlias(what.model)}`,
+          full: what.model,
           head: `${compactTokens(what.tokens_before)} tokens summarized`,
           spend: what.cost === null ? [] : [{ who: "Model", nanos: what.cost }],
         });
@@ -599,8 +621,9 @@ export function eventRows(events: readonly TeamEvent[], agents: readonly BoardAg
           key: `t${what.entry}`,
           kind: "tool",
           label: what.tool,
-          head: what.head,
+          head: argsLine(what.head),
           error: what.is_error,
+          reason: failureOf(what),
           review: review === undefined ? null : reviewWords(review.what, heldBy(byId.get(event.session), byId)),
           spend: [
             ...(review === undefined ? [] : sentinelSpend(review.what)),
@@ -629,6 +652,8 @@ export function eventRows(events: readonly TeamEvent[], agents: readonly BoardAg
       head: "",
       review: reviewWords(event.what, heldBy(byId.get(event.session), byId)),
       error: false,
+      reason: null,
+      full: null,
       spend: sentinelSpend(event.what),
     });
   }
