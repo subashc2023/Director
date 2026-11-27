@@ -40,6 +40,7 @@ import {
   type TaskBranch,
   type Timeline,
 } from "./team";
+import { LabelsDivider } from "./team-dividers";
 import type { TeamState, TeamWindow } from "./team-stream";
 
 /** One of a few choices, side by side: the app's compact segmented control, as the Usage tab's. */
@@ -205,6 +206,7 @@ export function TeamTimeline({
             ),
           )}
         </ol>
+        <LabelsDivider />
         <div className="tl-chart" ref={chart}>
           <svg
             width={width}

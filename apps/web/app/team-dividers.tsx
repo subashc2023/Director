@@ -1,9 +1,12 @@
 import type { KeyboardEvent, PointerEvent } from "react";
 import {
+  clampTeamLabels,
   clampTeamTimeline,
+  previewTeamLabels,
   previewTeamShares,
   previewTeamTimeline,
   setPrefs,
+  TEAM_LABELS,
   TEAM_TIMELINE,
   type Prefs,
   type TeamSplit,
@@ -13,7 +16,8 @@ import { moveDivider, remPx, sharesOf, startDrag } from "./split";
 
 /**
  * The team page's dividers (routes/team.tsx), dragged as a sidebar's edge is: one under the
- * timeline sets how tall it gets, and those between the panes below share out the room. The
+ * timeline sets how tall it gets, one beside its agent names sets how wide they are, and those
+ * between the panes below share out the room. The
  * arrow keys move a focused divider a rem at a time, and Home and End as far as it goes. While
  * dragging, only the CSS changes; the sizes are stored when the drag ends. app.css shows the ones
  * the page's layout has, and none on a phone, where one panel shows at a time.
@@ -147,6 +151,47 @@ export function TimelineDivider() {
       aria-valuetext={`${Math.round(share * 100)}%`}
       tabIndex={0}
       className="split split-timeline"
+      onPointerDown={onPointerDown}
+      onKeyDown={onKeyDown}
+    />
+  );
+}
+
+/** The divider at the right edge of the timeline's agent names: it sets how wide they are. */
+export function LabelsDivider() {
+  const width = usePrefs().teamLabels;
+
+  function onPointerDown(event: PointerEvent<HTMLDivElement>) {
+    let next = width;
+    startDrag(
+      event,
+      "x",
+      (dx) => {
+        next = clampTeamLabels(width + dx / remPx());
+        previewTeamLabels(next);
+      },
+      () => setPrefs({ teamLabels: next }),
+    );
+  }
+
+  function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    const step = keyStep(event.key, "x");
+    if (step === null) return;
+    event.preventDefault();
+    setPrefs({ teamLabels: clampTeamLabels(width + step / remPx()) });
+  }
+
+  return (
+    <div
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize the agents' names"
+      aria-valuemin={TEAM_LABELS.min}
+      aria-valuemax={TEAM_LABELS.max}
+      aria-valuenow={Math.round(width)}
+      aria-valuetext={`${Math.round(width)} rem`}
+      tabIndex={0}
+      className="split split-labels"
       onPointerDown={onPointerDown}
       onKeyDown={onKeyDown}
     />

@@ -3760,6 +3760,14 @@ a.file-chip:hover {
   align-self: start;
 }
 
+/* At the names' right edge, where it stays as the chart scrolls: a flex item taking no width. */
+.split-labels {
+  position: sticky;
+  left: var(--team-labels-w, 13rem);
+  flex: none;
+  margin-right: calc(1px - var(--space-3));
+}
+
 /* Under the timeline, a flex item taking no height. */
 .split-timeline {
   flex: none;
@@ -3872,7 +3880,7 @@ a.file-chip:hover {
   left: 0;
   z-index: 1;
   flex: none;
-  width: 13rem;
+  width: var(--team-labels-w, 13rem);
   margin: 0;
   padding: 0;
   list-style: none;
@@ -4125,6 +4133,12 @@ a.file-chip:hover {
   padding: var(--space-4) var(--space-5);
 }
 
+/* "Manager · harbor-docs" wraps rather than lose the project's name. */
+.team-card .card-name {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
 .team-card[data-chosen] {
   background: var(--accent-tint);
   box-shadow: 0 0 0 2px var(--accent);
@@ -4350,6 +4364,10 @@ a.file-chip:hover {
 
   .tl-labels {
     width: 8rem;
+  }
+
+  .split-labels {
+    display: none;
   }
 
 }
