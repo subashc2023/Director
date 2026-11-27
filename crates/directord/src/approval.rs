@@ -330,24 +330,28 @@ impl Request {
     }
 }
 
-/// A request's number, 10 to 99, and it with two others, all different, in no order.
+/// A request's number, 10 to 99, and it with two others, all different, the right one at a
+/// random place among them, so an approver has to look at the waiting screen.
 fn numbers() -> Result<(u8, [u8; 3]), ApiError> {
     let mut picked: Vec<u8> = Vec::with_capacity(3);
     while picked.len() < 3 {
-        let mut bytes = [0u8; 4];
-        getrandom::fill(&mut bytes).map_err(|err| {
-            tracing::error!(error = %err, "the OS random generator failed");
-            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
-        })?;
-        // 2^32 isn't a multiple of 90; the bias is under one in 47 million.
-        let number = 10 + (u32::from_le_bytes(bytes) % 90) as u8;
+        let number = 10 + (random_u32()? % 90) as u8;
         if !picked.contains(&number) {
             picked.push(number);
         }
     }
-    let numbers = [picked[0], picked[1], picked[2]];
-    // The three are random, so their order says nothing: the first is the right one.
-    Ok((picked[0], numbers))
+    let right = picked[(random_u32()? % 3) as usize];
+    Ok((right, [picked[0], picked[1], picked[2]]))
+}
+
+/// Four bytes from the OS generator. Taken modulo 90 or 3, the bias is under one in 47 million.
+fn random_u32() -> Result<u32, ApiError> {
+    let mut bytes = [0u8; 4];
+    getrandom::fill(&mut bytes).map_err(|err| {
+        tracing::error!(error = %err, "the OS random generator failed");
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+    })?;
+    Ok(u32::from_le_bytes(bytes))
 }
 
 /// Whether `user` has a full login used in the last 30 days, which may approve a sign-in.
@@ -632,15 +636,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_request_shows_one_of_three_different_numbers() {
-        for _ in 0..200 {
+    fn a_request_shows_one_of_three_different_numbers_at_any_place() {
+        let mut places = [0; 3];
+        for _ in 0..300 {
             let (number, numbers) = numbers().unwrap();
             assert!((10..=99).contains(&number));
-            assert!(numbers.contains(&number));
             assert!(
                 numbers[0] != numbers[1] && numbers[1] != numbers[2] && numbers[0] != numbers[2]
             );
+            places[numbers.iter().position(|n| *n == number).unwrap()] += 1;
         }
+        // About 100 at each place; under 50 at any is a chance below one in a billion.
+        assert!(places.iter().all(|count| *count >= 50), "{places:?}");
     }
 
     #[test]
