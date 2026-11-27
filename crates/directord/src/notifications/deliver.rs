@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 
 use super::Notifier;
-use super::send::Urgency;
+use super::send::{Sent, Urgency};
 use crate::auth::UserId;
 use crate::chat::Finished;
 use crate::poison::exit_on_poison;
@@ -28,10 +28,11 @@ impl Notifier {
         message: &Message,
         urgency: Urgency,
         now: Instant,
-    ) -> rusqlite::Result<()> {
+    ) -> rusqlite::Result<Sent> {
         let topic = format!("chat-{session}");
-        self.push(user, None, message, urgency, &topic).await?;
-        self.email(user, session, message, now).await
+        let sent = self.push(user, None, message, urgency, &topic).await?;
+        self.email(user, session, message, now).await?;
+        Ok(sent)
     }
 
     /// `message` by email, when this server sends mail, the account turned email on, and its
@@ -83,12 +84,15 @@ impl Notifier {
         Ok(())
     }
 
-    /// Tells each finished chat (`Chat::watch_finished`) until the server stops.
+    /// Tells each finished chat (`Chat::watch_finished`) until the server stops, each in its
+    /// own task, so a slow push service holds up no other. One that finishes just after a start
+    /// waits as the sweep does, for open tabs to say they're here.
     pub async fn run_finished(
         self: Arc<Self>,
         mut finished: broadcast::Receiver<Finished>,
         mut closed: watch::Receiver<bool>,
     ) {
+        let started = Instant::now();
         loop {
             let told = tokio::select! {
                 told = finished.recv() => told,
@@ -96,9 +100,14 @@ impl Notifier {
             };
             match told {
                 Ok(finished) => {
-                    if let Err(err) = self.tell_finished(finished, Instant::now()).await {
-                        tracing::warn!(%err, "couldn't send a finished chat's notification");
-                    }
+                    let me = Arc::clone(&self);
+                    tokio::spawn(async move {
+                        let wait = super::sweep::STARTUP_WAIT.saturating_sub(started.elapsed());
+                        tokio::time::sleep(wait).await;
+                        if let Err(err) = me.tell_finished(finished, Instant::now()).await {
+                            tracing::warn!(%err, "couldn't send a finished chat's notification");
+                        }
+                    });
                 }
                 Err(broadcast::error::RecvError::Lagged(missed)) => {
                     tracing::warn!(missed, "finished chats went untold");
@@ -145,7 +154,8 @@ impl Notifier {
             count: Some(waiting),
         };
         self.notify(user, finished.session, &message, Urgency::Normal, now)
-            .await
+            .await?;
+        Ok(())
     }
 }
 

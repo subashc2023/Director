@@ -38,9 +38,11 @@ export function usePresence() {
       lastUsed = Date.now();
       if (!was) send(true);
     };
+    // Shown again, it says so at once: hiding told the server it was leaving.
     const shown = () => {
-      if (visible()) used();
-      else send(false);
+      if (!visible()) return send(false);
+      lastUsed = Date.now();
+      send(true);
     };
     const hidden = () => send(false);
     const touches = ["pointerdown", "keydown", "wheel"] as const;

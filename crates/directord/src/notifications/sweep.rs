@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 use super::Notifier;
 use super::send::Urgency;
@@ -19,7 +20,7 @@ const EVERY: Duration = Duration::from_secs(30);
 /// And at most this often when chats change.
 const GAP: Duration = Duration::from_secs(5);
 /// After a start, open tabs say they're here before anything is sent.
-const STARTUP_WAIT: Duration = Duration::from_secs(35);
+pub(super) const STARTUP_WAIT: Duration = Duration::from_secs(35);
 
 /// What waits for an account: how many things, as the app's Needs you counts them, and those
 /// worth sending (asks, and Budget and Unattended pauses).
@@ -115,8 +116,8 @@ impl Notifier {
     }
 
     /// One sweep at `now`, over each account with a device, or with email on where mail is set
-    /// up.
-    pub async fn sweep(&self, now: Instant) -> rusqlite::Result<()> {
+    /// up. Accounts are swept at once, so one whose push service is slow holds up no other.
+    pub async fn sweep(self: &Arc<Self>, now: Instant) -> rusqlite::Result<()> {
         let mails = self.mailer.is_some();
         let users: Vec<i64> = self
             .db
@@ -131,16 +132,23 @@ impl Notifier {
                 .collect()
             })
             .await?;
+        let mut sweeps = JoinSet::new();
         for user in users {
             let user = UserId(user);
-            self.sweep_user(user, !self.presence.here(user, now), now)
-                .await?;
+            let away = !self.presence.here(user, now);
+            sweeps.spawn(Arc::clone(self).sweep_user(user, away, now));
         }
+        finish(sweeps).await;
         Ok(())
     }
 
     /// Clears what was sent for chats whose wait ended, and while `away`, sends what wasn't.
-    async fn sweep_user(&self, user: UserId, away: bool, now: Instant) -> rusqlite::Result<()> {
+    async fn sweep_user(
+        self: Arc<Self>,
+        user: UserId,
+        away: bool,
+        now: Instant,
+    ) -> rusqlite::Result<()> {
         let (waiting, sent) = self
             .db
             .call(move |conn| {
@@ -171,29 +179,59 @@ impl Notifier {
         if !away {
             return Ok(());
         }
-        for news in &waiting.news {
-            if sent.get(&news.session) == Some(&news.key) {
-                continue;
+        let mut sends = JoinSet::new();
+        for news in waiting.news {
+            if sent.get(&news.session) != Some(&news.key) {
+                let me = Arc::clone(&self);
+                sends.spawn(async move { me.send_news(user, news, waiting.count, now).await });
             }
-            let message = Message {
-                title: news.title.clone(),
-                body: news.body.clone(),
-                url: format!("/chat/{}", news.session),
-                count: Some(waiting.count),
-            };
-            self.notify(user, news.session, &message, news.urgency, now)
-                .await?;
-            let (session, key) = (news.session, news.key.clone());
-            self.db
-                .call(move |conn| {
-                    conn.execute(
-                        "UPDATE chat_sessions SET notified = ?2 WHERE id = ?1",
-                        (session, key),
-                    )
-                })
-                .await?;
         }
+        finish(sends).await;
         Ok(())
+    }
+
+    /// Sends `news`, and keeps that it went. A push that failed for a passing reason (a
+    /// timeout, a 429, a 5xx) on every device goes again at the next sweep.
+    async fn send_news(
+        &self,
+        user: UserId,
+        news: News,
+        count: i64,
+        now: Instant,
+    ) -> rusqlite::Result<()> {
+        let message = Message {
+            title: news.title,
+            body: news.body,
+            url: format!("/chat/{}", news.session),
+            count: Some(count),
+        };
+        let sent = self
+            .notify(user, news.session, &message, news.urgency, now)
+            .await?;
+        if sent.delivered == 0 && sent.failed > 0 {
+            return Ok(());
+        }
+        let (session, key) = (news.session, news.key);
+        self.db
+            .call(move |conn| {
+                conn.execute(
+                    "UPDATE chat_sessions SET notified = ?2 WHERE id = ?1",
+                    (session, key),
+                )
+            })
+            .await?;
+        Ok(())
+    }
+}
+
+/// Waits for every task in `tasks`, logging any that failed.
+async fn finish(mut tasks: JoinSet<rusqlite::Result<()>>) {
+    while let Some(done) = tasks.join_next().await {
+        match done {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => tracing::warn!(%err, "a notification wasn't sent"),
+            Err(err) => tracing::error!(%err, "a notification's task failed"),
+        }
     }
 }
 
@@ -251,7 +289,7 @@ mod tests {
 
     /// Ada, with a device at a stand-in push service, a chat with the Director (1) and the
     /// worker it hired (2).
-    async fn team() -> (Db, UserId, Got, PrivateKey, Notifier) {
+    async fn team() -> (Db, UserId, Got, PrivateKey, Arc<Notifier>) {
         let (base, got) = push_service().await;
         let (db, ada, _, key) = setup(&base, &["phone"]).await;
         db.call(move |conn| {
@@ -261,7 +299,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let notifier = Notifier::for_test(db.clone());
+        let notifier = Arc::new(Notifier::for_test(db.clone()));
         (db, ada, got, key, notifier)
     }
 
@@ -339,6 +377,24 @@ mod tests {
         let sent = opened(&got, &key);
         assert_eq!(sent.len(), 1);
         assert_eq!(notified(&db, 2).await.as_deref(), Some("ask:b"));
+    }
+
+    #[tokio::test]
+    async fn an_ask_whose_push_failed_for_a_passing_reason_goes_again_at_the_next_sweep() {
+        let (base, got) = push_service().await;
+        let (db, ada, _, _) = setup(&base, &["busy"]).await;
+        db.call(move |conn| {
+            insert_agent(conn, 1, ada, None, "foreman");
+            insert_agent(conn, 2, ada, Some(1), "worker");
+            ask(conn, 2, "a")
+        })
+        .await
+        .unwrap();
+        let notifier = Arc::new(Notifier::for_test(db.clone()));
+        notifier.sweep(Instant::now()).await.unwrap();
+        assert_eq!(notified(&db, 2).await, None, "a 429 isn't sent");
+        notifier.sweep(Instant::now()).await.unwrap();
+        assert_eq!(got.lock().unwrap().len(), 2, "tried again");
     }
 
     #[tokio::test]

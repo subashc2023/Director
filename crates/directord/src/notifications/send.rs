@@ -22,6 +22,9 @@ const TTL: &str = "86400";
 /// more than one an hour.
 const JWT_LIFE: Duration = Duration::from_secs(12 * 60 * 60);
 const JWT_RENEW: Duration = Duration::from_secs(11 * 60 * 60);
+/// The most push services whose JWT is kept: Apple's, Google's, Mozilla's and Microsoft's, with
+/// room to spare.
+const MAX_JWTS: usize = 32;
 /// Enough of an answer to find why a push service refused.
 const MAX_ANSWER: usize = 4096;
 
@@ -88,10 +91,41 @@ impl Notifier {
             })
             .await?;
         let plaintext = message.encode();
-        let mut sent = Sent::default();
+        let urgency = match urgency {
+            Urgency::High => "high",
+            Urgency::Normal => "normal",
+        };
+        // Every device at once, so one push service that doesn't answer delays the rest by at
+        // most its own time limit.
+        let mut posts = tokio::task::JoinSet::new();
+        let mut outcomes = Vec::new();
         for device in devices {
-            let outcome = self.push_one(&device, &plaintext, urgency, topic).await;
             let id = device.id;
+            match self.prepare(&device, &plaintext) {
+                Ok((url, body, authorization)) => {
+                    let request = self
+                        .client
+                        .post(url)
+                        .header("TTL", TTL)
+                        .header("Urgency", urgency)
+                        .header("Topic", topic)
+                        .header(header::CONTENT_ENCODING, "aes128gcm")
+                        .header(header::CONTENT_TYPE, "application/octet-stream")
+                        .header(header::AUTHORIZATION, authorization)
+                        .body(body);
+                    posts.spawn(async move { (id, post(request).await) });
+                }
+                Err(why) => outcomes.push((id, Outcome::Failed(why))),
+            }
+        }
+        while let Some(done) = posts.join_next().await {
+            match done {
+                Ok(outcome) => outcomes.push(outcome),
+                Err(err) => tracing::error!(%err, "a push's task failed"),
+            }
+        }
+        let mut sent = Sent::default();
+        for (id, outcome) in outcomes {
             match outcome {
                 Outcome::Delivered => {
                     sent.delivered += 1;
@@ -128,62 +162,12 @@ impl Notifier {
         Ok(sent)
     }
 
-    async fn push_one(
-        &self,
-        device: &Device,
-        plaintext: &[u8],
-        urgency: Urgency,
-        topic: &str,
-    ) -> Outcome {
-        let url = match self.check(&device.endpoint) {
-            Ok(url) => url,
-            Err(why) => return Outcome::Failed(why),
-        };
-        let prepared = push::encrypt(&device.p256dh, &device.auth, plaintext)
-            .and_then(|body| Ok((body, self.authorization(&url)?)));
-        let (body, authorization) = match prepared {
-            Ok(prepared) => prepared,
-            Err(why) => return Outcome::Failed(why),
-        };
-        let urgency = match urgency {
-            Urgency::High => "high",
-            Urgency::Normal => "normal",
-        };
-        let answer = self
-            .client
-            .post(url)
-            .header("TTL", TTL)
-            .header("Urgency", urgency)
-            .header("Topic", topic)
-            .header(header::CONTENT_ENCODING, "aes128gcm")
-            .header(header::CONTENT_TYPE, "application/octet-stream")
-            .header(header::AUTHORIZATION, authorization)
-            .body(body)
-            .send()
-            .await;
-        let mut answer = match answer {
-            Ok(answer) => answer,
-            Err(err) => return Outcome::Failed(err.without_url().to_string()),
-        };
-        let status = answer.status();
-        if status.is_success() {
-            return Outcome::Delivered;
-        }
-        // Read only for why: a few kilobytes at most.
-        let mut text = Vec::new();
-        while let Ok(Some(chunk)) = answer.chunk().await {
-            text.extend_from_slice(&chunk);
-            if text.len() >= MAX_ANSWER {
-                break;
-            }
-        }
-        let text = String::from_utf8_lossy(&text[..text.len().min(MAX_ANSWER)]).into_owned();
-        match status.as_u16() {
-            404 | 410 => Outcome::Gone,
-            // Apple: the device subscribed under another key.
-            403 if text.contains("VapidPkHashMismatch") => Outcome::Gone,
-            _ => Outcome::Failed(format!("{status}: {}", push::cut(text.trim(), 200))),
-        }
+    /// Where a push to `device` goes, its body, and its `Authorization` header.
+    fn prepare(&self, device: &Device, plaintext: &[u8]) -> Result<(Url, Vec<u8>, String), String> {
+        let url = self.check(&device.endpoint)?;
+        let body = push::encrypt(&device.p256dh, &device.auth, plaintext)?;
+        let authorization = self.authorization(&url)?;
+        Ok((url, body, authorization))
     }
 
     /// The endpoint, if a push may go to it now: https, and not to an address that isn't
@@ -216,8 +200,44 @@ impl Notifier {
         let header = self
             .vapid
             .authorization(url.as_str(), &self.subject, expires)?;
+        // Old ones go, and past `MAX_JWTS` the oldest: an endpoint's origin is a user's to pick.
+        jwts.retain(|_, (_, made)| made.elapsed() < JWT_RENEW);
+        while jwts.len() >= MAX_JWTS {
+            let oldest = jwts
+                .iter()
+                .min_by_key(|(_, (_, made))| *made)
+                .map(|(origin, _)| origin.clone());
+            jwts.remove(&oldest.expect("more than none"));
+        }
         jwts.insert(origin, (header.clone(), Instant::now()));
         Ok(header)
+    }
+}
+
+/// Sends one push and reads what the push service answered (rule 4).
+async fn post(request: reqwest::RequestBuilder) -> Outcome {
+    let mut answer = match request.send().await {
+        Ok(answer) => answer,
+        Err(err) => return Outcome::Failed(err.without_url().to_string()),
+    };
+    let status = answer.status();
+    if status.is_success() {
+        return Outcome::Delivered;
+    }
+    // Read only for why: a few kilobytes at most.
+    let mut text = Vec::new();
+    while let Ok(Some(chunk)) = answer.chunk().await {
+        text.extend_from_slice(&chunk);
+        if text.len() >= MAX_ANSWER {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&text[..text.len().min(MAX_ANSWER)]).into_owned();
+    match status.as_u16() {
+        404 | 410 => Outcome::Gone,
+        // Apple: the device subscribed under another key.
+        403 if text.contains("VapidPkHashMismatch") => Outcome::Gone,
+        _ => Outcome::Failed(format!("{status}: {}", push::cut(text.trim(), 200))),
     }
 }
 

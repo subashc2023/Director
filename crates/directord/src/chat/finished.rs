@@ -27,8 +27,8 @@ impl Chat {
     }
 
     /// Tells the listeners when `id`, whose turn just ended, is a chat the user started and its
-    /// tree is idle: nothing in it runs, waits on an ask, a timer or a job, or is paused for its
-    /// budget or its turns. An archived hire, and what's below it, doesn't count.
+    /// tree is idle: nothing in it runs, has a message queued, waits on an ask, a timer or a job,
+    /// or is paused for its budget or its turns. An archived hire, and what's below it, doesn't count.
     pub(super) async fn tell_if_finished(&self, id: i64) -> rusqlite::Result<()> {
         if self.finished.receiver_count() == 0 {
             return Ok(());
@@ -72,7 +72,13 @@ fn idle_tree(conn: &Connection, id: i64) -> rusqlite::Result<Option<(Finished, V
         .query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     for &(member, blocked) in &tree {
-        if blocked || sessions::waiting(conn, member)? {
+        // A message queued for it (a hire's report on its way) starts another turn.
+        let queued: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM chat_queue WHERE session_id = ?1)",
+            [member],
+            |row| row.get(0),
+        )?;
+        if blocked || queued || sessions::waiting(conn, member)? {
             return Ok(None);
         }
     }
@@ -194,6 +200,14 @@ mod tests {
         set("UPDATE chat_sessions SET paused = NULL WHERE id = 2")
             .await
             .unwrap();
+
+        // A hire's report queued for the chat, before it's woken.
+        let report =
+            "INSERT INTO chat_queue (session_id, text, from_session_id) VALUES (1, 'Report', 2)";
+        set(report).await.unwrap();
+        h.chat.tell_if_finished(SESSION).await.unwrap();
+        assert_eq!(told(&mut finished).await, None, "a report on its way");
+        set("DELETE FROM chat_queue").await.unwrap();
 
         // A compaction asked for by hand isn't work.
         let held = h.chat.reserve(SESSION).unwrap();

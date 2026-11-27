@@ -318,9 +318,11 @@ async fn run() -> Result<(), BoxError> {
         tracing::info!("sends mail: sign-ins may be approved by email");
     }
     // Push services may write to whoever sends (VAPID's `sub`): this server, not anyone's email.
+    // It must be https or mailto (Apple refuses others), so a server without a public URL names
+    // nobody.
     let subject = match &public_url {
         Some(url) => url.origin().to_owned(),
-        None => format!("http://{addr}"),
+        None => "mailto:director@localhost".to_owned(),
     };
     let notifier = Arc::new(
         notifications::Notifier::load(db.clone(), &keys, subject, mailer.clone())
