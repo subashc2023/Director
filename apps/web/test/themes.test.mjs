@@ -78,7 +78,8 @@ test("the stylesheets have no colour literals, use only known variables, and tak
   assert.ok(files.length > 1, "app.css imports the files of styles/");
   assert.equal(app.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^@import "[^"]+";$/gm, "").trim(), "", "app.css holds only imports");
   assert.deepEqual([...files].sort(), readdirSync(new URL("../app/styles/", import.meta.url)).map((name) => `styles/${name}`).sort());
-  const problems = files.flatMap((file) => {
+  // The development-only style page's rules are held to the same.
+  const problems = [...files, "routes/style.css"].flatMap((file) => {
     const css = readFileSync(new URL(`../app/${file}`, import.meta.url), "utf8");
     return cssProblems(css, [...tokenNames, ...LAYOUT_VARS]).map((problem) => `${file} ${problem}`);
   });

@@ -1,0 +1,43 @@
+/* The development-only style page (routes/style.tsx): its own layout, with the app's tokens. */
+.style-page {
+  max-width: 72rem;
+  margin: 0 auto;
+  padding: var(--space-8);
+}
+
+.style-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-5);
+  margin: var(--space-5) 0;
+}
+
+.style-tokens {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
+  gap: var(--space-3) var(--space-7);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.style-tokens li {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.style-swatch {
+  flex: none;
+  width: 2rem;
+  height: 1.25rem;
+  border: 1px solid var(--line-strong);
+}
+
+.style-chat {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  max-width: 40rem;
+}
