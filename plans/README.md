@@ -59,7 +59,7 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [robust-tools](robust-tools.md) | done, except the real Tavily search, which waits for the owner's OK | ARCHITECTURE: Tools and approvals, Machines; docs/machines.md |
 | [self-fix-loop](self-fix-loop.md) | done through step 5; step 7, the paid run, waits for the owner's OK | ARCHITECTURE: Agents (the team wiki's `director/self-fix`) |
 | [shared-machine-models](shared-machine-models.md) | done; deployed in the super-agent build (its own Status line, not edited, says not deployed) | ARCHITECTURE: Machines (sharing models); docs/machines.md |
-| [sign-in-anywhere](sign-in-anywhere.md) | active: approved 2026-11-26, being built on branch `sign-in-anywhere` | none yet |
+| [sign-in-anywhere](sign-in-anywhere.md) | active: approved 2026-11-26, built on branch `sign-in-anywhere`, not merged | README (Passkeys); ARCHITECTURE: Security and access (Signing in anywhere); hosting (Mail); machines (The lock) |
 | [stop-cancels-the-call](stop-cancels-the-call.md) | done | ARCHITECTURE: Turns |
 | [storage-limits](storage-limits.md) | done; deployed as director-0.1.0-c413242976 | ARCHITECTURE: Accounts, orgs, teams, keys (Storage); hosting (disk) |
 | [streaming-and-parity](streaming-and-parity.md) | done | ARCHITECTURE: Providers and models |

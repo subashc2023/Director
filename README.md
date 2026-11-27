@@ -110,6 +110,21 @@ security key), after their password. Signing in then takes the password and then
   with none left, the password alone signs in again.
 - A reset link removes the account's passkeys too.
 - On a server with a public URL, adding a machine takes a passkey on the account.
+- Settings lists where each passkey lives (iCloud Keychain, Bitwarden…), whether it syncs, and the
+  devices it was added and used on. **Add a phone** goes straight to the browser's phone sheet; a
+  computer's empty chat says so until a passkey has been on a phone. Within 10 minutes of signing
+  in, adding one doesn't ask for the password again.
+- **When a device can't reach a passkey,** the sign-in page says how to turn on the account's
+  providers there (Bitwarden on an iPhone, say) and offers Try again. Or **Approve on another
+  device**: a signed-in device picks the number this one shows and taps its passkey. Or, on a
+  server that sends mail, **Email me a link**: the link shows the number to pick, or, opened in the
+  same browser, signs it in. Each account can turn email off in Settings → Account.
+- **A sign-in approved that way is limited:** it lasts a day and can't change security settings
+  (password, passkeys, other sign-ins, org admin, adding machines). It offers **Add a passkey
+  here**; that passkey waits until a device signed in with a passkey taps **Keep**, or until a
+  week passes with none of those used. Changing the password removes waiting passkeys. Machines
+  never pin one that waits, and a new passkey unlocks a locked machine only after `lock on` runs
+  there again.
 - If the owner loses every passkey, run `directord passkeys-off <email>` on the server, with the
   daemon's `DIRECTOR_DATA_DIR`. It removes that account's passkeys and signs it out everywhere,
   and the password alone signs in again. The daemon may keep running.
@@ -121,6 +136,8 @@ Daemon settings are environment variables:
 | `DIRECTOR_ADDR`             | `127.0.0.1:7777`             | Listen address. Must be loopback: the daemon serves plain HTTP.                         |
 | `DIRECTOR_PUBLIC_URL`       | unset                        | The `https://` address a proxy serves the daemon at, for other computers (see [docs/hosting.md](docs/hosting.md)). |
 | `DIRECTOR_SIGNUP`           | `closed`                     | `closed`: after the first account, only invites make accounts. `open`: anyone can.      |
+| `DIRECTOR_SMTP_URL`         | unset                        | An SMTP service for sign-in emails and passkey notices, `smtps://user:password@host:465`. Needs the public URL. |
+| `DIRECTOR_MAIL_FROM`        | unset                        | Who that mail is from, `Director <director@example.com>`. Needed with `DIRECTOR_SMTP_URL`. |
 | `DIRECTOR_DATA_DIR`         | `data`                       | Directory for `director.db` and `secret.key`.                                           |
 | `DIRECTOR_WEB_DIR`          | `apps/web/build/client`      | Built UI to serve; when unset and absent, API only.                                     |
 | `DIRECTOR_MAX_TURNS`        | `16`                         | Chat turns that run at once across all teams (1 to 1,000), four at most per team.       |

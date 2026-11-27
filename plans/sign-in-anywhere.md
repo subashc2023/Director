@@ -385,4 +385,29 @@ Passkeys reminds you to run `lock on` on locked machines once a new passkey is t
 
 ## Progress
 
-Not started.
+All four parts are built on branch `sign-in-anywhere`, not merged or deployed. Part A ends at
+`sign-in-anywhere-a`, Part B at `-b` and Part C at `-c` (local branches), for one pull request
+each if wanted.
+
+- **Part A (steps 1 to 4).** As planned, with these changes:
+  - The provider table has the 11 AAGUIDs two sources agreed on. Proton Pass, KeePassXC and the
+    rest show as "Passkey", and get the help for any password manager.
+  - A passkey counts as made on a phone when the browser says a cross-platform authenticator made
+    it over hybrid (`FinishPasskey.on_phone`).
+  - Not now hides the nudge on that computer (`localStorage`), not for the account.
+  - Add a passkey here moved to step 8, with the first sign-in that needs it.
+- **Part B (steps 5 to 8).** As planned. `/api/me/events` came with step 7. Trying it in a
+  browser showed the right number always came first among the three; it's at a random place now.
+- **Part C (steps 9 to 11).** As planned. On the link's page, My number isn't here sends a
+  number not among the three, which ends the request as a wrong one does.
+- **Step 12.** README (Passkeys and the mail variables), ARCHITECTURE (Security and access),
+  hosting (Mail) and machines (The lock).
+
+**Tried** on port 7791 with its own data folder: the Passkeys list, the sign-in help at desktop
+and phone widths and across a reload, the phone nudge, the approval dialog and Deny reaching the
+waiting page, a limited login's Add a passkey here and locked note, and a waiting passkey's Keep
+in Settings.
+
+**Not tried:** a real passkey ceremony in a browser, since the test browser has no authenticator
+(the Rust tests sign with a software passkey); real email, which needs a public URL and an SMTP
+service; and the help's Settings paths on a real iPhone and Android phone.

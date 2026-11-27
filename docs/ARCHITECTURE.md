@@ -96,7 +96,32 @@ How accounts work:
   URL (the one the proxy saw), with an IPv6 client counted by its /64; without one, every request is
   this computer's. At most 10,000 addresses are tracked: those back to 10 are forgotten first, and
   when none is, a new address is refused. At most four hashes run and 32 wait; past that, a 503.
-- **A login** expires 30 days after it was last used.
+- **A login** expires 30 days after it was last used, or a day after it was made for one made by
+  approval, however it's used (`logins.ends_at`).
+- **Signing in anywhere** (`plans/sign-in-anywhere.md`, migrations 63 to 65). Each login records
+  how it was made (`logins.method`): `password`, `passkey` (with `passkey_id`, so removing the
+  passkey signs it out), `device` or `email`. One made by approval, or with a passkey that waits,
+  is **limited** (`auth::LOGIN_LIMITED`): `Caller::require_full` refuses it the password,
+  passkeys, other logins, deleting the account, org admin, reset links, the email setting,
+  approving and keeping, and adding a machine.
+  - **Approval** (`approval.rs`): a sign-in whose password checked out trades its passkey
+    attempt for a request (`POST /api/auth/signin/approval`), shows a 2-digit number and
+    long-polls (`/wait`, public but outside the per-address limit; its id is 256 random bits). A
+    full login hears of it on `GET /api/me/events`, a stream that rechecks its login, picks the
+    number among three and taps a trusted passkey (`POST /api/me/passkey-check`). At most 3 wait
+    per account, 15 minutes each, in memory; the wrong number or Deny counts as a failed sign-in.
+  - **By email** (`mail.rs`, lettre over rustls), on a server with `DIRECTOR_SMTP_URL`: the link
+    is `/approve#<token>`, used once; the browser that asked carries a `director_wait` cookie
+    (`Path=/api/auth/approve`), so opened there it needs no number and signs in. Five emails an
+    hour per account; `users.email_sign_in` turns it off. Adding or removing a passkey emails a
+    notice.
+  - **Waiting passkeys:** one added from a limited login waits (`passkeys.waiting_since`, with
+    `added_how`), its logins limited, until a full login keeps it with a tap, or 7 days pass with
+    no full login used (`passkeys::settle_waiting`, checked hourly per login). A password change
+    removes them, and `GET /api/machine/passkeys` leaves them out.
+  - **Labels:** a passkey's provider comes from the AAGUID its browser reports (a small table in
+    `passkeys.rs`), its sync from the backup flag, and devices from the User-Agent
+    (`device.rs`).
 - **The served UI** gets a strict Content-Security-Policy. The hashes of React Router's inline
   scripts are computed from `index.html` at startup.
 - **Files attached to chats** come from the same origin as the UI

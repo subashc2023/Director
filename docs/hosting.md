@@ -217,6 +217,25 @@ and `systemctl restart directord`.
   To restore a pulled copy on a new server, copy the snapshot and its `files` folder there side
   by side.
 
+**Mail,** for approving a sign-in by email and for passkey notices. Use a mail service that
+sends from your domain (Postmark, Resend, Amazon SES, Fastmail, or Gmail with an app password),
+and set up the SPF and DKIM records it asks for, or the emails land in spam. Then add to
+`/etc/director/env`:
+
+```bash
+DIRECTOR_SMTP_URL=smtps://user:password@smtp.example.com:465
+DIRECTOR_MAIL_FROM="Director <director@example.com>"
+```
+
+`smtps://` is TLS from the start (port 465); a service on port 587 takes
+`smtp://…:587?tls=required`. Quote the From line, as above, for the shell below; systemd reads
+it either way. Mail needs `DIRECTOR_PUBLIC_URL`, which its links point to. Restart the daemon,
+then check it with one message:
+
+```bash
+sudo -u director bash -c 'set -a; . /etc/director/env; cd /; /opt/director/current/directord mail-test you@example.com'
+```
+
 **Lost passkeys.** As root, from a folder the `director` user can read (it looks for a `.env`
 there):
 
