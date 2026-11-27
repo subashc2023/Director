@@ -323,7 +323,7 @@ async fn run() -> Result<(), BoxError> {
         None => format!("http://{addr}"),
     };
     let notifier = Arc::new(
-        notifications::Notifier::load(db.clone(), &keys, subject, mailer.is_some())
+        notifications::Notifier::load(db.clone(), &keys, subject, mailer.clone())
             .await
             .map_err(|err| format!("notifications: {err}"))?,
     );
@@ -363,7 +363,9 @@ async fn run() -> Result<(), BoxError> {
     tokio::spawn(Arc::clone(&chat).run_timers());
     tokio::spawn(Arc::clone(&chat).run_woken());
     let (changed, closed) = chat.watch_list();
-    tokio::spawn(notifier.run_sweeps(changed, closed));
+    tokio::spawn(Arc::clone(&notifier).run_sweeps(changed, closed));
+    let (_, closed) = chat.watch_list();
+    tokio::spawn(notifier.run_finished(chat.watch_finished(), closed));
     tokio::spawn(Arc::clone(&machines).follow_jobs_here());
     tokio::spawn(load::every_minute(load));
     serve(listener, app, chat, machines, auth, signal).await?;

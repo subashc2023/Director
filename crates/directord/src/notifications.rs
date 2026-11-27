@@ -1,6 +1,7 @@
 //! Notifications when Director needs you (`plans/notifications.md`): the browsers that get them
 //! (a push subscription per login), Director's push key, and each account's two settings.
 
+mod deliver;
 mod presence;
 mod send;
 mod sweep;
@@ -25,6 +26,7 @@ use crate::auth::{Caller, UserId};
 use crate::db::Db;
 use crate::http::ApiError;
 use crate::keys::Keys;
+use crate::mail::Mailer;
 use crate::push::Vapid;
 
 /// The name the push key is sealed under (`Keys::seal_own`).
@@ -37,8 +39,10 @@ pub struct Notifier {
     vapid: Vapid,
     /// Who sends, for push services (VAPID's `sub`): this server's address.
     subject: String,
-    /// Whether this server sends mail, so the email setting means something.
-    sends_mail: bool,
+    /// How this server sends mail, when it does, for the email setting.
+    mailer: Option<Mailer>,
+    /// When each chat was last emailed about: at most once an hour.
+    emailed: Mutex<HashMap<i64, Instant>>,
     /// Held to `web_fetch`'s guard (`web::guarded_client`).
     client: reqwest::Client,
     /// Pushes to loopback over http, in a test.
@@ -57,7 +61,7 @@ impl Notifier {
         db: Db,
         keys: &Keys,
         subject: String,
-        sends_mail: bool,
+        mailer: Option<Mailer>,
     ) -> Result<Self, String> {
         let sealed: Option<Vec<u8>> = db
             .call(|conn| {
@@ -95,15 +99,22 @@ impl Notifier {
                 vapid
             }
         };
-        Ok(Self::new(db, vapid, subject, sends_mail, false))
+        Ok(Self::new(db, vapid, subject, mailer, false))
     }
 
-    fn new(db: Db, vapid: Vapid, subject: String, sends_mail: bool, allow_loopback: bool) -> Self {
+    fn new(
+        db: Db,
+        vapid: Vapid,
+        subject: String,
+        mailer: Option<Mailer>,
+        allow_loopback: bool,
+    ) -> Self {
         Self {
             db,
             vapid,
             subject,
-            sends_mail,
+            mailer,
+            emailed: Mutex::default(),
             client: crate::web::guarded_client(send::TIMEOUT, allow_loopback),
             allow_loopback,
             jwts: Mutex::default(),
@@ -116,13 +127,7 @@ impl Notifier {
     #[cfg(test)]
     pub fn for_test(db: Db) -> Self {
         let vapid = Vapid::generate().unwrap().0;
-        Self::new(
-            db,
-            vapid,
-            "https://director.example.com".into(),
-            false,
-            true,
-        )
+        Self::new(db, vapid, "https://director.example.com".into(), None, true)
     }
 }
 
@@ -203,7 +208,7 @@ async fn show(
         key: notifier.vapid.public_key(),
         devices,
         finished,
-        email: notifier.sends_mail.then_some(email),
+        email: notifier.mailer.is_some().then_some(email),
     }))
 }
 
@@ -392,9 +397,14 @@ mod tests {
             .unwrap();
         let keys = Keys::for_test(db.clone(), &[]);
         let notifier = Arc::new(
-            Notifier::load(db.clone(), &keys, SUBJECT.into(), sends_mail)
-                .await
-                .unwrap(),
+            Notifier::load(
+                db.clone(),
+                &keys,
+                SUBJECT.into(),
+                sends_mail.then(|| Mailer::stub(SUBJECT).0),
+            )
+            .await
+            .unwrap(),
         );
         (db, notifier, logins)
     }
@@ -630,7 +640,7 @@ mod tests {
         )
         .await;
         let keys = Keys::for_test(db.clone(), &[]);
-        let first = Notifier::load(db.clone(), &keys, SUBJECT.into(), false)
+        let first = Notifier::load(db.clone(), &keys, SUBJECT.into(), None)
             .await
             .unwrap();
         assert_ne!(
@@ -650,7 +660,7 @@ mod tests {
         )
         .await;
         let again = Arc::new(
-            Notifier::load(db, &keys, SUBJECT.into(), false)
+            Notifier::load(db, &keys, SUBJECT.into(), None)
                 .await
                 .unwrap(),
         );

@@ -1,0 +1,204 @@
+//! Finished work (`plans/notifications.md`): a chat the user started ended a turn, and nothing in
+//! its tree still works or waits. Told to whoever listens (`Chat::watch_finished`), with the
+//! reply, as the notifier does.
+
+use rusqlite::{Connection, OptionalExtension as _};
+use tokio::sync::broadcast;
+
+use super::*;
+
+/// How many finished chats wait for a slow listener before the oldest are dropped.
+pub(super) const FINISHED_BACKLOG: usize = 64;
+
+/// A chat the user started whose work is done.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finished {
+    pub user: UserId,
+    pub session: i64,
+    pub title: String,
+    /// Its reply, or the notice that ended the turn.
+    pub text: String,
+}
+
+impl Chat {
+    /// Told each time a chat the user started finishes its work.
+    pub fn watch_finished(&self) -> broadcast::Receiver<Finished> {
+        self.finished.subscribe()
+    }
+
+    /// Tells the listeners when `id`, whose turn just ended, is a chat the user started and its
+    /// tree is idle: nothing in it runs, waits on an ask, a timer or a job, or is paused for its
+    /// budget or its turns. An archived hire, and what's below it, doesn't count.
+    pub(super) async fn tell_if_finished(&self, id: i64) -> rusqlite::Result<()> {
+        if self.finished.receiver_count() == 0 {
+            return Ok(());
+        }
+        let Some((finished, tree)) = self.db.call(move |conn| idle_tree(conn, id)).await? else {
+            return Ok(());
+        };
+        if tree.iter().any(|&id| self.lock().is_busy(id)) {
+            return Ok(());
+        }
+        // No listener now is fine: nobody is told.
+        let _ = self.finished.send(finished);
+        Ok(())
+    }
+}
+
+/// `id` as `Finished`, with the ids of its whole tree, when it is a chat the user started and
+/// nothing in its tree waits.
+fn idle_tree(conn: &Connection, id: i64) -> rusqlite::Result<Option<(Finished, Vec<i64>)>> {
+    let found: Option<(Option<i64>, Option<i64>, String)> = conn
+        .query_row(
+            "SELECT user_id, parent_id, title FROM chat_sessions WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((Some(user), None, title)) = found else {
+        return Ok(None);
+    };
+    let tree: Vec<(i64, bool)> = conn
+        .prepare_cached(
+            "WITH RECURSIVE tree(id) AS (
+                 SELECT ?1
+                 UNION ALL
+                 SELECT c.id FROM chat_sessions c JOIN tree ON c.parent_id = tree.id
+                 WHERE c.archived_at IS NULL
+             )
+             SELECT s.id, s.awaiting_call_id IS NOT NULL OR ifnull(s.paused, '') IN ('unattended', 'budget')
+             FROM tree JOIN chat_sessions s ON s.id = tree.id",
+        )?
+        .query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for &(member, blocked) in &tree {
+        if blocked || sessions::waiting(conn, member)? {
+            return Ok(None);
+        }
+    }
+    // The turn's last word: its reply, or the notice after it that says how it stopped.
+    let last: Option<(String, Option<String>)> = conn
+        .query_row(
+            &format!(
+                "{} SELECT kind, text FROM chat_entries
+                 WHERE id IN path AND kind IN ('assistant', 'notice') ORDER BY id DESC LIMIT 1",
+                chat_store::PATH
+            ),
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let text = last.and_then(|(_, text)| text).unwrap_or_default();
+    let finished = Finished {
+        user: UserId(user),
+        session: id,
+        title,
+        text,
+    };
+    Ok(Some((
+        finished,
+        tree.into_iter().map(|(id, _)| id).collect(),
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::super::test_support::*;
+    use super::*;
+
+    /// Session `id`, a worker of `parent`'s.
+    async fn hire(h: &Harness, id: i64, parent: i64) {
+        let user = h.user;
+        h.db.call(move |conn| {
+            let team = crate::sessions::tests::owner(conn, user).team.id;
+            conn.execute(
+                "INSERT INTO chat_sessions (id, user_id, team_id, title, model, role, budget_nanos, parent_id)
+                 VALUES (?1, ?2, ?3, 'Worker', 'm', 'worker', 1000, ?4)",
+                (id, user.0, team, parent),
+            )
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn told(finished: &mut broadcast::Receiver<Finished>) -> Option<Finished> {
+        tokio::time::timeout(Duration::from_millis(200), finished.recv())
+            .await
+            .ok()
+            .map(|told| told.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_chat_you_started_tells_its_reply_when_its_turn_ends_with_nothing_left() {
+        let h = harness(vec![text_reply("All done: the build passes.")]).await;
+        let mut finished = h.chat.watch_finished();
+        h.say("fix the build").await;
+        let expected = Finished {
+            user: h.user,
+            session: SESSION,
+            title: "test".into(),
+            text: "All done: the build passes.".into(),
+        };
+        assert_eq!(told(&mut finished).await, Some(expected));
+    }
+
+    #[tokio::test]
+    async fn a_hires_turn_a_turn_while_a_hire_works_or_waits_and_a_compaction_tell_nothing() {
+        let h = harness(vec![]).await;
+        let mut finished = h.chat.watch_finished();
+        hire(&h, 2, SESSION).await;
+        hire(&h, 3, 2).await;
+
+        h.chat.tell_if_finished(2).await.unwrap();
+        assert_eq!(told(&mut finished).await, None, "a hire's turn");
+
+        // A hire below a hire still starts a turn, then waits on an ask.
+        let starting = TurnState::Starting {
+            again: false,
+            stopped: false,
+        };
+        h.chat.lock().sessions.insert(3, starting);
+        h.chat.tell_if_finished(SESSION).await.unwrap();
+        assert_eq!(told(&mut finished).await, None, "a hire works");
+        h.chat.lock().sessions.remove(&3);
+        let set = |sql: &'static str| h.db.call(move |conn| conn.execute(sql, []));
+        set("UPDATE chat_sessions SET awaiting_call_id = 'c' WHERE id = 3")
+            .await
+            .unwrap();
+        h.chat.tell_if_finished(SESSION).await.unwrap();
+        assert_eq!(told(&mut finished).await, None, "a hire waits on an ask");
+
+        // Archived, it waits for nothing; neither does a stopped hire.
+        set("UPDATE chat_sessions SET archived_at = '2026-01-01' WHERE id = 3")
+            .await
+            .unwrap();
+        set("UPDATE chat_sessions SET paused = 'stopped' WHERE id = 2")
+            .await
+            .unwrap();
+        h.chat.tell_if_finished(SESSION).await.unwrap();
+        assert_eq!(
+            told(&mut finished).await.map(|told| told.session),
+            Some(SESSION)
+        );
+        set("UPDATE chat_sessions SET paused = 'budget' WHERE id = 2")
+            .await
+            .unwrap();
+        h.chat.tell_if_finished(SESSION).await.unwrap();
+        assert_eq!(
+            told(&mut finished).await,
+            None,
+            "a hire paused for its budget"
+        );
+        set("UPDATE chat_sessions SET paused = NULL WHERE id = 2")
+            .await
+            .unwrap();
+
+        // A compaction asked for by hand isn't work.
+        let held = h.chat.reserve(SESSION).unwrap();
+        h.chat.launch(held, SESSION, Start::Compact(None));
+        h.chat.wait_idle().await;
+        assert_eq!(told(&mut finished).await, None, "a compaction");
+    }
+}

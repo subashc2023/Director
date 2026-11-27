@@ -18,7 +18,8 @@ use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 /// How long sending one message may take, connecting included.
 const SEND_WITHIN: Duration = Duration::from_secs(10);
 
-/// Where mail goes out, and from whom.
+/// Where mail goes out, and from whom. A clone sends through the same service.
+#[derive(Clone)]
 pub struct Mailer {
     transport: Transport,
     from: Mailbox,
@@ -26,6 +27,7 @@ pub struct Mailer {
     base: String,
 }
 
+#[derive(Clone)]
 enum Transport {
     Smtp(AsyncSmtpTransport<Tokio1Executor>),
     /// Keeps what it's given, for tests.

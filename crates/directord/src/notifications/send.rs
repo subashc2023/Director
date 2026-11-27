@@ -501,7 +501,7 @@ pub mod tests {
             db.clone(),
             vapid,
             "https://director.example.com".into(),
-            false,
+            None,
             false,
         );
         let sent = guarded

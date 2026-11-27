@@ -114,30 +114,33 @@ impl Notifier {
         }
     }
 
-    /// One sweep at `now`, over each account with a device.
+    /// One sweep at `now`, over each account with a device, or with email on where mail is set
+    /// up.
     pub async fn sweep(&self, now: Instant) -> rusqlite::Result<()> {
+        let mails = self.mailer.is_some();
         let users: Vec<i64> = self
             .db
-            .call(|conn| {
+            .call(move |conn| {
                 conn.prepare_cached(
-                    "SELECT DISTINCT l.user_id FROM push_subscriptions s
+                    "SELECT l.user_id FROM push_subscriptions s
                      JOIN logins l ON l.id = s.login_id
-                     WHERE l.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+                     WHERE l.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                     UNION SELECT id FROM users WHERE notify_email AND ?1",
                 )?
-                .query_map([], |row| row.get(0))?
+                .query_map([mails], |row| row.get(0))?
                 .collect()
             })
             .await?;
         for user in users {
             let user = UserId(user);
-            self.sweep_user(user, !self.presence.here(user, now))
+            self.sweep_user(user, !self.presence.here(user, now), now)
                 .await?;
         }
         Ok(())
     }
 
     /// Clears what was sent for chats whose wait ended, and while `away`, sends what wasn't.
-    async fn sweep_user(&self, user: UserId, away: bool) -> rusqlite::Result<()> {
+    async fn sweep_user(&self, user: UserId, away: bool, now: Instant) -> rusqlite::Result<()> {
         let (waiting, sent) = self
             .db
             .call(move |conn| {
@@ -178,8 +181,7 @@ impl Notifier {
                 url: format!("/chat/{}", news.session),
                 count: Some(waiting.count),
             };
-            let topic = format!("chat-{}", news.session);
-            self.push(user, None, &message, news.urgency, &topic)
+            self.notify(user, news.session, &message, news.urgency, now)
                 .await?;
             let (session, key) = (news.session, news.key.clone());
             self.db

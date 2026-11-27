@@ -45,7 +45,7 @@ use director_machine::protocol::{Answer, McpServer, Op};
 use futures_util::{FutureExt, StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use ts_rs::TS;
@@ -93,6 +93,7 @@ mod background;
 mod error;
 mod export;
 mod fanout;
+mod finished;
 mod harness_turn;
 mod hiring;
 mod live;
@@ -113,6 +114,7 @@ mod turns;
 mod wake;
 use self::error::*;
 use self::export::*;
+pub use self::finished::Finished;
 use self::live::*;
 use self::messages::*;
 use self::prompt::*;
@@ -223,6 +225,8 @@ pub struct Chat {
     list_changed: watch::Sender<()>,
     /// Set once `shutdown` has stopped every turn: the session list streams end.
     closed: watch::Sender<bool>,
+    /// Told when a chat the user started finishes its work (`finished`).
+    finished: broadcast::Sender<Finished>,
     /// Events streams of either kind open now (`OpenStream`), for the `load` line.
     streams: Arc<AtomicUsize>,
     /// Told when a timer is set, so the firing task (`run_timers`) looks at the timers again
@@ -278,6 +282,7 @@ impl Chat {
             turns: Mutex::new(Turns::default()),
             list_changed: watch::channel(()).0,
             closed: watch::channel(false).0,
+            finished: broadcast::channel(finished::FINISHED_BACKLOG).0,
             streams: Arc::default(),
             timer_set: Notify::new(),
         }

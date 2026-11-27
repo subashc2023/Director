@@ -123,6 +123,12 @@ pub(super) async fn run_turn(
         _ => None,
     };
     chat.list_changed();
+    if reports
+        && again != Some(true)
+        && let Err(err) = chat.tell_if_finished(session).await
+    {
+        tracing::error!(session, error = %err, "couldn't tell that the chat finished");
+    }
     if let Some(again) = again {
         let woken = hirer.into_iter().chain(again.then_some(session));
         for id in woken {
