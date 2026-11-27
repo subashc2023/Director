@@ -48,8 +48,10 @@ const MAX_WAITING: usize = 1024;
 const WAIT_UP_TO: Duration = Duration::from_secs(25);
 /// Sign-in emails one account may be sent in an hour.
 const MAX_EMAILS_PER_HOUR: usize = 5;
-/// The cookie that marks the browser waiting for an email's approval (`Auth::wait_cookie`).
+/// The cookie that marks the browser waiting for an email's approval (`Auth::wait_cookie`). Over
+/// https it's `__Host-` prefixed, so no other subdomain can set it in that browser.
 pub const WAIT_COOKIE: &str = "director_wait";
+pub const WAIT_COOKIE_SECURE: &str = "__Host-director_wait";
 /// How long since a full login was last used for it to count as one that may approve.
 const APPROVERS_SEEN_DAYS: u32 = 30;
 const EVENTS_KEEPALIVE: Duration = Duration::from_secs(15);
@@ -83,7 +85,8 @@ pub struct AskApproval {
 #[derive(Serialize, TS)]
 #[ts(export)]
 pub struct AskedApproval {
-    /// For `POST /api/auth/signin/approval/wait`, within 15 minutes.
+    /// For `POST /api/auth/signin/approval/wait`, within 15 minutes: the secret that collects
+    /// the login, which approvers never see (they name the request by `SignInRequest::id`).
     pub request: String,
     /// What the approver picks: show it.
     pub number: u8,
@@ -184,6 +187,8 @@ pub struct Requests {
 struct Request {
     user: UserId,
     by: By,
+    /// The SHA-256 of the secret its waiting browser collects the login with.
+    secret: String,
     number: u8,
     numbers: [u8; 3],
     device: Option<String>,
@@ -218,8 +223,6 @@ pub(crate) enum Waited {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Decision {
     Approve(u8),
-    /// From the browser that asked, through its email's link: no number needed.
-    ApproveHere,
     Deny,
 }
 
@@ -249,7 +252,7 @@ impl Requests {
         (device, address): (Option<String>, Option<String>),
         (link, browser): (Option<String>, Option<String>),
         now: Instant,
-    ) -> Result<(String, u8), ApiError> {
+    ) -> Result<(String, String, u8), ApiError> {
         let mut waiting = self.lock();
         waiting.retain(|_, request| now.duration_since(request.made) < LASTS);
         let theirs = waiting
@@ -269,12 +272,14 @@ impl Requests {
             ));
         }
         let (id, _) = auth::new_token()?;
+        let (secret, secret_hash) = auth::new_token()?;
         let (number, numbers) = numbers()?;
         waiting.insert(
             id.clone(),
             Request {
                 user,
                 by,
+                secret: secret_hash,
                 number,
                 numbers,
                 device,
@@ -287,7 +292,37 @@ impl Requests {
         );
         drop(waiting);
         let _ = self.changed.send(user);
-        Ok((id, number))
+        Ok((id, secret, number))
+    }
+
+    /// Ends `user`'s requests waiting, or only those by email: after a password change or reset,
+    /// whoever started them may have used the old password, and after email is turned off,
+    /// none by email should go on. Their waiting browsers hear they're gone.
+    pub(crate) fn forget_user(&self, user: UserId, only_email: bool) {
+        let mut waiting = self.lock();
+        waiting.retain(|_, request| {
+            let ends = request.user == user && (!only_email || request.by == By::Email);
+            if ends {
+                request.outcome.send_replace(Outcome::Denied);
+            }
+            !ends
+        });
+        drop(waiting);
+        let _ = self.changed.send(user);
+    }
+
+    /// Approves request `id` from the browser that asked, through its email's link, and collects
+    /// it in the same step, so no other wait can: its owner, and how it was asked.
+    fn approve_here(&self, id: &str, now: Instant) -> Option<(UserId, By)> {
+        let mut waiting = self.lock();
+        let request = waiting.get(id).filter(|request| {
+            request.outcome() == Outcome::Waiting && now.duration_since(request.made) < LASTS
+        })?;
+        request.outcome.send_replace(Outcome::Approved);
+        let request = waiting.remove(id).expect("just found");
+        drop(waiting);
+        let _ = self.changed.send(request.user);
+        Some((request.user, request.by))
     }
 
     /// `user`'s requests waiting at `now`, oldest first.
@@ -332,8 +367,7 @@ impl Requests {
                     && now.duration_since(request.made) < LASTS
             })
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such sign-in request"))?;
-        let approved = matches!(decision, Decision::ApproveHere)
-            || decision == Decision::Approve(request.number);
+        let approved = decision == Decision::Approve(request.number);
         if approved {
             request.outcome.send_replace(Outcome::Approved);
         } else {
@@ -394,16 +428,24 @@ impl Requests {
         self.lock().remove(id);
     }
 
-    /// Waits up to `up_to` for request `id` to be decided. An approval is collected once.
-    pub(crate) async fn wait(&self, id: &str, up_to: Duration) -> Waited {
+    /// Waits up to `up_to` for the request `secret` collects to be decided. An approval is
+    /// collected once.
+    pub(crate) async fn wait(&self, secret: &str, up_to: Duration) -> Waited {
+        let secret = auth::hash_token(secret);
         let deadline = tokio::time::Instant::now() + up_to;
         let mut closed = self.closed.subscribe();
         loop {
             let mut outcome = {
                 let mut waiting = self.lock();
-                let Some(request) = waiting.get(id) else {
+                let Some(id) = waiting
+                    .iter()
+                    .find(|(_, request)| request.secret == secret)
+                    .map(|(id, _)| id.clone())
+                else {
                     return Waited::Gone;
                 };
+                let id = id.as_str();
+                let request = &waiting[id];
                 if request.made.elapsed() >= LASTS {
                     waiting.remove(id);
                     return Waited::Gone;
@@ -577,7 +619,7 @@ async fn ask(
         link.as_ref().map(|(_, hash)| hash.clone()),
         browser.as_ref().map(|(_, hash)| hash.clone()),
     );
-    let (request, number) = auth.requests().open(
+    let (request, secret, number) = auth.requests().open(
         user,
         input.by,
         (device.clone(), address.clone()),
@@ -585,7 +627,7 @@ async fn ask(
         Instant::now(),
     )?;
     let asked = Json(AskedApproval {
-        request: request.clone(),
+        request: secret,
         number,
     });
     let (Some(to), Some((link, _)), Some((browser, _))) = (to, link, browser) else {
@@ -597,11 +639,16 @@ async fn ask(
         address.as_deref(),
         &mailer.link(&format!("/approve#{link}")),
     );
-    if let Err(err) = mailer.send(&to, "Sign in to Director?", body).await {
+    // Why it failed is in the log (`Mailer::send`), not for a caller who isn't signed in.
+    if mailer
+        .send(&to, "Sign in to Director?", body)
+        .await
+        .is_err()
+    {
         auth.requests().drop_request(&request);
         return Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
-            format!("the email wasn't sent ({err}); use another way in"),
+            "the email wasn't sent; use another way in",
         ));
     }
     let cookie = [(header::SET_COOKIE, auth.wait_cookie(&browser))];
@@ -638,7 +685,7 @@ async fn look(
         device: shown.device,
         address: shown.address,
         numbers: shown.numbers,
-        same_browser: same_browser(&headers, browser.as_deref()),
+        same_browser: same_browser(&headers, auth.wait_cookie_name(), browser.as_deref()),
     }))
 }
 
@@ -654,33 +701,32 @@ async fn approve_link(
     let link = auth::hash_token(&input.token);
     let now = Instant::now();
     let (id, user, _, browser) = auth.requests().by_link(&link, now).ok_or_else(link_gone)?;
-    let here = same_browser(&headers, browser.as_deref());
-    let decision = match (here, input.number) {
-        (true, _) => Decision::ApproveHere,
-        (false, Some(number)) => Decision::Approve(number),
-        (false, None) => {
-            return Err(ApiError::bad_request(
-                "pick the number the other screen shows",
-            ));
-        }
+    let here = same_browser(&headers, auth.wait_cookie_name(), browser.as_deref());
+    if here {
+        // This browser asked: it signs in now, whether or not its waiting tab is still open, and
+        // no other wait can collect it first.
+        let (user, by) = auth
+            .requests()
+            .approve_here(&id, now)
+            .ok_or_else(link_gone)?;
+        let (cookie, _) = sign_in_approved(&auth, &headers, user, by).await?;
+        return Ok((cookie, Json(ApprovedLink { signed_in: true })).into_response());
+    }
+    let Some(number) = input.number else {
+        return Err(ApiError::bad_request(
+            "pick the number the other screen shows",
+        ));
     };
-    if !auth.requests().decide(user, &id, decision, now)? {
+    if !auth
+        .requests()
+        .decide(user, &id, Decision::Approve(number), now)?
+    {
         auth.record_failure_for(user).await?;
         return Err(ApiError::bad_request(
             "that's not its number, so the request is ended",
         ));
     }
-    if !here {
-        return Ok(Json(ApprovedLink { signed_in: false }).into_response());
-    }
-    // This browser asked: it signs in now, whether or not its waiting tab is still open.
-    match auth.requests().wait(&id, Duration::ZERO).await {
-        Waited::Approved(user, by) => {
-            let (cookie, _) = sign_in_approved(&auth, &headers, user, by).await?;
-            Ok((cookie, Json(ApprovedLink { signed_in: true })).into_response())
-        }
-        _ => Err(link_gone()),
-    }
+    Ok(Json(ApprovedLink { signed_in: false }).into_response())
 }
 
 fn link_gone() -> ApiError {
@@ -690,8 +736,9 @@ fn link_gone() -> ApiError {
     )
 }
 
-/// Whether the request carries the cookie whose SHA-256 is `browser`: the browser that asked.
-fn same_browser(headers: &HeaderMap, browser: Option<&str>) -> bool {
+/// Whether the request carries the cookie `name` whose SHA-256 is `browser`: the browser that
+/// asked.
+fn same_browser(headers: &HeaderMap, name: &str, browser: Option<&str>) -> bool {
     let Some(browser) = browser else {
         return false;
     };
@@ -700,7 +747,7 @@ fn same_browser(headers: &HeaderMap, browser: Option<&str>) -> bool {
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
-        .filter_map(|pair| pair.trim().strip_prefix(WAIT_COOKIE)?.strip_prefix('='))
+        .filter_map(|pair| pair.trim().strip_prefix(name)?.strip_prefix('='))
         .any(|token| auth::hash_token(token) == browser)
 }
 
@@ -740,6 +787,9 @@ async fn set_email_sign_in(
             )
         })
         .await?;
+    if !input.on {
+        auth.requests().forget_user(user, true);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1025,7 +1075,7 @@ mod tests {
         let requests = Requests::default();
         let (ann, bob) = (UserId(1), UserId(2));
         let now = Instant::now();
-        let (id, number) = requests
+        let (id, _, number) = requests
             .open(ann, By::Device, (None, None), (None, None), now)
             .unwrap();
         let wrong = (10..=99).find(|n| *n != number).unwrap();
@@ -1046,7 +1096,7 @@ mod tests {
                 .is_err()
         );
         assert!(requests.pending(ann, now).is_empty());
-        let (id, number) = requests
+        let (id, _, number) = requests
             .open(ann, By::Device, (None, None), (None, None), now)
             .unwrap();
         assert!(
@@ -1064,15 +1114,19 @@ mod tests {
     async fn a_wait_ends_when_decided_and_an_approval_is_collected_once() {
         let requests = Arc::new(Requests::default());
         let ann = UserId(1);
-        let (id, number) = requests
-            .open(ann, By::Device, (None, None), (None, None), Instant::now())
-            .unwrap();
-        // Nothing decided: it says so after the time asked.
+        let open = || {
+            requests
+                .open(ann, By::Device, (None, None), (None, None), Instant::now())
+                .unwrap()
+        };
+        let (id, secret, number) = open();
+        // Nothing decided: it says so after the time asked. The public id collects nothing.
         let short = Duration::from_millis(20);
-        assert_eq!(requests.wait(&id, short).await, Waited::Waiting);
+        assert_eq!(requests.wait(&secret, short).await, Waited::Waiting);
+        assert_eq!(requests.wait(&id, short).await, Waited::Gone);
         let waiting = {
-            let (requests, id) = (Arc::clone(&requests), id.clone());
-            tokio::spawn(async move { requests.wait(&id, Duration::from_secs(5)).await })
+            let (requests, secret) = (Arc::clone(&requests), secret.clone());
+            tokio::spawn(async move { requests.wait(&secret, Duration::from_secs(5)).await })
         };
         tokio::time::sleep(Duration::from_millis(20)).await;
         requests
@@ -1084,29 +1138,65 @@ mod tests {
             .unwrap();
         assert_eq!(waited, Waited::Approved(ann, By::Device));
         assert_eq!(
-            requests.wait(&id, short).await,
+            requests.wait(&secret, short).await,
             Waited::Gone,
             "collected once"
         );
 
         // Denied, it's gone; and a closed server answers a wait at once.
-        let (denied, _) = requests
-            .open(ann, By::Device, (None, None), (None, None), Instant::now())
-            .unwrap();
+        let (denied, denied_secret, _) = open();
         requests
             .decide(ann, &denied, Decision::Deny, Instant::now())
             .unwrap();
-        assert_eq!(requests.wait(&denied, short).await, Waited::Gone);
-        let (open, _) = requests
-            .open(ann, By::Device, (None, None), (None, None), Instant::now())
-            .unwrap();
+        assert_eq!(requests.wait(&denied_secret, short).await, Waited::Gone);
+        let (_, still, _) = open();
         requests.close();
         let waited = tokio::time::timeout(
             Duration::from_secs(1),
-            requests.wait(&open, Duration::from_secs(30)),
+            requests.wait(&still, Duration::from_secs(30)),
         )
         .await
         .unwrap();
         assert_eq!(waited, Waited::Waiting);
+    }
+
+    #[tokio::test]
+    async fn a_password_change_ends_an_accounts_requests_and_email_off_ends_emails() {
+        let requests = Requests::default();
+        let (ann, bob) = (UserId(1), UserId(2));
+        let now = Instant::now();
+        let open = |user, by| {
+            requests
+                .open(user, by, (None, None), (None, None), now)
+                .unwrap()
+        };
+        let (_, by_device, _) = open(ann, By::Device);
+        let (_, by_email, _) = open(ann, By::Email);
+        let (_, bobs, _) = open(bob, By::Email);
+        let short = Duration::from_millis(10);
+        requests.forget_user(ann, true);
+        assert_eq!(requests.wait(&by_email, short).await, Waited::Gone);
+        assert_eq!(requests.wait(&by_device, short).await, Waited::Waiting);
+        requests.forget_user(ann, false);
+        assert_eq!(requests.wait(&by_device, short).await, Waited::Gone);
+        assert_eq!(
+            requests.wait(&bobs, short).await,
+            Waited::Waiting,
+            "not Bob's"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_asking_browser_collects_its_own_approval_and_no_wait_can_first() {
+        let requests = Requests::default();
+        let ann = UserId(1);
+        let now = Instant::now();
+        let (id, secret, _) = requests
+            .open(ann, By::Email, (None, None), (None, None), now)
+            .unwrap();
+        assert_eq!(requests.approve_here(&id, now), Some((ann, By::Email)));
+        assert_eq!(requests.approve_here(&id, now), None, "once");
+        let short = Duration::from_millis(10);
+        assert_eq!(requests.wait(&secret, short).await, Waited::Gone);
     }
 }

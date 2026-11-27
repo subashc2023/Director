@@ -5,7 +5,8 @@
  */
 export type AskedApproval = { 
 /**
- * For `POST /api/auth/signin/approval/wait`, within 15 minutes.
+ * For `POST /api/auth/signin/approval/wait`, within 15 minutes: the secret that collects
+ * the login, which approvers never see (they name the request by `SignInRequest::id`).
  */
 request: string, 
 /**

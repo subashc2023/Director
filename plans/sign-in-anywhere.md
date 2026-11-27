@@ -123,8 +123,9 @@ The exact steps are checked on a real iPhone and Android phone at that step.
   it on that computer. A passkey counts as made on a phone when the browser says a cross-platform
   authenticator made it over hybrid.
 - **Add a passkey here:** after any sign-in that didn't use a passkey on this device (pieces 4 and
-  5), the page offers it first. Within 10 minutes of signing in it doesn't ask for the password
-  again.
+  5), the page offers it first. From that limited login, within 10 minutes of signing in, it
+  doesn't ask for the password again; the passkey then waits. A full login always gives the
+  password, since its passkey would be trusted at once.
 
 ### 4. Approve on another device
 
@@ -400,6 +401,18 @@ each if wanted.
   browser showed the right number always came first among the three; it's at a random place now.
 - **Part C (steps 9 to 11).** As planned. On the link's page, My number isn't here sends a
   number not among the three, which ends the request as a wrong one does.
+- **After a security review** of the branch:
+  - A password change or reset now ends the account's sign-ins in progress (passkey attempts and
+    taps, and requests waiting), and turning email off ends those by email. Before, an attempt
+    begun with the old password could still be approved.
+  - The 10-minute rule applies to limited logins alone; a full login gives the password to add a
+    passkey, so a stolen new cookie can't make a trusted one. The phone nudge opens Settings.
+  - The browser that asked by email is marked by a `__Host-` cookie over https, so another
+    subdomain can't plant it, and approving in that browser collects the login in the same step.
+  - Approvers name a request by an id of its own; the secret that collects the login goes only
+    to the waiting browser.
+  - Adding and removing team members take a full login, and a failed email's reason stays in the
+    log.
 - **Step 12.** README (Passkeys and the mail variables), ARCHITECTURE (Security and access),
   hosting (Mail) and machines (The lock).
 

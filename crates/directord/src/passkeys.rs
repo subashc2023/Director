@@ -46,7 +46,7 @@ const CHECKING_FOR: Duration = Duration::from_secs(2 * 60);
 /// A passkey added from a limited login is trusted by itself after this many days in which no
 /// full login of the account was used: the case of losing every other device.
 const WAITS_DAYS: u32 = 7;
-/// How long after signing in a login may add a passkey without the password again.
+/// How long after signing in a limited login may add a passkey without the password again.
 const FRESH_LOGIN_MINUTES: u32 = 10;
 /// Longest passkey name, in characters.
 const NAME_MAX_CHARS: usize = 100;
@@ -333,6 +333,13 @@ impl Passkeys {
             })
     }
 
+    /// Drops `user`'s ceremonies in progress: adding, signing in and taps.
+    pub fn forget_user(&self, user: UserId) {
+        self.adding().forget(user);
+        self.signing_in().forget(user);
+        self.checking().forget(user);
+    }
+
     /// Whose sign-in `attempt` is, while it's good.
     pub fn attempt_user(&self, attempt: &str) -> Option<UserId> {
         self.signing_in().peek(attempt, Instant::now())
@@ -421,6 +428,11 @@ impl<T> Pending<T> {
         Ok(token)
     }
 
+    /// Drops `user`'s value.
+    fn forget(&mut self, user: UserId) {
+        self.by_token.retain(|_, (_, of, _)| *of != user);
+    }
+
     /// Whose value is under `token`, if it was kept less than `lasts` before `now`; it stays.
     fn peek(&self, token: &str, now: Instant) -> Option<UserId> {
         let (at, user, _) = self.by_token.get(token)?;
@@ -459,7 +471,7 @@ async fn list(
 }
 
 /// `POST /api/me/passkeys`: begins adding a passkey, once the caller's password checks out
-/// (`Auth::check_password`), or without it within 10 minutes of the caller's login being made:
+/// (`Auth::check_password`), or without it from a limited login made in the last 10 minutes:
 /// what the browser makes it with, and the token `finish_adding` takes. 400 for a wrong or
 /// missing password, or where the server can't offer passkeys.
 async fn start_adding(
@@ -470,7 +482,9 @@ async fn start_adding(
 ) -> Result<Json<AddingPasskey>, ApiError> {
     match input.password {
         Some(password) => auth.check_password(user, password).await?,
-        None => {
+        // Only a limited login skips it, whose passkey then waits: a full login's would be
+        // trusted at once, so a stolen fresh cookie mustn't make one.
+        None if caller.is_some_and(|login| login.limited) => {
             let login = caller.map(|login| login.id);
             let fresh = auth
                 .db()
@@ -480,6 +494,7 @@ async fn start_adding(
                 return Err(ApiError::bad_request("enter your password"));
             }
         }
+        None => return Err(ApiError::bad_request("enter your password")),
     }
     let webauthn = auth.passkeys().webauthn()?;
     let (handle, email, name, existing) = auth

@@ -539,8 +539,10 @@ async fn team_spend(
 async fn add_team_member(
     State(orgs): State<Arc<Orgs>>,
     Extension(user): Extension<UserId>,
+    Extension(caller): Extension<Caller>,
     Path((id, member)): Path<(i64, i64)>,
 ) -> Result<StatusCode, ApiError> {
+    caller.require_full()?;
     in_tx(&orgs.db, move |tx| {
         let org = require_team(tx, user, id)?.manage()?;
         role_of(tx, UserId(member), org.id)?;
@@ -559,8 +561,10 @@ async fn add_team_member(
 async fn remove_team_member(
     State(orgs): State<Arc<Orgs>>,
     Extension(user): Extension<UserId>,
+    Extension(caller): Extension<Caller>,
     Path((id, member)): Path<(i64, i64)>,
 ) -> Result<StatusCode, ApiError> {
+    caller.require_full()?;
     in_tx(&orgs.db, move |tx| {
         let org = require_team(tx, user, id)?.fixed()?;
         if member != user.0 {

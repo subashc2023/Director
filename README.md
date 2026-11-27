@@ -112,8 +112,7 @@ security key), after their password. Signing in then takes the password and then
 - On a server with a public URL, adding a machine takes a passkey on the account.
 - Settings lists where each passkey lives (iCloud Keychain, Bitwarden…), whether it syncs, and the
   devices it was added and used on. **Add a phone** goes straight to the browser's phone sheet; a
-  computer's empty chat says so until a passkey has been on a phone. Within 10 minutes of signing
-  in, adding one doesn't ask for the password again.
+  computer's empty chat says so until a passkey has been on a phone.
 - **When a device can't reach a passkey,** the sign-in page says how to turn on the account's
   providers there (Bitwarden on an iPhone, say) and offers Try again. Or **Approve on another
   device**: a signed-in device picks the number this one shows and taps its passkey. Or, on a
@@ -121,8 +120,9 @@ security key), after their password. Signing in then takes the password and then
   same browser, signs it in. Each account can turn email off in Settings → Account.
 - **A sign-in approved that way is limited:** it lasts a day and can't change security settings
   (password, passkeys, other sign-ins, org admin, adding machines). It offers **Add a passkey
-  here**; that passkey waits until a device signed in with a passkey taps **Keep**, or until a
-  week passes with none of those used. Changing the password removes waiting passkeys. Machines
+  here**, without the password for 10 minutes; that passkey waits until a device signed in with a passkey taps **Keep**, or until a
+  week passes with none of those used. Changing the password removes waiting passkeys and ends
+  every sign-in in progress. Machines
   never pin one that waits, and a new passkey unlocks a locked machine only after `lock on` runs
   there again.
 - If the owner loses every passkey, run `directord passkeys-off <email>` on the server, with the

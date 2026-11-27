@@ -195,6 +195,7 @@ function PasswordForm() {
  * own; `null`: the server can't offer them.
  */
 function Passkeys({ domain }: { domain: string | null }) {
+  const { limited } = useShell();
   const [passkeys, reload] = useLoad<PasskeyInfo[]>("/me/passkeys");
   const [added, setAdded] = useState<"first" | "more" | "phone" | "there" | null>(null);
   // Which button sent the form.
@@ -277,7 +278,7 @@ function Passkeys({ domain }: { domain: string | null }) {
           Password
           <input name="password" type="password" autoComplete="current-password" />
         </label>
-        <p className="muted small">Not needed within 10 minutes of signing in.</p>
+        {limited && <p className="muted small">Not needed within 10 minutes of signing in.</p>}
         <div className="row">
           <button type="submit" disabled={pending} onClick={() => (phone.current = false)}>
             Add passkey

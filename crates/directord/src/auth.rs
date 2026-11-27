@@ -493,7 +493,9 @@ impl Auth {
     }
 
     /// The `Set-Cookie` value that marks the browser waiting for an email's approval, so the link
-    /// opened in the same browser needs no number. For the approve routes alone, 15 minutes.
+    /// opened in the same browser needs no number, for 15 minutes. Over https it's `__Host-`
+    /// prefixed, which a browser keeps only when this host set it: another subdomain can't plant
+    /// one with a value of its choosing.
     pub(crate) fn wait_cookie(&self, token: &str) -> String {
         let secure = if self.config.secure_cookies {
             "; Secure"
@@ -501,9 +503,26 @@ impl Auth {
             ""
         };
         format!(
-            "{}={token}; Path=/api/auth/approve; HttpOnly; SameSite=Lax; Max-Age=900{secure}",
-            approval::WAIT_COOKIE
+            "{}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=900{secure}",
+            self.wait_cookie_name()
         )
+    }
+
+    /// The name `wait_cookie` sets.
+    pub(crate) fn wait_cookie_name(&self) -> &'static str {
+        if self.config.secure_cookies {
+            approval::WAIT_COOKIE_SECURE
+        } else {
+            approval::WAIT_COOKIE
+        }
+    }
+
+    /// Ends `user`'s sign-ins in progress: the passkey attempts and taps begun, and the requests
+    /// waiting for approval. After a password change or reset, whoever began them may have used
+    /// the old password.
+    pub(crate) fn forget_sign_ins(&self, user: UserId) {
+        self.passkeys.forget_user(user);
+        self.requests.forget_user(user, false);
     }
 
     /// The `Set-Cookie` value for a login made by approval, which lasts a day.
@@ -1118,6 +1137,7 @@ async fn change_password(
             tx.commit()
         })
         .await?;
+    auth.forget_sign_ins(user_id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1456,6 +1476,7 @@ async fn reset_password(
         })
         .await?
         .ok_or_else(gone)?;
+    auth.forget_sign_ins(UserId(user.id));
     tracing::info!(user_id = user.id, "password set with a reset link");
     Ok(([(header::SET_COOKIE, auth.set_cookie(&token))], Json(user)))
 }

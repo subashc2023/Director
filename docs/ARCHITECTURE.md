@@ -112,9 +112,12 @@ How accounts work:
     per account, 15 minutes each, in memory; the wrong number or Deny counts as a failed sign-in.
   - **By email** (`mail.rs`, lettre over rustls), on a server with `DIRECTOR_SMTP_URL`: the link
     is `/approve#<token>`, used once; the browser that asked carries a `director_wait` cookie
-    (`Path=/api/auth/approve`), so opened there it needs no number and signs in. Five emails an
-    hour per account; `users.email_sign_in` turns it off. Adding or removing a passkey emails a
-    notice.
+    (`__Host-director_wait` over https, so no other subdomain can plant it), so opened there it
+    needs no number, and approving collects its login in the same step. Five emails an hour per
+    account; `users.email_sign_in` turns it off. Adding or removing a passkey emails a notice.
+  - A request has a public id, for approvers, and a separate secret that collects its login,
+    which only the waiting browser holds. A password change or reset ends the account's sign-ins
+    in progress (`Auth::forget_sign_ins`); turning email off ends those by email.
   - **Waiting passkeys:** one added from a limited login waits (`passkeys.waiting_since`, with
     `added_how`), its logins limited, until a full login keeps it with a tap, or 7 days pass with
     no full login used (`passkeys::settle_waiting`, checked hourly per login). A password change

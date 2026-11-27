@@ -2821,6 +2821,8 @@ mod tests {
             ),
             (Method::DELETE, "/api/orgs/1/members/1".to_owned(), None),
             (Method::DELETE, "/api/teams/1".to_owned(), None),
+            (Method::PUT, "/api/teams/1/members/2".to_owned(), None),
+            (Method::DELETE, "/api/teams/1/members/1".to_owned(), None),
         ];
         for (method, uri, body) in refused {
             let (status, _, said) = call(&limited, method.clone(), &uri, body).await;
@@ -3007,6 +3009,40 @@ mod tests {
         assert_eq!(get_me(&app, &limited).await.0, StatusCode::UNAUTHORIZED);
     }
 
+    /// A password change ends the sign-ins begun with the old one: the attempts and the requests
+    /// waiting for approval.
+    #[tokio::test]
+    async fn changing_the_password_ends_sign_ins_in_progress() {
+        let app = api_only();
+        let full = sign_up_as(&app, EMAIL).await;
+        add_passkey(&app, &full).await;
+        let (begun, _) = password_step(&app).await;
+        let (step, _) = password_step(&app).await;
+        let input = json!({ "attempt": step["attempt"], "by": "device" });
+        let uri = "/api/auth/signin/approval";
+        let (status, _, body) = send_with(&app, Method::POST, uri, HOST, &[], Some(input)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let waiting = json_of(&body)["request"].clone();
+        let headers = [("cookie", full.as_str())];
+        let change =
+            json!({ "current_password": PASSWORD, "new_password": "a new long passphrase" });
+        let uri = "/api/me/password";
+        let (status, _, _) = send_with(&app, Method::POST, uri, HOST, &headers, Some(change)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let input = json!({ "request": waiting });
+        let uri = "/api/auth/signin/approval/wait";
+        let (status, _, _) = send_with(&app, Method::POST, uri, HOST, &[], Some(input)).await;
+        assert_eq!(status, StatusCode::GONE);
+        let input = json!({ "attempt": begun["attempt"], "by": "device" });
+        let uri = "/api/auth/signin/approval";
+        let (status, _, _) = send_with(&app, Method::POST, uri, HOST, &[], Some(input)).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "the attempt from before is gone"
+        );
+    }
+
     /// A sign-in that can't reach its passkey asks instead; a full login picks its number, taps
     /// its passkey, and the waiting browser gets a limited login, once. The wrong number ends a
     /// request; a limited login may neither see nor approve one.
@@ -3064,7 +3100,8 @@ mod tests {
 
         let (_, _, body) = call(&full, Method::GET, "/api/me/signin-requests", None).await;
         let listed = json_of(&body);
-        assert_eq!(listed[0]["id"], asked["request"]);
+        // Approvers name it by an id of its own, not the secret that collects the login.
+        assert_ne!(listed[0]["id"], asked["request"]);
         assert!(
             listed[0]["numbers"]
                 .as_array()
@@ -3073,7 +3110,7 @@ mod tests {
         );
         let uri = format!(
             "/api/me/signin-requests/{}/approve",
-            asked["request"].as_str().unwrap()
+            listed[0]["id"].as_str().unwrap()
         );
         let tapped = tap().await;
         let approve = json!({
@@ -3117,9 +3154,10 @@ mod tests {
             "check": tapped["check"],
             "credential": trusted.sign(&tapped["options"]),
         });
+        let (_, _, body) = call(&full, Method::GET, "/api/me/signin-requests", None).await;
         let uri = format!(
             "/api/me/signin-requests/{}/approve",
-            asked["request"].as_str().unwrap()
+            json_of(&body)[0]["id"].as_str().unwrap()
         );
         let (status, _, _) = call(&full, Method::POST, &uri, Some(approve)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -3191,7 +3229,13 @@ mod tests {
         let (status, _, body) = send_with(&app, Method::POST, uri, HOST, &[], Some(input)).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         let sent = next().await.unwrap();
-        assert_eq!(sent[0]["id"], json_of(&body)["request"]);
+        assert_eq!(sent.as_array().unwrap().len(), 1, "{sent}");
+        assert!(
+            sent[0]["numbers"]
+                .as_array()
+                .unwrap()
+                .contains(&json_of(&body)["number"])
+        );
         // Signed out, it ends at its next wake: another login of the account, made with the
         // passkey, asks again.
         let (step, _) = password_step(&app).await;
@@ -3234,7 +3278,10 @@ mod tests {
             send_with(app, Method::POST, uri, HOST, &[], Some(input)).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         let set = headers[header::SET_COOKIE].to_str().unwrap();
-        assert!(set.contains("Path=/api/auth/approve"), "{set}");
+        assert!(
+            set.starts_with("director_wait=") && set.contains("Path=/;"),
+            "{set}"
+        );
         let (_, raw) = stub.messages().await.pop().unwrap();
         // Quoted-printable breaks long lines with `=` at their ends.
         let raw = raw.replace("=\r\n", "");
@@ -3442,9 +3489,14 @@ mod tests {
         let wrong = json!({ "password": "not the password at all" });
         let (status, _, body) = call(&first, Method::POST, "/api/me/passkeys", Some(wrong)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        // Within 10 minutes of signing in, the password isn't asked again; after, it is.
+        // A full login is always asked for the password, however new: one it adds is trusted.
         let (status, _, body) =
             call(&second, Method::POST, "/api/me/passkeys", Some(json!({}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        // A limited login isn't, within 10 minutes of signing in: its passkey waits.
+        let limited = login_made(&db, EMAIL, crate::auth::LoginHow::Email).await;
+        let (status, _, body) =
+            call(&limited, Method::POST, "/api/me/passkeys", Some(json!({}))).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         db.call(|conn| {
             conn.execute(
@@ -3455,7 +3507,7 @@ mod tests {
         .await
         .unwrap();
         let (status, _, body) =
-            call(&second, Method::POST, "/api/me/passkeys", Some(json!({}))).await;
+            call(&limited, Method::POST, "/api/me/passkeys", Some(json!({}))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         let start = || {
             let call = &call;
