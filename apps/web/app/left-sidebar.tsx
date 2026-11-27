@@ -20,9 +20,9 @@ import type { Use } from "./bindings/Use";
 import type { User } from "./bindings/User";
 import { type Chat, chatGroups, rootOf } from "./chat-groups";
 import { ChatMenu } from "./chat-menu";
-import { timeAgo } from "./format";
 import { projectName } from "./labels";
 import { errorText, Loaded } from "./load";
+import { modelAlias } from "./model-picker";
 import { openLeft, setPrefs, usePrefs } from "./prefs";
 import type { SettingsTab } from "./settings-dialog";
 import { storageWarning } from "./storage";
@@ -194,7 +194,7 @@ function Group({
   );
 }
 
-/** One chat you started: its dot sums up its tree; its menu is beside it. `open`: it, or an agent under it, is open. */
+/** One chat you started: its dot sums up its tree, then its model; its menu is beside it. `open`: it, or an agent under it, is open. */
 function ChatRow({ chat: { session, dot }, all, flat, open }: { chat: Chat; all: Session[]; flat: boolean; open: boolean }) {
   const project = flat ? projectName(session) : null;
   return (
@@ -208,7 +208,9 @@ function ChatRow({ chat: { session, dot }, all, flat, open }: { chat: Chat; all:
             </span>
           )}
           {dot !== null && <StatusDot dot={dot} />}
-          <time dateTime={session.updated_at}>{timeAgo(session.updated_at)}</time>
+          <span className="nav-model" title={session.model}>
+            {modelAlias(session.model)}
+          </span>
         </span>
       </NavLink>
       <ChatMenu chat={session} all={all} />

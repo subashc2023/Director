@@ -541,7 +541,7 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
   text-overflow: ellipsis;
 }
 
-.topbar time {
+.topbar .when {
   font-size: var(--text-sm);
   color: var(--fg-muted);
 }
@@ -1300,6 +1300,14 @@ main[data-fill] {
   text-overflow: ellipsis;
   white-space: nowrap;
   border: 1px solid var(--line-strong);
+}
+
+/* A chat's model (model-picker.ts `modelAlias`), cut if long. */
+.nav-model {
+  max-width: 7rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* A status (status.ts): its tone is the colour, its shape a filled square, a pulsing one or an outline. */

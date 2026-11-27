@@ -126,7 +126,8 @@ function Grid({
   // The list's copy first: a rename (chat-menu.tsx) refreshes the list, not the open chat's own.
   const openId = view?.session?.id;
   const listed = sessions.status === "ready" ? sessions.data.find((s) => s.id === openId) : undefined;
-  const title = listed?.title ?? view?.session?.title ?? handle.title ?? "Director";
+  const shown = view?.session ? (listed ?? view.session) : null;
+  const title = shown?.title ?? handle.title ?? "Director";
   const project = view?.session ? projectName(view.session) : null;
   useAttention(waiting);
 
@@ -152,10 +153,16 @@ function Grid({
             Manager · {project}
           </span>
         )}
-        {view?.session && (
-          <time dateTime={view.session.created_at} title={formatDateTime(view.session.created_at)}>
-            Created {timeAgo(view.session.created_at)}
-          </time>
+        {shown && (
+          <span className="when">
+            <time dateTime={shown.created_at} title={formatDateTime(shown.created_at)}>
+              Created {timeAgo(shown.created_at)}
+            </time>
+            {" · "}
+            <time dateTime={shown.updated_at} title={formatDateTime(shown.updated_at)}>
+              updated {timeAgo(shown.updated_at)}
+            </time>
+          </span>
         )}
         {view?.session && (onTeam || hasTeam) && (
           <Link className="button team-link" to={`/${onTeam ? "chat" : "team"}/${view.session.id}`}>
