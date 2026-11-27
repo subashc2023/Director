@@ -71,7 +71,7 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [thinking-levels](thinking-levels.md) | done | ARCHITECTURE: Providers and models |
 | [tool-call-duration](tool-call-duration.md) | done | The code (`duration_ms` on a tool result, migration 14) and the plan |
 | [tool-definitions](tool-definitions.md) | active: approved 2026-11-26, being built on branch `tool-definitions` | none yet |
-| [ui-overhaul](ui-overhaul.md) | active: Part A built on branch `ui-overhaul`; Parts B to F wait for answers | none yet |
+| [ui-overhaul](ui-overhaul.md) | active: Parts A to F built on branch `ui-overhaul`, not merged; the walk has gaps (sign-in pages, Safari) | The code (`apps/web/app/themes.ts`, `theme-check.ts`, `styles/`) and the plan |
 | [ui-polish](ui-polish.md) | done | ARCHITECTURE: The web app |
 | [ui-system](ui-system.md) | done; deployed as director-0.1.0-c39ead50aa | The code (`apps/web/app/app.css`'s tokens) and the plan |
 | [unified-director](unified-director.md) | done; deployed as director-0.1.0-2fc313afc3 | ARCHITECTURE: Agents, The chat (the system entry), The web app (the Agents page) |

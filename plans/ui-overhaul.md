@@ -1,7 +1,9 @@
 # The UI overhaul: colour with a job, your accent wherever something is yours, rows that scan
 
-Status: Part A built on branch `ui-overhaul` (2026-11-27, not pushed). Parts B to F are proposed
-and wait for your answers to the open questions. Progress is at the end.
+Status: built, Parts A to F, on branch `ui-overhaul` (2026-11-27, not pushed or deployed). You
+approved the picks on the open questions ("go ahead with your picks"); question 6, the white band,
+is still open. What differs from the plan as first written is marked "As built". Progress is at
+the end.
 
 ## Goal
 
@@ -100,7 +102,7 @@ arithmetic, not bad picks.
 
 ## Parts
 
-Each part is a pull request of commits near 200 lines. A is built.
+Each part is a run of commits near 200 lines on the one branch.
 
 ### A. The three you named (built)
 
@@ -110,68 +112,96 @@ Each part is a pull request of commits near 200 lines. A is built.
   text (7:1), muted text (4.5:1) and the dots, stripes and timeline bars (3:1) that sit on it. It
   fills the timeline's chosen row, label and card, the active tabs, the chat list's current chat,
   the settings' sections, option buttons, palettes, accents and pressed chips. This replaces the
-  "chosen is neutral" half of `ui-system.md` (5); the Tools tab's policy pickers keep their own
-  rule.
+  "chosen is neutral" half of `ui-system.md` (5); the Tools tab's policy pickers and its switches
+  keep their own rule, since most of them are on.
 - **An event reads in two lines.** The time, the agent and what it took; then an icon for its kind,
   what it is and the rest, across the row. A failed call says **Failed** in red and its name stays
   the text's colour. Arguments read as the chat words them ("to: worker, title: Draft"), in the rows and in
   the timeline's tip.
 
-### B. Colour roles, finished
+### B. Colour roles, finished (built)
 
-1. **Your messages are the accent's** (open question 1). The bubble fills with the accent or is
-   outlined in it; the fixed blue `bubble` token goes.
-2. **A call that worked is quiet** (open question 2). Finished calls get a third style, the new
-   default: a plain block with a green tick. Failed stays red, running cyan, asking the accent.
-   "Whole block" and "Outline only" stay as choices.
-3. **Meters are amounts, not verdicts.** Spend, context and storage fill in the accent and turn
-   red near the limit. No green.
-4. **The timeline is drawn in the row's project colour** (open question 3): a model call solid, a
-   tool run at half strength, a review as the half-height band it already is; the Director's row,
-   which has no project, in grey. Red (failed), cyan (running now) and the accent (waits for you)
-   are then the only other colours on it. The context meter's three parts become three strengths
-   of the accent. `seg-*` and `tool` go.
-5. **The check holds the rule.** Each project colour stays 0.1 from the accent and from each
-   state, picking four from a pool per accent, so no accent looks like a project.
-6. **Accents in Green's place** (open question 4). Run through the check on 2026-11-27: Fuchsia
-   (`#a21caf`, `#e879f9`) and Indigo (`#4f46e5`, `#818cf8`) pass in every palette. Pink, Rose and
-   Orange are too near red; Teal and Lime too near green; Sky and Teal too near the cyan of
-   "running".
+1. **Your messages are the accent's.** `bubble` is derived from the accent and its edge is the
+   accent; the fixed blue goes. Appearance says Filled or Outline.
+   *As built:* whole on a light palette; on a dark one the accent is a light colour made to be
+   read on black, and a long message in it glared, so the fill is the accent at 40% over the
+   surface with white text.
+2. **A call that worked is quiet.** A plain block with a green arrow at its result, the new
+   default. Failed stays red, running cyan, asking the accent. "Green block" and "Outlines" stay
+   as choices; a stored "fill", the old default, becomes Quiet. Tool names lose their violet.
+3. **Meters are amounts, not verdicts.** A card's spend and context fill in the accent and turn
+   red from 80% of the limit, as the storage bars already did. No green.
+4. **The timeline is drawn in the row's project colour:** a model call solid, a tool run at 45%,
+   a review a thinner band; the Director's row, which has no project, in grey. Red, cyan and the
+   accent are the only other colours on it. `seg-*` and `tool` are gone.
+   *As built:* a review's colour says how it came out (red denied, the accent left to someone,
+   else the row's colour), not who reviewed; who did is still in the bar's words. An ask's line
+   between two rows is the accent, dashed. The context meter's parts are the accent for the
+   messages and two greys for the system prompt and the tool definitions: three strengths of one
+   accent can't each keep 3:1 on the meter's track, and the messages are the part a chat can
+   shrink.
+5. **The check holds the rule.** `hue-1` to `hue-4` are picked per theme: the first four of a pool
+   of six that keep 0.1 from the accent, from red, green and cyan, and from each other. The theme
+   check holds every palette and accent to that, and to 3:1 as marks. "Thinking", which was
+   written in the four as text, flows in the accent. On light palettes two of the old four sat
+   within 0.1 of the error red; none does now.
+6. **Fuchsia** (`#a21caf`, `#e879f9`) is the accent in Green's place.
 
-### C. Rows that scan
+### C. Rows that scan (built)
 
-1. **A message's row says what the message says.** For a brief, a report or an ask, the daemon
-   sends the first line past the heading. (`chat/team.rs`, with its test.)
-2. **A failed call's row gives the reason.** `TeamWhat::Tool` gains the result's first line when
-   it failed (a new field; the bindings follow), shown after **Failed**.
-3. **One name for a model everywhere:** the composer's, with the id in the tooltip.
-4. **Events gets a Failed filter,** beside Calls, Tools, Sentinel and Messages.
-5. **The timeline's label column resizes,** as the columns do, and a card's project name wraps
-   rather than cuts.
-6. **The top bar keeps one time,** "updated 1 min. ago", with the rest in its tooltip.
+1. **A message's row says what the message says.** For a brief or a report the daemon sends the
+   first line past the line that names its sender; for an ask, the call it waits on
+   (`said` in `chat/team.rs`, with its test).
+2. **A failed call's row gives the reason.** `TeamWhat::Tool` has `error`, the result's first
+   line when it failed; the row shows it after **Failed**, without the tool's own name in front.
+3. **One short name for a model** on cards, events, the timeline's tips and the sentinel's words:
+   the chat list's ("Sonnet 4.5"), with the id in the tooltip.
+   *As built:* the chat list's name, not the composer's, which needs the provider's catalogue;
+   the composer says "Claude Sonnet 4.5". Usage's ledger keeps ids: it tells providers apart.
+4. **Events has a Failed filter,** beside All.
+5. **The timeline's names resize** by their right edge (8 to 28rem, kept with the other sizes),
+   and a team card's project has a line of its own.
+6. **The top bar keeps one time,** "Updated 1 min. ago", with both dates in its tooltip.
 
-### D. More colour, where it helps
+### D. More colour, where it helps (built)
 
-1. **Headings carry the accent:** a short accent rule before Timeline, Tasks, Events and each
-   settings section.
-2. **Surfaces lean toward the accent** (open question 5): each palette's greys mixed a few percent
-   toward the accent, computed in `themes.ts` so the check covers the result.
-3. **Small marks follow:** text selection, the caret and the scrollbar under the pointer.
+1. **Headings carry the accent:** a short accent rule before Timeline, Tasks, Events, a sidebar
+   panel's parts and each settings section.
+2. **Backgrounds lean toward the accent,** on by default, with Backgrounds: Tinted or Plain in
+   Appearance.
+   *As built:* not a mix, which would dim text on them: each background and thin line keeps its
+   lightness and takes a little of the accent's hue (OKLab chroma 0.014 dark, 0.008 light), so
+   the theme check passes tinted and plain. Mono has no hue to lean toward, and Navy keeps its
+   own colour.
+3. **Small marks follow:** selected text is the accent's fill, the text cursor the accent, and a
+   scrollbar the accent under the pointer.
 
-### E. The code
+### E. The code (built)
 
-1. **One `Segmented`** for the four. A `.chosen` rule set that every chosen thing shares.
-2. **`app.css` splits by area** (base, shell, chat, team, settings), joined by Vite; the theme test
-   reads them all.
-3. **A `/style` page,** in dev builds only: every token and every control, to screenshot per theme.
-4. **Sample data kept in the repo:** the seed this audit used, as `scripts/seed-ui.py`, for a fresh
-   data folder only.
+1. **One `Segmented`** (`segmented.tsx`) for the four.
+   *As built:* no shared `.chosen` rule. What the chosen things share is the `accent-tint` token;
+   one selector list for all of them would have to out-rank each component's hover rule across
+   six files.
+2. **The stylesheet is a file per area:** `styles/` base, shell, panels, settings, chat and team,
+   in the order they were, listed by `app.css`. The theme test checks each one.
+3. **A `/style` page,** in development only: every token of the theme in use and the main things
+   drawn with them, under Appearance's own controls.
+4. **Sample data kept in the repo:** `scripts/seed-ui.py`, for a fresh data folder only.
 
-### F. The rest of the walk
+### F. The rest of the walk (done, with gaps)
 
-The settings' other sections, sign-in and setup, the wiki and prompt pages, and the phone layout,
-each in every palette. What it finds is fixed under the three jobs above; anything that needs a
-decision comes back to you first.
+Seen on the QA daemon: the Agents, Wiki and Prompt pages; the settings' Director, Usage, Models,
+Providers and Appearance sections; and the team page and a chat at phone width. Found and fixed:
+
+- A tool's argument that is a list or an object was raw JSON in a row. It reads in a line now
+  ("title: Fix anchors, status: done; title: Rebuild").
+- A team card said "Manager ·" over its project's name.
+- A notice and another agent's message had the accent's edge, and an ask's card, which waits for
+  you, had none. Swapped.
+
+Not seen: sign-in, setup, invite and reset (outside the shell, and the QA account was signed in;
+their rules were only read), Settings' Account, Organizations, Machines and All accounts, and
+anything in Safari.
 
 ## Options that lost
 
@@ -184,15 +214,10 @@ decision comes back to you first.
 
 ## Open questions
 
-1. **Your messages:** the accent, filled (my pick), or keep a fixed blue as a third choice?
-2. **Finished tool calls:** quiet by default (my pick), or keep the green block as the default?
-3. **The timeline:** the row's project colour, with shade for model and tool (my pick), or keep a
-   hue per kind and accept that it matches some accents?
-4. **New accents:** add Fuchsia (my pick; Indigo passes too, but sits between Blue and Violet), or
-   leave four?
-5. **Tinted surfaces:** on, subtle, with an Off choice in Appearance (my pick), or off by default?
+1. to 5. Answered on 2026-11-27: build each as picked (the accent for your messages; quiet tool
+   calls; the timeline in the project's colour; Fuchsia; tinted backgrounds with an Off choice).
 6. **The white band.** On the QA daemon the chosen row was grey (`#1c1c1f` on Obsidian's
-   `#0a0a0b`), never white, in Chromium. If yours is white, which browser is it? Safari isn't
+   `#0a0a0b`), never white, in Chromium. If yours was white, which browser is it? Safari isn't
    checked yet.
 
 ## Verification
@@ -208,3 +233,14 @@ decision comes back to you first.
 - 2026-11-27: the audit above; Part A in three commits on `ui-overhaul` (5a0c838, 4881c51,
   2943f45). The web checks pass (134 tests). Seen on the QA daemon in Obsidian under Amber and
   Violet and in Zinc light under Blue. Not pushed.
+- 2026-11-27: Parts B to F, after "go ahead with your picks".
+  - B: fea0a92 (messages), 9cab69c (quiet calls), 82a06b7 (meters), f1b5978 (timeline), 81063f4
+    (project colours and the check), 93abdbb (Fuchsia).
+  - C: 8f87293 (the daemon: `said`, `TeamWhat::Tool::error`), c4106f6 (the reason and the Failed
+    filter), e28d0a6 (model names), 459ef27 (top bar), 9b87151 (names resize).
+  - D: b1d6423 (backgrounds), ea5456c (headings, selection, caret, scrollbar).
+  - E: 1dbba35 (`Segmented`), 8bed990 (the stylesheet's files), 47580b3 (`/style`), 4112a73 (the
+    seed).
+  - F: 5ed6259.
+  - `pnpm check` passes on the branch. Seen on the QA daemon in Obsidian under Amber and Fuchsia,
+    Zinc dark under Fuchsia and Zinc light under Blue. Not pushed or deployed.

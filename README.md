@@ -225,5 +225,5 @@ The theme test fails in two cases:
 
 - **Contrast.** Some palette and accent pair in `apps/web/app/themes.ts` leaves text, controls or
   states below their contrast minimum. The rules are in `theme-check.ts`.
-- **Colour use in `app.css`.** The file uses a colour value, or a variable that isn't a theme
-  token. All colours come from tokens.
+- **Colour use in the stylesheets** (`apps/web/app/styles/`, which `app.css` lists). A file uses a
+  colour value, or a variable that isn't a theme token. All colours come from tokens.

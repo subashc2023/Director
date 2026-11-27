@@ -1105,8 +1105,8 @@ Config changes its own.
   machine, state, title (two lines at most), kind, model and who started it, spend against its
   budget or allowance, context against its model's window and the cache share, the asks it holds,
   its last report (three lines, as markdown) and when it was last active. Its left edge is its
-  project's colour, one of the `glow-*` tokens by a hash of the folder's path; the Director's is a
-  plain line. A card's title and its hire rows open the team view with that agent chosen
+  project's colour, one of the theme's four `hue-*` tokens by a hash of the folder's path (`themes.ts`
+  picks the four so none looks like the accent or like a state); the Director's is a plain line. A card's title and its hire rows open the team view with that agent chosen
   (`/team/:id`), and a card's menu archives or unarchives any agent
   and stars or deletes a chat you started; archived cards fold under "Archived (n)" at the end. A
   chat you started with a folder is tagged with its project in the chat list and its top bar
@@ -1117,9 +1117,11 @@ Config changes its own.
   to it from the top bar ("Team"), and it links back to the chosen agent's chat ("Chat"). It follows
   the tree's team stream (Agents: the team API), the whole window first and then only new events.
   At the top, the timeline: a row per agent, depth first, the archived folded into one, with its
-  model calls (from `call_ms`; a call before migration 59 is "about"), reviews coloured by who
-  decided (rules, Jev, Jev then the reviewer, not reviewed), tool runs, waits for a decision, and
-  a running turn growing on the daemon's clock. An agent waiting for its hires draws nothing: the
+  model calls (from `call_ms`; a call before migration 59 is "about"), reviews, tool runs, waits
+  for a decision, and a running turn growing on the daemon's clock. A row's bars are its project's
+  colour (a call solid, a tool run paler, a review a thinner band); red is a tool that failed or a
+  call that was denied, cyan what runs now, and the accent a call left to someone and the wait
+  for their answer. An agent waiting for its hires draws nothing: the
   briefs and reports that join its row to theirs show the hand-off. Idle gaps over two minutes
   are cut from the axis. "This run" starts at the newest message you sent; "All" is the tree's
   history. Below, on the left, the agents as cards (kind, project, state, model, tasks done and
@@ -1128,7 +1130,8 @@ Config changes its own.
   list, each task handed to an agent opening into that agent's own) and Events: the window's spend
   (models; Jev's screens; the reviews Jev passed on), then the events newest first, a tool call
   and its review in one row ("Jev 0.62 → reviewer … · medium risk · allowed", Jev's cost and the
-  reviewer's apart), filtered by kind or to the chosen agent. A page under 64 rem puts Tasks over
+  reviewer's apart), a failed call with the first line of its result, filtered by kind, to what
+  failed, or to the chosen agent. A page under 64 rem puts Tasks over
   Events; under 720 px one of Team, Chat, Tasks and Events shows at a time.
 
 ## Not built

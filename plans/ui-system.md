@@ -210,7 +210,9 @@ Tool rows keep green for ok and red for failed (`app.css:2537-2546`). A running 
 
 - **The accent fills** only the one primary action on a view: Send, and Allow on an approval. It
   also fills attention counts (Needs you) and the brand (the logo's D, the avatar).
-- **A selected option is neutral:** a `--fg` border, a `--surface-2` fill and bold text. That goes
+- **A selected option is neutral:** (replaced by [ui-overhaul](ui-overhaul.md): what is chosen
+  takes the accent's tint; the policy pickers below keep their rule) a `--fg` border, a
+  `--surface-2` fill and bold text. That goes
   for Appearance's choices, the policy pickers and every `.segmented` group. Palette and accent
   swatches keep their own preview, with the same outline when chosen.
 - **Navigation shows where you are** with the accent edge it has today (the tabs and the settings
