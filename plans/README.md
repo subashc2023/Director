@@ -47,7 +47,7 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [model-picker](model-picker.md) | done | ARCHITECTURE: Providers and models (pins), The web app |
 | [model-picking](model-picking.md) | done | ARCHITECTURE: Tools and approvals (the `models` toolset) |
 | [model-visibility](model-visibility.md) | done | ARCHITECTURE: Providers and models |
-| [notifications](notifications.md) | active: steps 1 to 7 built 2026-11-27 on branch `notifications`; real delivery not tried | none yet |
+| [notifications](notifications.md) | active: steps 1 to 7 built 2026-11-27 on branch `notifications`; real delivery not tried | ARCHITECTURE: Notifications; README; hosting |
 | [openai-responses](openai-responses.md) | done | ARCHITECTURE: Providers and models |
 | [openrouter-supply](openrouter-supply.md) | done; the cleanup run cut it to a balance and key panel in Settings → Providers | ARCHITECTURE: Providers and models |
 | [organizations-and-machines](organizations-and-machines.md) | done | ARCHITECTURE: Accounts, orgs, teams, keys; Machines; docs/hosting.md; docs/machines.md |
@@ -60,7 +60,7 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [robust-tools](robust-tools.md) | done, except the real Tavily search, which waits for the owner's OK | ARCHITECTURE: Tools and approvals, Machines; docs/machines.md |
 | [self-fix-loop](self-fix-loop.md) | done through step 5; step 7, the paid run, waits for the owner's OK | ARCHITECTURE: Agents (the team wiki's `director/self-fix`) |
 | [shared-machine-models](shared-machine-models.md) | done; deployed in the super-agent build (its own Status line, not edited, says not deployed) | ARCHITECTURE: Machines (sharing models); docs/machines.md |
-| [sign-in-anywhere](sign-in-anywhere.md) | active: approved 2026-11-26, built on branch `sign-in-anywhere`, not merged | README (Passkeys); ARCHITECTURE: Security and access (Signing in anywhere); hosting (Mail); machines (The lock) |
+| [sign-in-anywhere](sign-in-anywhere.md) | done; deployed as director-0.1.0-fd67d371c3 | README (Passkeys); ARCHITECTURE: Security and access (Signing in anywhere); hosting (Mail); machines (The lock) |
 | [stop-cancels-the-call](stop-cancels-the-call.md) | done | ARCHITECTURE: Turns |
 | [storage-limits](storage-limits.md) | done; deployed as director-0.1.0-c413242976 | ARCHITECTURE: Accounts, orgs, teams, keys (Storage); hosting (disk) |
 | [streaming-and-parity](streaming-and-parity.md) | done | ARCHITECTURE: Providers and models |
@@ -71,8 +71,8 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [the-company](the-company.md) | done | ARCHITECTURE: Tools and approvals (asks go up), Agents |
 | [thinking-levels](thinking-levels.md) | done | ARCHITECTURE: Providers and models |
 | [tool-call-duration](tool-call-duration.md) | done | The code (`duration_ms` on a tool result, migration 14) and the plan |
-| [tool-definitions](tool-definitions.md) | active: approved 2026-11-26, being built on branch `tool-definitions` | none yet |
-| [ui-overhaul](ui-overhaul.md) | active: Parts A to F built on branch `ui-overhaul`, not merged; the walk has gaps (sign-in pages, Safari) | The code (`apps/web/app/themes.ts`, `theme-check.ts`, `styles/`) and the plan |
+| [tool-definitions](tool-definitions.md) | done; deployed as director-0.1.0-175d6ce348 | ARCHITECTURE: Tools and approvals (`tools::TOOLS`); tools.rs's first comment (adding a tool) |
+| [ui-overhaul](ui-overhaul.md) | done; deployed as director-0.1.0-7510e27b4d; the walk has gaps (sign-in pages, Safari) | The code (`apps/web/app/themes.ts`, `theme-check.ts`, `styles/`) and the plan |
 | [ui-polish](ui-polish.md) | done | ARCHITECTURE: The web app |
 | [ui-system](ui-system.md) | done; deployed as director-0.1.0-c39ead50aa | The code (`apps/web/app/app.css`'s tokens) and the plan |
 | [unified-director](unified-director.md) | done; deployed as director-0.1.0-2fc313afc3 | ARCHITECTURE: Agents, The chat (the system entry), The web app (the Agents page) |
