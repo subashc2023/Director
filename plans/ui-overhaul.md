@@ -133,7 +133,10 @@ Each part is a pull request of commits near 200 lines. A is built.
    of the accent. `seg-*` and `tool` go.
 5. **The check holds the rule.** Each project colour stays 0.1 from the accent and from each
    state, picking four from a pool per accent, so no accent looks like a project.
-6. **Accents in Green's place** (open question 4), each added only if the check passes it.
+6. **Accents in Green's place** (open question 4). Run through the check on 2026-11-27: Fuchsia
+   (`#a21caf`, `#e879f9`) and Indigo (`#4f46e5`, `#818cf8`) pass in every palette. Pink, Rose and
+   Orange are too near red; Teal and Lime too near green; Sky and Teal too near the cyan of
+   "running".
 
 ### C. Rows that scan
 
@@ -185,7 +188,8 @@ decision comes back to you first.
 2. **Finished tool calls:** quiet by default (my pick), or keep the green block as the default?
 3. **The timeline:** the row's project colour, with shade for model and tool (my pick), or keep a
    hue per kind and accept that it matches some accents?
-4. **New accents:** add Pink and Teal if they pass the check (my pick), or leave four?
+4. **New accents:** add Fuchsia (my pick; Indigo passes too, but sits between Blue and Violet), or
+   leave four?
 5. **Tinted surfaces:** on, subtle, with an Off choice in Appearance (my pick), or off by default?
 6. **The white band.** On the QA daemon the chosen row was grey (`#1c1c1f` on Obsidian's
    `#0a0a0b`), never white, in Chromium. If yours is white, which browser is it? Safari isn't
