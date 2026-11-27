@@ -1498,6 +1498,29 @@ const MIGRATIONS: &[&str] = &[
     // piece 5), on a server that sends mail. On unless its owner turns it off. Only adds.
     "ALTER TABLE users ADD COLUMN email_sign_in INTEGER NOT NULL DEFAULT 1
         CHECK (email_sign_in IN (0, 1));",
+    // 66: notifications (`plans/notifications.md`). A browser that gets them: its push
+    // subscription, one per login and gone with it. Director's push key, sealed under
+    // `secret.key` (`keys::Keys::seal_own`), in a table of one row. Two settings per account:
+    // finished work (on) and email (off). `chat_sessions.notified` names what was last sent for a
+    // chat (`ask:<call id>` or `paused:<kind>`), so each is sent once. Only adds.
+    "CREATE TABLE push_subscriptions (
+        id           INTEGER PRIMARY KEY,
+        login_id     INTEGER NOT NULL UNIQUE REFERENCES logins(id) ON DELETE CASCADE,
+        endpoint     TEXT NOT NULL UNIQUE,
+        p256dh       BLOB NOT NULL,
+        auth         BLOB NOT NULL,
+        created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        last_sent_at TEXT
+    ) STRICT;
+    CREATE TABLE push_key (
+        id     INTEGER PRIMARY KEY CHECK (id = 1),
+        sealed BLOB NOT NULL
+    ) STRICT;
+    ALTER TABLE users ADD COLUMN notify_finished INTEGER NOT NULL DEFAULT 1
+        CHECK (notify_finished IN (0, 1));
+    ALTER TABLE users ADD COLUMN notify_email INTEGER NOT NULL DEFAULT 0
+        CHECK (notify_email IN (0, 1));
+    ALTER TABLE chat_sessions ADD COLUMN notified TEXT;",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -3976,12 +3999,13 @@ mod tests {
                         ELSE parent_id IS NULL END)",
             );
             // Migration 60, which runs after, lifts the archived rule (its own test is below), and
-            // migration 61 adds the `tasks` column to the end of the table's SQL.
+            // migrations 61 and 66 add the `tasks` and `notified` columns to the end of the
+            // table's SQL.
             let archived =
                 strip("archived_at TEXT CHECK (archived_at IS NULL OR parent_id IS NULL),");
             let end = "parent_idISNULL)))STRICT";
             let tasks = "parent_idISNULL)),tasksTEXTCHECK(tasksISNULLOR(json_valid(tasks)\
-                         ANDjson_type(tasks)='array')))STRICT";
+                         ANDjson_type(tasks)='array')),notifiedTEXT)STRICT";
             let expected: Vec<String> = before
                 .iter()
                 .map(|entry| {

@@ -30,6 +30,7 @@ mod machines;
 mod mail;
 mod money;
 mod notes;
+mod notifications;
 mod openai;
 mod openrouter;
 mod orgs;
@@ -317,6 +318,11 @@ async fn run() -> Result<(), BoxError> {
     if mailer.is_some() {
         tracing::info!("sends mail: sign-ins may be approved by email");
     }
+    let notifier = Arc::new(
+        notifications::Notifier::load(db.clone(), &keys, mailer.is_some())
+            .await
+            .map_err(|err| format!("notifications: {err}"))?,
+    );
     let auth = Arc::new(
         auth::Auth::new(
             db.clone(),
@@ -330,6 +336,7 @@ async fn run() -> Result<(), BoxError> {
         http::AppState {
             auth: Arc::clone(&auth),
             orgs: Arc::new(orgs::Orgs::new(db.clone(), keys)),
+            notifier,
             db,
             openrouter,
             chat: Arc::clone(&chat),
@@ -842,6 +849,7 @@ mod tests {
         let state = http::AppState {
             auth: Arc::clone(&auth),
             orgs: Arc::new(orgs::Orgs::new(db.clone(), keys)),
+            notifier: Arc::new(notifications::Notifier::for_test(db.clone())),
             db,
             openrouter,
             chat: Arc::clone(&chat),
