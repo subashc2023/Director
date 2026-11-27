@@ -183,6 +183,8 @@ impl Holder {
 
 /// How an ask sent up starts, in the chat of the agent that holds it.
 pub const ASK: &str = "Ask from ";
+/// What follows the asker's name in an ask, before the call it waits on.
+pub const ASK_FOR: &str = ": it waits for a decision on ";
 /// How the notice of a pass starts, in the asker's chat.
 pub const PASSED: &str = "Passed up by ";
 /// Longest a call's arguments are shown in an ask, in characters.
@@ -261,7 +263,7 @@ pub fn ask_text(conn: &Connection, asker: i64, call: &ToolCall) -> rusqlite::Res
         _ => format!("its tool settings ask before each {}", call.name),
     };
     let mut text = format!(
-        "{ASK}{who}: it waits for a decision on {} {}{place}.\nWhy it asks: {why}.",
+        "{ASK}{who}{ASK_FOR}{} {}{place}.\nWhy it asks: {why}.",
         call.name,
         cut(&call.arguments, ASK_ARGUMENTS_CHARS)
     );

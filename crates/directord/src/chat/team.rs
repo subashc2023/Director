@@ -90,7 +90,8 @@ pub enum TeamWhat {
         /// The agent that sent it; `null` for yours.
         from: Option<i64>,
         sort: MessageSort,
-        /// Its first line, cut at `HEAD_CHARS` characters.
+        /// What it says, in a line cut at `HEAD_CHARS` characters: its first line, and for an
+        /// agent's the first past the line that names who sent it (for an ask, the call).
         head: String,
     },
     /// A model call's reply.
@@ -120,6 +121,9 @@ pub enum TeamWhat {
         /// that made the call is gone.
         head: String,
         is_error: bool,
+        /// Why it failed: the first line of its result, cut at `HEAD_CHARS` characters; `null`
+        /// for one that worked.
+        error: Option<String>,
         /// The paid work the tool did besides the chat's model calls (`tool_spend`).
         spend: Option<UsdNanos>,
     },
@@ -587,6 +591,7 @@ fn events(
              SELECT e.id, e.session_id, e.kind, e.created_at, e.from_session_id,
                     s.parent_id AS hirer,
                     CASE WHEN e.kind IN ('user', 'notice')
+                              OR (e.kind = 'tool_result' AND e.is_error)
                          THEN substr(e.text, 1, {NOTICE_CHARS}) END AS text,
                     e.tool_call_id, e.tool_name, e.is_error, e.duration_ms,
                     e.model, e.provider, e.cost_nanos, e.prompt_tokens, e.cached_tokens,
@@ -689,7 +694,7 @@ fn entry_event(row: &rusqlite::Row) -> rusqlite::Result<TeamEvent> {
             let (from, hirer): (Option<i64>, Option<i64>) =
                 (row.get("from_session_id")?, row.get("hirer")?);
             let sort = message_sort(row.get("session_id")?, from, hirer, &text);
-            let head = head(&text);
+            let head = head(said(sort, &text));
             (
                 TeamWhat::Message {
                     entry,
@@ -733,12 +738,14 @@ fn entry_event(row: &rusqlite::Row) -> rusqlite::Result<TeamEvent> {
             let ran: Option<u32> = row.get("duration_ms")?;
             let arguments: Option<String> = row.get("arguments")?;
             let spend: Option<i64> = row.get("spend")?;
+            let failed: Option<String> = row.get("text")?;
             let what = TeamWhat::Tool {
                 entry,
                 call_id: row.get("tool_call_id")?,
                 tool: row.get("tool_name")?,
                 head: head(&arguments.unwrap_or_default()),
                 is_error: row.get("is_error")?,
+                error: failed.as_deref().map(head),
                 spend: spend.map(money_from_nanos).transpose()?,
             };
             (what, ran, ran.is_some())
@@ -778,6 +785,27 @@ fn message_sort(session: i64, from: Option<i64>, hirer: Option<i64>, text: &str)
         Some(from) if hirer == Some(from) => MessageSort::Brief,
         Some(_) if text.starts_with(agents::ASK) => MessageSort::Ask,
         Some(_) => MessageSort::Report,
+    }
+}
+
+/// What a message says, past the words that only name who sent it. An agent's brief or report
+/// starts with a line that ends in a colon ("Report from worker #3 (title):"), which the events'
+/// row already says; an ask names the asker, then the call it waits on (`agents::ASK_FOR`). A
+/// message with no such start, as a report of a turn that stopped, is all its own.
+fn said(sort: MessageSort, text: &str) -> &str {
+    match sort {
+        MessageSort::Yours | MessageSort::Wake => text,
+        MessageSort::Ask => text
+            .split_once(agents::ASK_FOR)
+            .map_or(text, |(_, call)| call),
+        MessageSort::Brief | MessageSort::Report => match text.trim_start().split_once('\n') {
+            Some((heading, rest))
+                if heading.trim_end().ends_with(':') && !rest.trim().is_empty() =>
+            {
+                rest
+            }
+            _ => text,
+        },
     }
 }
 
@@ -993,7 +1021,11 @@ mod tests {
                 manager,
                 "11.000",
                 Some(worker),
-                &format!("{}worker #3 (t): it waits for a decision.", agents::ASK),
+                &format!(
+                    "{}worker #3 (t){}shell_run {{}}.\nWhy it asks: rules.",
+                    agents::ASK,
+                    agents::ASK_FOR
+                ),
             )?;
             user(
                 manager,
@@ -1133,8 +1165,19 @@ mod tests {
         assert_eq!(team["left_out"], 0);
 
         let at = |n: usize| &team["events"][n];
-        // Your message: its first line only.
+        // Your message: its first line only. An agent's: what it says, past the line that names
+        // its sender, and an ask's call; a report with no such line is all its own.
         assert_eq!(at(0)["what"]["head"], "Build it");
+        assert_eq!(
+            [2, 6, 10, 11, 14].map(|n| at(n)["what"]["head"].clone()),
+            [
+                json!("Do it"),
+                json!("Go"),
+                json!("shell_run {}."),
+                json!("Worker #3 (t) stopped without a final answer: Stopped."),
+                json!("Done.")
+            ]
+        );
         assert_eq!(at(0)["what"]["from"], Value::Null);
         // A call with no `call_ms` takes the time since the entry before it, and says so.
         assert_eq!(
@@ -1196,6 +1239,7 @@ mod tests {
                 &tool["tool"],
                 &tool["head"],
                 &tool["is_error"],
+                &tool["error"],
                 &tool["spend"]
             ),
             (
@@ -1203,6 +1247,7 @@ mod tests {
                 &json!("shell_run"),
                 &json!(r#"{"command":"ls -la"}"#),
                 &json!(false),
+                &Value::Null,
                 &json!(5_000)
             )
         );
@@ -1260,6 +1305,36 @@ mod tests {
         assert_eq!(
             described(&team).last(),
             Some(&(worker, "message/wake".to_owned()))
+        );
+    }
+
+    /// A failed tool says why in its result, and the event carries its first line.
+    #[tokio::test]
+    async fn a_failed_tool_says_why_in_a_line() {
+        let h = harness(vec![]).await;
+        let tree = fixture(&h).await;
+        let worker = tree.worker;
+        h.db.call(move |conn| {
+            conn.execute(
+                "INSERT INTO chat_entries (session_id, kind, text, tool_call_id, tool_name,
+                                           is_error, duration_ms, created_at)
+                 VALUES (?1, 'tool_result', 'shell_run: no such folder\n\nTried /tmp/x.', 'c9',
+                         'shell_run', 1, 20, '2026-01-01T10:00:20.000Z')",
+                [worker],
+            )
+        })
+        .await
+        .unwrap();
+
+        let team = team_of_tree(&h, SESSION, "?window=all").await;
+        let what = &team["events"].as_array().unwrap().last().unwrap()["what"];
+        assert_eq!(
+            (&what["kind"], &what["is_error"], &what["error"]),
+            (
+                &json!("tool"),
+                &json!(true),
+                &json!("shell_run: no such folder")
+            )
         );
     }
 

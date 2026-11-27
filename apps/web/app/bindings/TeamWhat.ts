@@ -14,7 +14,8 @@ export type TeamWhat = { "kind": "message", entry: number,
  */
 from: number | null, sort: MessageSort, 
 /**
- * Its first line, cut at `HEAD_CHARS` characters.
+ * What it says, in a line cut at `HEAD_CHARS` characters: its first line, and for an
+ * agent's the first past the line that names who sent it (for an ask, the call).
  */
 head: string, } | { "kind": "call", entry: number, 
 /**
@@ -50,6 +51,11 @@ call_id: string, tool: string,
  * that made the call is gone.
  */
 head: string, is_error: boolean, 
+/**
+ * Why it failed: the first line of its result, cut at `HEAD_CHARS` characters; `null`
+ * for one that worked.
+ */
+error: string | null, 
 /**
  * The paid work the tool did besides the chat's model calls (`tool_spend`).
  */
