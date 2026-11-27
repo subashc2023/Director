@@ -5,6 +5,7 @@ import { formText, refusal, safeNext } from "../auth";
 import type { AskApproval } from "../bindings/AskApproval";
 import type { AskedApproval } from "../bindings/AskedApproval";
 import type { AuthState } from "../bindings/AuthState";
+import type { By } from "../bindings/By";
 import type { SignIn } from "../bindings/SignIn";
 import type { SignInAnswer } from "../bindings/SignInAnswer";
 import type { SignInPasskey } from "../bindings/SignInPasskey";
@@ -75,13 +76,16 @@ const ASKED = "director.signin.asked";
 /** Just under the daemon's 15 minutes for a request. */
 const ASKED_FOR_MS = 14 * 60 * 1000;
 
-function saveRequest(asked: AskedApproval) {
+/** A request waiting, and who approves it. */
+type Asked = AskedApproval & { by: By };
+
+function saveRequest(asked: Asked) {
   sessionStorage.setItem(ASKED, JSON.stringify({ asked, saved: Date.now() }));
 }
 
-function savedRequest(): AskedApproval | null {
+function savedRequest(): Asked | null {
   try {
-    const saved = JSON.parse(sessionStorage.getItem(ASKED) ?? "null") as { asked: AskedApproval; saved: number } | null;
+    const saved = JSON.parse(sessionStorage.getItem(ASKED) ?? "null") as { asked: Asked; saved: number } | null;
     if (saved !== null && Date.now() - saved.saved < ASKED_FOR_MS) return saved.asked;
   } catch {
     // Unreadable: start over.
@@ -98,7 +102,7 @@ export default function SignInPage({ loaderData, actionData }: Route.ComponentPr
   const busy = useNavigation().state !== "idle";
   const passkey =
     actionData !== undefined && "passkey" in actionData ? (actionData.passkey ?? null) : loaderData.resume;
-  const [asked, setAsked] = useState<AskedApproval | null>(loaderData.asked);
+  const [asked, setAsked] = useState<Asked | null>(loaderData.asked);
   if (asked !== null) return <WaitingStep asked={asked} next={loaderData.next} />;
   if (passkey !== null) return <PasskeyStep attempt={passkey} next={loaderData.next} onAsked={setAsked} />;
   return (
@@ -142,7 +146,7 @@ function PasskeyStep({
 }: {
   attempt: PasskeyAttempt;
   next: string;
-  onAsked: (asked: AskedApproval) => void;
+  onAsked: (asked: Asked) => void;
 }) {
   const navigate = useNavigate();
   const [busy, setBusy] = useState(false);
@@ -171,13 +175,14 @@ function PasskeyStep({
     forgetAttempt();
     void navigate(next);
   }
-  /** Asks a signed-in device to let this one in, in place of the passkey (piece 4). */
-  async function askDevice() {
+  /** Asks a signed-in device, or the account's email, to let this one in (pieces 4 and 5). */
+  async function ask(by: By) {
     setBusy(true);
     setError(null);
     try {
-      const input: AskApproval = { attempt: attempt.attempt, by: "device" };
-      const asked = await api<AskedApproval>("/auth/signin/approval", json("POST", input));
+      const input: AskApproval = { attempt: attempt.attempt, by };
+      const answer = await api<AskedApproval>("/auth/signin/approval", json("POST", input));
+      const asked = { ...answer, by };
       forgetAttempt();
       saveRequest(asked);
       onAsked(asked);
@@ -218,8 +223,13 @@ function PasskeyStep({
           </button>
         )}
         {error === null && attempt.approve && (
-          <button type="button" disabled={busy} onClick={() => void askDevice()}>
+          <button type="button" disabled={busy} onClick={() => void ask("device")}>
             Approve on another device
+          </button>
+        )}
+        {error === null && attempt.email && (
+          <button type="button" disabled={busy} onClick={() => void ask("email")}>
+            Email me a link
           </button>
         )}
         <Link to={`/signin?next=${encodeURIComponent(next)}`} reloadDocument onClick={forgetAttempt}>
@@ -235,7 +245,7 @@ function PasskeyStep({
  * (up to 25 seconds a call). Approved, it signs in with a limited login; denied or expired, it
  * says so. The request is kept across a reload.
  */
-function WaitingStep({ asked, next }: { asked: AskedApproval; next: string }) {
+function WaitingStep({ asked, next }: { asked: Asked; next: string }) {
   const navigate = useNavigate();
   const [ended, setEnded] = useState<string | null>(null);
   useEffect(() => {
@@ -257,6 +267,12 @@ function WaitingStep({ asked, next }: { asked: AskedApproval; next: string }) {
         } catch (cause) {
           if (cause instanceof ApiError) {
             forgetRequest();
+            // An email's link opened in this browser signed it in already.
+            const auth = await api<AuthState>("/auth").catch(() => null);
+            if (auth?.user != null) {
+              void navigate(next);
+              return;
+            }
             setEnded(cause.status === 410 ? "Denied, or too late. If that wasn't you, someone has your password." : errorText(cause));
             return;
           }
@@ -276,7 +292,7 @@ function WaitingStep({ asked, next }: { asked: AskedApproval; next: string }) {
         <h1>Sign in to Director</h1>
         {ended === null ? (
           <>
-            <p className="muted">On a signed-in device, pick</p>
+            <p className="muted">{asked.by === "email" ? "Open the email we sent, and pick" : "On a signed-in device, pick"}</p>
             <p className="approval-number" aria-live="polite">
               {asked.number}
             </p>

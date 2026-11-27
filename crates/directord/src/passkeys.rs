@@ -618,6 +618,25 @@ async fn finish_adding(
         })
         .await?
         .ok_or_else(|| ApiError::bad_request("that passkey is added already"))?;
+    let mut said = format!(
+        "A passkey named {} was added to your Director account{}.",
+        added.name,
+        added
+            .added_on
+            .as_deref()
+            .map(|device| format!(" on {device}"))
+            .unwrap_or_default()
+    );
+    if added.waiting {
+        said.push_str(
+            " It came from a sign-in without a passkey, so it waits until you keep it from a \
+             device you're signed in on.",
+        );
+    }
+    said.push_str(
+        "\n\nIf it wasn't you, remove it in Settings, Account, and change your password.\n",
+    );
+    notify(&auth, user, "A passkey was added to Director", said);
     Ok((StatusCode::CREATED, Json(added)))
 }
 
@@ -633,18 +652,29 @@ async fn remove(
 ) -> Result<StatusCode, ApiError> {
     caller.require_full()?;
     auth.check_password(user, input.password).await?;
-    let removed = auth
+    let removed: Option<String> = auth
         .db()
         .call(move |conn| {
-            conn.execute(
-                "DELETE FROM passkeys WHERE id = ?1 AND user_id = ?2",
+            conn.query_row(
+                "DELETE FROM passkeys WHERE id = ?1 AND user_id = ?2 RETURNING name",
                 (id, user.0),
+                |row| row.get(0),
             )
+            .optional()
         })
         .await?;
-    if removed == 0 {
+    let Some(name) = removed else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "no such passkey"));
-    }
+    };
+    notify(
+        &auth,
+        user,
+        "A passkey was removed from Director",
+        format!(
+            "The passkey {name} was removed from your Director account, and the sign-ins made \
+             with it ended.\n\nIf it wasn't you, change your password in Settings, Account.\n"
+        ),
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -706,6 +736,28 @@ async fn keep(
         )),
         Some(_) => Ok(StatusCode::NO_CONTENT),
     }
+}
+
+/// Emails `user` a security notice, on a server that sends mail, without holding up the request:
+/// a failure is logged (`mail::Mailer::send`).
+fn notify(auth: &Arc<Auth>, user: UserId, subject: &'static str, body: String) {
+    if auth.mailer().is_none() {
+        return;
+    }
+    let auth = Arc::clone(auth);
+    tokio::spawn(async move {
+        let to: rusqlite::Result<String> = auth
+            .db()
+            .call(move |conn| {
+                conn.query_row("SELECT email FROM users WHERE id = ?1", [user.0], |row| {
+                    row.get(0)
+                })
+            })
+            .await;
+        if let (Ok(to), Some(mailer)) = (to, auth.mailer()) {
+            let _ = mailer.send(&to, subject, body).await;
+        }
+    });
 }
 
 /// Where and how a passkey added from a limited login came: "iPhone · Safari, from

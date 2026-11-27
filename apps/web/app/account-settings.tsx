@@ -13,7 +13,10 @@ import type { RemovePasskey } from "./bindings/RemovePasskey";
 import type { UpdateProfile } from "./bindings/UpdateProfile";
 import type { User } from "./bindings/User";
 import { errorText, Loaded, useLoad } from "./load";
+import type { AuthState } from "./bindings/AuthState";
 import type { CheckedPasskey } from "./bindings/CheckedPasskey";
+import type { EmailSignIn as EmailSignInInput } from "./bindings/EmailSignIn";
+import { Switch } from "./switch";
 import type { PasskeyCheck } from "./bindings/PasskeyCheck";
 import { aaguidOf, createPasskey, getPasskey, isAlreadyThere, madeOnPhone } from "./passkey";
 import { useShell } from "./shell-state";
@@ -43,6 +46,7 @@ export function AccountSettings({
         <h3>Passkeys</h3>
         <LimitedNote />
         <Passkeys domain={passkeys} />
+        <EmailSignIn />
       </section>
       <section>
         <h3>Sign-ins</h3>
@@ -292,6 +296,39 @@ function Passkeys({ domain }: { domain: string | null }) {
           </p>
         )}
       </form>
+    </div>
+  );
+}
+
+/**
+ * Whether a sign-in may be approved by email, on a server that sends it
+ * (`plans/sign-in-anywhere.md`, piece 5). Changing it takes a full login.
+ */
+function EmailSignIn() {
+  const [auth, reload] = useLoad<AuthState>("/auth");
+  const [error, setError] = useState<string | null>(null);
+  if (auth.status !== "ready" || auth.data.email_sign_in === null) return null;
+  async function set(on: boolean) {
+    setError(null);
+    try {
+      const input: EmailSignInInput = { on };
+      await api<void>("/me/email-sign-in", json("PUT", input));
+      reload();
+    } catch (cause) {
+      setError(errorText(cause));
+    }
+  }
+  return (
+    <div className="stack">
+      <Switch checked={auth.data.email_sign_in} onChange={(on) => void set(on)}>
+        Sign in by email
+      </Switch>
+      <p className="muted small">When no passkey is at hand, an emailed link lets you in.</p>
+      {error !== null && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
     </div>
   );
 }

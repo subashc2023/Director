@@ -3357,6 +3357,45 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
+    /// On a server that sends mail, adding or removing a passkey tells the account by email.
+    #[tokio::test]
+    async fn a_passkey_added_or_removed_is_told_by_email() {
+        let (app, _, stub) = app_with_mail();
+        let full = sign_up_as(&app, EMAIL).await;
+        add_passkey(&app, &full).await;
+        let headers = [("cookie", full.as_str())];
+        let (_, _, body) =
+            send_with(&app, Method::GET, "/api/me/passkeys", HOST, &headers, None).await;
+        let uri = format!("/api/me/passkeys/{}", json_of(&body)[0]["id"]);
+        let password = json!({ "password": PASSWORD });
+        let (status, _, _) =
+            send_with(&app, Method::DELETE, &uri, HOST, &headers, Some(password)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        // Sent in the background: within 10 s.
+        let subjects = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let sent = stub.messages().await;
+                if sent.len() == 2 {
+                    break sent;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            subjects[0]
+                .1
+                .contains("Subject: A passkey was added to Director")
+        );
+        assert!(
+            subjects[1]
+                .1
+                .contains("Subject: A passkey was removed from Director")
+        );
+        assert!(subjects[1].1.contains("Soft"), "names it");
+    }
+
     /// A login made with a passkey goes when the passkey does.
     #[tokio::test]
     async fn removing_a_passkey_signs_out_the_logins_it_made() {
