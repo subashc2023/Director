@@ -23,6 +23,7 @@ import { MessageRail } from "./message-rail";
 import { formatUsd } from "./money";
 import { providerReady, useShell, type ChatView, type ConfigPatch, type ToolPolicies } from "./shell-state";
 import { firstRunSteps, type FirstRunStep } from "./first-run";
+import { PasskeyNotes } from "./passkey-notes";
 import { PhoneNudge } from "./phone-nudge";
 import type { SettingsTab } from "./settings-dialog";
 import { HARNESS_LABELS, harnessOf } from "./harnesses";
@@ -709,6 +710,7 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
       <div className="chat chat-draft">
         {composer}
         <FirstRun />
+        <PasskeyNotes />
         <PhoneNudge />
       </div>
     );

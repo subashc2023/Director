@@ -13,7 +13,10 @@ import type { RemovePasskey } from "./bindings/RemovePasskey";
 import type { UpdateProfile } from "./bindings/UpdateProfile";
 import type { User } from "./bindings/User";
 import { errorText, Loaded, useLoad } from "./load";
-import { aaguidOf, createPasskey, isAlreadyThere, madeOnPhone } from "./passkey";
+import type { CheckedPasskey } from "./bindings/CheckedPasskey";
+import type { PasskeyCheck } from "./bindings/PasskeyCheck";
+import { aaguidOf, createPasskey, getPasskey, isAlreadyThere, madeOnPhone } from "./passkey";
+import { useShell } from "./shell-state";
 import { formatDateTime } from "./format";
 import { useSubmit, value } from "./form";
 
@@ -38,6 +41,7 @@ export function AccountSettings({
       </section>
       <section>
         <h3>Passkeys</h3>
+        <LimitedNote />
         <Passkeys domain={passkeys} />
       </section>
       <section>
@@ -292,8 +296,30 @@ function Passkeys({ domain }: { domain: string | null }) {
   );
 }
 
+/** On a limited login, why the security settings below refuse. */
+function LimitedNote() {
+  const { limited } = useShell();
+  if (!limited) return null;
+  return <p className="muted small">Signed in without a passkey here: security settings are locked.</p>;
+}
+
 function PasskeyRow({ passkey, onRemoved }: { passkey: PasskeyInfo; onRemoved: () => void }) {
   const [confirming, setConfirming] = useState(false);
+  const [keeping, setKeeping] = useState<string | null>(null);
+  /** Trusts this waiting passkey, with a tap of one already trusted. */
+  async function keep() {
+    setKeeping("Waiting for your passkey…");
+    try {
+      const check = await api<PasskeyCheck>("/me/passkey-check", { method: "POST" });
+      const credential = await getPasskey(check.options);
+      const input: CheckedPasskey = { check: check.check, credential };
+      await api<void>(`/me/passkeys/${encodeURIComponent(passkey.id)}/keep`, json("POST", input));
+      setKeeping(null);
+      onRemoved();
+    } catch (cause) {
+      setKeeping(cause instanceof DOMException ? "Not kept." : errorText(cause));
+    }
+  }
   const { pending, error, onSubmit } = useSubmit(async (form) => {
     const input: RemovePasskey = { password: value(form, "password") };
     await api<void>(`/me/passkeys/${encodeURIComponent(passkey.id)}`, json("DELETE", input));
@@ -304,7 +330,8 @@ function PasskeyRow({ passkey, onRemoved }: { passkey: PasskeyInfo; onRemoved: (
     <tr>
       <td>
         {passkey.name}
-        <span className="tag">{passkey.synced ? "Syncs" : "This device only"}</span>
+        <span className="tag">{passkey.waiting ? "Waiting" : passkey.synced ? "Syncs" : "This device only"}</span>
+        {passkey.added_how !== null && passkey.waiting && <div className="small">{passkey.added_how}</div>}
         <div className="muted small">
           {passkey.provider !== null && `${passkey.provider} · `}
           Added {formatDateTime(passkey.created_at)}
@@ -334,10 +361,18 @@ function PasskeyRow({ passkey, onRemoved }: { passkey: PasskeyInfo; onRemoved: (
             </p>
           </form>
         ) : (
-          <button type="button" onClick={() => setConfirming(true)}>
-            Remove
-          </button>
+          <div className="row">
+            {passkey.waiting && (
+              <button type="button" onClick={() => void keep()}>
+                Keep
+              </button>
+            )}
+            <button type="button" onClick={() => setConfirming(true)}>
+              Remove
+            </button>
+          </div>
         )}
+        {keeping !== null && <p className="muted small">{keeping}</p>}
         {error && (
           <p role="alert" className="error">
             {error}

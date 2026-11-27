@@ -1,12 +1,15 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Form, Link, redirect, useNavigate, useNavigation } from "react-router";
-import { api, json } from "../api";
+import { api, ApiError, json } from "../api";
 import { formText, refusal, safeNext } from "../auth";
+import type { AskApproval } from "../bindings/AskApproval";
+import type { AskedApproval } from "../bindings/AskedApproval";
 import type { AuthState } from "../bindings/AuthState";
 import type { SignIn } from "../bindings/SignIn";
 import type { SignInAnswer } from "../bindings/SignInAnswer";
 import type { SignInPasskey } from "../bindings/SignInPasskey";
 import type { User } from "../bindings/User";
+import type { WaitApproval } from "../bindings/WaitApproval";
 import { errorText } from "../load";
 import { getPasskey } from "../passkey";
 import { deviceKind, passkeyHelp } from "../passkey-help";
@@ -17,7 +20,7 @@ export async function clientLoader({ request }: Route.ClientLoaderArgs) {
   const auth = await api<AuthState>("/auth");
   if (auth.needs_setup) throw redirect("/setup");
   if (auth.user !== null) throw redirect(next);
-  return { next, signUpOpen: auth.sign_up_open, resume: savedAttempt() };
+  return { next, signUpOpen: auth.sign_up_open, resume: savedAttempt(), asked: savedRequest() };
 }
 
 /** The password; for an account with passkeys, its answer is the passkey step instead. */
@@ -67,11 +70,37 @@ function forgetAttempt() {
   sessionStorage.removeItem(SAVED);
 }
 
+/** Where a request waiting for approval is kept across a reload, as the attempt is. */
+const ASKED = "director.signin.asked";
+/** Just under the daemon's 15 minutes for a request. */
+const ASKED_FOR_MS = 14 * 60 * 1000;
+
+function saveRequest(asked: AskedApproval) {
+  sessionStorage.setItem(ASKED, JSON.stringify({ asked, saved: Date.now() }));
+}
+
+function savedRequest(): AskedApproval | null {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(ASKED) ?? "null") as { asked: AskedApproval; saved: number } | null;
+    if (saved !== null && Date.now() - saved.saved < ASKED_FOR_MS) return saved.asked;
+  } catch {
+    // Unreadable: start over.
+  }
+  forgetRequest();
+  return null;
+}
+
+function forgetRequest() {
+  sessionStorage.removeItem(ASKED);
+}
+
 export default function SignInPage({ loaderData, actionData }: Route.ComponentProps) {
   const busy = useNavigation().state !== "idle";
   const passkey =
     actionData !== undefined && "passkey" in actionData ? (actionData.passkey ?? null) : loaderData.resume;
-  if (passkey !== null) return <PasskeyStep attempt={passkey} next={loaderData.next} />;
+  const [asked, setAsked] = useState<AskedApproval | null>(loaderData.asked);
+  if (asked !== null) return <WaitingStep asked={asked} next={loaderData.next} />;
+  if (passkey !== null) return <PasskeyStep attempt={passkey} next={loaderData.next} onAsked={setAsked} />;
   return (
     <main className="auth">
       <Form method="post" className="card">
@@ -106,7 +135,15 @@ export default function SignInPage({ loaderData, actionData }: Route.ComponentPr
  * account's providers on this device, and Try again asks once more. An answer the daemon
  * refuses spends the attempt, and the user starts over.
  */
-function PasskeyStep({ attempt, next }: { attempt: PasskeyAttempt; next: string }) {
+function PasskeyStep({
+  attempt,
+  next,
+  onAsked,
+}: {
+  attempt: PasskeyAttempt;
+  next: string;
+  onAsked: (asked: AskedApproval) => void;
+}) {
   const navigate = useNavigate();
   const [busy, setBusy] = useState(false);
   const [stuck, setStuck] = useState(false);
@@ -133,6 +170,21 @@ function PasskeyStep({ attempt, next }: { attempt: PasskeyAttempt; next: string 
     }
     forgetAttempt();
     void navigate(next);
+  }
+  /** Asks a signed-in device to let this one in, in place of the passkey (piece 4). */
+  async function askDevice() {
+    setBusy(true);
+    setError(null);
+    try {
+      const input: AskApproval = { attempt: attempt.attempt, by: "device" };
+      const asked = await api<AskedApproval>("/auth/signin/approval", json("POST", input));
+      forgetAttempt();
+      saveRequest(asked);
+      onAsked(asked);
+    } catch (cause) {
+      setError(errorText(cause));
+      setBusy(false);
+    }
   }
   const help = stuck ? passkeyHelp(attempt.providers, deviceKind(navigator.userAgent, navigator.maxTouchPoints)) : [];
   return (
@@ -165,7 +217,77 @@ function PasskeyStep({ attempt, next }: { attempt: PasskeyAttempt; next: string 
             {busy ? "Waiting for your passkey…" : stuck ? "Try again" : "Continue with passkey"}
           </button>
         )}
+        {error === null && attempt.approve && (
+          <button type="button" disabled={busy} onClick={() => void askDevice()}>
+            Approve on another device
+          </button>
+        )}
         <Link to={`/signin?next=${encodeURIComponent(next)}`} reloadDocument onClick={forgetAttempt}>
+          Start over
+        </Link>
+      </div>
+    </main>
+  );
+}
+
+/**
+ * Waiting for a signed-in device to approve: the number to pick there, while the page long-polls
+ * (up to 25 seconds a call). Approved, it signs in with a limited login; denied or expired, it
+ * says so. The request is kept across a reload.
+ */
+function WaitingStep({ asked, next }: { asked: AskedApproval; next: string }) {
+  const navigate = useNavigate();
+  const [ended, setEnded] = useState<string | null>(null);
+  useEffect(() => {
+    let stopped = false;
+    async function poll() {
+      const input: WaitApproval = { request: asked.request };
+      while (!stopped) {
+        try {
+          const answer = await api<User | Record<string, never>>(
+            "/auth/signin/approval/wait",
+            json("POST", input),
+            40_000,
+          );
+          if ("id" in answer) {
+            forgetRequest();
+            void navigate(next);
+            return;
+          }
+        } catch (cause) {
+          if (cause instanceof ApiError) {
+            forgetRequest();
+            setEnded(cause.status === 410 ? "Denied, or too late. If that wasn't you, someone has your password." : errorText(cause));
+            return;
+          }
+          // No answer: the phone slept, or the network dropped. Ask again shortly.
+          await new Promise((resume) => setTimeout(resume, 2000));
+        }
+      }
+    }
+    void poll();
+    return () => {
+      stopped = true;
+    };
+  }, [asked, navigate, next]);
+  return (
+    <main className="auth">
+      <div className="card">
+        <h1>Sign in to Director</h1>
+        {ended === null ? (
+          <>
+            <p className="muted">On a signed-in device, pick</p>
+            <p className="approval-number" aria-live="polite">
+              {asked.number}
+            </p>
+            <p className="muted small">Waiting…</p>
+          </>
+        ) : (
+          <p role="alert" className="error">
+            {ended}
+          </p>
+        )}
+        <Link to={`/signin?next=${encodeURIComponent(next)}`} reloadDocument onClick={forgetRequest}>
           Start over
         </Link>
       </div>

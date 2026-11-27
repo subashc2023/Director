@@ -35,12 +35,12 @@ function hide() {
  * otherwise opens Settings → Account, which asks for it.
  */
 export function PhoneNudge() {
-  const { setSettings } = useShell();
+  const { limited, setSettings } = useShell();
   const [passkeys, reload] = useLoad<PasskeyInfo[]>("/me/passkeys");
   const [closed, setClosed] = useState(hidden);
   const [busy, setBusy] = useState(false);
   const [said, setSaid] = useState<string | null>(null);
-  if (closed || deviceKind(navigator.userAgent, navigator.maxTouchPoints) !== "computer") return null;
+  if (closed || limited || deviceKind(navigator.userAgent, navigator.maxTouchPoints) !== "computer") return null;
   if (passkeys.status !== "ready" || passkeys.data.length === 0) return null;
   if (said === null && passkeys.data.some((passkey) => passkey.on_phone)) return null;
 

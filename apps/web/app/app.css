@@ -4184,3 +4184,12 @@ a.file-chip:hover {
     grid-column: 1 / -1;
   }
 }
+
+/* The number a sign-in waiting for approval shows, to pick on a signed-in device. */
+.approval-number {
+  margin: 0;
+  font-size: calc(var(--text-2xl) * 2);
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-align: center;
+}
