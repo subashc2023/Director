@@ -40,6 +40,8 @@ mod poison;
 mod pricing;
 mod providers;
 mod public_limit;
+#[expect(dead_code, reason = "sent from in step 3 of plans/notifications.md")]
+mod push;
 mod relay;
 mod secret;
 mod sentinel;
