@@ -196,7 +196,7 @@ export const ACCENTS: readonly Accent[] = [
  * and from each other: a project never looks like the accent or like a state.
  */
 const HUES: Record<ThemeMode, readonly string[]> = {
-  light: ["#2563eb", "#9333ea", "#db2777", "#a16207", "#0b877c", "#7c4a1e"],
+  light: ["#2563eb", "#9333ea", "#c72da2", "#a16207", "#0b877c", "#7c4a1e"],
   dark: ["#60a5fa", "#c084fc", "#f9a8d4", "#fdba74", "#bef264", "#99f6e4"],
 };
 /** In OKLab, where black to white is about 1: closer than this, two colours read as one. */
