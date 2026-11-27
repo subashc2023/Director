@@ -35,6 +35,7 @@
   --team-side-2: 400fr;
   --team-stack-1: 500fr;
   --team-stack-2: 500fr;
+  --team-timeline-h: 42%;
   /* The account corner's circle, centred in its square. */
   --avatar: 2.25rem;
   /*
@@ -3638,8 +3639,8 @@ a.file-chip:hover {
 /*
  * The team page (team-view.tsx, routes/team.tsx): the timeline on top; below, the agents as cards
  * over the chosen agent's chat, then Tasks, then Events, a column each. A narrow page puts Tasks
- * over Events. Dividers (team-dividers.tsx) share out the room below the timeline; the least sizes
- * here mirror theirs.
+ * over Events. Dividers (team-dividers.tsx) set the timeline's height and share out the room below;
+ * the least sizes here mirror theirs.
  */
 
 .team-page {
@@ -3751,6 +3752,12 @@ a.file-chip:hover {
   align-self: start;
 }
 
+/* Under the timeline, a flex item taking no height. */
+.split-timeline {
+  flex: none;
+  margin-bottom: calc(1px - var(--space-3));
+}
+
 .split:is(.split-teamSide-0, .split-teamStack-0) {
   display: none;
 }
@@ -3803,7 +3810,7 @@ a.file-chip:hover {
   display: flex;
   flex: none;
   flex-direction: column;
-  max-height: 42%;
+  max-height: var(--team-timeline-h);
   min-width: 0;
   background: var(--surface);
   border-bottom: 1px solid var(--line);

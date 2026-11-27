@@ -1,13 +1,22 @@
 import type { KeyboardEvent, PointerEvent } from "react";
-import { previewTeamShares, setPrefs, type Prefs, type TeamSplit, usePrefs } from "./prefs";
+import {
+  clampTeamTimeline,
+  previewTeamShares,
+  previewTeamTimeline,
+  setPrefs,
+  TEAM_TIMELINE,
+  type Prefs,
+  type TeamSplit,
+  usePrefs,
+} from "./prefs";
 import { moveDivider, remPx, sharesOf, startDrag } from "./split";
 
 /**
- * The team page's dividers (routes/team.tsx), dragged as a sidebar's edge is: those between the
- * panes under the timeline share out the room. The arrow keys move a focused divider a rem at a
- * time, and Home and End as far as it goes. While dragging, only the CSS changes; the sizes are
- * stored when the drag ends. app.css shows the ones the page's layout has, and none on a phone,
- * where one panel shows at a time.
+ * The team page's dividers (routes/team.tsx), dragged as a sidebar's edge is: one under the
+ * timeline sets how tall it gets, and those between the panes below share out the room. The
+ * arrow keys move a focused divider a rem at a time, and Home and End as far as it goes. While
+ * dragging, only the CSS changes; the sizes are stored when the drag ends. app.css shows the ones
+ * the page's layout has, and none on a phone, where one panel shows at a time.
  */
 
 /** Each split's panes, in order; their least sizes in rem, which app.css mirrors; and its axis. */
@@ -82,6 +91,62 @@ export function PaneDivider({ split, at, label }: { split: TeamSplit; at: number
       aria-valuenow={position}
       tabIndex={0}
       className={`split split-${split}-${at}`}
+      onPointerDown={onPointerDown}
+      onKeyDown={onKeyDown}
+    />
+  );
+}
+
+/**
+ * The divider under the timeline. It sets the most of the page the timeline takes: a timeline
+ * with fewer rows stays as tall as they are.
+ */
+export function TimelineDivider() {
+  const share = usePrefs().teamTimeline;
+
+  /** The timeline's height on screen and the page's, in px. */
+  function measure(divider: HTMLElement) {
+    const page = divider.closest(".team-page");
+    const timeline = page?.querySelector(".team-timeline");
+    if (page == null || timeline == null) throw new Error("No timeline above the divider");
+    return { shown: timeline.getBoundingClientRect().height, page: page.getBoundingClientRect().height };
+  }
+
+  function onPointerDown(event: PointerEvent<HTMLDivElement>) {
+    const { shown, page } = measure(event.currentTarget);
+    let next = share;
+    startDrag(
+      event,
+      "y",
+      (dy) => {
+        next = clampTeamTimeline((shown + dy) / page);
+        previewTeamTimeline(next);
+      },
+      () => setPrefs({ teamTimeline: next }),
+    );
+  }
+
+  function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    const step = keyStep(event.key, "y");
+    if (step === null) return;
+    event.preventDefault();
+    const { shown, page } = measure(event.currentTarget);
+    // From what shows: a short timeline is under its share.
+    const from = Math.min(share, shown / page);
+    setPrefs({ teamTimeline: clampTeamTimeline(from + step / page) });
+  }
+
+  return (
+    <div
+      role="separator"
+      aria-orientation="horizontal"
+      aria-label="Resize the timeline"
+      aria-valuemin={Math.round(TEAM_TIMELINE.min * 100)}
+      aria-valuemax={Math.round(TEAM_TIMELINE.max * 100)}
+      aria-valuenow={Math.round(share * 100)}
+      aria-valuetext={`${Math.round(share * 100)}%`}
+      tabIndex={0}
+      className="split split-timeline"
       onPointerDown={onPointerDown}
       onKeyDown={onKeyDown}
     />

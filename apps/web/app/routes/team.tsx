@@ -6,7 +6,7 @@ import { rootOf } from "../chat-groups";
 import { Conversation } from "../conversation";
 import { RouteError } from "../load";
 import { useShell } from "../shell-state";
-import { PaneDivider } from "../team-dividers";
+import { PaneDivider, TimelineDivider } from "../team-dividers";
 import { Segmented, TeamCards, TeamEvents, TeamTasks, TeamTimeline } from "../team-view";
 import { useTeam, type TeamWindow } from "../team-stream";
 import type { Route } from "./+types/team";
@@ -62,7 +62,10 @@ export default function Team({ loaderData }: Route.ComponentProps) {
           </p>
         )
       ) : (
-        <TeamTimeline state={state} error={error} chosen={id} onChoose={choose} window={window} onWindow={setWindow} />
+        <>
+          <TeamTimeline state={state} error={error} chosen={id} onChoose={choose} window={window} onWindow={setWindow} />
+          <TimelineDivider />
+        </>
       )}
       <div className="team-lower">
         <div className="team-chat">

@@ -55,6 +55,8 @@ export interface Prefs {
   teamColumns: number[];
   teamSide: number[];
   teamStack: number[];
+  /** The most of the team page's height the timeline takes, as a share. */
+  teamTimeline: number;
 }
 
 export const CHAT_WIDTH = { min: 36, max: 96, step: 4 } as const;
@@ -65,6 +67,13 @@ export type Side = keyof typeof SIDEBAR_WIDTH;
 /** The team page's panes that share a row or a column, and the CSS variables app.css reads. */
 export const TEAM_SPLITS = { teamColumns: "team-cols", teamSide: "team-side", teamStack: "team-stack" } as const;
 export type TeamSplit = keyof typeof TEAM_SPLITS;
+/** How small and big dragging the divider under the team page's timeline can make it, as a share. */
+export const TEAM_TIMELINE = { min: 0.1, max: 0.85 } as const;
+
+/** `share` held to the timeline's bounds, to a thousandth. */
+export function clampTeamTimeline(share: number): number {
+  return Math.min(TEAM_TIMELINE.max, Math.max(TEAM_TIMELINE.min, Math.round(share * 1000) / 1000));
+}
 
 /** `rem` held to the side's bounds, to a hundredth of a rem. */
 export function clampSidebarWidth(side: Side, rem: number): number {
@@ -90,6 +99,7 @@ const DEFAULTS: Prefs = {
   teamColumns: [0.417, 0.25, 0.333],
   teamSide: [0.6, 0.4],
   teamStack: [0.5, 0.5],
+  teamTimeline: 0.42,
 };
 
 const STORAGE_KEY = "director.prefs";
@@ -159,6 +169,7 @@ function parse(text: string | null): Prefs {
     teamColumns,
     teamSide,
     teamStack,
+    teamTimeline,
   } = stored;
   return {
     theme: isTheme(theme) ? theme : DEFAULTS.theme,
@@ -180,6 +191,10 @@ function parse(text: string | null): Prefs {
     teamColumns: readShares(teamColumns, DEFAULTS.teamColumns),
     teamSide: readShares(teamSide, DEFAULTS.teamSide),
     teamStack: readShares(teamStack, DEFAULTS.teamStack),
+    teamTimeline:
+      typeof teamTimeline === "number" && teamTimeline >= TEAM_TIMELINE.min && teamTimeline <= TEAM_TIMELINE.max
+        ? teamTimeline
+        : DEFAULTS.teamTimeline,
   };
 }
 
@@ -239,6 +254,7 @@ function apply(prefs: Prefs) {
   previewSidebarWidth("left", prefs.leftWidth);
   previewSidebarWidth("right", prefs.rightWidth);
   for (const split of Object.keys(TEAM_SPLITS) as TeamSplit[]) previewTeamShares(split, prefs[split]);
+  previewTeamTimeline(prefs.teamTimeline);
 }
 
 /**
@@ -257,6 +273,11 @@ export function previewTeamShares(split: TeamSplit, shares: readonly number[]) {
   shares.forEach((share, at) => {
     document.documentElement.style.setProperty(`--${TEAM_SPLITS[split]}-${at + 1}`, `${Math.round(share * 1000)}fr`);
   });
+}
+
+/** Shows the team page's timeline taking at most `share` of it, without storing it. */
+export function previewTeamTimeline(share: number) {
+  document.documentElement.style.setProperty("--team-timeline-h", `${Math.round(share * 1000) / 10}%`);
 }
 
 // Runs when the app's first module loads, before React renders, so the right theme is in place
