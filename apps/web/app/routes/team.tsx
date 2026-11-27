@@ -6,6 +6,7 @@ import { rootOf } from "../chat-groups";
 import { Conversation } from "../conversation";
 import { RouteError } from "../load";
 import { useShell } from "../shell-state";
+import { PaneDivider, TimelineDivider } from "../team-dividers";
 import { Segmented, TeamCards, TeamEvents, TeamTasks, TeamTimeline } from "../team-view";
 import { useTeam, type TeamWindow } from "../team-stream";
 import type { Route } from "./+types/team";
@@ -28,8 +29,9 @@ const PANELS: readonly { id: Panel; text: string }[] = [
 /**
  * The team view (`plans/team-view.md`, Part 2): the tree agent `:id` is in, from its root, with
  * `:id` chosen. The timeline on top; below, the agents as cards over the chosen agent's chat, then
- * Tasks, then Events. Choosing an agent opens its `/team/:id`; this page stays the same route, so
- * the team keeps its stream and only the chat changes.
+ * Tasks, then Events, with dividers between them to drag. Choosing an agent opens its
+ * `/team/:id`; this page stays the same route, so the team keeps its stream and only the chat
+ * changes.
  */
 export default function Team({ loaderData }: Route.ComponentProps) {
   const id = loaderData.session.id;
@@ -60,7 +62,10 @@ export default function Team({ loaderData }: Route.ComponentProps) {
           </p>
         )
       ) : (
-        <TeamTimeline state={state} error={error} chosen={id} onChoose={choose} window={window} onWindow={setWindow} />
+        <>
+          <TeamTimeline state={state} error={error} chosen={id} onChoose={choose} window={window} onWindow={setWindow} />
+          <TimelineDivider />
+        </>
       )}
       <div className="team-lower">
         <div className="team-chat">
@@ -69,6 +74,14 @@ export default function Team({ loaderData }: Route.ComponentProps) {
         </div>
         {state !== null && <TeamTasks state={state} />}
         {state !== null && <TeamEvents state={state} chosen={id} onChoose={choose} />}
+        {state !== null && (
+          <>
+            <PaneDivider split="teamColumns" at={0} label="Resize Chat and Tasks" />
+            <PaneDivider split="teamColumns" at={1} label="Resize Tasks and Events" />
+            <PaneDivider split="teamSide" at={0} label="Resize Chat" />
+            <PaneDivider split="teamStack" at={0} label="Resize Tasks and Events" />
+          </>
+        )}
       </div>
     </div>
   );
