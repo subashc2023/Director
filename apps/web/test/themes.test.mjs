@@ -7,6 +7,7 @@ import { cssProblems, themeProblems } from "../app/theme-check.ts";
 
 const LAYOUT_VARS = [
   ...["bar", "chat-width", "left-w", "right-w", "left-open-w", "right-open-w", "left-phone-w", "avatar", "table-bg"],
+  ...["cols-1", "cols-2", "cols-3", "side-1", "side-2", "stack-1", "stack-2"].map((name) => `team-${name}`),
   ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((step) => `space-${step}`),
   ...["xs", "sm", "md", "lg", "xl", "2xl"].map((size) => `text-${size}`),
 ];

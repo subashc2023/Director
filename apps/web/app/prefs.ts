@@ -8,11 +8,12 @@ import {
   themeTokens,
   type ThemeMode,
 } from "./themes";
+import { readShares } from "./split";
 
 /**
  * Per-device preferences, kept in localStorage: the theme, how tool calls and the user's own
  * messages show, the chat width, which sidebars are open, how wide, which right-hand tab is
- * showing, and which chat groups are folded.
+ * showing, which chat groups are folded, and how the team page's panes share it.
  * Storage can be blocked or hold junk, so every read and write is guarded and falls back to the
  * defaults.
  */
@@ -47,12 +48,23 @@ export interface Prefs {
   rightTab: RightTab;
   /** The keys of the chat list's folded groups (`chat-groups.ts`). */
   collapsed: string[];
+  /**
+   * Shares of the team page's lower half (team-dividers.tsx): Chat, Tasks and Events side by
+   * side; on a narrower page, Chat and the column beside it, and Tasks and Events in that column.
+   */
+  teamColumns: number[];
+  teamSide: number[];
+  teamStack: number[];
 }
 
 export const CHAT_WIDTH = { min: 36, max: 96, step: 4 } as const;
 /** In rem: how narrow and wide dragging an expanded sidebar's edge can make it. */
 export const SIDEBAR_WIDTH = { left: { min: 12, max: 32 }, right: { min: 16, max: 48 } } as const;
 export type Side = keyof typeof SIDEBAR_WIDTH;
+
+/** The team page's panes that share a row or a column, and the CSS variables app.css reads. */
+export const TEAM_SPLITS = { teamColumns: "team-cols", teamSide: "team-side", teamStack: "team-stack" } as const;
+export type TeamSplit = keyof typeof TEAM_SPLITS;
 
 /** `rem` held to the side's bounds, to a hundredth of a rem. */
 export function clampSidebarWidth(side: Side, rem: number): number {
@@ -74,6 +86,10 @@ const DEFAULTS: Prefs = {
   rightWidth: 24,
   rightTab: "config",
   collapsed: ["archived"],
+  // Mirrors app.css's defaults.
+  teamColumns: [0.417, 0.25, 0.333],
+  teamSide: [0.6, 0.4],
+  teamStack: [0.5, 0.5],
 };
 
 const STORAGE_KEY = "director.prefs";
@@ -140,6 +156,9 @@ function parse(text: string | null): Prefs {
     rightWidth,
     rightTab,
     collapsed,
+    teamColumns,
+    teamSide,
+    teamStack,
   } = stored;
   return {
     theme: isTheme(theme) ? theme : DEFAULTS.theme,
@@ -158,6 +177,9 @@ function parse(text: string | null): Prefs {
     rightWidth: isSidebarWidth("right", rightWidth) ? rightWidth : DEFAULTS.rightWidth,
     rightTab: isRightTab(rightTab) ? rightTab : DEFAULTS.rightTab,
     collapsed: isKeys(collapsed) ? collapsed : DEFAULTS.collapsed,
+    teamColumns: readShares(teamColumns, DEFAULTS.teamColumns),
+    teamSide: readShares(teamSide, DEFAULTS.teamSide),
+    teamStack: readShares(teamStack, DEFAULTS.teamStack),
   };
 }
 
@@ -193,7 +215,8 @@ export function shownMode(theme: Theme): ThemeMode {
 }
 
 /**
- * Puts the theme's colour tokens, the style choices, the chat width and the sidebar widths on
+ * Puts the theme's colour tokens, the style choices, the chat width, the sidebar widths and the
+ * team page's shares on
  * <html>, where app.css reads them. (Set through the CSSOM, which the Content-Security-Policy allows, unlike a style
  * attribute.) Until this runs, app.css falls back to the browser's own Canvas colours, and its
  * defaults stand in for the style choices.
@@ -215,6 +238,7 @@ function apply(prefs: Prefs) {
   root.style.setProperty("--chat-width", `${prefs.chatWidth}rem`);
   previewSidebarWidth("left", prefs.leftWidth);
   previewSidebarWidth("right", prefs.rightWidth);
+  for (const split of Object.keys(TEAM_SPLITS) as TeamSplit[]) previewTeamShares(split, prefs[split]);
 }
 
 /**
@@ -223,6 +247,16 @@ function apply(prefs: Prefs) {
  */
 export function previewSidebarWidth(side: Side, rem: number) {
   document.documentElement.style.setProperty(`--${side}-open-w`, `${rem}rem`);
+}
+
+/**
+ * Shows the team page's panes in `shares` without storing them, as `previewSidebarWidth` does. In
+ * thousandths: grid tracks whose fr add up to under 1, as rounded shares can, leave a gap.
+ */
+export function previewTeamShares(split: TeamSplit, shares: readonly number[]) {
+  shares.forEach((share, at) => {
+    document.documentElement.style.setProperty(`--${TEAM_SPLITS[split]}-${at + 1}`, `${Math.round(share * 1000)}fr`);
+  });
 }
 
 // Runs when the app's first module loads, before React renders, so the right theme is in place

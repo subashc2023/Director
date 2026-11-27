@@ -1,9 +1,9 @@
 import type { PointerEvent as ReactPointerEvent } from "react";
 
 /**
- * Dividers that resize the panes beside them, such as a sidebar's edge (routes/shell.tsx). Panes
- * that share a row or a column keep their sizes as shares of it, so they keep their proportions
- * as the window changes.
+ * Dividers that resize the panes beside them: a sidebar's edge (routes/shell.tsx) and the team
+ * page's dividers (team-dividers.tsx). Panes that share a row or a column keep their sizes as
+ * shares of it, so they keep their proportions as the window changes.
  */
 
 /** In px, how big a rem is on this page. */
