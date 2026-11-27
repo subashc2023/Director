@@ -1494,6 +1494,10 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX logins_passkey ON logins (passkey_id) WHERE passkey_id IS NOT NULL;
     ALTER TABLE passkeys ADD COLUMN waiting_since TEXT;
     ALTER TABLE passkeys ADD COLUMN added_how TEXT;",
+    // 65: whether an account may sign in by approving an email (`plans/sign-in-anywhere.md`,
+    // piece 5), on a server that sends mail. On unless its owner turns it off. Only adds.
+    "ALTER TABLE users ADD COLUMN email_sign_in INTEGER NOT NULL DEFAULT 1
+        CHECK (email_sign_in IN (0, 1));",
 ];
 
 /// The schema version this build writes: the number of migrations.

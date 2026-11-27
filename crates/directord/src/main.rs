@@ -311,12 +311,19 @@ async fn run() -> Result<(), BoxError> {
         machines: Arc::clone(&machines),
         requests: Arc::clone(&requests),
     };
-    let auth = Arc::new(auth::Auth::new(
-        db.clone(),
-        Arc::clone(&keys),
-        accounts,
-        passkeys::Passkeys::new(public_url.as_ref().map(|url| url.origin())),
-    ));
+    let mailer = mail::Mailer::from_env(public_url.as_ref().map(|url| url.origin()))?;
+    if mailer.is_some() {
+        tracing::info!("sends mail: sign-ins may be approved by email");
+    }
+    let auth = Arc::new(
+        auth::Auth::new(
+            db.clone(),
+            Arc::clone(&keys),
+            accounts,
+            passkeys::Passkeys::new(public_url.as_ref().map(|url| url.origin())),
+        )
+        .with_mailer(mailer),
+    );
     let app = http::router(
         http::AppState {
             auth: Arc::clone(&auth),

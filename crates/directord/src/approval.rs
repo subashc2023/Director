@@ -4,6 +4,11 @@
 //! trusted passkey, and the waiting browser gets a limited login (`auth::LoginHow::Device`). The
 //! wrong number, or Deny, ends the request and counts as a failed sign-in.
 //!
+//! By email (piece 5), on a server that sends mail: the account gets a link that works once, and
+//! whoever opens it picks the number among three; opened in the browser that's waiting, which a
+//! cookie marks, it needs no number and signs that browser in (`auth::LoginHow::Email`). At most
+//! 5 such emails per account an hour.
+//!
 //! Requests live in memory, at most 3 waiting per account and 1024 in all, for 15 minutes each;
 //! a restart drops them. Approvers hear of them on `GET /api/me/events`, a stream that checks its
 //! login is still signed in and full whenever it sends.
@@ -17,7 +22,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 use futures_util::stream;
 use rusqlite::{Connection, OptionalExtension};
@@ -41,6 +46,10 @@ const MAX_WAITING_PER_ACCOUNT: usize = 3;
 const MAX_WAITING: usize = 1024;
 /// How long one `wait` holds before answering that the request still waits.
 const WAIT_UP_TO: Duration = Duration::from_secs(25);
+/// Sign-in emails one account may be sent in an hour.
+const MAX_EMAILS_PER_HOUR: usize = 5;
+/// The cookie that marks the browser waiting for an email's approval (`Auth::wait_cookie`).
+pub const WAIT_COOKIE: &str = "director_wait";
 /// How long since a full login was last used for it to count as one that may approve.
 const APPROVERS_SEEN_DAYS: u32 = 30;
 const EVENTS_KEEPALIVE: Duration = Duration::from_secs(15);
@@ -117,9 +126,55 @@ pub struct ApproveSignIn {
     pub credential: PublicKeyCredential,
 }
 
+/// `POST /api/auth/approve/look`.
+#[derive(Deserialize, TS)]
+#[ts(export)]
+#[serde(deny_unknown_fields)]
+pub struct LookLink {
+    /// The token in the email's link, after its `#`.
+    pub token: String,
+}
+
+/// A request, as its email's link shows it.
+#[derive(Serialize, TS)]
+#[ts(export)]
+pub struct LinkedRequest {
+    /// The device asking: "iPhone · Safari". `None`: unknown.
+    pub device: Option<String>,
+    /// The address it asks from. `None` without a public URL.
+    pub address: Option<String>,
+    /// Its number and two others, in no order.
+    pub numbers: [u8; 3],
+    /// This is the browser that asked: Approve needs no number.
+    pub same_browser: bool,
+}
+
+/// `POST /api/auth/approve`.
+#[derive(Deserialize, TS)]
+#[ts(export)]
+#[serde(deny_unknown_fields)]
+pub struct ApproveLink {
+    pub token: String,
+    /// The number picked; none needed in the browser that asked.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub number: Option<u8>,
+}
+
+/// The answer to `ApproveLink`.
+#[derive(Serialize, TS)]
+#[ts(export)]
+pub struct ApprovedLink {
+    /// This browser, the one that asked, is signed in now. Otherwise the asking browser signs
+    /// in as its wait ends.
+    pub signed_in: bool,
+}
+
 /// The requests waiting, and who to tell when they change.
 pub struct Requests {
     waiting: Mutex<HashMap<String, Request>>,
+    /// When each account was last sent sign-in emails, within the hour.
+    emails: Mutex<HashMap<i64, Vec<Instant>>>,
     /// The account whose requests changed, for `/api/me/events`.
     changed: broadcast::Sender<UserId>,
     /// Set at shutdown: waits answer at once, and event streams end.
@@ -135,6 +190,10 @@ struct Request {
     address: Option<String>,
     made: Instant,
     outcome: watch::Sender<Outcome>,
+    /// By email: the SHA-256 of its link's token, and of the cookie that marks the browser that
+    /// asked.
+    link: Option<String>,
+    browser: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,6 +218,8 @@ pub(crate) enum Waited {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Decision {
     Approve(u8),
+    /// From the browser that asked, through its email's link: no number needed.
+    ApproveHere,
     Deny,
 }
 
@@ -166,6 +227,7 @@ impl Default for Requests {
     fn default() -> Self {
         Self {
             waiting: Mutex::new(HashMap::new()),
+            emails: Mutex::new(HashMap::new()),
             changed: broadcast::channel(64).0,
             closed: watch::channel(false).0,
         }
@@ -184,8 +246,8 @@ impl Requests {
         &self,
         user: UserId,
         by: By,
-        device: Option<String>,
-        address: Option<String>,
+        (device, address): (Option<String>, Option<String>),
+        (link, browser): (Option<String>, Option<String>),
         now: Instant,
     ) -> Result<(String, u8), ApiError> {
         let mut waiting = self.lock();
@@ -219,6 +281,8 @@ impl Requests {
                 address,
                 made: now,
                 outcome: watch::channel(Outcome::Waiting).0,
+                link,
+                browser,
             },
         );
         drop(waiting);
@@ -268,7 +332,8 @@ impl Requests {
                     && now.duration_since(request.made) < LASTS
             })
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such sign-in request"))?;
-        let approved = decision == Decision::Approve(request.number);
+        let approved = matches!(decision, Decision::ApproveHere)
+            || decision == Decision::Approve(request.number);
         if approved {
             request.outcome.send_replace(Outcome::Approved);
         } else {
@@ -278,6 +343,55 @@ impl Requests {
         drop(waiting);
         let _ = self.changed.send(user);
         Ok(approved)
+    }
+
+    /// Counts a sign-in email to `user` at `now`: 429 past `MAX_EMAILS_PER_HOUR` in the hour.
+    fn take_email(&self, user: UserId, now: Instant) -> Result<(), ApiError> {
+        let mut emails = self
+            .emails
+            .lock()
+            .unwrap_or_else(|_| exit_on_poison("the sign-in emails lock"));
+        let hour = Duration::from_secs(60 * 60);
+        emails.retain(|_, sent| {
+            sent.retain(|at| now.duration_since(*at) < hour);
+            !sent.is_empty()
+        });
+        let sent = emails.entry(user.0).or_default();
+        if sent.len() >= MAX_EMAILS_PER_HOUR {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "5 sign-in emails went out this hour; try again later",
+            ));
+        }
+        sent.push(now);
+        Ok(())
+    }
+
+    /// The waiting request whose link's token hashes to `link`: its id, owner, and how it shows.
+    fn by_link(
+        &self,
+        link: &str,
+        now: Instant,
+    ) -> Option<(String, UserId, SignInRequest, Option<String>)> {
+        let waiting = self.lock();
+        let (id, request) = waiting.iter().find(|(_, request)| {
+            request.link.as_deref() == Some(link)
+                && request.outcome() == Outcome::Waiting
+                && now.duration_since(request.made) < LASTS
+        })?;
+        let shown = SignInRequest {
+            id: id.clone(),
+            device: request.device.clone(),
+            address: request.address.clone(),
+            numbers: request.numbers,
+            waited_secs: now.duration_since(request.made).as_secs(),
+        };
+        Some((id.clone(), request.user, shown, request.browser.clone()))
+    }
+
+    /// Ends a request whose email couldn't be sent.
+    fn drop_request(&self, id: &str) {
+        self.lock().remove(id);
     }
 
     /// Waits up to `up_to` for request `id` to be decided. An approval is collected once.
@@ -391,6 +505,9 @@ pub fn routes() -> Router<Arc<Auth>> {
     Router::new()
         .route("/auth/signin/approval", post(ask))
         .route("/auth/signin/approval/wait", post(wait))
+        .route("/auth/approve/look", post(look))
+        .route("/auth/approve", post(approve_link))
+        .route("/me/email-sign-in", put(set_email_sign_in))
         .route("/me/signin-requests", get(list))
         .route("/me/signin-requests/{id}/approve", post(approve))
         .route("/me/signin-requests/{id}/deny", post(deny))
@@ -405,20 +522,45 @@ async fn ask(
     State(auth): State<Arc<Auth>>,
     headers: HeaderMap,
     Json(input): Json<AskApproval>,
-) -> Result<(StatusCode, Json<AskedApproval>), ApiError> {
-    if input.by == By::Email {
-        return Err(ApiError::bad_request("this server doesn't send email"));
-    }
+) -> Result<Response, ApiError> {
     let user = auth
         .passkeys()
         .attempt_user(&input.attempt)
         .ok_or_else(passkeys::sign_in_refused)?;
-    if !auth.db().call(move |conn| may_approve(conn, user)).await? {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "no signed-in device can approve; use your passkey, or sign in another way",
-        ));
-    }
+    // Checked before the attempt is used, so a refusal leaves the passkey to try.
+    let to = match input.by {
+        By::Device => {
+            if !auth.db().call(move |conn| may_approve(conn, user)).await? {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "no signed-in device can approve; use your passkey, or sign in another way",
+                ));
+            }
+            None
+        }
+        By::Email => {
+            if auth.mailer().is_none() {
+                return Err(ApiError::bad_request("this server doesn't send email"));
+            }
+            let (email, on) = auth
+                .db()
+                .call(move |conn| {
+                    conn.query_row(
+                        "SELECT email, email_sign_in FROM users WHERE id = ?1",
+                        [user.0],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+                    )
+                })
+                .await?;
+            if !on {
+                return Err(ApiError::bad_request(
+                    "this account doesn't sign in by email",
+                ));
+            }
+            auth.requests().take_email(user, Instant::now())?;
+            Some(email)
+        }
+    };
     let user = auth
         .passkeys()
         .take_attempt(&input.attempt)
@@ -427,10 +569,210 @@ async fn ask(
         .as_deref()
         .and_then(device::label);
     let address = auth.client_address(&headers);
-    let (request, number) =
-        auth.requests()
-            .open(user, input.by, device, address, Instant::now())?;
-    Ok((StatusCode::CREATED, Json(AskedApproval { request, number })))
+    let (link, browser) = match &to {
+        Some(_) => (Some(auth::new_token()?), Some(auth::new_token()?)),
+        None => (None, None),
+    };
+    let hashes = (
+        link.as_ref().map(|(_, hash)| hash.clone()),
+        browser.as_ref().map(|(_, hash)| hash.clone()),
+    );
+    let (request, number) = auth.requests().open(
+        user,
+        input.by,
+        (device.clone(), address.clone()),
+        hashes,
+        Instant::now(),
+    )?;
+    let asked = Json(AskedApproval {
+        request: request.clone(),
+        number,
+    });
+    let (Some(to), Some((link, _)), Some((browser, _))) = (to, link, browser) else {
+        return Ok((StatusCode::CREATED, asked).into_response());
+    };
+    let mailer = auth.mailer().expect("checked above");
+    let body = sign_in_email(
+        device.as_deref(),
+        address.as_deref(),
+        &mailer.link(&format!("/approve#{link}")),
+    );
+    if let Err(err) = mailer.send(&to, "Sign in to Director?", body).await {
+        auth.requests().drop_request(&request);
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            format!("the email wasn't sent ({err}); use another way in"),
+        ));
+    }
+    let cookie = [(header::SET_COOKIE, auth.wait_cookie(&browser))];
+    Ok((StatusCode::CREATED, cookie, asked).into_response())
+}
+
+/// The email that approves a sign-in: who's asking, and the link.
+fn sign_in_email(device: Option<&str>, address: Option<&str>, link: &str) -> String {
+    let from = address
+        .map(|address| format!(" from {address}"))
+        .unwrap_or_default();
+    format!(
+        "Someone with your password is signing in to Director on {device}{from}.\n\n\
+         If it's you, open this link and pick the number that screen shows:\n{link}\n\n\
+         It works once, within 15 minutes.\n\n\
+         If it's not you, someone has your password: change it in Settings, Account.\n",
+        device = device.unwrap_or("an unknown device"),
+    )
+}
+
+/// `POST /api/auth/approve/look`: the request an email's link names, to show before approving.
+/// 404 when it's used, expired or unknown. Public, and limited per address: it tests a token.
+async fn look(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    Json(input): Json<LookLink>,
+) -> Result<Json<LinkedRequest>, ApiError> {
+    let link = auth::hash_token(&input.token);
+    let (_, _, shown, browser) = auth
+        .requests()
+        .by_link(&link, Instant::now())
+        .ok_or_else(link_gone)?;
+    Ok(Json(LinkedRequest {
+        device: shown.device,
+        address: shown.address,
+        numbers: shown.numbers,
+        same_browser: same_browser(&headers, browser.as_deref()),
+    }))
+}
+
+/// `POST /api/auth/approve`: approves the request an email's link names, once. In the browser
+/// that asked, with no number, and signs it in; elsewhere, with its number, and the asking
+/// browser signs in as its wait ends. The wrong number ends the request as a failed sign-in: 400.
+/// 404 when it's used, expired or unknown. Public, and limited per address.
+async fn approve_link(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    Json(input): Json<ApproveLink>,
+) -> Result<Response, ApiError> {
+    let link = auth::hash_token(&input.token);
+    let now = Instant::now();
+    let (id, user, _, browser) = auth.requests().by_link(&link, now).ok_or_else(link_gone)?;
+    let here = same_browser(&headers, browser.as_deref());
+    let decision = match (here, input.number) {
+        (true, _) => Decision::ApproveHere,
+        (false, Some(number)) => Decision::Approve(number),
+        (false, None) => {
+            return Err(ApiError::bad_request(
+                "pick the number the other screen shows",
+            ));
+        }
+    };
+    if !auth.requests().decide(user, &id, decision, now)? {
+        auth.record_failure_for(user).await?;
+        return Err(ApiError::bad_request(
+            "that's not its number, so the request is ended",
+        ));
+    }
+    if !here {
+        return Ok(Json(ApprovedLink { signed_in: false }).into_response());
+    }
+    // This browser asked: it signs in now, whether or not its waiting tab is still open.
+    match auth.requests().wait(&id, Duration::ZERO).await {
+        Waited::Approved(user, by) => {
+            let (cookie, _) = sign_in_approved(&auth, &headers, user, by).await?;
+            Ok((cookie, Json(ApprovedLink { signed_in: true })).into_response())
+        }
+        _ => Err(link_gone()),
+    }
+}
+
+fn link_gone() -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "this link was used, or is over 15 minutes old",
+    )
+}
+
+/// Whether the request carries the cookie whose SHA-256 is `browser`: the browser that asked.
+fn same_browser(headers: &HeaderMap, browser: Option<&str>) -> bool {
+    let Some(browser) = browser else {
+        return false;
+    };
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|pair| pair.trim().strip_prefix(WAIT_COOKIE)?.strip_prefix('='))
+        .any(|token| auth::hash_token(token) == browser)
+}
+
+/// Whether `user` allows signing in by email (`users.email_sign_in`).
+pub fn email_sign_in(conn: &Connection, user: UserId) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT email_sign_in FROM users WHERE id = ?1",
+        [user.0],
+        |row| row.get(0),
+    )
+    .optional()
+    .map(|on| on.unwrap_or(false))
+}
+
+/// `PUT /api/me/email-sign-in`.
+#[derive(Deserialize, TS)]
+#[ts(export)]
+#[serde(deny_unknown_fields)]
+pub struct EmailSignIn {
+    pub on: bool,
+}
+
+/// `PUT /api/me/email-sign-in`: whether the caller's account may sign in by approving an email.
+/// 204. 403 from a limited login.
+async fn set_email_sign_in(
+    State(auth): State<Arc<Auth>>,
+    Extension(user): Extension<UserId>,
+    Extension(caller): Extension<Caller>,
+    Json(input): Json<EmailSignIn>,
+) -> Result<StatusCode, ApiError> {
+    caller.require_full()?;
+    auth.db()
+        .call(move |conn| {
+            conn.execute(
+                "UPDATE users SET email_sign_in = ?2 WHERE id = ?1",
+                (user.0, input.on),
+            )
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Makes the limited login an approval gives `user` (`by`), from this request's browser: its
+/// cookie, and the user.
+async fn sign_in_approved(
+    auth: &Auth,
+    headers: &HeaderMap,
+    user: UserId,
+    by: By,
+) -> Result<([(header::HeaderName, String); 1], crate::auth::User), ApiError> {
+    let how = match by {
+        By::Device => LoginHow::Device,
+        By::Email => LoginHow::Email,
+    };
+    let (token, token_hash) = auth::new_token()?;
+    let user_agent = auth::user_agent(headers);
+    let signed_in = auth
+        .db()
+        .call(move |conn| {
+            let tx = conn.transaction()?;
+            auth::insert_login(&tx, user.0, &token_hash, user_agent.as_deref(), how)?;
+            let user = auth::user_by_id(&tx, user.0)?;
+            tx.commit()?;
+            Ok(user)
+        })
+        .await?
+        .ok_or_else(passkeys::sign_in_refused)?;
+    tracing::info!(user_id = signed_in.id, ?by, "signed in by approval");
+    Ok((
+        [(header::SET_COOKIE, auth.limited_cookie(&token))],
+        signed_in,
+    ))
 }
 
 /// `POST /api/auth/signin/approval/wait`: waits up to 25 seconds for the request's approval.
@@ -453,25 +795,7 @@ async fn wait(
             ));
         }
     };
-    let how = match by {
-        By::Device => LoginHow::Device,
-        By::Email => LoginHow::Email,
-    };
-    let (token, token_hash) = auth::new_token()?;
-    let user_agent = auth::user_agent(&headers);
-    let signed_in = auth
-        .db()
-        .call(move |conn| {
-            let tx = conn.transaction()?;
-            auth::insert_login(&tx, user.0, &token_hash, user_agent.as_deref(), how)?;
-            let user = auth::user_by_id(&tx, user.0)?;
-            tx.commit()?;
-            Ok(user)
-        })
-        .await?
-        .ok_or_else(passkeys::sign_in_refused)?;
-    tracing::info!(user_id = signed_in.id, ?by, "signed in by approval");
-    let cookie = [(header::SET_COOKIE, auth.limited_cookie(&token))];
+    let (cookie, signed_in) = sign_in_approved(&auth, &headers, user, by).await?;
     Ok((cookie, Json(signed_in)).into_response())
 }
 
@@ -656,24 +980,44 @@ mod tests {
         let (ann, bob) = (UserId(1), UserId(2));
         let start = Instant::now();
         for _ in 0..3 {
-            requests.open(ann, By::Device, None, None, start).unwrap();
+            requests
+                .open(ann, By::Device, (None, None), (None, None), start)
+                .unwrap();
         }
         let full = requests
-            .open(ann, By::Device, None, None, start)
+            .open(ann, By::Device, (None, None), (None, None), start)
             .unwrap_err();
         assert_eq!(
             axum::response::IntoResponse::into_response(full).status(),
             StatusCode::TOO_MANY_REQUESTS
         );
         // Another account's are its own; and expired ones make room.
-        assert!(requests.open(bob, By::Device, None, None, start).is_ok());
+        assert!(
+            requests
+                .open(bob, By::Device, (None, None), (None, None), start)
+                .is_ok()
+        );
         assert_eq!(requests.pending(ann, start).len(), 3);
         assert!(
             requests
-                .open(ann, By::Device, None, None, start + LASTS)
+                .open(ann, By::Device, (None, None), (None, None), start + LASTS)
                 .is_ok()
         );
         assert_eq!(requests.pending(ann, start + LASTS).len(), 1);
+    }
+
+    #[test]
+    fn an_account_is_sent_five_sign_in_emails_an_hour_at_most() {
+        let requests = Requests::default();
+        let (ann, bob) = (UserId(1), UserId(2));
+        let start = Instant::now();
+        for _ in 0..MAX_EMAILS_PER_HOUR {
+            requests.take_email(ann, start).unwrap();
+        }
+        assert!(requests.take_email(ann, start).is_err());
+        assert!(requests.take_email(bob, start).is_ok());
+        let later = start + Duration::from_secs(60 * 60);
+        assert!(requests.take_email(ann, later).is_ok());
     }
 
     #[test]
@@ -681,7 +1025,9 @@ mod tests {
         let requests = Requests::default();
         let (ann, bob) = (UserId(1), UserId(2));
         let now = Instant::now();
-        let (id, number) = requests.open(ann, By::Device, None, None, now).unwrap();
+        let (id, number) = requests
+            .open(ann, By::Device, (None, None), (None, None), now)
+            .unwrap();
         let wrong = (10..=99).find(|n| *n != number).unwrap();
         assert!(
             requests
@@ -700,7 +1046,9 @@ mod tests {
                 .is_err()
         );
         assert!(requests.pending(ann, now).is_empty());
-        let (id, number) = requests.open(ann, By::Device, None, None, now).unwrap();
+        let (id, number) = requests
+            .open(ann, By::Device, (None, None), (None, None), now)
+            .unwrap();
         assert!(
             requests
                 .decide(ann, &id, Decision::Approve(number), now)
@@ -717,7 +1065,7 @@ mod tests {
         let requests = Arc::new(Requests::default());
         let ann = UserId(1);
         let (id, number) = requests
-            .open(ann, By::Device, None, None, Instant::now())
+            .open(ann, By::Device, (None, None), (None, None), Instant::now())
             .unwrap();
         // Nothing decided: it says so after the time asked.
         let short = Duration::from_millis(20);
@@ -743,14 +1091,14 @@ mod tests {
 
         // Denied, it's gone; and a closed server answers a wait at once.
         let (denied, _) = requests
-            .open(ann, By::Device, None, None, Instant::now())
+            .open(ann, By::Device, (None, None), (None, None), Instant::now())
             .unwrap();
         requests
             .decide(ann, &denied, Decision::Deny, Instant::now())
             .unwrap();
         assert_eq!(requests.wait(&denied, short).await, Waited::Gone);
         let (open, _) = requests
-            .open(ann, By::Device, None, None, Instant::now())
+            .open(ann, By::Device, (None, None), (None, None), Instant::now())
             .unwrap();
         requests.close();
         let waited = tokio::time::timeout(

@@ -14,4 +14,9 @@ providers: Array<string>,
  * A full login used in the last 30 days may approve this sign-in instead
  * (`POST /api/auth/signin/approval`).
  */
-approve: boolean, };
+approve: boolean, 
+/**
+ * An email to the account may approve it: the server sends mail, and the account allows
+ * it (`POST /api/auth/signin/approval`, by email).
+ */
+email: boolean, };

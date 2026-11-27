@@ -29,6 +29,7 @@ use crate::db::Db;
 use crate::http::ApiError;
 use crate::keys::Keys;
 use crate::machines;
+use crate::mail::Mailer;
 use crate::orgs;
 use crate::passkeys::{self, Passkeys};
 use crate::poison::exit_on_poison;
@@ -166,6 +167,9 @@ pub struct AuthState {
     /// This login is limited: made by approval, or with a passkey that still waits. It may do
     /// everything but change security settings.
     pub limited: bool,
+    /// On a server that sends mail, whether the signed-in account may sign in by approving an
+    /// email (`PUT /api/me/email-sign-in`); `None` where the server sends none.
+    pub email_sign_in: Option<bool>,
 }
 
 /// An account as the server's owner sees it (`GET /api/accounts`): its user's fields, and more.
@@ -234,6 +238,9 @@ pub enum SignInAnswer {
         /// A full login used in the last 30 days may approve this sign-in instead
         /// (`POST /api/auth/signin/approval`).
         approve: bool,
+        /// An email to the account may approve it: the server sends mail, and the account allows
+        /// it (`POST /api/auth/signin/approval`, by email).
+        email: bool,
     },
 }
 
@@ -321,6 +328,8 @@ pub struct Auth {
     passkeys: Passkeys,
     /// Sign-ins waiting for approval (`approval`).
     requests: approval::Requests,
+    /// Where approvals and notices go out by email, on a server that sends it (`mail`).
+    mailer: Option<Mailer>,
 }
 
 /// The server's settings for accounts.
@@ -378,7 +387,17 @@ impl Auth {
             hashing: Semaphore::new(MAX_CONCURRENT_HASHES),
             admitted: Semaphore::new(MAX_CONCURRENT_HASHES + MAX_WAITING_HASHES),
             requests: approval::Requests::default(),
+            mailer: None,
         }
+    }
+
+    /// The same, sending email through `mailer`.
+    pub fn with_mailer(self, mailer: Option<Mailer>) -> Self {
+        Self { mailer, ..self }
+    }
+
+    pub(crate) fn mailer(&self) -> Option<&Mailer> {
+        self.mailer.as_ref()
     }
 
     /// The login the request's cookie names, if it is valid and unexpired, and the team it works
@@ -471,6 +490,20 @@ impl Auth {
             return None;
         }
         crate::device::forwarded_address(headers)
+    }
+
+    /// The `Set-Cookie` value that marks the browser waiting for an email's approval, so the link
+    /// opened in the same browser needs no number. For the approve routes alone, 15 minutes.
+    pub(crate) fn wait_cookie(&self, token: &str) -> String {
+        let secure = if self.config.secure_cookies {
+            "; Secure"
+        } else {
+            ""
+        };
+        format!(
+            "{}={token}; Path=/api/auth/approve; HttpOnly; SameSite=Lax; Max-Age=900{secure}",
+            approval::WAIT_COOKIE
+        )
     }
 
     /// The `Set-Cookie` value for a login made by approval, which lasts a day.
@@ -693,13 +726,14 @@ async fn auth_state(
         .call(move |conn| {
             let needs_setup =
                 conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM users)", [], |r| r.get(0))?;
-            let (user, server_owner, storage) = match caller {
+            let (user, server_owner, storage, email_sign_in) = match caller {
                 Some(login) => (
                     user_by_id(conn, login.user_id)?,
                     teams::is_operator(conn, UserId(login.user_id))?,
                     Some(storage::chats(conn, limits, UserId(login.user_id))?),
+                    Some(approval::email_sign_in(conn, UserId(login.user_id))?),
                 ),
-                None => (None, false, None),
+                None => (None, false, None, None),
             };
             Ok(AuthState {
                 needs_setup,
@@ -709,11 +743,13 @@ async fn auth_state(
                 passkeys: None,
                 storage,
                 limited: caller.is_some_and(|login| login.limited),
+                email_sign_in,
             })
         })
         .await?;
     Ok(Json(AuthState {
         passkeys: auth.passkeys.domain().map(str::to_owned),
+        email_sign_in: state.email_sign_in.filter(|_| auth.mailer.is_some()),
         ..state
     }))
 }
@@ -904,7 +940,7 @@ async fn sign_in(
     auth.throttle().clear(&email);
 
     // With passkeys, the password was only the first step.
-    let (passkeys, providers, approve) = auth
+    let (passkeys, providers, approve, email_on) = auth
         .db
         .call(move |conn| {
             let user = UserId(user_id);
@@ -912,6 +948,7 @@ async fn sign_in(
                 passkeys::stored(conn, user)?,
                 passkeys::providers(conn, user)?,
                 approval::may_approve(conn, user)?,
+                approval::email_sign_in(conn, user)?,
             ))
         })
         .await?;
@@ -922,6 +959,7 @@ async fn sign_in(
             options,
             providers,
             approve,
+            email: email_on && auth.mailer.is_some(),
         };
         return Ok(Json(answer).into_response());
     }
