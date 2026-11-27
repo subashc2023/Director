@@ -9,6 +9,7 @@ import { compactTokens, formatDuration } from "./format.ts";
 import { ROLE_NAMES } from "./labels.ts";
 import { formatCost } from "./money.ts";
 import { archivedIds } from "./projects.ts";
+import { argsLine } from "./tool-args.ts";
 
 /**
  * The team view's data work (`plans/team-view.md`, Part 2): a tree's agents as timeline rows, its
@@ -286,7 +287,7 @@ export function timeline(team: Pick<Team, "agents" | "events">): Timeline {
             end: at,
             tone: what.is_error ? "error" : "tool",
             about: false,
-            lines: [`Tool · ${what.tool}`, ...(what.head === "" ? [] : [what.head]), ...times(event.ms), ...(what.spend === null ? [] : [formatCost(what.spend)])],
+            lines: [`Tool · ${what.tool}`, ...(what.head === "" ? [] : [argsLine(what.head)]), ...times(event.ms), ...(what.spend === null ? [] : [formatCost(what.spend)])],
           });
         }
         busy.push({ start, end: at });
@@ -491,13 +492,14 @@ export interface EventRow {
   kind: EventKind;
   /** What it is: the model, the tool, who a message is from. */
   label: string;
-  /** The rest in a line: the tokens, the arguments, the message's first line. */
+  /** The rest in a line: the tokens, the arguments as `argsLine` words them, the message's first line. */
   head: string;
   ms: number | null;
   /** `ms` was inferred (a call without a measured time). */
   about: boolean;
   /** The sentinel's review of a tool call, in words. */
   review: string | null;
+  /** A tool call that failed: the row says so in a word, and its name stays the text's colour. */
   error: boolean;
   spend: Spend[];
 }
@@ -599,7 +601,7 @@ export function eventRows(events: readonly TeamEvent[], agents: readonly BoardAg
           key: `t${what.entry}`,
           kind: "tool",
           label: what.tool,
-          head: what.head,
+          head: argsLine(what.head),
           error: what.is_error,
           review: review === undefined ? null : reviewWords(review.what, heldBy(byId.get(event.session), byId)),
           spend: [

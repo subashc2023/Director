@@ -4167,26 +4167,62 @@ a.file-chip:hover {
   list-style: none;
 }
 
+/*
+ * An event: a first line of the time, the agent and (at the right) what it took; under it what it
+ * is and the rest, at the row's full width, so a narrow column doesn't break words apart.
+ */
 .event {
-  display: grid;
-  grid-template-columns: auto auto minmax(0, 1fr);
-  gap: var(--space-2) var(--space-4);
-  align-items: start;
-  padding: var(--space-3) 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-4) 0;
   border-bottom: 1px solid var(--line);
 }
 
-.event-main {
-  min-width: 0;
+.event-top {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  align-items: center;
+}
+
+.event-top time {
+  white-space: nowrap;
+}
+
+/* At most three lines: the chat has the whole of it. */
+.event-body {
+  display: -webkit-box;
+  overflow: hidden;
   overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
 }
 
 .event-label {
   font-weight: 600;
 }
 
-.event[data-error] .event-label {
+.event-icon {
+  margin-right: var(--space-3);
+  vertical-align: -0.15em;
+  color: var(--fg-muted);
+}
+
+/* A failed call: the word and the icon take the error colour, and the name stays as the others'. */
+.event-failed {
+  font-weight: 600;
   color: var(--danger);
+}
+
+.event[data-error] .event-icon {
+  color: var(--danger);
+}
+
+.event-meta {
+  margin-left: auto;
+  white-space: nowrap;
 }
 
 .event-review {
@@ -4301,13 +4337,6 @@ a.file-chip:hover {
     width: 8rem;
   }
 
-  .event {
-    grid-template-columns: auto minmax(0, 1fr);
-  }
-
-  .event-main {
-    grid-column: 1 / -1;
-  }
 }
 
 /* The number a sign-in waiting for approval shows, to pick on a signed-in device. */

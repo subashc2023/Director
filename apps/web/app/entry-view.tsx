@@ -11,6 +11,7 @@ import { Markdown } from "./markdown-view";
 import { useHold, type UserEntry } from "./message-actions";
 import { ICON_SIZE, toolIcon } from "./icons";
 import { useShell } from "./shell-state";
+import { argPairs, valueText } from "./tool-args";
 
 export type ToolResult = Extract<ChatEntry, { kind: "tool_result" }>;
 
@@ -445,22 +446,6 @@ function ReviewLine({
         ))}
     </div>
   );
-}
-
-/** A tool call's arguments as name-value pairs; null when they aren't a JSON object. */
-function argPairs(args: string): [string, unknown][] | null {
-  try {
-    const value: unknown = JSON.parse(args);
-    return typeof value === "object" && value !== null && !Array.isArray(value) ? Object.entries(value) : null;
-  } catch {
-    // The model's arguments may not be JSON: they show as written.
-    return null;
-  }
-}
-
-/** An argument's value: a string as is, anything else as JSON, indented when shown `whole`. */
-function valueText(value: unknown, whole: boolean): string {
-  return typeof value === "string" ? value : JSON.stringify(value, null, whole ? 2 : undefined);
 }
 
 /** Indents `text` if it is JSON; a tool's output may not be (an error, or cut short), so otherwise as is. */

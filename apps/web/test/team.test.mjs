@@ -366,3 +366,17 @@ test("the stream appends events, and starts over on a fresh connection or a move
   assert.equal(mergeTeam(first, team("b", [call(1, 3, 5)]), false).events.length, 1);
   assert.equal(mergeTeam(null, later, false), later);
 });
+
+test("a tool's arguments read as a line: named values, one value alone, cut text closed, other text as written", async () => {
+  const { argsLine } = await import("../app/tool-args.ts");
+  assert.equal(argsLine('{"to":"worker","title":"Draft","tasks":[{"title":"a"}],"lines":3}'), 'to: worker, title: Draft, tasks: [{"title":"a"}], lines: 3');
+  assert.equal(argsLine('{"command":"ls -la"}'), "ls -la");
+  // The daemon cuts arguments at 500 characters: inside a string, and inside an array of objects.
+  assert.equal(argsLine('{"path":"notes/a.md","content":"# 0.2\\n\\nServ'), "path: notes/a.md, content: # 0.2\n\nServ…");
+  assert.equal(argsLine('{"n":2,"tasks":[{"title":"Draft the cha'), 'n: 2, tasks: [{"title":"Draft the cha"}]…');
+  for (const text of ["ls", "", "[1,2]", '{"path":"a\\']) assert.equal(argsLine(text), text);
+  // The Events tab and the timeline's tip both word a tool's arguments so.
+  const events = [tool(1, 5, 20, "a", { head: '{"path":"RELEASE.md"}', is_error: true })];
+  const row = eventRows(events, [])[0];
+  assert.deepEqual([row.label, row.head, row.error], ["shell", "RELEASE.md", true]);
+});

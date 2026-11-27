@@ -1,4 +1,4 @@
-import { Ban, Circle, CircleCheck, LoaderCircle } from "lucide-react";
+import { Ban, Circle, CircleCheck, FoldVertical, Info, LoaderCircle, MessageSquare, Shield, Sparkles, type LucideIcon } from "lucide-react";
 import { memo, useEffect, useId, useMemo, useRef, useState, type MouseEvent, type PointerEvent } from "react";
 import { Link } from "react-router";
 import type { BoardAgent } from "./bindings/BoardAgent";
@@ -7,6 +7,7 @@ import type { Team } from "./bindings/Team";
 import { ChatMenu } from "./chat-menu";
 import { folderName } from "./folder-picker";
 import { formatDuration } from "./format";
+import { ICON_SIZE, toolIcon } from "./icons";
 import { formatCost, formatUsd } from "./money";
 import { archivedIds, projectHue } from "./projects";
 import { useShell } from "./shell-state";
@@ -31,6 +32,7 @@ import {
   xAt,
   type Axis,
   type EventFilter,
+  type EventKind,
   type EventRow,
   type Segment,
   type SegmentKind,
@@ -522,6 +524,20 @@ function Events({ state, chosen, onChoose }: { state: TeamState; chosen: number;
   );
 }
 
+/** What kind of event a row is, at a glance; a tool's row takes its toolset's icon. */
+const KIND_ICONS: Record<Exclude<EventKind, "tool">, LucideIcon> = {
+  call: Sparkles,
+  compaction: FoldVertical,
+  message: MessageSquare,
+  notice: Info,
+  review: Shield,
+};
+
+/**
+ * One event: on its first line the time, whose it is and what it took; under it what it is and
+ * the rest (the arguments, the tokens, the message), then the sentinel's review. A failed tool
+ * call says "Failed" in the error colour; its name stays as the others'.
+ */
 const EventItem = memo(function EventItem({
   row,
   agents,
@@ -536,19 +552,26 @@ const EventItem = memo(function EventItem({
   const agent = agents.find((candidate) => candidate.id === row.session);
   const spend = row.spend.map((part) => (part.who === "Model" ? formatCost(part.nanos) : `${part.who} ${formatCost(part.nanos)}`));
   const meta = [...(row.ms === null ? [] : [`${row.about ? "about " : ""}${formatDuration(row.ms)}`]), ...spend];
+  const { tools } = useShell();
+  const Icon = row.kind === "tool" ? toolIcon(row.label, tools.status === "ready" ? tools.data : []) : KIND_ICONS[row.kind];
   return (
     <li className="event" data-kind={row.kind} data-error={row.error ? "" : undefined}>
-      <time className="muted small" dateTime={row.at}>
-        {new Date(row.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
-      </time>
-      <button type="button" className="chip" data-hue={hue} onClick={() => onChoose(row.session)}>
-        {agent === undefined ? `#${row.session}` : tagOf(agent)}
-      </button>
-      <div className="event-main">
-        <span className="event-label">{row.label}</span> {row.head !== "" && <span className="muted">{row.head}</span>}
-        {row.review !== null && <div className="event-review small">{row.review}</div>}
-        {meta.length > 0 && <div className="muted small">{meta.join(" · ")}</div>}
+      <div className="event-top">
+        <time className="muted small" dateTime={row.at}>
+          {new Date(row.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
+        </time>
+        <button type="button" className="chip" data-hue={hue} onClick={() => onChoose(row.session)}>
+          {agent === undefined ? `#${row.session}` : tagOf(agent)}
+        </button>
+        {meta.length > 0 && <span className="event-meta muted small">{meta.join(" · ")}</span>}
       </div>
+      <div className="event-body">
+        <Icon className="event-icon" size={ICON_SIZE.inline} aria-hidden="true" />
+        <span className="event-label">{row.label}</span>
+        {row.error && <span className="event-failed"> Failed</span>}
+        {row.head !== "" && <span className="muted"> {row.head}</span>}
+      </div>
+      {row.review !== null && <div className="event-review small">{row.review}</div>}
     </li>
   );
 });
