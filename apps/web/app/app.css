@@ -266,6 +266,11 @@ textarea {
   max-width: 24rem;
 }
 
+/* A stack holding a table, which needs the section's width. */
+.stack.wide {
+  max-width: none;
+}
+
 label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="password"])) {
   display: flex;
   flex-direction: column;

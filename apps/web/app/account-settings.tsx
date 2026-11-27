@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useNavigate, useRevalidator } from "react-router";
 import { api, json } from "./api";
 import { PASSWORD } from "./auth";
@@ -13,7 +13,7 @@ import type { RemovePasskey } from "./bindings/RemovePasskey";
 import type { UpdateProfile } from "./bindings/UpdateProfile";
 import type { User } from "./bindings/User";
 import { errorText, Loaded, useLoad } from "./load";
-import { createPasskey } from "./passkey";
+import { aaguidOf, createPasskey, isAlreadyThere } from "./passkey";
 import { formatDateTime } from "./format";
 import { useSubmit, value } from "./form";
 
@@ -180,25 +180,44 @@ function PasswordForm() {
 }
 
 /**
- * The account's passkeys, and adding or removing one, each with the password. With any, signing
- * in takes the password and then a passkey; the first one added signs out the other devices.
- * Passkeys work only on a page at `domain`, the server's own; `null`: the server can't offer them.
+ * The account's passkeys, where each lives and was used, and adding or removing one, each with
+ * the password. With any, signing in takes the password and then a passkey; the first one added
+ * signs out the other devices. Add a phone goes straight to the browser's phone sheet
+ * (`plans/sign-in-anywhere.md`, piece 3). Passkeys work only on a page at `domain`, the server's
+ * own; `null`: the server can't offer them.
  */
 function Passkeys({ domain }: { domain: string | null }) {
   const [passkeys, reload] = useLoad<PasskeyInfo[]>("/me/passkeys");
-  const [added, setAdded] = useState<"first" | "more" | null>(null);
+  const [added, setAdded] = useState<"first" | "more" | "phone" | "there" | null>(null);
+  // Which button sent the form.
+  const phone = useRef(false);
   const { pending, error, onSubmit } = useSubmit(async (form) => {
     const first = passkeys.status === "ready" && passkeys.data.length === 0;
+    const toPhone = phone.current;
+    setAdded(null);
     const start: AddPasskey = { password: value(form, "password") };
     const adding = await api<AddingPasskey>("/me/passkeys", json("POST", start));
-    const credential = await createPasskey(adding.options);
-    const finish: FinishPasskey = { registration: adding.registration, name: value(form, "name"), credential };
+    let credential;
+    try {
+      credential = await createPasskey(adding.options, { phone: toPhone });
+    } catch (cause) {
+      if (!isAlreadyThere(cause)) throw cause;
+      setAdded("there");
+      return null;
+    }
+    const finish: FinishPasskey = {
+      registration: adding.registration,
+      name: value(form, "name"),
+      credential,
+      aaguid: aaguidOf(credential),
+    };
     await api<PasskeyInfo>("/me/passkeys/finish", json("POST", finish));
     form.reset();
-    setAdded(first ? "first" : "more");
+    setAdded(first ? "first" : toPhone ? "phone" : "more");
     reload();
     return null;
   });
+  const onPhone = passkeys.status === "ready" && passkeys.data.some((passkey) => passkey.on_phone);
   if (domain === null) {
     return <p className="muted small">Unavailable: the server's address needs a domain name.</p>;
   }
@@ -210,7 +229,7 @@ function Passkeys({ domain }: { domain: string | null }) {
     );
   }
   return (
-    <div className="stack">
+    <div className="stack wide">
       <p className="muted small">A second sign-in step after your password.</p>
       <Loaded what="passkeys" state={passkeys} retry={reload} />
       {passkeys.status === "ready" && passkeys.data.length > 0 && (
@@ -233,7 +252,10 @@ function Passkeys({ domain }: { domain: string | null }) {
           </table>
         </div>
       )}
-      {passkeys.status === "ready" && passkeys.data.length === 1 && (
+      {passkeys.status === "ready" && passkeys.data.length > 0 && !onPhone && (
+        <p className="muted small">No phone has used one yet.</p>
+      )}
+      {passkeys.status === "ready" && passkeys.data.length === 1 && onPhone && (
         <p className="muted small">Add a backup on another device.</p>
       )}
       <form className="stack" onSubmit={(event) => void onSubmit(event)}>
@@ -246,11 +268,16 @@ function Passkeys({ domain }: { domain: string | null }) {
           <input name="password" type="password" autoComplete="current-password" required />
         </label>
         <div className="row">
-          <button type="submit" disabled={pending}>
+          <button type="submit" disabled={pending} onClick={() => (phone.current = false)}>
             Add passkey
+          </button>
+          <button type="submit" disabled={pending} onClick={() => (phone.current = true)}>
+            Add a phone
           </button>
           {added === "first" && <span role="status">Added. Other devices were signed out.</span>}
           {added === "more" && <span role="status">Added.</span>}
+          {added === "phone" && <span role="status">Added. Your phone can sign in.</span>}
+          {added === "there" && <span role="status">That device has one already.</span>}
         </div>
         {error && (
           <p role="alert" className="error">
@@ -274,9 +301,17 @@ function PasskeyRow({ passkey, onRemoved }: { passkey: PasskeyInfo; onRemoved: (
     <tr>
       <td>
         {passkey.name}
-        <div className="muted small">Added {formatDateTime(passkey.created_at)}</div>
+        <span className="tag">{passkey.synced ? "Syncs" : "This device only"}</span>
+        <div className="muted small">
+          {passkey.provider !== null && `${passkey.provider} · `}
+          Added {formatDateTime(passkey.created_at)}
+          {passkey.added_on !== null && ` on ${passkey.added_on}`}
+        </div>
       </td>
-      <td>{passkey.last_used_at === null ? "Never" : formatDateTime(passkey.last_used_at)}</td>
+      <td>
+        {passkey.last_used_at === null ? "Never" : formatDateTime(passkey.last_used_at)}
+        {passkey.last_used_on !== null && <div className="muted small">{passkey.last_used_on}</div>}
+      </td>
       <td>
         {confirming ? (
           <form className="stack" onSubmit={(event) => void onSubmit(event)}>
@@ -356,7 +391,11 @@ function LoginRow({ login, onSignedOut }: { login: Login; onSignedOut: () => voi
   return (
     <tr>
       <td>
-        {login.user_agent ?? <span className="muted">Unknown device</span>}
+        {login.device !== null || login.user_agent !== null ? (
+          <span title={login.user_agent ?? undefined}>{login.device ?? login.user_agent}</span>
+        ) : (
+          <span className="muted">Unknown device</span>
+        )}
         {login.current && <span className="tag">this device</span>}
         <div className="muted small">Signed in {formatDateTime(login.created_at)}</div>
       </td>

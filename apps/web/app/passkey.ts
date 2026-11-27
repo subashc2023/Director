@@ -61,24 +61,28 @@ export async function getPasskey(options: {
 
 /**
  * Makes a passkey with the daemon's `options` (`AddingPasskey.options`), asking the user's
- * authenticator, and returns it for `POST /api/me/passkeys/finish`. Throws the browser's error
- * when the user cancels or the page isn't on the passkeys' domain.
+ * authenticator, and returns it for `POST /api/me/passkeys/finish`. With `phone`, the browser
+ * goes straight to its "use a phone" sheet (WebAuthn's `hints`); one that ignores hints still
+ * offers a phone in its usual sheet. Throws the browser's error when the user cancels, the page
+ * isn't on the passkeys' domain, or the authenticator holds one of the account's passkeys already
+ * (`isAlreadyThere`).
  */
-export async function createPasskey(options: {
-  publicKey: PublicKeyCredentialCreationOptionsJSON;
-}): Promise<RegistrationResponseJSON> {
+export async function createPasskey(
+  options: { publicKey: PublicKeyCredentialCreationOptionsJSON },
+  { phone = false }: { phone?: boolean } = {},
+): Promise<RegistrationResponseJSON> {
   const json = options.publicKey;
-  const created = await navigator.credentials.create({
-    publicKey: {
-      rp: json.rp,
-      user: { id: bytes(json.user.id), name: json.user.name, displayName: json.user.displayName },
-      challenge: bytes(json.challenge),
-      pubKeyCredParams: json.pubKeyCredParams,
-      timeout: json.timeout,
-      excludeCredentials: json.excludeCredentials?.map(descriptor),
-      authenticatorSelection: json.authenticatorSelection,
-    },
-  });
+  const request: PublicKeyCredentialCreationOptions & { hints?: string[] } = {
+    rp: json.rp,
+    user: { id: bytes(json.user.id), name: json.user.name, displayName: json.user.displayName },
+    challenge: bytes(json.challenge),
+    pubKeyCredParams: json.pubKeyCredParams,
+    timeout: json.timeout,
+    excludeCredentials: json.excludeCredentials?.map(descriptor),
+    authenticatorSelection: json.authenticatorSelection,
+  };
+  if (phone) request.hints = ["hybrid"];
+  const created = await navigator.credentials.create({ publicKey: request });
   if (!(created instanceof PublicKeyCredential) || !(created.response instanceof AuthenticatorAttestationResponse)) {
     throw new Error("The browser made no passkey.");
   }
@@ -100,4 +104,26 @@ export async function createPasskey(options: {
       transports: response.getTransports(),
     },
   };
+}
+
+/**
+ * Whether `createPasskey` failed because the authenticator already holds one of the account's
+ * passkeys: a phone with a synced one is ready, and needs no other.
+ */
+export function isAlreadyThere(cause: unknown): boolean {
+  return cause instanceof DOMException && cause.name === "InvalidStateError";
+}
+
+/**
+ * The AAGUID in a new passkey's authenticator data, as 32 hex digits, which names its provider
+ * (iCloud Keychain, Bitwarden) for `FinishPasskey`; `null` when it carries none.
+ */
+export function aaguidOf(credential: RegistrationResponseJSON): string | null {
+  const data = credential.response.authenticatorData;
+  if (data === undefined) return null;
+  const view = new Uint8Array(bytes(data));
+  // The RP id's hash (32 bytes), the flags (1), the counter (4), then, when the flags say the
+  // credential's data follows (0x40), its AAGUID (16).
+  if (view.length < 53 || ((view[32] ?? 0) & 0x40) === 0) return null;
+  return Array.from(view.subarray(37, 53), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
