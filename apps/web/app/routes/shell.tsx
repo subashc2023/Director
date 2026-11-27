@@ -1,6 +1,6 @@
 import { MessageSquare, Users } from "lucide-react";
 import { useEffect, type KeyboardEvent, type PointerEvent } from "react";
-import { Link, Outlet, redirect, useLocation, useMatches } from "react-router";
+import { Link, Outlet, redirect, useLocation, useMatches, useNavigate } from "react-router";
 import { api } from "../api";
 import { Backdrop } from "../backdrop";
 import type { AuthState } from "../bindings/AuthState";
@@ -19,6 +19,7 @@ import { RightBottomCorner, RightCorner, RightSidebar } from "../right-sidebar";
 import { SettingsDialog } from "../settings-dialog";
 import { formatDateTime, timeAgo } from "../format";
 import { projectName } from "../labels";
+import { usePresence } from "../presence";
 import { useShell, ShellProvider } from "../shell-state";
 import { SignInRequests } from "../signin-requests";
 import { remPx, startDrag } from "../split";
@@ -108,6 +109,22 @@ function useAttention(waiting: number) {
   );
 }
 
+/** Opens a tapped notification's chat in this window, without a reload (`public/sw.js`). */
+function useOpenFromNotifications() {
+  const navigate = useNavigate();
+  useEffect(() => {
+    if (!("serviceWorker" in navigator)) return;
+    const open = (event: MessageEvent<unknown>) => {
+      const data = event.data;
+      if (typeof data !== "object" || data === null || !("type" in data) || data.type !== "open") return;
+      const url = "url" in data && typeof data.url === "string" ? data.url : "";
+      if (url.startsWith("/") && !url.startsWith("//")) void navigate(url);
+    };
+    navigator.serviceWorker.addEventListener("message", open);
+    return () => navigator.serviceWorker.removeEventListener("message", open);
+  }, [navigate]);
+}
+
 /**
  * Four rem bars on all four sides and a square in each corner. The sidebars are the left and
  * right bars; expanding one widens its column, which turns its corners into rectangles, and
@@ -139,6 +156,8 @@ function Grid({
   const title = shown?.title ?? handle.title ?? "Director";
   const project = view?.session ? projectName(view.session) : null;
   useAttention(waiting);
+  usePresence();
+  useOpenFromNotifications();
 
   return (
     <div className="shell" data-left={leftOpen ? "open" : "closed"} data-right={rightOpen ? "open" : "closed"}>

@@ -209,7 +209,7 @@ and `systemctl restart directord`.
   that group, then schedule `deploy/pull-backup.ps1` there, nightly and at logon. It keeps 30
   copies, and every file they name, in a `files` folder beside them: it never removes a file.
 - Copy `secret.key` off the server once, yourself, and keep it apart from the snapshots. It never
-  changes, and a snapshot's saved keys open only with it.
+  changes, and a snapshot's saved keys, and the key notifications are sent with, open only with it.
 - `sudo bash /opt/director/current/deploy/restore.sh <snapshot>` puts a snapshot back. It moves
   the current database aside rather than deleting it, with links to the current files. It copies
   back the files the snapshot names from the `files` folder beside the snapshot, and refuses,
@@ -235,6 +235,10 @@ then check it with one message:
 ```bash
 sudo -u director bash -c 'set -a; . /etc/director/env; cd /; /opt/director/current/directord mail-test you@example.com'
 ```
+
+**Notifications** need nothing set up: the server makes its push key on first start and keeps it
+in the database. It must reach the push services (Apple's, Google's, Mozilla's, Microsoft's)
+over https. Emailed notifications use the mail settings above.
 
 **Lost passkeys.** As root, from a folder the `director` user can read (it looks for a `.env`
 there):

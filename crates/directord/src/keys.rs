@@ -187,6 +187,17 @@ impl Keys {
         Ok(())
     }
 
+    /// `value`, a secret of Director's own rather than a team's (the push key), sealed under the
+    /// master key for `name`.
+    pub fn seal_own(&self, name: &str, value: &str) -> Vec<u8> {
+        self.master.seal(name, value)
+    }
+
+    /// What `seal_own` sealed for `name`, or `None` if it doesn't open.
+    pub fn open_own(&self, name: &str, sealed: &[u8]) -> Option<Secret> {
+        self.master.open(name, sealed)
+    }
+
     fn saved(&self) -> std::sync::RwLockReadGuard<'_, SavedKeys> {
         // Nothing runs while holding the lock that could panic.
         self.saved

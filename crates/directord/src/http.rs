@@ -32,6 +32,7 @@ use crate::inference::Inference;
 use crate::ledger;
 use crate::load::Requests;
 use crate::machines::{self, Machines};
+use crate::notifications::{self, Notifier};
 use crate::openrouter::{self, OpenRouter, OpenRouterError};
 use crate::orgs::{self, Orgs};
 use crate::pins;
@@ -50,6 +51,7 @@ pub struct AppState {
     pub inference: Arc<Inference>,
     pub machines: Arc<Machines>,
     pub orgs: Arc<Orgs>,
+    pub notifier: Arc<Notifier>,
     /// Where browsers reach this server from elsewhere, if they do (`DIRECTOR_PUBLIC_URL`).
     pub public_url: Option<Arc<PublicUrl>>,
     /// Counted for the `load` line as each request is logged (`log_request`).
@@ -129,6 +131,7 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> io::Result<Router> {
         .merge(orgs::routes().with_state(state.orgs))
         .merge(openrouter::routes().with_state(state.openrouter))
         .merge(chat::routes().with_state(state.chat))
+        .merge(notifications::routes().with_state(state.notifier))
         .merge(providers::routes().with_state(state.inference))
         // Without this, unknown /api paths would fall through to the web UI's index.html.
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "no such API route") });
@@ -812,6 +815,7 @@ mod tests {
                 crate::passkeys::Passkeys::new(public_url.as_ref().map(PublicUrl::origin)),
             )),
             orgs: Arc::new(Orgs::new(db.clone(), keys)),
+            notifier: Arc::new(crate::notifications::Notifier::for_test(db.clone())),
             db,
             openrouter,
             inference,

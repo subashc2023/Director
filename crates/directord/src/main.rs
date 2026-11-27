@@ -30,6 +30,7 @@ mod machines;
 mod mail;
 mod money;
 mod notes;
+mod notifications;
 mod openai;
 mod openrouter;
 mod orgs;
@@ -40,6 +41,7 @@ mod poison;
 mod pricing;
 mod providers;
 mod public_limit;
+mod push;
 mod relay;
 mod secret;
 mod sentinel;
@@ -315,6 +317,18 @@ async fn run() -> Result<(), BoxError> {
     if mailer.is_some() {
         tracing::info!("sends mail: sign-ins may be approved by email");
     }
+    // Push services may write to whoever sends (VAPID's `sub`): this server, not anyone's email.
+    // It must be https or mailto (Apple refuses others), so a server without a public URL names
+    // nobody.
+    let subject = match &public_url {
+        Some(url) => url.origin().to_owned(),
+        None => "mailto:director@localhost".to_owned(),
+    };
+    let notifier = Arc::new(
+        notifications::Notifier::load(db.clone(), &keys, subject, mailer.clone())
+            .await
+            .map_err(|err| format!("notifications: {err}"))?,
+    );
     let auth = Arc::new(
         auth::Auth::new(
             db.clone(),
@@ -328,6 +342,7 @@ async fn run() -> Result<(), BoxError> {
         http::AppState {
             auth: Arc::clone(&auth),
             orgs: Arc::new(orgs::Orgs::new(db.clone(), keys)),
+            notifier: Arc::clone(&notifier),
             db,
             openrouter,
             chat: Arc::clone(&chat),
@@ -349,6 +364,10 @@ async fn run() -> Result<(), BoxError> {
         .map_err(|err| format!("waking the agents with messages waiting: {err}"))?;
     tokio::spawn(Arc::clone(&chat).run_timers());
     tokio::spawn(Arc::clone(&chat).run_woken());
+    let (changed, closed) = chat.watch_list();
+    tokio::spawn(Arc::clone(&notifier).run_sweeps(changed, closed));
+    let (_, closed) = chat.watch_list();
+    tokio::spawn(notifier.run_finished(chat.watch_finished(), closed));
     tokio::spawn(Arc::clone(&machines).follow_jobs_here());
     tokio::spawn(load::every_minute(load));
     serve(listener, app, chat, machines, auth, signal).await?;
@@ -840,6 +859,7 @@ mod tests {
         let state = http::AppState {
             auth: Arc::clone(&auth),
             orgs: Arc::new(orgs::Orgs::new(db.clone(), keys)),
+            notifier: Arc::new(notifications::Notifier::for_test(db.clone())),
             db,
             openrouter,
             chat: Arc::clone(&chat),

@@ -1,4 +1,5 @@
 import {
+  Bell,
   Bot,
   Building2,
   ChartColumn,
@@ -20,11 +21,13 @@ import { OrgSettings } from "./org-settings";
 import { UsageSettings } from "./usage-settings";
 import { AccountSettings } from "./account-settings";
 import { AppearanceSettings } from "./appearance-settings";
+import { NotificationSettings } from "./notifications-settings";
 import { ProviderSettings } from "./provider-settings";
 import { ICON_SIZE } from "./icons";
 
 export type SettingsTab =
   | "account"
+  | "notifications"
   | "director"
   | "organizations"
   | "providers"
@@ -36,6 +39,7 @@ export type SettingsTab =
 
 const TABS: { id: SettingsTab; label: string; icon: typeof UserRound }[] = [
   { id: "account", label: "Account", icon: UserRound },
+  { id: "notifications", label: "Notifications", icon: Bell },
   { id: "director", label: "Director", icon: Bot },
   { id: "organizations", label: "Organizations", icon: Building2 },
   { id: "providers", label: "Providers", icon: KeyRound },
@@ -120,6 +124,7 @@ export function SettingsDialog({
           {/* Keyed, so each tab opens scrolled to its top. */}
           <div className="settings-panel" key={tab}>
             {tab === "account" && <AccountSettings user={user} serverOwner={serverOwner} passkeys={passkeys} />}
+            {tab === "notifications" && <NotificationSettings />}
             {tab === "director" && <DirectorSettings />}
             {tab === "organizations" && <OrgSettings user={user} />}
             {tab === "providers" && <ProviderSettings />}
