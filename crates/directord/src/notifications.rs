@@ -1,7 +1,11 @@
 //! Notifications when Director needs you (`plans/notifications.md`): the browsers that get them
 //! (a push subscription per login), Director's push key, and each account's two settings.
 
-use std::sync::Arc;
+mod send;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -29,15 +33,28 @@ const MAX_ENDPOINT: usize = 1024;
 pub struct Notifier {
     db: Db,
     vapid: Vapid,
+    /// Who sends, for push services (VAPID's `sub`): this server's address.
+    subject: String,
     /// Whether this server sends mail, so the email setting means something.
     sends_mail: bool,
+    /// Held to `web_fetch`'s guard (`web::guarded_client`).
+    client: reqwest::Client,
+    /// Pushes to loopback over http, in a test.
+    allow_loopback: bool,
+    /// The `Authorization` header for each push service's origin, and when it was made.
+    jwts: Mutex<HashMap<String, (String, Instant)>>,
 }
 
 impl Notifier {
     /// Opens Director's push key, making one the first time. When the saved one doesn't open
     /// (`secret.key` was lost or replaced), a new one replaces it and every device goes with it:
     /// their push services would refuse the new key, so each turns notifications on again.
-    pub async fn load(db: Db, keys: &Keys, sends_mail: bool) -> Result<Self, String> {
+    pub async fn load(
+        db: Db,
+        keys: &Keys,
+        subject: String,
+        sends_mail: bool,
+    ) -> Result<Self, String> {
         let sealed: Option<Vec<u8>> = db
             .call(|conn| {
                 conn.query_row("SELECT sealed FROM push_key", [], |row| row.get(0))
@@ -74,21 +91,33 @@ impl Notifier {
                 vapid
             }
         };
-        Ok(Self {
-            db,
-            vapid,
-            sends_mail,
-        })
+        Ok(Self::new(db, vapid, subject, sends_mail, false))
     }
 
-    /// A notifier with a key of its own, saved nowhere, on a server that sends no mail.
-    #[cfg(test)]
-    pub fn for_test(db: Db) -> Self {
+    fn new(db: Db, vapid: Vapid, subject: String, sends_mail: bool, allow_loopback: bool) -> Self {
         Self {
             db,
-            vapid: Vapid::generate().unwrap().0,
-            sends_mail: false,
+            vapid,
+            subject,
+            sends_mail,
+            client: crate::web::guarded_client(send::TIMEOUT, allow_loopback),
+            allow_loopback,
+            jwts: Mutex::default(),
         }
+    }
+
+    /// A notifier with a key of its own, saved nowhere, on a server that sends no mail, that
+    /// pushes to loopback over http.
+    #[cfg(test)]
+    pub fn for_test(db: Db) -> Self {
+        let vapid = Vapid::generate().unwrap().0;
+        Self::new(
+            db,
+            vapid,
+            "https://director.example.com".into(),
+            false,
+            true,
+        )
     }
 }
 
@@ -144,6 +173,7 @@ pub fn routes() -> Router<Arc<Notifier>> {
         .route("/notifications", get(show).patch(change))
         .route("/notifications/devices", post(add_device))
         .route("/notifications/devices/{id}", delete(remove_device))
+        .route("/notifications/test", post(send::test))
 }
 
 async fn show(
@@ -317,6 +347,7 @@ mod tests {
     use crate::sessions::tests::insert_user;
 
     const ENDPOINT: &str = "https://web.push.apple.com/QGuQyavXutnMH";
+    const SUBJECT: &str = "https://director.example.com";
     // RFC 8291's example browser.
     const P256DH: &str =
         "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4";
@@ -354,7 +385,11 @@ mod tests {
             .await
             .unwrap();
         let keys = Keys::for_test(db.clone(), &[]);
-        let notifier = Arc::new(Notifier::load(db.clone(), &keys, sends_mail).await.unwrap());
+        let notifier = Arc::new(
+            Notifier::load(db.clone(), &keys, SUBJECT.into(), sends_mail)
+                .await
+                .unwrap(),
+        );
         (db, notifier, logins)
     }
 
@@ -589,7 +624,9 @@ mod tests {
         )
         .await;
         let keys = Keys::for_test(db.clone(), &[]);
-        let first = Notifier::load(db.clone(), &keys, false).await.unwrap();
+        let first = Notifier::load(db.clone(), &keys, SUBJECT.into(), false)
+            .await
+            .unwrap();
         assert_ne!(
             first.vapid.public_key(),
             notifier.vapid.public_key(),
@@ -606,7 +643,11 @@ mod tests {
             device(ENDPOINT),
         )
         .await;
-        let again = Arc::new(Notifier::load(db, &keys, false).await.unwrap());
+        let again = Arc::new(
+            Notifier::load(db, &keys, SUBJECT.into(), false)
+                .await
+                .unwrap(),
+        );
         assert_eq!(again.vapid.public_key(), first.vapid.public_key());
         assert_eq!(listed(&again, ada).await.len(), 1);
     }

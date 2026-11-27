@@ -434,6 +434,20 @@ fn failure(err: reqwest::Error, timeout: Duration) -> WebError {
     }
 }
 
+/// A client for URLs a user gave the server, held to the same guard as `web_fetch`: no proxy, no
+/// redirects, and names resolved only to public addresses (loopback too, in a test that allows
+/// it). Check each URL with `check_url` too, for a host written as an address.
+pub fn guarded_client(timeout: Duration, allow_loopback: bool) -> Client {
+    Client::builder()
+        .no_proxy()
+        .timeout(timeout)
+        .dns_resolver(Guarded { allow_loopback })
+        .redirect(redirect::Policy::none())
+        .user_agent(USER_AGENT)
+        .build()
+        .expect("the HTTP client's TLS stack failed to initialize")
+}
+
 /// Whether `ip` passes the guard: public, or loopback in a test that allows it.
 fn allowed(ip: IpAddr, allow_loopback: bool) -> bool {
     public(ip) || (allow_loopback && ip.is_loopback())
@@ -442,7 +456,7 @@ fn allowed(ip: IpAddr, allow_loopback: bool) -> bool {
 /// Why `url` can't be fetched, if it can't: a scheme other than http or https, no host, or a host
 /// written as an address that isn't public. A name passes here; its addresses are checked when it
 /// is resolved (`Guarded`).
-fn check_url(url: &Url, allow_loopback: bool) -> Result<(), String> {
+pub fn check_url(url: &Url, allow_loopback: bool) -> Result<(), String> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!(
             "only http and https URLs can be fetched, not {}",

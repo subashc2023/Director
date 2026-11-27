@@ -26,7 +26,9 @@ pub struct Message {
     pub title: String,
     pub body: String,
     pub url: String,
-    pub count: i64,
+    /// What needs you, for the app's icon.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<i64>,
 }
 
 impl Message {
@@ -209,6 +211,36 @@ impl Vapid {
     }
 }
 
+/// What `encrypt` sealed for the browser whose key is `receiver`: the push service's view
+/// from the other end, for tests.
+#[cfg(test)]
+pub fn decrypt(receiver: &PrivateKey, auth: &[u8], body: &[u8]) -> Result<Vec<u8>, String> {
+    let (salt, rest) = body.split_at(16);
+    let length = usize::from(rest[4]);
+    let (sender_public, record) = rest[5..].split_at(length);
+    let receiver_public = receiver.compute_public_key().map_err(|_| "the key")?;
+    let shared = agreement::agree(
+        receiver,
+        UnparsedPublicKey::new(&ECDH_P256, sender_public),
+        "the sender's key".to_owned(),
+        |secret| Ok(secret.to_vec()),
+    )?;
+    let info: [&[u8]; 3] = [b"WebPush: info\0", receiver_public.as_ref(), sender_public];
+    let ikm = hkdf(auth, &shared, &info);
+    let cek = hkdf(salt, &ikm, &[b"Content-Encoding: aes128gcm\0"]);
+    let nonce = hkdf(salt, &ikm, &[b"Content-Encoding: nonce\0"]);
+    let key = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &cek[..16]).unwrap());
+    let nonce = Nonce::try_assume_unique_for_key(&nonce[..12]).unwrap();
+    let mut record = record.to_vec();
+    let plain = key
+        .open_in_place(nonce, Aad::empty(), &mut record)
+        .map_err(|_| "doesn't open")?;
+    match plain.iter().rposition(|byte| *byte != 0) {
+        Some(end) if plain[end] == 2 => Ok(plain[..end].to_vec()),
+        _ => Err("no delimiter".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
@@ -251,6 +283,21 @@ mod tests {
     }
 
     #[test]
+    fn what_is_encrypted_opens_for_the_browser_alone() {
+        let browser = PrivateKey::generate(&ECDH_P256).unwrap();
+        let p256dh = browser.compute_public_key().unwrap();
+        let auth = [9u8; 16];
+        let body = encrypt(p256dh.as_ref(), &auth, b"Waits for your OK").unwrap();
+        assert_eq!(
+            decrypt(&browser, &auth, &body).unwrap(),
+            b"Waits for your OK"
+        );
+        assert!(decrypt(&browser, &[8u8; 16], &body).is_err());
+        let other = PrivateKey::generate(&ECDH_P256).unwrap();
+        assert!(decrypt(&other, &auth, &body).is_err());
+    }
+
+    #[test]
     fn a_message_too_big_or_keys_the_wrong_size_are_refused() {
         let (p256dh, auth) = (
             decode(
@@ -290,7 +337,7 @@ mod tests {
             title: title.into(),
             body: body.into(),
             url: "/chat/7".into(),
-            count: 2,
+            count: Some(2),
         };
         let short = message("Fix the build", "Waits for your OK: shell_run");
         assert_eq!(short.encode(), serde_json::to_vec(&short).unwrap());

@@ -41,7 +41,6 @@ mod poison;
 mod pricing;
 mod providers;
 mod public_limit;
-#[expect(dead_code, reason = "sent from in step 3 of plans/notifications.md")]
 mod push;
 mod relay;
 mod secret;
@@ -318,8 +317,13 @@ async fn run() -> Result<(), BoxError> {
     if mailer.is_some() {
         tracing::info!("sends mail: sign-ins may be approved by email");
     }
+    // Push services may write to whoever sends (VAPID's `sub`): this server, not anyone's email.
+    let subject = match &public_url {
+        Some(url) => url.origin().to_owned(),
+        None => format!("http://{addr}"),
+    };
     let notifier = Arc::new(
-        notifications::Notifier::load(db.clone(), &keys, mailer.is_some())
+        notifications::Notifier::load(db.clone(), &keys, subject, mailer.is_some())
             .await
             .map_err(|err| format!("notifications: {err}"))?,
     );
