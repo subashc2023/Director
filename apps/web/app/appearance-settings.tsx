@@ -1,4 +1,5 @@
 import { CHAT_WIDTH, setPrefs, shownMode, usePrefs, type Theme, type ToolStyle, type UserStyle } from "./prefs";
+import { Segmented } from "./segmented";
 import { ACCENTS, PALETTES, type Palette, type ThemeMode } from "./themes";
 
 const MODES: { id: Theme; label: string }[] = [
@@ -31,9 +32,8 @@ export function AppearanceSettings() {
   return (
     <>
       <p className="muted small">Saved on this device.</p>
-      <Segmented
+      <Choice
         legend="Mode"
-        name="theme"
         options={MODES}
         value={prefs.theme}
         onChange={(theme) => setPrefs({ theme })}
@@ -57,23 +57,20 @@ export function AppearanceSettings() {
           ))}
         </div>
       </fieldset>
-      <Segmented
+      <Choice
         legend="Backgrounds"
-        name="tinted"
         options={TINT_OPTIONS}
         value={prefs.tinted ? "tinted" : "plain"}
         onChange={(value) => setPrefs({ tinted: value === "tinted" })}
       />
-      <Segmented
+      <Choice
         legend="Tool calls that worked"
-        name="tool-style"
         options={TOOL_STYLE_OPTIONS}
         value={prefs.toolStyle}
         onChange={(toolStyle) => setPrefs({ toolStyle })}
       />
-      <Segmented
+      <Choice
         legend="Your messages"
-        name="user-style"
         options={USER_STYLE_OPTIONS}
         value={prefs.userStyle}
         onChange={(userStyle) => setPrefs({ userStyle })}
@@ -97,16 +94,14 @@ export function AppearanceSettings() {
   );
 }
 
-/** A setting with a few choices, drawn as a row of buttons. */
-function Segmented<T extends string>({
+/** A setting with a few choices, under its name. */
+function Choice<T extends string>({
   legend,
-  name,
   options,
   value,
   onChange,
 }: {
   legend: string;
-  name: string;
   options: readonly { id: T; label: string }[];
   value: T;
   onChange: (value: T) => void;
@@ -114,14 +109,7 @@ function Segmented<T extends string>({
   return (
     <fieldset className="setting">
       <legend>{legend}</legend>
-      <div className="segmented">
-        {options.map((option) => (
-          <label key={option.id}>
-            <input type="radio" name={name} checked={value === option.id} onChange={() => onChange(option.id)} />
-            {option.label}
-          </label>
-        ))}
-      </div>
+      <Segmented label={legend} options={options} value={value} onChange={onChange} />
     </fieldset>
   );
 }

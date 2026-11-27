@@ -1,5 +1,5 @@
 import { Ban, Circle, CircleCheck, FoldVertical, Info, LoaderCircle, MessageSquare, Shield, Sparkles, type LucideIcon } from "lucide-react";
-import { memo, useEffect, useId, useMemo, useRef, useState, type MouseEvent, type PointerEvent } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type MouseEvent, type PointerEvent } from "react";
 import { Link } from "react-router";
 import type { BoardAgent } from "./bindings/BoardAgent";
 import type { TaskStatus } from "./bindings/TaskStatus";
@@ -12,6 +12,7 @@ import { modelAlias } from "./model-picker";
 import { formatCost, formatUsd } from "./money";
 import { archivedIds, projectHue } from "./projects";
 import { useShell } from "./shell-state";
+import { Segmented } from "./segmented";
 import { boardDot } from "./status";
 import { StatusDot } from "./status-dot";
 import {
@@ -43,31 +44,6 @@ import {
 import { LabelsDivider } from "./team-dividers";
 import type { TeamState, TeamWindow } from "./team-stream";
 
-/** One of a few choices, side by side: the app's compact segmented control, as the Usage tab's. */
-export function Segmented<T extends string>({
-  label,
-  options,
-  value,
-  onChange,
-}: {
-  label: string;
-  options: readonly { id: T; text: string }[];
-  value: T;
-  onChange: (id: T) => void;
-}) {
-  const name = useId();
-  return (
-    <div className="segmented compact" role="radiogroup" aria-label={label}>
-      {options.map((option) => (
-        <label key={option.id}>
-          <input type="radio" name={name} checked={option.id === value} onChange={() => onChange(option.id)} />
-          {option.text}
-        </label>
-      ))}
-    </div>
-  );
-}
-
 const ROW_H = 24;
 const AXIS_H = 22;
 /** Each segment kind's top and height inside its row, in px. */
@@ -79,9 +55,9 @@ const BAND: Record<SegmentKind, readonly [top: number, height: number]> = {
   wait: [11, 2],
 };
 
-const WINDOWS: readonly { id: TeamWindow; text: string }[] = [
-  { id: "run", text: "This run" },
-  { id: "all", text: "All" },
+const WINDOWS: readonly { id: TeamWindow; label: string }[] = [
+  { id: "run", label: "This run" },
+  { id: "all", label: "All" },
 ];
 
 /** A row's bars are its project's colour; these say what the shapes, and the three other colours, mean. */
@@ -167,7 +143,7 @@ export function TeamTimeline({
     <section className="team-timeline" aria-label="Timeline">
       <header className="tl-head">
         <h2>Timeline</h2>
-        <Segmented label="Window" options={WINDOWS} value={window} onChange={onWindow} />
+        <Segmented compact label="Window" options={WINDOWS} value={window} onChange={onWindow} />
         <ul className="tl-legend small muted" aria-hidden="true">
           {LEGEND.map(([tone, text]) => (
             <li key={tone}>
@@ -479,13 +455,13 @@ function TaskList({ branch, top = false }: { branch: TaskBranch; top?: boolean }
   );
 }
 
-const FILTERS: readonly { id: EventFilter; text: string }[] = [
-  { id: "all", text: "All" },
-  { id: "failed", text: "Failed" },
-  { id: "calls", text: "Calls" },
-  { id: "tools", text: "Tools" },
-  { id: "sentinel", text: "Sentinel" },
-  { id: "messages", text: "Messages" },
+const FILTERS: readonly { id: EventFilter; label: string }[] = [
+  { id: "all", label: "All" },
+  { id: "failed", label: "Failed" },
+  { id: "calls", label: "Calls" },
+  { id: "tools", label: "Tools" },
+  { id: "sentinel", label: "Sentinel" },
+  { id: "messages", label: "Messages" },
 ];
 /** Rows drawn at first, and added by each "More". */
 const PAGE = 200;
@@ -512,7 +488,7 @@ function Events({ state, chosen, onChoose }: { state: TeamState; chosen: number;
         ))}
       </ul>
       <div className="event-filters">
-        <Segmented label="Events" options={FILTERS} value={filter} onChange={setFilter} />
+        <Segmented compact label="Events" options={FILTERS} value={filter} onChange={setFilter} />
         {chosenAgent !== undefined && (
           <button type="button" className="chip" aria-pressed={only} onClick={() => setOnly(!only)}>
             Only {tagOf(chosenAgent)}

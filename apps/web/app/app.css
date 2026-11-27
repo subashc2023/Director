@@ -2180,12 +2180,12 @@ dialog.settings::backdrop {
   border-color: var(--line-strong);
 }
 
-.segmented.policy label[data-policy="ask"]:has(input:checked) {
+.segmented.policy label[data-id="ask"]:has(input:checked) {
   border-color: var(--accent);
   box-shadow: inset 0 0 0 1px var(--accent);
 }
 
-.segmented.policy label[data-policy="deny"]:has(input:checked) {
+.segmented.policy label[data-id="deny"]:has(input:checked) {
   border-color: var(--danger);
   box-shadow: inset 0 0 0 1px var(--danger);
 }
