@@ -3139,8 +3139,10 @@ a.file-chip:hover {
 /*
  * A tool call: a wrench, its name, arguments and status on one line; an arrow, its result and how
  * long the tool ran on the next. Each line is cut to fit; `whole` (opened, or waiting for approval) wraps both in full,
- * one argument a line. A running call is `info`, a finished one green (ok) or red (failed): a
- * tinted block and border, or, with data-tool-style="outline" on <html>, the border only.
+ * one argument a line. Colour is for the calls worth a look: a running one is `info` and a failed
+ * one red, a tinted block and border. One that worked is plain, with a green arrow at its result;
+ * data-tool-style on <html> makes it green too ("block"), or leaves every call its border only
+ * ("outline").
  */
 .call {
   padding: var(--space-2) var(--space-4);
@@ -3149,8 +3151,11 @@ a.file-chip:hover {
   white-space: normal;
 }
 
-.call.ok {
+:root:is([data-tool-style="block"], [data-tool-style="outline"]) .call.ok {
   border-color: var(--success);
+}
+
+:root[data-tool-style="block"] .call.ok {
   background: var(--success-tint);
 }
 
@@ -3164,7 +3169,7 @@ a.file-chip:hover {
   background: var(--info-tint);
 }
 
-:root[data-tool-style="outline"] .call:is(.ok, .failed, .running) {
+:root[data-tool-style="outline"] .call:is(.failed, .running) {
   background: var(--surface-2);
 }
 
@@ -3182,7 +3187,7 @@ a.file-chip:hover {
 .call-line > .icon {
   align-self: flex-start;
   margin-top: 0.2em;
-  color: var(--tool);
+  color: var(--fg-muted);
 }
 
 .call-reply > .icon {
@@ -3202,7 +3207,6 @@ a.file-chip:hover {
 .call-name {
   min-width: 0;
   overflow-wrap: anywhere;
-  color: var(--tool);
   font-weight: 600;
 }
 
@@ -3235,7 +3239,8 @@ a.file-chip:hover {
   font-size: var(--text-sm);
 }
 
-.call-status.ok {
+/* "ok" is said in grey on a plain call: its arrow is the green. */
+:root:is([data-tool-style="block"], [data-tool-style="outline"]) .call-status.ok {
   color: var(--success);
   font-weight: 600;
 }

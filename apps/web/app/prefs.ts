@@ -23,8 +23,12 @@ export type Theme = "system" | ThemeMode;
 /** A stored tab that is gone (the Context tab, now part of Config) falls back to the default. */
 export const RIGHT_TABS = ["config", "tools", "tasks"] as const;
 export type RightTab = (typeof RIGHT_TABS)[number];
-/** How a finished tool call shows whether it worked: a green or red block, or only its border. */
-export const TOOL_STYLES = ["fill", "outline"] as const;
+/**
+ * How a tool call shows how it went. A running one is cyan and a failed one red, as a block or
+ * ("outline") only a border. One that worked is plain ("quiet"), or green as those are. A stored
+ * "fill", the default before "quiet", is no longer a choice, so it becomes the default.
+ */
+export const TOOL_STYLES = ["quiet", "block", "outline"] as const;
 export type ToolStyle = (typeof TOOL_STYLES)[number];
 /** How the user's own messages show: filled with the accent, or outlined in it. */
 export const USER_STYLES = ["bubble", "outline"] as const;
@@ -86,7 +90,7 @@ const DEFAULTS: Prefs = {
   lightPalette: DEFAULT_LIGHT,
   darkPalette: DEFAULT_DARK,
   accent: DEFAULT_ACCENT,
-  toolStyle: "fill",
+  toolStyle: "quiet",
   userStyle: "bubble",
   chatWidth: 48,
   leftOpen: true,

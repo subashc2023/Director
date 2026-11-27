@@ -37,7 +37,6 @@ const CONTRAST_RULES: readonly ContrastRule[] = [
   { fg: "fg-muted", on: TINTS, min: 4.5 },
   { fg: "success", on: ["success-tint"], min: 4.5 },
   { fg: "danger", on: ["danger-tint"], min: 4.5 },
-  { fg: "tool", on: [...SURFACES, ...TINTS], min: 4.5 },
   { fg: "accent", on: [...SURFACES, ...TINTS, ...CHOSEN], min: 3 },
   { fg: "fg", on: CHOSEN, min: 7 },
   { fg: "fg-muted", on: CHOSEN, min: 4.5 },
@@ -66,7 +65,7 @@ const INFO_NEIGHBOURS: readonly TokenName[] = ["accent", "success", "danger"];
 
 const HEX = /^#[0-9a-f]{6}$/i;
 const HEX_TOKENS: readonly TokenName[] = [
-  "bg", "surface", "surface-2", "raised", "control", "fg", "fg-muted", "danger", "success", "info", "tool",
+  "bg", "surface", "surface-2", "raised", "control", "fg", "fg-muted", "danger", "success", "info",
   "line", "line-strong", "accent", "on-accent", "bubble", "on-bubble", ...SEGMENTS, ...TINTS, ...CHOSEN, ...GLOWS,
 ];
 

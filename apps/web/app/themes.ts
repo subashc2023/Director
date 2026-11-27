@@ -22,7 +22,6 @@ export type TokenName =
   | "danger-tint"
   | "info"
   | "info-tint"
-  | "tool"
   | "bubble"
   | "on-bubble"
   | "glow-1"
@@ -86,7 +85,6 @@ export const PALETTES: readonly Palette[] = [
       danger: "#b91c1c",
       success: "#166534",
       info: "#0369a1",
-      tool: "#6d28d9",
       "glow-1": "#1d4ed8",
       "glow-2": "#7e22ce",
       "glow-3": "#be185d",
@@ -115,7 +113,6 @@ export const PALETTES: readonly Palette[] = [
       danger: "#b91c1c",
       success: "#166534",
       info: "#0369a1",
-      tool: "#6d28d9",
       "glow-1": "#1d4ed8",
       "glow-2": "#7e22ce",
       "glow-3": "#be185d",
@@ -144,7 +141,6 @@ export const PALETTES: readonly Palette[] = [
       danger: "#f87171",
       success: "#4ade80",
       info: "#22d3ee",
-      tool: "#c4b5fd",
       "glow-1": "#60a5fa",
       "glow-2": "#c084fc",
       "glow-3": "#f472b6",
@@ -173,7 +169,6 @@ export const PALETTES: readonly Palette[] = [
       danger: "#ff7a7a",
       success: "#4ade80",
       info: "#22d3ee",
-      tool: "#c4b5fd",
       "glow-1": "#60a5fa",
       "glow-2": "#c084fc",
       "glow-3": "#f472b6",
@@ -202,7 +197,6 @@ export const PALETTES: readonly Palette[] = [
       danger: "#ff8a80",
       success: "#4ade80",
       info: "#22d3ee",
-      tool: "#c4b5fd",
       "glow-1": "#60a5fa",
       "glow-2": "#c084fc",
       "glow-3": "#f472b6",

@@ -8,8 +8,9 @@ const MODES: { id: Theme; label: string }[] = [
 ];
 
 const TOOL_STYLE_OPTIONS: { id: ToolStyle; label: string }[] = [
-  { id: "fill", label: "Whole block" },
-  { id: "outline", label: "Outline only" },
+  { id: "quiet", label: "Quiet" },
+  { id: "block", label: "Green block" },
+  { id: "outline", label: "Outlines" },
 ];
 
 const USER_STYLE_OPTIONS: { id: UserStyle; label: string }[] = [
@@ -52,7 +53,7 @@ export function AppearanceSettings() {
         </div>
       </fieldset>
       <Segmented
-        legend="Tool calls: green or red"
+        legend="Tool calls that worked"
         name="tool-style"
         options={TOOL_STYLE_OPTIONS}
         value={prefs.toolStyle}
