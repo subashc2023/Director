@@ -287,3 +287,32 @@ Each is one commit of about 200 lines, with its tests in the file it tests.
 - 2026-11-27: approved with the four picks as written (email off by default, at most one per chat
   an hour; finished work on, only when away; remind once on leaving; the reply's first 80
   characters).
+- 2026-11-27: steps 1 to 7 built on branch `notifications`:
+  - `cab51af` step 1: `push.rs`. The RFC 8291 worked example comes out byte for byte
+    (`agreement::PrivateKey::from_private_key` takes its fixed key).
+  - `1fe8b62` step 2: migration 66, the key, the device routes.
+  - `6d428f8` step 3: sending, tested against a stand-in push service on loopback.
+  - `993c26f` step 4: presence and the sweep.
+  - `d7693e8` step 5: finished work (`chat/finished.rs`) and email.
+  - `5d620ab` step 6: the web app.
+  - `714cbde` step 7: the docs.
+- Deviations from the plan:
+  - `push_key` keeps only the sealed PKCS#8; the public key comes from it.
+  - `push_subscriptions.login_id` is unique: a browser has one subscription, and subscribing again
+    replaces it.
+  - `POST /api/presence` takes `{ tab, here }`: each tab names itself, so hiding one tab doesn't
+    end another's in the same browser. A tab that hides counts 30 seconds more, so switching away
+    for a moment buzzes nothing; a reminder on leaving comes 30 to 60 seconds after.
+  - After a start, the sweep waits 35 seconds, so open tabs say they're here before anything goes.
+  - A listed device has a short name (`device::label`, "iPhone · Safari"), as sign-ins do.
+- 2026-11-27: an independent review (Opus) found nothing high. Fixed in `f45a2dd`: pushes,
+  accounts and finished chats go at once, so a push service that doesn't answer holds up nobody
+  else; a push that failed on every device for a passing reason goes again at the next sweep; the
+  JWT cache is bounded; without a public URL, `sub` is `mailto:director@localhost` (Apple wants
+  https or mailto); a tab shown again says so at once; finished work waits out the start; a
+  message queued for a chat means it isn't finished. Kept: another account's login may take over a
+  subscription by its endpoint, since that's the same browser signed in there, and endpoints are
+  secret.
+- Not tried yet: real delivery to Apple's, Google's or Mozilla's push services. The browser pane
+  denies notifications, so only the section's Blocked and Off states were seen there, on the QA
+  daemon (7791).
