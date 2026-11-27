@@ -340,7 +340,7 @@ async fn run() -> Result<(), BoxError> {
         http::AppState {
             auth: Arc::clone(&auth),
             orgs: Arc::new(orgs::Orgs::new(db.clone(), keys)),
-            notifier,
+            notifier: Arc::clone(&notifier),
             db,
             openrouter,
             chat: Arc::clone(&chat),
@@ -362,6 +362,8 @@ async fn run() -> Result<(), BoxError> {
         .map_err(|err| format!("waking the agents with messages waiting: {err}"))?;
     tokio::spawn(Arc::clone(&chat).run_timers());
     tokio::spawn(Arc::clone(&chat).run_woken());
+    let (changed, closed) = chat.watch_list();
+    tokio::spawn(notifier.run_sweeps(changed, closed));
     tokio::spawn(Arc::clone(&machines).follow_jobs_here());
     tokio::spawn(load::every_minute(load));
     serve(listener, app, chat, machines, auth, signal).await?;

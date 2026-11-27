@@ -330,6 +330,12 @@ impl Chat {
             .unwrap_or_else(|_| exit_on_poison("the chat turn lock"))
     }
 
+    /// Told when a session's `running` or `paused` may have changed, and when the server stops:
+    /// for the notifications sweep (`Notifier::run_sweeps`).
+    pub fn watch_list(&self) -> (watch::Receiver<()>, watch::Receiver<bool>) {
+        (self.list_changed.subscribe(), self.closed.subscribe())
+    }
+
     /// Tells the session list streams that a session's `running` or `paused` may have changed.
     fn list_changed(&self) {
         self.list_changed.send_replace(());

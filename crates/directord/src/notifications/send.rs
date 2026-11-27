@@ -25,16 +25,9 @@ const JWT_RENEW: Duration = Duration::from_secs(11 * 60 * 60);
 /// Enough of an answer to find why a push service refused.
 const MAX_ANSWER: usize = 4096;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Urgency {
     /// An ask: wake the phone.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the sweep sends asks, in step 4 of plans/notifications.md"
-        )
-    )]
     High,
     Normal,
 }
@@ -261,7 +254,7 @@ pub async fn test(
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::sync::Mutex;
 
     use aws_lc_rs::agreement::{ECDH_P256, PrivateKey};
@@ -281,11 +274,11 @@ mod tests {
     use crate::sessions::tests::insert_user;
 
     /// What the stand-in push service got: the device's path, the headers and the body.
-    type Got = Arc<Mutex<Vec<(String, HeaderMap, Bytes)>>>;
+    pub type Got = Arc<Mutex<Vec<(String, HeaderMap, Bytes)>>>;
 
     /// A push service on loopback. `/gone` answers 410, `/apple` 403 naming the key, `/denied`
     /// another 403, `/busy` 429, and anything else 201.
-    async fn push_service() -> (String, Got) {
+    pub async fn push_service() -> (String, Got) {
         let got: Got = Arc::default();
         let kept = Arc::clone(&got);
         let answer = move |Path(device): Path<String>, headers: HeaderMap, body: Bytes| {
@@ -328,7 +321,7 @@ mod tests {
 
     /// Ada, with a signed-in login subscribed at `base` + each of `paths`, and one more whose
     /// login has expired (`/expired`).
-    async fn setup(base: &str, paths: &[&str]) -> (Db, UserId, Vec<i64>, PrivateKey) {
+    pub async fn setup(base: &str, paths: &[&str]) -> (Db, UserId, Vec<i64>, PrivateKey) {
         let db = Db::open_in_memory().unwrap();
         let (key, p256dh, auth) = browser();
         let endpoints: Vec<String> = paths.iter().map(|path| format!("{base}/{path}")).collect();

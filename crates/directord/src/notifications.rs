@@ -1,7 +1,9 @@
 //! Notifications when Director needs you (`plans/notifications.md`): the browsers that get them
 //! (a push subscription per login), Director's push key, and each account's two settings.
 
+mod presence;
 mod send;
+mod sweep;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -43,6 +45,8 @@ pub struct Notifier {
     allow_loopback: bool,
     /// The `Authorization` header for each push service's origin, and when it was made.
     jwts: Mutex<HashMap<String, (String, Instant)>>,
+    /// Which accounts are here.
+    presence: presence::Presence,
 }
 
 impl Notifier {
@@ -103,6 +107,7 @@ impl Notifier {
             client: crate::web::guarded_client(send::TIMEOUT, allow_loopback),
             allow_loopback,
             jwts: Mutex::default(),
+            presence: presence::Presence::default(),
         }
     }
 
@@ -174,6 +179,7 @@ pub fn routes() -> Router<Arc<Notifier>> {
         .route("/notifications/devices", post(add_device))
         .route("/notifications/devices/{id}", delete(remove_device))
         .route("/notifications/test", post(send::test))
+        .route("/presence", post(presence::beat))
 }
 
 async fn show(
