@@ -159,6 +159,13 @@ in the daemon, which would mean certificates and their renewal in the daemon too
 *Rejected:* bundling the UI and calling the daemon cross-origin. That worked before accounts.
 With them, the cookie would have to be third-party, and webviews block or partition those.
 
+**A push goes to a URL a user gave the server** (`plans/notifications.md`). Each one goes out
+through `web_fetch`'s guard (`web::guarded_client`, `web::check_url`): https only, no redirects,
+and only to public addresses, checked at every send rather than once when saved. The body is
+ciphertext the server made; the answer is read only for its status and a few kilobytes of why. A
+device's subscription belongs to its login and goes with it. The lock screen shows a chat's name,
+a tool's name or a reply's first 80 characters, never a call's arguments.
+
 ## Accounts, orgs, teams, keys
 
 - **Accounts** (`auth.rs`, `/setup`, `/signin`, `/account`).
@@ -1046,6 +1053,44 @@ Config changes its own.
   cancel the tree's timers and stop its jobs; this computer's jobs end with the server, and startup
   reports them lost. A session lists its timer and running jobs (`Session::timer`, `Session::jobs`);
   `DELETE /api/sessions/:id/timer` and `POST /api/sessions/:id/jobs/:job/stop` cancel one.
+
+## Notifications
+
+When you're away, Director tells your phone or computer that work waits for you, or is done
+(`notifications.rs` and `notifications/`, `push.rs`, `plans/notifications.md`).
+
+- **Web Push, with no third party.** A browser subscribes through `public/sw.js` with the server's
+  key (VAPID, RFC 8292), and Settings → Notifications saves the subscription for its login
+  (`push_subscriptions`, migration 66): one per login, gone with it. A message is JSON (a title, a
+  body, the chat's path and the Needs you count) encrypted to the browser's keys (RFC 8291,
+  `aes128gcm`, checked byte for byte against the RFC's worked example, on aws-lc-rs) and POSTed to
+  its push service with `TTL` a day, `Urgency` (high for an ask), a `Topic` per chat and a JWT for
+  the service's origin, made again after 11 hours, whose `sub` is this server. 404, 410 and Apple's
+  `VapidPkHashMismatch` remove the device; 429 and other refusals are logged. The service worker
+  shows every push (Safari takes the permission from a site whose pushes show nothing), sets the
+  app's badge, and a tap opens the chat in an open window. *Rejected:* the `web-push` crate
+  (hyper 0.14), `web-push-native` (a second crypto stack beside aws-lc-rs), ntfy or Pushover
+  (another app, and the text leaves for a third party).
+- **Away.** Each tab sends `POST /api/presence` every 30 seconds while it's visible and was touched
+  in the last 5 minutes, and says it's leaving when hidden (it counts 30 seconds more). An account
+  whose tabs are all quiet is away. Kept in memory: after a start, the sweep waits 35 seconds for
+  tabs to say they're here.
+- **Blocked work: a sweep.** Every 30 seconds, and at most every 5 after a session's `running` or
+  `paused` changes, `Notifier::sweep` reads each account with a device (or email on): its held
+  asks (`agents::held_asks`) and its Budget or Unattended pauses. Each is sent once while the
+  account is away, keyed in `chat_sessions.notified` (`ask:<call id>`, `paused:<kind>`), which the
+  sweep clears once it's decided or lifted; so an ask still waiting when you walk away reaches you
+  then. A Stopped pause isn't sent. *Rejected:* a hook at each place an ask lands (there are three).
+- **Finished work.** When a root chat's turn ends (not a compaction asked for by hand) and nothing
+  in its tree runs, waits on an ask, a timer or a job, or is paused for its budget or turns,
+  `Chat::tell_if_finished` tells the notifier (`Chat::watch_finished`). It sends the reply's first
+  80 characters while the owner is away and has Finished work on (`users.notify_finished`, on by
+  default). It's sent only then: it waits for nobody, so it isn't swept.
+- **Email,** off by default (`users.notify_email`), on a server that sends mail: the same
+  notifications, at most one per chat an hour, with a link to the chat.
+- **The key** is made on first start and kept in `push_key`, sealed under `secret.key` like a saved
+  provider key, so snapshots carry it sealed. If it doesn't open, a new one replaces it and every
+  device is removed; each turns notifications on again.
 
 ## Ledger
 

@@ -33,7 +33,12 @@ that runs on each computer, wired together end to end. They support these featur
   Autopilot on (its bottom-right corner), the sentinel decides its tree's asks instead, leaving
   you only what it can't settle or a protected name. The count of asks
   you hold plus paused chats shows on the Agents item in the left strip, in the tab's title ("(2)
-  Director") and, where the browser supports it, on the installed app's icon. Agents file what gets
+  Director") and, where the browser supports it, on the installed app's icon. **Notifications**
+  (Settings → Notifications, on each device) tell you when an agent waits for your OK or pauses,
+  and when a chat you started is done, only while no tab of yours is in use. Safari on a Mac,
+  Chrome, Edge and Firefox take them in the browser; an iPhone or iPad (iOS 16.4 or later) needs
+  Director on its Home Screen first (Share, Add to Home Screen), then turning them on in that app.
+  With mail set up, they can come by email too, at most one an hour for each chat. Agents file what gets
   in their way as papercuts/ pages in the wiki. Stop on an agent stops and pauses everything below
   it too. Chats can be starred, renamed, archived and deleted; a deleted chat's spend still counts. Agents
   can also search and read the web (search with a Tavily key), run one prompt over many items on a
@@ -140,7 +145,7 @@ Daemon settings are environment variables:
 | `DIRECTOR_ADDR`             | `127.0.0.1:7777`             | Listen address. Must be loopback: the daemon serves plain HTTP.                         |
 | `DIRECTOR_PUBLIC_URL`       | unset                        | The `https://` address a proxy serves the daemon at, for other computers (see [docs/hosting.md](docs/hosting.md)). |
 | `DIRECTOR_SIGNUP`           | `closed`                     | `closed`: after the first account, only invites make accounts. `open`: anyone can.      |
-| `DIRECTOR_SMTP_URL`         | unset                        | An SMTP service for sign-in emails and passkey notices, `smtps://user:password@host:465`. Needs the public URL. |
+| `DIRECTOR_SMTP_URL`         | unset                        | An SMTP service for sign-in emails, passkey notices and emailed notifications, `smtps://user:password@host:465`. Needs the public URL. |
 | `DIRECTOR_MAIL_FROM`        | unset                        | Who that mail is from, `Director <director@example.com>`. Needed with `DIRECTOR_SMTP_URL`. |
 | `DIRECTOR_DATA_DIR`         | `data`                       | Directory for `director.db` and `secret.key`.                                           |
 | `DIRECTOR_WEB_DIR`          | `apps/web/build/client`      | Built UI to serve; when unset and absent, API only.                                     |
