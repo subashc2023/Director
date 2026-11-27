@@ -27,6 +27,21 @@ test("green is success's: an accent near it is refused, in both modes", () => {
   assert.equal(ACCENTS.some((accent) => accent.id === "green"), false);
 });
 
+test("a project's colour is never the accent's: Blue's projects skip the blue the others start with", () => {
+  const dark = PALETTES.find((palette) => palette.mode === "dark");
+  const hues = (id) => {
+    const tokens = themeTokens(dark, ACCENTS.find((accent) => accent.id === id));
+    return [tokens["hue-1"], tokens["hue-2"], tokens["hue-3"], tokens["hue-4"]];
+  };
+  assert.equal(hues("amber")[0], "#60a5fa");
+  assert.equal(hues("blue").includes("#60a5fa"), false);
+  assert.equal(new Set(hues("blue")).size, 4);
+  // A theme the pool can't serve is named, not let through: every project colour is near this accent or a state.
+  const purple = { id: "purple", label: "Purple", light: "#9333ea", dark: "#c084fc" };
+  const crowded = themeProblems([{ ...dark, colors: { ...dark.colors, info: "#60a5fa", success: "#bef264", danger: "#f9a8d4" } }], [purple], themeTokens);
+  assert.ok(crowded.some((problem) => /hue-\d vs \S+ distance is/.test(problem)), crowded.join("\n"));
+});
+
 test("spacing and type take a step: a raw length is named; tokens, 0, 1px, em and calc of them pass", () => {
   const known = ["space-4", "text-sm", "bar"];
   assert.deepEqual(cssProblems(".a { padding: 10px; }", known), ["line 1: raw length 10px in padding"]);

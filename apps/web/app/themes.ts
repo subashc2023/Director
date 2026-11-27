@@ -24,10 +24,10 @@ export type TokenName =
   | "info-tint"
   | "bubble"
   | "on-bubble"
-  | "glow-1"
-  | "glow-2"
-  | "glow-3"
-  | "glow-4"
+  | "hue-1"
+  | "hue-2"
+  | "hue-3"
+  | "hue-4"
   | "line"
   | "line-strong"
   | "accent"
@@ -43,6 +43,10 @@ type Derived =
   | "accent-tint"
   | "bubble"
   | "on-bubble"
+  | "hue-1"
+  | "hue-2"
+  | "hue-3"
+  | "hue-4"
   | "success-tint"
   | "danger-tint"
   | "info-tint";
@@ -82,10 +86,6 @@ export const PALETTES: readonly Palette[] = [
       danger: "#b91c1c",
       success: "#166534",
       info: "#0369a1",
-      "glow-1": "#1d4ed8",
-      "glow-2": "#7e22ce",
-      "glow-3": "#be185d",
-      "glow-4": "#b03a0a",
       line: "#d4d4d8",
       "line-strong": "#84848e",
       shadow: "0 8px 30px rgb(9 9 11 / 12%)",
@@ -107,10 +107,6 @@ export const PALETTES: readonly Palette[] = [
       danger: "#b91c1c",
       success: "#166534",
       info: "#0369a1",
-      "glow-1": "#1d4ed8",
-      "glow-2": "#7e22ce",
-      "glow-3": "#be185d",
-      "glow-4": "#b03a0a",
       line: "#d6d3d1",
       "line-strong": "#87827d",
       shadow: "0 8px 30px rgb(12 10 9 / 12%)",
@@ -132,10 +128,6 @@ export const PALETTES: readonly Palette[] = [
       danger: "#f87171",
       success: "#4ade80",
       info: "#22d3ee",
-      "glow-1": "#60a5fa",
-      "glow-2": "#c084fc",
-      "glow-3": "#f472b6",
-      "glow-4": "#fb923c",
       line: "#34343a",
       "line-strong": "#75757e",
       shadow: "0 8px 30px rgb(0 0 0 / 45%)",
@@ -157,10 +149,6 @@ export const PALETTES: readonly Palette[] = [
       danger: "#ff7a7a",
       success: "#4ade80",
       info: "#22d3ee",
-      "glow-1": "#60a5fa",
-      "glow-2": "#c084fc",
-      "glow-3": "#f472b6",
-      "glow-4": "#fb923c",
       line: "#28282b",
       "line-strong": "#6a6a72",
       shadow: "0 8px 30px rgb(0 0 0 / 70%)",
@@ -182,10 +170,6 @@ export const PALETTES: readonly Palette[] = [
       danger: "#ff8a80",
       success: "#4ade80",
       info: "#22d3ee",
-      "glow-1": "#60a5fa",
-      "glow-2": "#c084fc",
-      "glow-3": "#f472b6",
-      "glow-4": "#fb923c",
       line: "#2a3442",
       "line-strong": "#6b7b92",
       shadow: "0 8px 30px rgb(0 0 0 / 45%)",
@@ -202,6 +186,18 @@ export const ACCENTS: readonly Accent[] = [
   { id: "mono", label: "Mono", light: "#18181b", dark: "#e4e4e7" },
 ];
 
+/**
+ * The projects' colours (projects.ts), in order of preference. A theme takes the first four that
+ * are `HUE_DISTANCE` from its accent, from the red, green and cyan of failed, worked and running,
+ * and from each other: a project never looks like the accent or like a state.
+ */
+const HUES: Record<ThemeMode, readonly string[]> = {
+  light: ["#2563eb", "#9333ea", "#db2777", "#a16207", "#0b877c", "#7c4a1e"],
+  dark: ["#60a5fa", "#c084fc", "#f9a8d4", "#fdba74", "#bef264", "#99f6e4"],
+};
+/** In OKLab, where black to white is about 1: closer than this, two colours read as one. */
+export const HUE_DISTANCE = 0.1;
+
 const INK = "#09090b";
 const PAPER = "#ffffff";
 
@@ -212,6 +208,42 @@ function channel(hex: string, at: number): number {
 
 function luminance(hex: string): number {
   return 0.2126 * channel(hex, 1) + 0.7152 * channel(hex, 3) + 0.0722 * channel(hex, 5);
+}
+
+function oklab(hex: string): [number, number, number] {
+  const r = channel(hex, 1);
+  const g = channel(hex, 3);
+  const b = channel(hex, 5);
+  const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+  const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+  const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+  return [
+    0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s,
+    1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
+    0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s,
+  ];
+}
+
+/** How far apart two #rrggbb colours look: their distance in OKLab. */
+export function distance(a: string, b: string): number {
+  const [l1, a1, b1] = oklab(a);
+  const [l2, a2, b2] = oklab(b);
+  return Math.hypot(l1 - l2, a1 - a2, b1 - b2);
+}
+
+/**
+ * Four of `HUES` that keep their distance from `taken` and from each other. A theme that leaves
+ * fewer still gets four, and theme-check.ts then says which are too near what.
+ */
+function projectHues(mode: ThemeMode, taken: readonly string[]): string[] {
+  const picked: string[] = [];
+  for (const hue of HUES[mode]) {
+    if (picked.length < 4 && [...taken, ...picked].every((other) => distance(hue, other) >= HUE_DISTANCE)) picked.push(hue);
+  }
+  for (const hue of HUES[mode]) {
+    if (picked.length < 4 && !picked.includes(hue)) picked.push(hue);
+  }
+  return picked;
 }
 
 function onAccent(accent: string): string {
@@ -246,6 +278,7 @@ export function themeTokens(palette: Palette, accent: Accent): Record<TokenName,
   const fill = palette.mode === "light" ? accent.light : accent.dark;
   const { surface, success, danger, info } = palette.colors;
   const bubble = mix(fill, surface, BUBBLE[palette.mode]);
+  const [hue1 = fill, hue2 = fill, hue3 = fill, hue4 = fill] = projectHues(palette.mode, [fill, success, danger, info]);
   return {
     ...palette.colors,
     accent: fill,
@@ -253,6 +286,10 @@ export function themeTokens(palette: Palette, accent: Accent): Record<TokenName,
     "accent-tint": mix(fill, surface, CHOSEN_TINT),
     bubble,
     "on-bubble": onAccent(bubble),
+    "hue-1": hue1,
+    "hue-2": hue2,
+    "hue-3": hue3,
+    "hue-4": hue4,
     "success-tint": mix(success, surface, TINT),
     "danger-tint": mix(danger, surface, TINT),
     "info-tint": mix(info, surface, TINT),

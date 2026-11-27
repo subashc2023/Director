@@ -767,19 +767,19 @@ main > .agents-page {
 }
 
 .agent-card[data-hue="1"] {
-  border-left-color: var(--glow-1);
+  border-left-color: var(--hue-1);
 }
 
 .agent-card[data-hue="2"] {
-  border-left-color: var(--glow-2);
+  border-left-color: var(--hue-2);
 }
 
 .agent-card[data-hue="3"] {
-  border-left-color: var(--glow-3);
+  border-left-color: var(--hue-3);
 }
 
 .agent-card[data-hue="4"] {
-  border-left-color: var(--glow-4);
+  border-left-color: var(--hue-4);
 }
 
 .card-head {
@@ -3102,15 +3102,14 @@ a.file-chip:hover {
 }
 
 /*
- * "Thinking" written in a gradient of the glow colours, which flows while the thinking streams in.
+ * "Thinking" written in a gradient of the accent, which flows while the thinking streams in.
  * It sits in a span so the summary's marker keeps its own colour. The gradient is two widths wide
  * and starts and ends on the same colour, so moving it by its width loops without a jump.
  */
 .glow {
   color: transparent;
   font-weight: 600;
-  background: linear-gradient(90deg, var(--glow-1), var(--glow-2), var(--glow-3), var(--glow-4), var(--glow-1))
-    0 0 / 200% 100%;
+  background: linear-gradient(90deg, var(--accent), var(--fg-muted), var(--accent)) 0 0 / 200% 100%;
   -webkit-background-clip: text;
   background-clip: text;
 }
@@ -3887,19 +3886,19 @@ a.file-chip:hover {
 }
 
 :is(.tl-label, .chip)[data-hue="1"] {
-  border-left-color: var(--glow-1);
+  border-left-color: var(--hue-1);
 }
 
 :is(.tl-label, .chip)[data-hue="2"] {
-  border-left-color: var(--glow-2);
+  border-left-color: var(--hue-2);
 }
 
 :is(.tl-label, .chip)[data-hue="3"] {
-  border-left-color: var(--glow-3);
+  border-left-color: var(--hue-3);
 }
 
 :is(.tl-label, .chip)[data-hue="4"] {
-  border-left-color: var(--glow-4);
+  border-left-color: var(--hue-4);
 }
 
 .tl-label button {
@@ -4006,19 +4005,19 @@ a.file-chip:hover {
 }
 
 .tl-seg[data-hue="1"] {
-  fill: var(--glow-1);
+  fill: var(--hue-1);
 }
 
 .tl-seg[data-hue="2"] {
-  fill: var(--glow-2);
+  fill: var(--hue-2);
 }
 
 .tl-seg[data-hue="3"] {
-  fill: var(--glow-3);
+  fill: var(--hue-3);
 }
 
 .tl-seg[data-hue="4"] {
-  fill: var(--glow-4);
+  fill: var(--hue-4);
 }
 
 .tl-seg.tl-tool {

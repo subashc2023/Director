@@ -1,9 +1,9 @@
 /*
  * Guards for "things that should differ never look the same", and for app.css using only the
  * theme's colours and the spacing and type steps. Pure functions: the data comes in as
- * parameters. Type-only imports, so Node can run this file with native type stripping.
+ * parameters. It imports with the file's extension, so Node can run it with native type stripping.
  */
-import type { Accent, Palette, TokenName } from "./themes";
+import { distance, HUE_DISTANCE, type Accent, type Palette, type TokenName } from "./themes.ts";
 
 type Tokens = Record<TokenName, string>;
 
@@ -18,10 +18,11 @@ const TINTS: readonly TokenName[] = ["success-tint", "danger-tint", "info-tint"]
 /** What is chosen (a row, a card) is filled with this; its text, status dots and marks sit on it. */
 const CHOSEN: readonly TokenName[] = ["accent-tint"];
 /**
- * The stops of the gradient that "Thinking" is written in, each one text, and the projects'
- * colours on the Agents page's cards (projects.ts), a mark that needs 3:1.
+ * The projects' colours (projects.ts): a card's edge, an agent's stripe and a timeline row's bars,
+ * marks that need 3:1. Each keeps its distance from what means something else, and from the others.
  */
-const GLOWS: readonly TokenName[] = ["glow-1", "glow-2", "glow-3", "glow-4"];
+const HUES: readonly TokenName[] = ["hue-1", "hue-2", "hue-3", "hue-4"];
+const HUE_NEIGHBOURS: readonly TokenName[] = ["accent", "success", "danger", "info"];
 
 interface ContrastRule {
   fg: TokenName;
@@ -47,8 +48,7 @@ const CONTRAST_RULES: readonly ContrastRule[] = [
   ...(["success", "danger", "info"] as const).map((fg): ContrastRule => ({ fg, on: CHOSEN, min: 3 })),
   { fg: "on-accent", on: ["accent"], min: 4.5 },
   { fg: "on-bubble", on: ["bubble"], min: 4.5 },
-  ...GLOWS.map((fg): ContrastRule => ({ fg, on: SURFACES, min: 4.5 })),
-  ...GLOWS.map((fg): ContrastRule => ({ fg, on: CHOSEN, min: 3 })),
+  ...HUES.map((fg): ContrastRule => ({ fg, on: [...SURFACES, ...CHOSEN], min: 3 })),
   { fg: "line-strong", on: ["bg", "surface", "raised"], min: 3 },
   ...SEGMENTS.map((fg): ContrastRule => ({ fg, on: ["surface", "surface-2"], min: 3 })),
   { fg: "surface-2", on: ["surface"], min: 1.15 },
@@ -70,7 +70,7 @@ const INFO_NEIGHBOURS: readonly TokenName[] = ["accent", "success", "danger"];
 const HEX = /^#[0-9a-f]{6}$/i;
 const HEX_TOKENS: readonly TokenName[] = [
   "bg", "surface", "surface-2", "raised", "control", "fg", "fg-muted", "danger", "success", "info",
-  "line", "line-strong", "accent", "on-accent", "bubble", "on-bubble", ...TINTS, ...CHOSEN, ...GLOWS,
+  "line", "line-strong", "accent", "on-accent", "bubble", "on-bubble", ...TINTS, ...CHOSEN, ...HUES,
 ];
 
 function linear(hex: string, at: number): number {
@@ -85,26 +85,6 @@ function luminance(hex: string): number {
 function contrast(a: string, b: string): number {
   const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
   return ((hi ?? 0) + 0.05) / ((lo ?? 0) + 0.05);
-}
-
-function oklab(hex: string): [number, number, number] {
-  const r = linear(hex, 1);
-  const g = linear(hex, 3);
-  const b = linear(hex, 5);
-  const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
-  const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
-  const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
-  return [
-    0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s,
-    1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
-    0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s,
-  ];
-}
-
-function distance(a: string, b: string): number {
-  const [l1, a1, b1] = oklab(a);
-  const [l2, a2, b2] = oklab(b);
-  return Math.hypot(l1 - l2, a1 - a2, b1 - b2);
 }
 
 export function themeProblems(
@@ -142,6 +122,14 @@ export function themeProblems(
         const d = distance(t.accent, t[status]);
         if (d < MIN_ACCENT_STATUS_DISTANCE) {
           problems.push(`${label}: accent vs ${status} distance is ${d.toFixed(3)}, needs ${MIN_ACCENT_STATUS_DISTANCE}`);
+        }
+      }
+      for (const [i, hue] of HUES.entries()) {
+        for (const other of [...HUE_NEIGHBOURS, ...HUES.slice(i + 1)]) {
+          const d = distance(t[hue], t[other]);
+          if (d < HUE_DISTANCE) {
+            problems.push(`${label}: ${hue} vs ${other} distance is ${d.toFixed(3)}, needs ${HUE_DISTANCE}`);
+          }
         }
       }
       for (const other of INFO_NEIGHBOURS) {
