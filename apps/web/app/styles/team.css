@@ -487,10 +487,15 @@
   padding: var(--space-4) var(--space-5);
 }
 
-/* "Manager · harbor-docs" wraps rather than lose the project's name. */
+/* A card is narrow: its project's name has a line of its own, and wraps rather than be cut. */
 .team-card .card-name {
   overflow-wrap: anywhere;
   white-space: normal;
+}
+
+.card-project {
+  display: block;
+  font-weight: 400;
 }
 
 .team-card[data-chosen] {

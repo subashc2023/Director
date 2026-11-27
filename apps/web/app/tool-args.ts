@@ -14,9 +14,26 @@ export function argPairs(args: string): [string, unknown][] | null {
   }
 }
 
-/** An argument's value: a string as is, anything else as JSON, indented when shown `whole`. */
+/**
+ * A value in a line, without JSON's quotes, brackets and braces: a list's items one after another,
+ * an object's as "key: value". Lists of objects part their items with ";". An empty list or object
+ * is written as JSON writes it.
+ */
+function inline(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (typeof value !== "object" || value === null) return String(value);
+  if (Array.isArray(value)) {
+    if (value.length === 0) return "[]";
+    return value.map(inline).join(value.some((item) => typeof item === "object" && item !== null) ? "; " : ", ");
+  }
+  const pairs = Object.entries(value);
+  return pairs.length === 0 ? "{}" : pairs.map(([key, item]) => `${key}: ${inline(item)}`).join(", ");
+}
+
+/** An argument's value: a string as is; anything else as indented JSON when shown `whole`, else in a line. */
 export function valueText(value: unknown, whole: boolean): string {
-  return typeof value === "string" ? value : JSON.stringify(value, null, whole ? 2 : undefined);
+  if (typeof value === "string") return value;
+  return whole ? JSON.stringify(value, null, 2) : inline(value);
 }
 
 /** What may be missing from the end of arguments cut short inside a string, an array or the object. */

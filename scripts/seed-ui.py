@@ -59,7 +59,7 @@ def reply(s, sec, text, calls=(), model=None, ms=2400, cost=9_400_000, pin=18400
 def result(s, sec, cid, tool, text, err=0, ms=180): add(s, "tool_result", sec, text=text, tool_call_id=cid, tool_name=tool, is_error=err, duration_ms=ms)
 def review(s, sec, cid, tool, args, stage, verdict, risk=None, p=None, model=None, cost=0, screen=None, ms=240, reason="ok"):
     db.execute("INSERT INTO tool_reviews (session_id,call_id,tool_name,arguments,team_id,stage,verdict,risk,reason,screen_p,model,cost_nanos,screen_nanos,ms,created_at,summary) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (s,cid,tool,json.dumps(args),TEAM,stage,verdict,risk,reason,p,model,cost,screen,ms,at(sec),reason))
+        (s,cid,tool,json.dumps(args),TEAM,stage,verdict,risk,reason,p,model,cost,screen,ms,at(sec),None))
 
 # 1: the Director
 user(1, 0, "Cut the 0.2 release of harbor: write the release notes from the merged pull requests, check every link in the docs, fix what's broken, then tag and publish. Keep it under $5.")

@@ -387,11 +387,14 @@ test("the stream appends events, and starts over on a fresh connection or a move
 
 test("a tool's arguments read as a line: named values, one value alone, cut text closed, other text as written", async () => {
   const { argsLine } = await import("../app/tool-args.ts");
-  assert.equal(argsLine('{"to":"worker","title":"Draft","tasks":[{"title":"a"}],"lines":3}'), 'to: worker, title: Draft, tasks: [{"title":"a"}], lines: 3');
+  assert.equal(argsLine('{"to":"worker","title":"Draft","tasks":[{"title":"a"}],"lines":3}'), "to: worker, title: Draft, tasks: title: a, lines: 3");
+  // A value that is a list or an object reads without JSON's punctuation; an empty one as JSON writes it.
+  assert.equal(argsLine('{"tasks":[{"title":"Fix anchors","status":"done"},{"title":"Rebuild","status":"done"}]}'), "title: Fix anchors, status: done; title: Rebuild, status: done");
+  assert.equal(argsLine('{"paths":["a.md","b.md"],"deep":false,"only":[],"with":{}}'), "paths: a.md, b.md, deep: false, only: [], with: {}");
   assert.equal(argsLine('{"command":"ls -la"}'), "ls -la");
   // The daemon cuts arguments at 500 characters: inside a string, and inside an array of objects.
   assert.equal(argsLine('{"path":"notes/a.md","content":"# 0.2\\n\\nServ'), "path: notes/a.md, content: # 0.2\n\nServ…");
-  assert.equal(argsLine('{"n":2,"tasks":[{"title":"Draft the cha'), 'n: 2, tasks: [{"title":"Draft the cha"}]…');
+  assert.equal(argsLine('{"n":2,"tasks":[{"title":"Draft the cha'), "n: 2, tasks: title: Draft the cha…");
   for (const text of ["ls", "", "[1,2]", '{"path":"a\\']) assert.equal(argsLine(text), text);
   // The Events tab and the timeline's tip both word a tool's arguments so.
   const events = [tool(1, 5, 20, "a", { head: '{"path":"RELEASE.md"}', is_error: true })];

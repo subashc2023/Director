@@ -389,10 +389,12 @@ pre.wiki-text {
   margin-top: var(--space-8);
 }
 
+/* What waits for you is the accent's: an ask's card has its edge. */
 .ask-card {
   margin-bottom: var(--space-6);
   padding: var(--space-6);
   border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
   background: var(--surface);
 }
 

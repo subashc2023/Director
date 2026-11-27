@@ -192,9 +192,10 @@
   border-color: var(--accent);
 }
 
+/* The daemon's word, and below it another agent's: neither is yours, so neither has the accent's edge. */
 .notice {
   padding: var(--space-3) var(--space-6);
-  border-left: 3px solid var(--accent);
+  border-left: 3px solid var(--line-strong);
   color: var(--fg-muted);
   font-style: italic;
 }
@@ -218,7 +219,7 @@
   padding: var(--space-4) var(--space-6);
   background: var(--surface);
   border: 1px solid var(--line);
-  border-left: 3px solid var(--accent);
+  border-left: 3px solid var(--line-strong);
 }
 
 .agent-from {

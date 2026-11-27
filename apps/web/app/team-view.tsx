@@ -351,7 +351,7 @@ export function TeamCards({ state, chosen }: { state: TeamState; chosen: number 
             <div className="card-head">
               <span className="card-name">
                 {kindOf(agent)}
-                {path !== null && <span className="muted"> · {folderName(path)}</span>}
+                {path !== null && <span className="card-project muted">{folderName(path)}</span>}
               </span>
               {chat !== undefined && <ChatMenu chat={chat} all={chats} />}
             </div>
