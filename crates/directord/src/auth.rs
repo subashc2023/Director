@@ -223,6 +223,8 @@ pub struct ResetPassword {
 pub struct Login {
     pub id: i64,
     pub user_agent: Option<String>,
+    /// The device `user_agent` names: "iPhone · Safari". `None`: unknown.
+    pub device: Option<String>,
     pub created_at: String,
     pub last_seen_at: String,
     /// The login this request was made with.
@@ -1242,9 +1244,11 @@ fn user_from_row(row: &Row) -> rusqlite::Result<User> {
 
 fn login_from_row(row: &Row, current: Option<i64>) -> rusqlite::Result<Login> {
     let id = row.get(0)?;
+    let user_agent: Option<String> = row.get(1)?;
     Ok(Login {
         id,
-        user_agent: row.get(1)?,
+        device: user_agent.as_deref().and_then(crate::device::label),
+        user_agent,
         created_at: row.get(2)?,
         last_seen_at: row.get(3)?,
         current: current == Some(id),

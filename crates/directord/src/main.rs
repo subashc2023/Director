@@ -13,6 +13,7 @@ mod chat_store;
 mod compaction;
 mod context;
 mod db;
+mod device;
 mod director;
 mod families;
 mod fanout;
