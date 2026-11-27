@@ -871,18 +871,15 @@ main > .agents-page {
   background: var(--surface-2);
 }
 
+/* An amount, so the accent, not the green of "worked"; red from 80% of the budget or the window. */
 .card-meter .fill {
   display: block;
   height: 100%;
-  background: var(--success);
+  background: var(--accent);
 }
 
-.card-meter .fill.spent {
+.card-meter .fill.near {
   background: var(--danger);
-}
-
-.card-meter .context .fill {
-  background: var(--seg-messages);
 }
 
 /* "3 agents", then a rule to the card's edge. */
@@ -1504,16 +1501,17 @@ main[data-fill] {
   height: 100%;
 }
 
+/* What a chat can't change in two greys; its messages, which compacting shrinks, in the accent. */
 .seg-system {
-  background: var(--seg-system);
+  background: var(--line-strong);
 }
 
 .seg-tools {
-  background: var(--seg-tools);
+  background: var(--fg-muted);
 }
 
 .seg-messages {
-  background: var(--seg-messages);
+  background: var(--accent);
 }
 
 .swatch {

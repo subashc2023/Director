@@ -90,7 +90,7 @@ export const PALETTES: readonly Palette[] = [
       "glow-3": "#be185d",
       "glow-4": "#b03a0a",
       line: "#d4d4d8",
-      "line-strong": "#85858f",
+      "line-strong": "#84848e",
       "seg-system": "#3b6fb6",
       "seg-tools": "#8a56c4",
       "seg-messages": "#2f855a",

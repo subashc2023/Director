@@ -8,7 +8,11 @@ import type { Accent, Palette, TokenName } from "./themes";
 type Tokens = Record<TokenName, string>;
 
 const SURFACES: readonly TokenName[] = ["bg", "surface", "surface-2", "raised", "control"];
-const SEGMENTS: readonly TokenName[] = ["seg-system", "seg-tools", "seg-messages"];
+/**
+ * The context meter's parts, side by side on a `surface-2` track: the system prompt and the tool
+ * definitions, which a chat can't change, in two greys, and its messages in the accent.
+ */
+const SEGMENTS: readonly TokenName[] = ["line-strong", "fg-muted", "accent"];
 /** A tool call's background when it is filled (running, ok or failed); its text and controls sit on it. */
 const TINTS: readonly TokenName[] = ["success-tint", "danger-tint", "info-tint"];
 /** What is chosen (a row, a card) is filled with this; its text, status dots and marks sit on it. */
@@ -46,7 +50,7 @@ const CONTRAST_RULES: readonly ContrastRule[] = [
   ...GLOWS.map((fg): ContrastRule => ({ fg, on: SURFACES, min: 4.5 })),
   ...GLOWS.map((fg): ContrastRule => ({ fg, on: CHOSEN, min: 3 })),
   { fg: "line-strong", on: ["bg", "surface", "raised"], min: 3 },
-  ...SEGMENTS.map((fg): ContrastRule => ({ fg, on: ["surface", "surface-2", ...CHOSEN], min: 3 })),
+  ...SEGMENTS.map((fg): ContrastRule => ({ fg, on: ["surface", "surface-2"], min: 3 })),
   { fg: "surface-2", on: ["surface"], min: 1.15 },
   { fg: "line", on: ["bg", "surface"], min: 1.3 },
 ];
@@ -66,7 +70,7 @@ const INFO_NEIGHBOURS: readonly TokenName[] = ["accent", "success", "danger"];
 const HEX = /^#[0-9a-f]{6}$/i;
 const HEX_TOKENS: readonly TokenName[] = [
   "bg", "surface", "surface-2", "raised", "control", "fg", "fg-muted", "danger", "success", "info",
-  "line", "line-strong", "accent", "on-accent", "bubble", "on-bubble", ...SEGMENTS, ...TINTS, ...CHOSEN, ...GLOWS,
+  "line", "line-strong", "accent", "on-accent", "bubble", "on-bubble", ...TINTS, ...CHOSEN, ...GLOWS,
 ];
 
 function linear(hex: string, at: number): number {
