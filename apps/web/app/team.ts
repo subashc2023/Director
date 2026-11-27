@@ -111,21 +111,17 @@ export function reviewWords(review: Review, asked: string): string {
   }
 }
 
-/** The colour of a review's segment: rules; Jev alone; Jev, then the reasoning reviewer; not reviewed. */
-export type ReviewTone = "rule" | "jev" | "reviewer" | "unreviewed";
+/**
+ * What a segment is drawn as. Most take their kind and their row's project colour; the three worth
+ * a look have a colour of their own: "error" (a tool failed, a review denied the call), "asked"
+ * (a review left the call to someone, and the wait for their answer) and "live" (running now).
+ */
+export type Tone = SegmentKind | "error" | "asked";
 
-function reviewTone(review: Review): ReviewTone {
-  switch (review.stage) {
-    case "rule":
-      return "rule";
-    case "screen":
-      return "jev";
-    case "review":
-      return "reviewer";
-    case "unreviewed":
-    case "allowance":
-      return "unreviewed";
-  }
+/** Who reviewed a call is in the segment's words; its colour says only how it came out. */
+function reviewTone(review: Review): Tone {
+  if (review.verdict === "deny") return "error";
+  return review.verdict === "ask_user" || review.stage === "unreviewed" ? "asked" : "review";
 }
 
 // ---- The timeline ----
@@ -154,8 +150,7 @@ export interface Segment {
   /** Epoch milliseconds. */
   start: number;
   end: number;
-  /** Its colour: a review's tone, "error" for a tool that failed, else its kind. */
-  tone: ReviewTone | "error" | SegmentKind;
+  tone: Tone;
   /** Its start was inferred, not measured: the tooltip says "about". */
   about: boolean;
   /** The tooltip, a line each: what it was, the model, tokens, cost, how long. */
@@ -340,7 +335,7 @@ export function timeline(team: Pick<Team, "agents" | "events">): Timeline {
           agent,
           start: begin,
           end: start,
-          tone: "wait",
+          tone: left ? "asked" : "wait",
           about: false,
           lines: [left ? "Waiting for a decision" : "Waiting", formatDuration(start - begin)],
         });

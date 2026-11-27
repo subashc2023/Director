@@ -82,14 +82,15 @@ const WINDOWS: readonly { id: TeamWindow; text: string }[] = [
   { id: "all", text: "All" },
 ];
 
+/** A row's bars are its project's colour; these say what the shapes, and the three other colours, mean. */
 const LEGEND = [
   ["call", "Model"],
   ["tool", "Tool"],
-  ["rule", "Rules"],
-  ["jev", "Jev"],
-  ["reviewer", "Reviewer"],
-  ["unreviewed", "Not reviewed"],
+  ["review", "Review"],
   ["wait", "Waiting"],
+  ["live", "Running"],
+  ["error", "Failed"],
+  ["asked", "Asked"],
 ] as const;
 
 const clock = (t: number, seconds: boolean) =>
@@ -213,7 +214,7 @@ export function TeamTimeline({
             onPointerLeave={() => setTip(null)}
             onClick={click}
           >
-            <Chart built={built} segments={segments} axis={axis} chosen={chosen} height={height} />
+            <Chart built={built} segments={segments} hues={hues} axis={axis} chosen={chosen} height={height} />
           </svg>
           {tip !== null && (
             <div
@@ -255,12 +256,15 @@ function StatusDotOf({ agent, titles }: { agent: BoardAgent; titles: ReadonlyMap
 const Chart = memo(function Chart({
   built,
   segments,
+  hues,
   axis,
   chosen,
   height,
 }: {
   built: Timeline;
   segments: readonly Segment[];
+  /** Each agent's project folder: its row's colour. */
+  hues: ReadonlyMap<number, string | null>;
   axis: Axis;
   chosen: number;
   height: number;
@@ -316,6 +320,7 @@ const Chart = memo(function Chart({
             height={band}
             data-seg={index}
             data-agent={segment.agent}
+            data-hue={hueOf(hues.get(segment.agent))}
           />
         );
       })}

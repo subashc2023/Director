@@ -104,7 +104,7 @@ test("a measured call starts ms before its reply; an inferred one says about", (
   assert.ok(inferred.lines.includes("about 6 s"));
 });
 
-test("a review and a tool run end at their rows; a failed tool is an error", () => {
+test("a review and a tool run end at their rows; a failed tool, or a call denied, is an error, and one left to someone is asked", () => {
   const { segments } = timeline({
     agents: agents.map((a) => member(a)),
     events: [
@@ -113,11 +113,16 @@ test("a review and a tool run end at their rows; a failed tool is an error", () 
     ],
   });
   const [r] = only(segments, "review");
-  assert.equal(r.tone, "reviewer");
+  assert.equal(r.tone, "review");
   assert.equal(r.start, T0 + 10_200);
   const [t] = only(segments, "tool");
   assert.equal(t.tone, "error");
   assert.equal(t.start, T0 + 12_000);
+  const tones = (what) =>
+    only(timeline({ agents: agents.map((a) => member(a)), events: [review(2, 11, 800, "a", what)] }).segments, "review").map((s) => s.tone);
+  assert.deepEqual(tones({ stage: "rule", verdict: "deny", screen_p: null }), ["error"]);
+  assert.deepEqual(tones({ stage: "unreviewed", verdict: "ask_user", screen_p: null }), ["asked"]);
+  assert.deepEqual(tones({ stage: "screen", verdict: "allow", screen_p: 0.1 }), ["review"]);
 });
 
 test("a gap of over two seconds before a tool is a wait, for a decision when the review left it", () => {
@@ -131,6 +136,7 @@ test("a gap of over two seconds before a tool is a wait, for a decision when the
   const waits = only(timeline({ agents: agents.map((a) => member(a)), events }).segments, "wait");
   assert.equal(waits.length, 1);
   assert.equal(waits[0].lines[0], "Waiting for a decision");
+  assert.equal(waits[0].tone, "asked");
   assert.equal(waits[0].start, T0 + 10_500);
   assert.equal(waits[0].end, T0 + 69_800);
   // Under two seconds is no wait, and neither is a tool with no review.

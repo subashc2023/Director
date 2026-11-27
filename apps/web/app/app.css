@@ -3859,7 +3859,7 @@ a.file-chip:hover {
   display: inline-block;
   width: 10px;
   height: 10px;
-  background: var(--line-strong);
+  background: var(--fg-muted);
 }
 
 .tl-body {
@@ -3994,54 +3994,43 @@ a.file-chip:hover {
   font-size: var(--text-xs);
 }
 
-/* What each segment is: model calls, tool runs, and the sentinel's stages (the legend shows the same). */
+/*
+ * A row's bars are its project's colour, and grey for the Director, which has none. Shape says what
+ * each is: a model call is a solid bar, a tool run a paler one, a review a thinner band, a wait a
+ * line. Three colours are kept for what is worth a look: red failed or was denied, cyan runs now,
+ * and the accent was left to someone to decide. The legend's swatches are grey, as no one project's.
+ */
 .tl-seg {
+  fill: var(--fg-muted);
   cursor: pointer;
 }
 
-.tl-seg.tl-call,
-.tl-swatch.tl-call {
-  fill: var(--seg-system);
-  background: var(--seg-system);
+.tl-seg[data-hue="1"] {
+  fill: var(--glow-1);
 }
 
-.tl-seg.tl-tool,
-.tl-swatch.tl-tool {
-  fill: var(--seg-tools);
-  background: var(--seg-tools);
+.tl-seg[data-hue="2"] {
+  fill: var(--glow-2);
 }
 
-.tl-seg.tl-error {
-  fill: var(--danger);
+.tl-seg[data-hue="3"] {
+  fill: var(--glow-3);
 }
 
-.tl-seg.tl-live {
-  fill: var(--info);
-  fill-opacity: 0.6;
-}
-
-.tl-seg.tl-rule,
-.tl-swatch.tl-rule {
-  fill: var(--line-strong);
-  background: var(--line-strong);
-}
-
-.tl-seg.tl-jev,
-.tl-swatch.tl-jev {
-  fill: var(--success);
-  background: var(--success);
-}
-
-.tl-seg.tl-reviewer,
-.tl-swatch.tl-reviewer {
-  fill: var(--accent);
-  background: var(--accent);
-}
-
-.tl-seg.tl-unreviewed,
-.tl-swatch.tl-unreviewed {
+.tl-seg[data-hue="4"] {
   fill: var(--glow-4);
-  background: var(--glow-4);
+}
+
+.tl-seg.tl-tool {
+  fill-opacity: 0.45;
+}
+
+.tl-swatch.tl-tool {
+  opacity: 0.45;
+}
+
+.tl-swatch.tl-review {
+  height: 5px;
 }
 
 .tl-seg.tl-wait {
@@ -4050,8 +4039,28 @@ a.file-chip:hover {
 }
 
 .tl-swatch.tl-wait {
-  background: var(--fg-muted);
-  opacity: 0.5;
+  height: 2px;
+}
+
+.tl-seg.tl-live {
+  fill: var(--info);
+  fill-opacity: 0.6;
+}
+
+.tl-swatch.tl-live {
+  background: var(--info);
+}
+
+.tl-seg.tl-error,
+.tl-swatch.tl-error {
+  fill: var(--danger);
+  background: var(--danger);
+}
+
+.tl-seg.tl-asked,
+.tl-swatch.tl-asked {
+  fill: var(--accent);
+  background: var(--accent);
 }
 
 /* A call whose start was inferred: dashed, not as solid as a measured one. */
@@ -4067,8 +4076,9 @@ a.file-chip:hover {
   pointer-events: none;
 }
 
+/* An ask goes up for an answer: dashed, in the accent, as a call left to someone is. */
 .handoff.ask line {
-  stroke: var(--glow-4);
+  stroke: var(--accent);
   stroke-dasharray: 3 2;
 }
 
@@ -4081,12 +4091,8 @@ a.file-chip:hover {
   fill: var(--fg-muted);
 }
 
-.handoff.brief .to {
-  fill: var(--accent);
-}
-
 .handoff.ask .to {
-  fill: var(--glow-4);
+  fill: var(--accent);
 }
 
 .tl-tip {
