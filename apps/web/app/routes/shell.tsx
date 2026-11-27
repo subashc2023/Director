@@ -21,6 +21,7 @@ import { formatDateTime, timeAgo } from "../format";
 import { projectName } from "../labels";
 import { useShell, ShellProvider } from "../shell-state";
 import { SignInRequests } from "../signin-requests";
+import { remPx, startDrag } from "../split";
 import type { Route } from "./+types/shell";
 
 /** What a route says about itself to the shell, through `export const handle`. */
@@ -231,7 +232,7 @@ const SIDEBAR_LABEL: Record<Side, string> = { left: "the navigation", right: "th
 function shownWidth(side: Side): number {
   const sidebar = document.getElementById(`${side}-sidebar`);
   if (sidebar === null) throw new Error(`No #${side}-sidebar`);
-  return sidebar.getBoundingClientRect().width / Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
+  return sidebar.getBoundingClientRect().width / remPx();
 }
 
 /**
@@ -247,31 +248,18 @@ function SidebarEdge({ side }: { side: Side }) {
   const store = (rem: number) => setPrefs(side === "left" ? { leftWidth: rem } : { rightWidth: rem });
 
   function onPointerDown(event: PointerEvent<HTMLDivElement>) {
-    const shell = event.currentTarget.closest<HTMLElement>(".shell");
-    if (event.button !== 0 || shell === null) return;
-    event.preventDefault();
-    const edge = event.currentTarget;
-    edge.setPointerCapture(event.pointerId);
-    const startX = event.clientX;
     const start = shownWidth(side);
-    const remPx = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
-    let rem = width;
-    shell.dataset.resizing = "";
-    const move = (e: globalThis.PointerEvent) => {
-      const dx = side === "left" ? e.clientX - startX : startX - e.clientX;
-      rem = clampSidebarWidth(side, start + dx / remPx);
-      previewSidebarWidth(side, rem);
-    };
-    const end = () => {
-      edge.removeEventListener("pointermove", move);
-      edge.removeEventListener("pointerup", end);
-      edge.removeEventListener("pointercancel", end);
-      delete shell.dataset.resizing;
-      store(rem);
-    };
-    edge.addEventListener("pointermove", move);
-    edge.addEventListener("pointerup", end);
-    edge.addEventListener("pointercancel", end);
+    const rem = remPx();
+    let next = width;
+    startDrag(
+      event,
+      "x",
+      (dx) => {
+        next = clampSidebarWidth(side, start + (side === "left" ? dx : -dx) / rem);
+        previewSidebarWidth(side, next);
+      },
+      () => store(next),
+    );
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {

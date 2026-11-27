@@ -346,11 +346,15 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
   --right-w: min(var(--right-open-w), 42vw);
 }
 
-/* While an edge is dragged, the columns follow the pointer without easing. */
+/* While an edge or a divider is dragged (split.ts), the panes follow the pointer without easing. */
 .shell[data-resizing] {
   cursor: col-resize;
   user-select: none;
   transition: none;
+}
+
+.shell[data-resizing="y"] {
+  cursor: row-resize;
 }
 
 /*
@@ -379,7 +383,7 @@ label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="passwor
 
 .edge:hover,
 .edge:focus-visible,
-.shell[data-resizing] .edge {
+.edge[data-dragging] {
   background: linear-gradient(var(--accent), var(--accent)) left / 2px 100% no-repeat;
   outline: none;
 }
