@@ -476,14 +476,16 @@ async fn finish_adding(
 }
 
 /// `DELETE /api/me/passkeys/:id`: removes one of the caller's passkeys, once their password
-/// checks out. Without passkeys, signing in takes the password alone again. 404 when it isn't
-/// theirs.
+/// checks out, and signs out the logins it made. Without passkeys, signing in takes the password
+/// alone again. 403 from a limited login; 404 when it isn't theirs.
 async fn remove(
     State(auth): State<Arc<Auth>>,
     Extension(user): Extension<UserId>,
+    Extension(caller): Extension<Caller>,
     Path(id): Path<i64>,
     Json(input): Json<RemovePasskey>,
 ) -> Result<StatusCode, ApiError> {
+    caller.require_full()?;
     auth.check_password(user, input.password).await?;
     let removed = auth
         .db()
@@ -662,14 +664,14 @@ pub fn stored(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<Passkey>>
 }
 
 /// Records that `user` signed in with the passkey `result` names, from `user_agent`: when, from
-/// where, whether it syncs now, and its signature counter when that moved. False when that
-/// passkey is gone, removed since the sign-in began.
+/// where, whether it syncs now, and its signature counter when that moved. Its id; `None` when
+/// that passkey is gone, removed since the sign-in began.
 pub fn mark_used(
     conn: &Connection,
     user: UserId,
     result: &AuthenticationResult,
     user_agent: Option<&str>,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<Option<i64>> {
     let row: Option<(i64, String)> = conn
         .query_row(
             "SELECT id, passkey FROM passkeys WHERE user_id = ?1 AND credential_id = ?2",
@@ -678,7 +680,7 @@ pub fn mark_used(
         )
         .optional()?;
     let Some((id, json)) = row else {
-        return Ok(false);
+        return Ok(None);
     };
     let mut passkey: Passkey = serde_json::from_str(&json)
         .map_err(|err| crate::db::column_error(1, rusqlite::types::Type::Text, err))?;
@@ -698,7 +700,7 @@ pub fn mark_used(
          WHERE id = ?1",
         params![id, result.backup_state(), user_agent, phone],
     )?;
-    Ok(true)
+    Ok(Some(id))
 }
 
 /// A passkey's name, trimmed: 1 to 100 characters.
@@ -943,8 +945,8 @@ mod tests {
         );
         let (used, not_theirs, listed) = db
             .call(move |conn| {
-                let used = mark_used(conn, ann, &result, Some(IPHONE))?;
-                let not_theirs = mark_used(conn, bob, &result, Some(IPHONE))?;
+                let used = mark_used(conn, ann, &result, Some(IPHONE))?.is_some();
+                let not_theirs = mark_used(conn, bob, &result, Some(IPHONE))?.is_some();
                 Ok((used, not_theirs, infos(conn, ann)?))
             })
             .await
@@ -1065,7 +1067,7 @@ mod tests {
                    (KHTML, like Gecko) Version/18.1 Safari/605.1.15";
         let listed = db
             .call(move |conn| {
-                assert!(mark_used(conn, ann, &result, Some(mac))?);
+                assert!(mark_used(conn, ann, &result, Some(mac))?.is_some());
                 infos(conn, ann)
             })
             .await

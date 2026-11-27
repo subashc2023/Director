@@ -1481,6 +1481,19 @@ const MIGRATIONS: &[&str] = &[
     UPDATE passkeys SET synced = 1
         WHERE CASE WHEN json_valid(passkey) THEN json_extract(passkey, '$.cred.backup_state')
             ELSE 0 END = 1;",
+    // 64: what a login may change (`plans/sign-in-anywhere.md`, The rules). How it was made:
+    // `legacy` (before this, so it stays full), `password` (an account without passkeys, sign-up
+    // or a reset link), `passkey` (with `passkey_id`, which signs it out when removed), `device`
+    // or `email` (an approval, limited, ending at `ends_at` however often it's used). A passkey
+    // added from a limited login waits (`waiting_since`) until it's kept, and `added_how` says
+    // where it came from, next to Keep. Only adds.
+    "ALTER TABLE logins ADD COLUMN method TEXT NOT NULL DEFAULT 'legacy'
+        CHECK (method IN ('legacy', 'password', 'passkey', 'device', 'email'));
+    ALTER TABLE logins ADD COLUMN passkey_id INTEGER REFERENCES passkeys (id) ON DELETE CASCADE;
+    ALTER TABLE logins ADD COLUMN ends_at TEXT;
+    CREATE INDEX logins_passkey ON logins (passkey_id) WHERE passkey_id IS NOT NULL;
+    ALTER TABLE passkeys ADD COLUMN waiting_since TEXT;
+    ALTER TABLE passkeys ADD COLUMN added_how TEXT;",
 ];
 
 /// The schema version this build writes: the number of migrations.

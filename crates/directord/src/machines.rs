@@ -587,14 +587,17 @@ async fn list(
 
 /// `POST /api/machines/join-codes`: a code that joins one machine to the caller's account, for
 /// 10 minutes. Expired codes are dropped. On a server with a public URL, 403 until the account
-/// has a passkey.
+/// has a passkey, and from a limited login.
 async fn new_join_code(
     State(machines): State<Arc<Machines>>,
     Extension(user): Extension<UserId>,
+    Extension(caller): Extension<Caller>,
 ) -> Result<(StatusCode, Json<JoinCode>), ApiError> {
     // On a server with a public URL, a password alone mustn't add a machine, and the machine's
-    // lock pins the account's passkeys when it joins.
+    // lock pins the account's passkeys when it joins; nor may a limited login, made without a
+    // passkey on its device (`plans/sign-in-anywhere.md`, The rules).
     if machines.this_computer.is_none() {
+        caller.require_full()?;
         let passkeys = machines
             .db
             .call(move |conn| passkeys::count(conn, user))

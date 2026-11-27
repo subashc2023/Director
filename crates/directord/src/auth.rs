@@ -17,7 +17,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
-use rusqlite::{Connection, OptionalExtension, Row};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -63,6 +63,15 @@ const DUMMY_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$tXPKxNIkeLqFpjXpgA0Ojg$
 /// SQLite expressions for "now" and its offsets, in the format the tables store.
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
 const IN_30_DAYS: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+30 days')";
+/// How long a login made by approval lasts, however often it's used.
+const IN_A_DAY: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+1 day')";
+/// Whether the `logins` row in scope is limited: made by approval, or with a passkey that still
+/// waits (`plans/sign-in-anywhere.md`, The rules).
+const LOGIN_LIMITED: &str = "(logins.method IN ('device', 'email') OR EXISTS (
+    SELECT 1 FROM passkeys WHERE passkeys.id = logins.passkey_id
+        AND passkeys.waiting_since IS NOT NULL))";
+/// What a limited login is told when it tries to change a security setting.
+pub const NEEDS_FULL_LOGIN: &str = "sign in with a passkey on this device to change this";
 const AN_HOUR_AGO: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 hour')";
 /// How long a reset link works.
 const IN_24_HOURS: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+24 hours')";
@@ -81,6 +90,65 @@ pub struct Caller(pub Option<LoginRef>);
 pub struct LoginRef {
     pub id: i64,
     pub user_id: i64,
+    /// Made by approval, or with a passkey that still waits: it may do everything but change
+    /// security settings (`Caller::require_full`).
+    pub limited: bool,
+}
+
+impl Caller {
+    /// 403 unless the request's login may change security settings: the password, the
+    /// passkeys, other logins, the account itself, org admin, reset links and adding machines.
+    /// A limited login (`LoginRef::limited`) may not, nor a request with no login.
+    pub fn require_full(self) -> Result<(), ApiError> {
+        match self.0 {
+            Some(login) if !login.limited => Ok(()),
+            _ => Err(ApiError::new(StatusCode::FORBIDDEN, NEEDS_FULL_LOGIN)),
+        }
+    }
+}
+
+/// How a login was made (`logins.method`), which decides what it may change
+/// (`plans/sign-in-anywhere.md`, The rules).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "sign-in requests make Device and Email logins (step 7)"
+    )
+)]
+pub(crate) enum LoginHow {
+    /// The password: an account without passkeys, sign-up, or a reset link.
+    Password,
+    /// The password and the account's passkey with this id, on this device.
+    Passkey(i64),
+    /// The password and an approval from another of the account's logins: limited.
+    Device,
+    /// The password and an approval by email: limited.
+    Email,
+}
+
+impl LoginHow {
+    fn method(self) -> &'static str {
+        match self {
+            Self::Password => "password",
+            Self::Passkey(_) => "passkey",
+            Self::Device => "device",
+            Self::Email => "email",
+        }
+    }
+
+    fn passkey(self) -> Option<i64> {
+        match self {
+            Self::Passkey(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// A login made by approval ends after a day, however often it's used.
+    fn ends(self) -> bool {
+        matches!(self, Self::Device | Self::Email)
+    }
 }
 
 #[derive(Serialize, TS)]
@@ -101,6 +169,9 @@ pub struct AuthState {
     pub passkeys: Option<String>,
     /// What the signed-in account's chats hold, against its limit: the app warns from 80%.
     pub storage: Option<storage::Use>,
+    /// This login is limited: made by approval, or with a passkey that still waits. It may do
+    /// everything but change security settings.
+    pub limited: bool,
 }
 
 /// An account as the server's owner sees it (`GET /api/accounts`): its user's fields, and more.
@@ -226,6 +297,11 @@ pub struct ResetPassword {
 #[ts(export)]
 pub struct Login {
     pub id: i64,
+    /// How it was made: `legacy` (before this was recorded), `password`, `passkey`, `device` (an
+    /// approval from another login) or `email`.
+    pub method: String,
+    /// It may do everything but change security settings (`Caller::require_full`).
+    pub limited: bool,
     pub user_agent: Option<String>,
     /// The device `user_agent` names: "iPhone · Safari". `None`: unknown.
     pub device: Option<String>,
@@ -323,20 +399,32 @@ impl Auth {
                 let row = conn
                     .query_row(
                         &format!(
-                            "SELECT id, user_id, last_seen_at <= {AN_HOUR_AGO} FROM logins
+                            "SELECT id, user_id, last_seen_at <= {AN_HOUR_AGO}, {LOGIN_LIMITED},
+                                 CAST((julianday(ends_at) - julianday('now')) * 86400 AS INTEGER)
+                             FROM logins
                              WHERE token_hash = ?1 AND expires_at > {NOW}"
                         ),
                         [&token_hash],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, bool>(2)?)),
+                        |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get::<_, bool>(2)?,
+                                row.get::<_, bool>(3)?,
+                                row.get::<_, Option<i64>>(4)?,
+                            ))
+                        },
                     )
                     .optional()?;
-                let Some((id, user_id, stale)) = row else {
+                let Some((id, user_id, stale, limited, ends_in)) = row else {
                     return Ok(None);
                 };
                 if stale {
+                    // A login with an end is never extended past it.
                     conn.execute(
                         &format!(
-                            "UPDATE logins SET last_seen_at = {NOW}, expires_at = {IN_30_DAYS}
+                            "UPDATE logins SET last_seen_at = {NOW},
+                                 expires_at = coalesce(min({IN_30_DAYS}, ends_at), {IN_30_DAYS})
                              WHERE id = ?1"
                         ),
                         [id],
@@ -346,13 +434,21 @@ impl Auth {
                     Some(team) => teams::usable(conn, UserId(user_id), team)?,
                     None => teams::personal(conn, UserId(user_id))?,
                 };
-                Ok(Some((LoginRef { id, user_id }, team, stale)))
+                let login = LoginRef {
+                    id,
+                    user_id,
+                    limited,
+                };
+                Ok(Some((login, team, stale, ends_in)))
             })
             .await?;
-        Ok(found.map(|(login, team, stale)| Identified {
+        Ok(found.map(|(login, team, stale, ends_in)| Identified {
             login,
             team,
-            reissue_cookie: stale.then(|| self.set_cookie(&token)),
+            reissue_cookie: stale.then(|| match ends_in {
+                Some(secs) => self.cookie(&token, u32::try_from(secs.max(0)).unwrap_or(0)),
+                None => self.set_cookie(&token),
+            }),
         }))
     }
 
@@ -563,6 +659,7 @@ async fn auth_state(
                 server_owner,
                 passkeys: None,
                 storage,
+                limited: caller.is_some_and(|login| login.limited),
             })
         })
         .await?;
@@ -597,7 +694,13 @@ async fn sign_up(
             let tx = conn.transaction()?;
             let made = create_account(&tx, &email, &name, &password_hash, invite.as_deref(), rule)
                 .and_then(|made| {
-                    insert_login(&tx, made.user.id, &token_hash, user_agent.as_deref())?;
+                    insert_login(
+                        &tx,
+                        made.user.id,
+                        &token_hash,
+                        user_agent.as_deref(),
+                        LoginHow::Password,
+                    )?;
                     Ok(made)
                 });
             if made.is_ok() {
@@ -777,7 +880,13 @@ async fn sign_in(
         .db
         .call(move |conn| {
             let tx = conn.transaction()?;
-            insert_login(&tx, user_id, &token_hash, user_agent.as_deref())?;
+            insert_login(
+                &tx,
+                user_id,
+                &token_hash,
+                user_agent.as_deref(),
+                LoginHow::Password,
+            )?;
             let user = user_by_id(&tx, user_id)?;
             tx.commit()?;
             Ok(user)
@@ -806,10 +915,17 @@ async fn sign_in_passkey(
         .call(move |conn| {
             let tx = conn.transaction()?;
             // Removed since the sign-in began: it opens nothing.
-            if !passkeys::mark_used(&tx, user_id, &result, user_agent.as_deref())? {
+            let Some(passkey) = passkeys::mark_used(&tx, user_id, &result, user_agent.as_deref())?
+            else {
                 return Ok(None);
-            }
-            insert_login(&tx, user_id.0, &token_hash, user_agent.as_deref())?;
+            };
+            insert_login(
+                &tx,
+                user_id.0,
+                &token_hash,
+                user_agent.as_deref(),
+                LoginHow::Passkey(passkey),
+            )?;
             let user = user_by_id(&tx, user_id.0)?;
             tx.commit()?;
             Ok(user)
@@ -868,6 +984,7 @@ async fn change_password(
     Extension(Caller(caller)): Extension<Caller>,
     Json(input): Json<ChangePassword>,
 ) -> Result<StatusCode, ApiError> {
+    Caller(caller).require_full()?;
     parse_new_password(&input.new_password).map_err(ApiError::bad_request)?;
     let (email, hash) = auth
         .db
@@ -919,7 +1036,8 @@ async fn list_logins(
         .db
         .call(move |conn| {
             conn.prepare(&format!(
-                "SELECT id, user_agent, created_at, last_seen_at FROM logins
+                "SELECT id, user_agent, created_at, last_seen_at, method, {LOGIN_LIMITED}
+                 FROM logins
                  WHERE user_id = ?1 AND expires_at > {NOW} ORDER BY id DESC"
             ))?
             .query_map([user_id.0], |row| login_from_row(row, current))?
@@ -937,6 +1055,10 @@ async fn revoke_login(
     Extension(Caller(caller)): Extension<Caller>,
     Path(id): Path<i64>,
 ) -> Result<(StatusCode, HeaderMap), ApiError> {
+    // Signing itself out is always allowed; another login, only from a full one.
+    if !caller.is_some_and(|login| login.id == id) {
+        Caller(caller).require_full()?;
+    }
     let deleted = auth
         .db
         .call(move |conn| {
@@ -963,8 +1085,10 @@ async fn revoke_login(
 async fn delete_me(
     State(auth): State<Arc<Auth>>,
     Extension(user_id): Extension<UserId>,
+    Extension(caller): Extension<Caller>,
     Json(input): Json<DeleteAccount>,
 ) -> Result<(StatusCode, [(header::HeaderName, String); 1]), ApiError> {
+    caller.require_full()?;
     let (email, hash, owner) = auth
         .db
         .call(move |conn| {
@@ -1125,8 +1249,10 @@ async fn list_accounts(
 async fn make_reset_link(
     State(auth): State<Arc<Auth>>,
     Extension(user_id): Extension<UserId>,
+    Extension(caller): Extension<Caller>,
     Path(id): Path<i64>,
 ) -> Result<Json<ResetLink>, ApiError> {
+    caller.require_full()?;
     require_server_owner(&auth.db, user_id).await?;
     if id == user_id.0 {
         return Err(ApiError::bad_request(
@@ -1222,7 +1348,13 @@ async fn reset_password(
             // A reset is for someone who lost access: their passkeys may be lost too. They add
             // them again, which the reset page says.
             tx.execute("DELETE FROM passkeys WHERE user_id = ?1", [account])?;
-            insert_login(&tx, account, &login_hash, user_agent.as_deref())?;
+            insert_login(
+                &tx,
+                account,
+                &login_hash,
+                user_agent.as_deref(),
+                LoginHow::Password,
+            )?;
             let user = user_by_id(&tx, account)?;
             tx.commit()?;
             Ok(user)
@@ -1262,6 +1394,8 @@ fn login_from_row(row: &Row, current: Option<i64>) -> rusqlite::Result<Login> {
     let user_agent: Option<String> = row.get(1)?;
     Ok(Login {
         id,
+        method: row.get(4)?,
+        limited: row.get(5)?,
         device: user_agent.as_deref().and_then(crate::device::label),
         user_agent,
         created_at: row.get(2)?,
@@ -1270,20 +1404,32 @@ fn login_from_row(row: &Row, current: Option<i64>) -> rusqlite::Result<Login> {
     })
 }
 
-/// Stores a login for `user_id` that lasts 30 days, and drops logins that have already expired.
-fn insert_login(
+/// Stores a login for `user_id` made `how`, which lasts 30 days from its last use, or a day in
+/// all for one made by approval; drops logins that have already expired.
+pub(crate) fn insert_login(
     conn: &Connection,
     user_id: i64,
     token_hash: &str,
     user_agent: Option<&str>,
+    how: LoginHow,
 ) -> rusqlite::Result<()> {
     conn.execute(&format!("DELETE FROM logins WHERE expires_at <= {NOW}"), [])?;
+    let ends = how.ends();
     conn.execute(
         &format!(
-            "INSERT INTO logins (user_id, token_hash, user_agent, expires_at)
-             VALUES (?1, ?2, ?3, {IN_30_DAYS})"
+            "INSERT INTO logins
+                 (user_id, token_hash, user_agent, method, passkey_id, ends_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, CASE WHEN ?6 THEN {IN_A_DAY} END,
+                 CASE WHEN ?6 THEN {IN_A_DAY} ELSE {IN_30_DAYS} END)"
         ),
-        (user_id, token_hash, user_agent),
+        params![
+            user_id,
+            token_hash,
+            user_agent,
+            how.method(),
+            how.passkey(),
+            ends
+        ],
     )?;
     Ok(())
 }

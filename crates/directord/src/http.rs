@@ -1148,7 +1148,7 @@ mod tests {
         assert_eq!(
             json_of(&body),
             json!({ "needs_setup": true, "sign_up_open": true, "user": null, "server_owner": false,
-                    "passkeys": "localhost", "storage": null })
+                    "passkeys": "localhost", "storage": null, "limited": false })
         );
 
         let (status, headers, body) = send_with(
@@ -1186,7 +1186,7 @@ mod tests {
         assert_eq!(
             json_of(&body),
             json!({ "needs_setup": false, "sign_up_open": false, "user": null, "server_owner": false,
-                    "passkeys": "localhost", "storage": null })
+                    "passkeys": "localhost", "storage": null, "limited": false })
         );
 
         let (status, _, body) = send_with(
@@ -1214,7 +1214,7 @@ mod tests {
         assert_eq!(
             json_of(&body),
             json!({ "needs_setup": false, "sign_up_open": true, "user": null, "server_owner": false,
-                    "passkeys": "localhost", "storage": null })
+                    "passkeys": "localhost", "storage": null, "limited": false })
         );
         let bob = sign_up_as(&app, "bob@example.com").await;
         let (status, _, body) = send_with(
@@ -2724,6 +2724,183 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(new_code().await.0, StatusCode::CREATED);
+        // Nor from a login made by approval, without a passkey on its device.
+        let limited = login_made(&db, EMAIL, crate::auth::LoginHow::Email).await;
+        let headers = [("cookie", limited.as_str())];
+        let uri = "/api/machines/join-codes";
+        let (status, _, body) = send_with(&app, Method::POST, uri, HOST, &headers, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+
+    /// A login for `email`'s account made `how`, as a sign-in request makes one: its cookie.
+    async fn login_made(db: &Db, email: &'static str, how: crate::auth::LoginHow) -> String {
+        let (token, hash) = crate::auth::new_token().unwrap();
+        db.call(move |conn| {
+            let user: i64 =
+                conn.query_row("SELECT id FROM users WHERE email = ?1", [email], |row| {
+                    row.get(0)
+                })?;
+            crate::auth::insert_login(conn, user, &hash, None, how)
+        })
+        .await
+        .unwrap();
+        format!("director_login={token}")
+    }
+
+    /// A login made by approval may do everything but change security settings
+    /// (`plans/sign-in-anywhere.md`, The rules); it may sign itself out.
+    #[tokio::test]
+    async fn a_limited_login_may_do_all_but_change_security_settings() {
+        use crate::auth::LoginHow;
+
+        let (app, db) = app_with_db();
+        let full = sign_up_as(&app, EMAIL).await;
+        add_passkey(&app, &full).await;
+        let limited = login_made(&db, EMAIL, LoginHow::Email).await;
+        let call = |cookie: &str, method: Method, uri: &str, body: Option<Value>| {
+            let (app, cookie, uri) = (app.clone(), cookie.to_owned(), uri.to_owned());
+            async move { send_with(&app, method, &uri, HOST, &[("cookie", &cookie)], body).await }
+        };
+        for (cookie, limited_too) in [(&limited, true), (&full, false)] {
+            let (_, _, body) = call(cookie, Method::GET, "/api/auth", None).await;
+            assert_eq!(json_of(&body)["limited"], limited_too);
+        }
+        let (_, _, body) = call(&full, Method::GET, "/api/me/logins", None).await;
+        let logins = json_of(&body);
+        assert_eq!(
+            (&logins[0]["method"], &logins[0]["limited"]),
+            (&json!("email"), &json!(true))
+        );
+        assert_eq!(
+            (&logins[1]["method"], &logins[1]["limited"]),
+            (&json!("password"), &json!(false))
+        );
+        let (limited_id, full_id) = (&logins[0]["id"], &logins[1]["id"]);
+        let (_, _, body) = call(&full, Method::GET, "/api/me/passkeys", None).await;
+        let passkey = &json_of(&body)[0]["id"];
+
+        let password = json!({ "password": PASSWORD });
+        let refused = [
+            (
+                Method::POST,
+                "/api/me/password".to_owned(),
+                Some(
+                    json!({ "current_password": PASSWORD, "new_password": "a new long passphrase" }),
+                ),
+            ),
+            (
+                Method::DELETE,
+                format!("/api/me/passkeys/{passkey}"),
+                Some(password.clone()),
+            ),
+            (Method::DELETE, format!("/api/me/logins/{full_id}"), None),
+            (Method::DELETE, "/api/me".to_owned(), Some(password)),
+            (Method::POST, "/api/accounts/2/reset-link".to_owned(), None),
+            (
+                Method::POST,
+                "/api/orgs/1/invites".to_owned(),
+                Some(json!({ "role": "member", "team_ids": [] })),
+            ),
+            (Method::DELETE, "/api/orgs/1".to_owned(), None),
+            (
+                Method::PATCH,
+                "/api/orgs/1/members/1".to_owned(),
+                Some(json!({ "role": "member" })),
+            ),
+            (Method::DELETE, "/api/orgs/1/members/1".to_owned(), None),
+            (Method::DELETE, "/api/teams/1".to_owned(), None),
+        ];
+        for (method, uri, body) in refused {
+            let (status, _, said) = call(&limited, method.clone(), &uri, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {said}");
+            assert!(said.contains("passkey on this device"), "{said}");
+        }
+        // Everything else, like renaming itself, and signing itself out.
+        let rename = json!({ "name": "Ada L" });
+        let (status, _, body) = call(&limited, Method::PATCH, "/api/me", Some(rename)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let own = format!("/api/me/logins/{limited_id}");
+        assert_eq!(
+            call(&limited, Method::DELETE, &own, None).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(get_me(&app, &limited).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(get_me(&app, &full).await.0, StatusCode::OK);
+    }
+
+    /// Using a login made by approval never moves its end, a day after it was made, and its
+    /// cookie lasts no longer.
+    #[tokio::test]
+    async fn a_limited_login_ends_a_day_after_it_was_made() {
+        let (app, db) = app_with_db();
+        sign_up_as(&app, EMAIL).await;
+        let limited = login_made(&db, EMAIL, crate::auth::LoginHow::Device).await;
+        let ends = |db: Db| async move {
+            db.call(|conn| {
+                conn.query_row(
+                    "SELECT expires_at, ends_at FROM logins WHERE method = 'device'",
+                    [],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+            })
+            .await
+        };
+        let (expires, ends_at) = ends(db.clone()).await.unwrap();
+        assert_eq!(expires, ends_at);
+        // Last used two hours ago, so this use extends it, as far as its end.
+        db.call(|conn| {
+            conn.execute(
+                "UPDATE logins SET last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-2 hours')",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        let (status, headers, _) = send_with(
+            &app,
+            Method::GET,
+            "/api/auth",
+            HOST,
+            &[("cookie", &limited)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let set = headers[header::SET_COOKIE].to_str().unwrap();
+        let max_age: u32 = set
+            .split(';')
+            .find_map(|part| part.trim().strip_prefix("Max-Age="))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((86_000..=86_400).contains(&max_age), "{set}");
+        assert_eq!(ends(db).await.unwrap(), (expires, ends_at));
+    }
+
+    /// A login made with a passkey goes when the passkey does.
+    #[tokio::test]
+    async fn removing_a_passkey_signs_out_the_logins_it_made() {
+        let app = api_only();
+        let full = sign_up_as(&app, EMAIL).await;
+        let mut soft = add_passkey(&app, &full).await;
+        let (step, _) = password_step(&app).await;
+        let answer = soft.sign(&step["options"]);
+        let (status, headers, body) = passkey_step(&app, &step["attempt"], answer).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let by_passkey = cookie_pair(&headers);
+        let headers = [("cookie", full.as_str())];
+        let (_, _, body) =
+            send_with(&app, Method::GET, "/api/me/logins", HOST, &headers, None).await;
+        assert_eq!(json_of(&body)[0]["method"], "passkey");
+        let (_, _, body) =
+            send_with(&app, Method::GET, "/api/me/passkeys", HOST, &headers, None).await;
+        let uri = format!("/api/me/passkeys/{}", json_of(&body)[0]["id"]);
+        let password = json!({ "password": PASSWORD });
+        let (status, _, body) =
+            send_with(&app, Method::DELETE, &uri, HOST, &headers, Some(password)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert_eq!(get_me(&app, &by_passkey).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(get_me(&app, &full).await.0, StatusCode::OK);
     }
 
     /// Adding a passkey takes the password; the first one signs out every other login; removing
