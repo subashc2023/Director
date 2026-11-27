@@ -997,10 +997,10 @@ main[data-fill] {
   text-align: center;
 }
 
-/* The active tab: filled, with an accent edge facing the page (or the bar, in a row). */
+/* The active tab: tinted with the accent, with an accent edge facing the page (or the bar, in a row). */
 .square:is(.active, [aria-current]) {
   color: var(--fg);
-  background: var(--surface-2);
+  background: var(--accent-tint);
 }
 
 .left .square:is(.active, [aria-current]) {
@@ -1172,12 +1172,12 @@ main[data-fill] {
   text-decoration: none;
 }
 
-.nav-list a:hover,
-.nav-list a.active {
+.nav-list a:hover {
   background: var(--surface-2);
 }
 
 .nav-list a.active {
+  background: var(--accent-tint);
   box-shadow: inset 3px 0 0 var(--accent);
 }
 
@@ -1851,7 +1851,7 @@ dialog.settings::backdrop {
 
 .settings-nav button[aria-current] {
   color: var(--fg);
-  background: var(--surface-2);
+  background: var(--accent-tint);
   box-shadow: inset 3px 0 0 var(--accent);
 }
 
@@ -2116,11 +2116,15 @@ dialog.settings::backdrop {
   border: 1px solid var(--line-strong);
 }
 
-/* A chosen option is neutral: the accent marks the one primary action, and what waits for you. */
+/*
+ * What is chosen is the accent's: its tint as the fill, the accent as the edge. The accent's own
+ * fill stays for the one primary action and for what waits for you. (A tool's policy, below, is
+ * the exception: it shows what differs from the default.)
+ */
 .segmented label:has(input:checked) {
   color: var(--fg);
-  background: var(--surface-2);
-  border-color: var(--fg);
+  background: var(--accent-tint);
+  border-color: var(--accent);
   font-weight: 600;
 }
 
@@ -2189,7 +2193,7 @@ dialog.settings::backdrop {
 }
 
 .palettes label:has(input:checked) .preview {
-  box-shadow: 0 0 0 2px var(--raised), 0 0 0 4px var(--fg);
+  box-shadow: 0 0 0 2px var(--raised), 0 0 0 4px var(--accent);
 }
 
 .preview-bar {
@@ -2237,8 +2241,9 @@ dialog.settings::backdrop {
 }
 
 .accents label:has(input:checked) {
-  border-color: var(--fg);
-  box-shadow: inset 0 0 0 1px var(--fg);
+  background: var(--accent-tint);
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
 }
 
 .accent-dot {
@@ -4158,6 +4163,7 @@ a.file-chip:hover {
 }
 
 .chip[aria-pressed="true"] {
+  background: var(--accent-tint);
   border-color: var(--accent);
 }
 
