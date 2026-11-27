@@ -18,7 +18,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::auth::{self, UserId};
+use crate::auth::{self, Caller, UserId};
 use crate::db::Db;
 use crate::http::ApiError;
 use crate::keys::Keys;
@@ -326,8 +326,10 @@ async fn rename_org(
 async fn delete_org(
     State(orgs): State<Arc<Orgs>>,
     Extension(user): Extension<UserId>,
+    Extension(caller): Extension<Caller>,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
+    caller.require_full()?;
     in_tx(&orgs.db, move |tx| {
         let org = require(tx, user, id)?.own()?;
         let team_ids: Vec<i64> = tx
@@ -366,9 +368,11 @@ fn owns_most(conn: &Connection, user: UserId) -> rusqlite::Result<bool> {
 async fn set_role(
     State(orgs): State<Arc<Orgs>>,
     Extension(user): Extension<UserId>,
+    Extension(caller): Extension<Caller>,
     Path((id, member)): Path<(i64, i64)>,
     Json(input): Json<MemberUpdate>,
 ) -> Result<StatusCode, ApiError> {
+    caller.require_full()?;
     in_tx(&orgs.db, move |tx| {
         let org = require(tx, user, id)?.manage()?;
         let current = role_of(tx, UserId(member), org.id)?;
@@ -399,8 +403,10 @@ async fn set_role(
 async fn remove_member(
     State(orgs): State<Arc<Orgs>>,
     Extension(user): Extension<UserId>,
+    Extension(caller): Extension<Caller>,
     Path((id, member)): Path<(i64, i64)>,
 ) -> Result<StatusCode, ApiError> {
+    caller.require_full()?;
     in_tx(&orgs.db, move |tx| {
         let mut org = require(tx, user, id)?.fixed()?;
         if member != user.0 {
@@ -498,8 +504,10 @@ async fn rename_team(
 async fn delete_team(
     State(orgs): State<Arc<Orgs>>,
     Extension(user): Extension<UserId>,
+    Extension(caller): Extension<Caller>,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
+    caller.require_full()?;
     in_tx(&orgs.db, move |tx| {
         require_team(tx, user, id)?.manage()?;
         teams::move_chats_home(tx, id)?;
@@ -531,8 +539,10 @@ async fn team_spend(
 async fn add_team_member(
     State(orgs): State<Arc<Orgs>>,
     Extension(user): Extension<UserId>,
+    Extension(caller): Extension<Caller>,
     Path((id, member)): Path<(i64, i64)>,
 ) -> Result<StatusCode, ApiError> {
+    caller.require_full()?;
     in_tx(&orgs.db, move |tx| {
         let org = require_team(tx, user, id)?.manage()?;
         role_of(tx, UserId(member), org.id)?;
@@ -551,8 +561,10 @@ async fn add_team_member(
 async fn remove_team_member(
     State(orgs): State<Arc<Orgs>>,
     Extension(user): Extension<UserId>,
+    Extension(caller): Extension<Caller>,
     Path((id, member)): Path<(i64, i64)>,
 ) -> Result<StatusCode, ApiError> {
+    caller.require_full()?;
     in_tx(&orgs.db, move |tx| {
         let org = require_team(tx, user, id)?.fixed()?;
         if member != user.0 {
@@ -572,9 +584,12 @@ async fn remove_team_member(
 async fn create_invite(
     State(orgs): State<Arc<Orgs>>,
     Extension(user): Extension<UserId>,
+    Extension(caller): Extension<Caller>,
     Path(id): Path<i64>,
     Json(input): Json<NewInvite>,
 ) -> Result<(StatusCode, Json<CreatedInvite>), ApiError> {
+    // An invite makes an account even where sign-up is closed: not from a limited login.
+    caller.require_full()?;
     if input.role == Role::Owner {
         return Err(ApiError::bad_request(
             "an invite can make an admin or a member; make an owner from the member list",

@@ -376,6 +376,11 @@ interface ShellState {
   /** Counts the wiki pages saved or deleted here, so the page list (`WikiList`) reloads after each. */
   wikiChanged: number;
   wikiSaved: () => void;
+  /**
+   * This login was made without a passkey on this device, or with one that waits: it may do all
+   * but change security settings (`AuthState.limited`).
+   */
+  limited: boolean;
 }
 
 const ShellContext = createContext<ShellState | null>(null);
@@ -387,7 +392,7 @@ export function useShell(): ShellState {
 }
 
 /** What the signed-in shell shares: the chat list, the catalogs, and the open chat's state. */
-export function ShellProvider({ user, children }: { user: User; children: ReactNode }) {
+export function ShellProvider({ user, limited, children }: { user: User; limited: boolean; children: ReactNode }) {
   const prefs = usePrefs();
   const [view, setView] = useState<ChatView | null>(null);
   const [bottomSlot, setBottomSlot] = useState<HTMLElement | null>(null);
@@ -485,8 +490,10 @@ export function ShellProvider({ user, children }: { user: User; children: ReactN
       setBottomSlot,
       wikiChanged,
       wikiSaved,
+      limited,
     }),
     [
+      limited,
       view,
       sessions,
       refreshSessions,

@@ -266,6 +266,11 @@ textarea {
   max-width: 24rem;
 }
 
+/* A stack holding a table, which needs the section's width. */
+.stack.wide {
+  max-width: none;
+}
+
 label:has(> input:is(:not([type]), [type="text"], [type="email"], [type="password"])) {
   display: flex;
   flex-direction: column;
@@ -4186,4 +4191,13 @@ a.file-chip:hover {
   .event-main {
     grid-column: 1 / -1;
   }
+}
+
+/* The number a sign-in waiting for approval shows, to pick on a signed-in device. */
+.approval-number {
+  margin: 0;
+  font-size: calc(var(--text-2xl) * 2);
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-align: center;
 }

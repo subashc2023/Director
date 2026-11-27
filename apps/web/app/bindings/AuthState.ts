@@ -29,4 +29,14 @@ passkeys: string | null,
 /**
  * What the signed-in account's chats hold, against its limit: the app warns from 80%.
  */
-storage: Use | null, };
+storage: Use | null, 
+/**
+ * This login is limited: made by approval, or with a passkey that still waits. It may do
+ * everything but change security settings.
+ */
+limited: boolean, 
+/**
+ * On a server that sends mail, whether the signed-in account may sign in by approving an
+ * email (`PUT /api/me/email-sign-in`); `None` where the server sends none.
+ */
+email_sign_in: boolean | null, };

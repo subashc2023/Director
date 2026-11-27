@@ -15,4 +15,14 @@ name: string,
 /**
  * What `navigator.credentials.create` made, as JSON.
  */
-credential: RegistrationResponseJSON, };
+credential: RegistrationResponseJSON, 
+/**
+ * The AAGUID in its authenticator data, in hex, which names its provider. Only a label: a
+ * browser that gets it wrong mislabels its own passkey.
+ */
+aaguid?: string | null, 
+/**
+ * The browser says a phone made it, through its phone sheet: a cross-platform
+ * authenticator reached over hybrid. Like `aaguid`, only a label, for the phone nudge.
+ */
+on_phone: boolean, };

@@ -276,6 +276,10 @@ at the computer, so a stolen login or a compromised server can't open it.
   without one.
 - **A removed passkey still opens** the machines that pinned it, until `lock on` runs there
   again. After removing a lost one, run it on each machine.
+- **A passkey added later** (a phone's, say) unlocks only after `lock on` runs again there. A
+  synced passkey is the same credential on every device, so it already works. A passkey that
+  still waits, added after a sign-in without one, is never pinned, so it can't unlock anything
+  until it's kept.
 - **It locks again** on a restart (an update's too), on `lock on` (even with nothing changed), when
   its lock settings change, on Lock now, or when the window ends. The window is measured on the
   machine's own clock. Lock now, `lock on` and a settings change also stop the shells running and

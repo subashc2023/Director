@@ -1468,6 +1468,36 @@ const MIGRATIONS: &[&str] = &[
     BEGIN
         SELECT RAISE(ABORT, 'a stored file is never changed');
     END;",
+    // 63: where each passkey lives and where it's used (`plans/sign-in-anywhere.md`, piece 1):
+    // the AAGUID its browser reported when it was added (lowercase and dashed; NULL when there
+    // was none, or all zeros), whether it syncs (its backup flag, refreshed at each sign-in, and
+    // read here from the stored credential for passkeys added before), the User-Agents it was
+    // added and last used from, and when it was last used on a phone or tablet. Only adds.
+    "ALTER TABLE passkeys ADD COLUMN aaguid TEXT;
+    ALTER TABLE passkeys ADD COLUMN synced INTEGER NOT NULL DEFAULT 0 CHECK (synced IN (0, 1));
+    ALTER TABLE passkeys ADD COLUMN added_user_agent TEXT;
+    ALTER TABLE passkeys ADD COLUMN used_user_agent TEXT;
+    ALTER TABLE passkeys ADD COLUMN phone_used_at TEXT;
+    UPDATE passkeys SET synced = 1
+        WHERE CASE WHEN json_valid(passkey) THEN json_extract(passkey, '$.cred.backup_state')
+            ELSE 0 END = 1;",
+    // 64: what a login may change (`plans/sign-in-anywhere.md`, The rules). How it was made:
+    // `legacy` (before this, so it stays full), `password` (an account without passkeys, sign-up
+    // or a reset link), `passkey` (with `passkey_id`, which signs it out when removed), `device`
+    // or `email` (an approval, limited, ending at `ends_at` however often it's used). A passkey
+    // added from a limited login waits (`waiting_since`) until it's kept, and `added_how` says
+    // where it came from, next to Keep. Only adds.
+    "ALTER TABLE logins ADD COLUMN method TEXT NOT NULL DEFAULT 'legacy'
+        CHECK (method IN ('legacy', 'password', 'passkey', 'device', 'email'));
+    ALTER TABLE logins ADD COLUMN passkey_id INTEGER REFERENCES passkeys (id) ON DELETE CASCADE;
+    ALTER TABLE logins ADD COLUMN ends_at TEXT;
+    CREATE INDEX logins_passkey ON logins (passkey_id) WHERE passkey_id IS NOT NULL;
+    ALTER TABLE passkeys ADD COLUMN waiting_since TEXT;
+    ALTER TABLE passkeys ADD COLUMN added_how TEXT;",
+    // 65: whether an account may sign in by approving an email (`plans/sign-in-anywhere.md`,
+    // piece 5), on a server that sends mail. On unless its owner turns it off. Only adds.
+    "ALTER TABLE users ADD COLUMN email_sign_in INTEGER NOT NULL DEFAULT 1
+        CHECK (email_sign_in IN (0, 1));",
 ];
 
 /// The schema version this build writes: the number of migrations.

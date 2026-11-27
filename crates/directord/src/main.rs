@@ -4,6 +4,7 @@
 mod agent_types;
 mod agents;
 mod anthropic;
+mod approval;
 mod arena;
 mod auth;
 mod budget;
@@ -13,6 +14,7 @@ mod chat_store;
 mod compaction;
 mod context;
 mod db;
+mod device;
 mod director;
 mod families;
 mod fanout;
@@ -25,6 +27,7 @@ mod keys;
 mod ledger;
 mod load;
 mod machines;
+mod mail;
 mod money;
 mod notes;
 mod openai;
@@ -90,8 +93,9 @@ const DEFAULT_MODEL: &str = "anthropic/claude-haiku-5.5";
 const SETTLE: Duration = Duration::from_millis(100);
 
 /// The daemon takes no arguments. Its commands, run by hand: `sentinel-eval`, a paid
-/// measurement (`sentinel_eval`), and `passkeys-off <email>`, the way back in for an account
-/// that lost its passkeys (`passkeys::turn_off`).
+/// measurement (`sentinel_eval`), `passkeys-off <email>`, the way back in for an account
+/// that lost its passkeys (`passkeys::turn_off`), and `mail-test <address>`, which checks the
+/// mail settings (`mail`).
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -104,9 +108,10 @@ async fn main() -> ExitCode {
             }
         }
         Some((command, [email])) if command == "passkeys-off" => passkeys_off(email).await,
+        Some((command, [address])) if command == "mail-test" => mail_test(address).await,
         Some(_) => Err(
-            "takes no arguments, `sentinel-eval <cases.jsonl> [<results.jsonl>]`, or \
-                        `passkeys-off <email>`"
+            "takes no arguments, `sentinel-eval <cases.jsonl> [<results.jsonl>]`, \
+                        `passkeys-off <email>`, or `mail-test <address>`"
                 .into(),
         ),
     };
@@ -306,14 +311,22 @@ async fn run() -> Result<(), BoxError> {
         machines: Arc::clone(&machines),
         requests: Arc::clone(&requests),
     };
+    let mailer = mail::Mailer::from_env(public_url.as_ref().map(|url| url.origin()))?;
+    if mailer.is_some() {
+        tracing::info!("sends mail: sign-ins may be approved by email");
+    }
+    let auth = Arc::new(
+        auth::Auth::new(
+            db.clone(),
+            Arc::clone(&keys),
+            accounts,
+            passkeys::Passkeys::new(public_url.as_ref().map(|url| url.origin())),
+        )
+        .with_mailer(mailer),
+    );
     let app = http::router(
         http::AppState {
-            auth: Arc::new(auth::Auth::new(
-                db.clone(),
-                Arc::clone(&keys),
-                accounts,
-                passkeys::Passkeys::new(public_url.as_ref().map(|url| url.origin())),
-            )),
+            auth: Arc::clone(&auth),
             orgs: Arc::new(orgs::Orgs::new(db.clone(), keys)),
             db,
             openrouter,
@@ -338,7 +351,7 @@ async fn run() -> Result<(), BoxError> {
     tokio::spawn(Arc::clone(&chat).run_woken());
     tokio::spawn(Arc::clone(&machines).follow_jobs_here());
     tokio::spawn(load::every_minute(load));
-    serve(listener, app, chat, machines, signal).await?;
+    serve(listener, app, chat, machines, auth, signal).await?;
     tracing::info!("directord stopped");
     Ok(())
 }
@@ -479,8 +492,8 @@ async fn close_once_stopped(
 }
 
 /// Serves `app` on `listener` until `signal`, then shuts down: stops the chat's turns and ends
-/// its event streams (`Chat::shutdown`), closes machines' links and stops this computer's
-/// background commands. Until then, requests are still served, and new turns are refused. Then
+/// its event streams (`Chat::shutdown`), ends the sign-in requests' waits and streams, closes
+/// machines' links and stops this computer's background commands. Until then, requests are still served, and new turns are refused. Then
 /// it stops taking connections (`Draining`), gives the open ones `SETTLE` to end after their
 /// next answer, and only then closes what's left, which is idle, and waits for what's busy.
 async fn serve(
@@ -488,6 +501,7 @@ async fn serve(
     app: axum::Router,
     chat: Arc<chat::Chat>,
     machines: Arc<machines::Machines>,
+    auth: Arc<auth::Auth>,
     signal: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let (stop, stopped) = watch::channel(false);
@@ -504,6 +518,7 @@ async fn serve(
             signal.await;
             tracing::info!("shutting down");
             chat.shutdown().await;
+            auth.requests().close();
             // Machines' links stay open until closed; close them, and fail the calls waiting.
             machines.close();
             machines.stop_jobs_here().await;
@@ -557,6 +572,33 @@ fn load_dotenv(path: &Path) -> Result<(), BoxError> {
 
 /// `passkeys-off <email>`, run on the server with the daemon's settings: the account signs in
 /// with its password alone from now on (`passkeys::turn_off`). The daemon may be running.
+/// `directord mail-test <address>`: sends one message with the server's mail settings
+/// (`mail::Mailer::from_env`), to check them before a sign-in needs them.
+async fn mail_test(address: &str) -> Result<(), BoxError> {
+    load_dotenv(Path::new(DOTENV_PATH))?;
+    let public_url = match env_or("DIRECTOR_PUBLIC_URL", "")?.as_str() {
+        "" => None,
+        raw => {
+            Some(http::PublicUrl::parse(raw).map_err(|why| format!("DIRECTOR_PUBLIC_URL {why}"))?)
+        }
+    };
+    let mailer = mail::Mailer::from_env(public_url.as_ref().map(|url| url.origin()))?
+        .ok_or("DIRECTOR_SMTP_URL isn't set, so the server sends no mail")?;
+    mailer
+        .send(
+            address,
+            "Director's mail works",
+            format!(
+                "This message came from Director at {}, through `directord mail-test`: \
+                 sign-ins can be approved by email now.",
+                mailer.link("/")
+            ),
+        )
+        .await?;
+    println!("Sent to {address}.");
+    Ok(())
+}
+
 async fn passkeys_off(email: &str) -> Result<(), BoxError> {
     load_dotenv(Path::new(DOTENV_PATH))?;
     // Where `run` keeps it. Opening a path with no database would make an empty one.
@@ -789,13 +831,14 @@ mod tests {
             sign_up: auth::SignUpRule::Closed,
             storage: crate::storage::Limits::DEFAULT,
         };
+        let auth = Arc::new(auth::Auth::new(
+            db.clone(),
+            Arc::clone(&keys),
+            accounts,
+            passkeys::Passkeys::new(None),
+        ));
         let state = http::AppState {
-            auth: Arc::new(auth::Auth::new(
-                db.clone(),
-                Arc::clone(&keys),
-                accounts,
-                passkeys::Passkeys::new(None),
-            )),
+            auth: Arc::clone(&auth),
             orgs: Arc::new(orgs::Orgs::new(db.clone(), keys)),
             db,
             openrouter,
@@ -811,7 +854,7 @@ mod tests {
         let (stop, stopping) = tokio::sync::oneshot::channel::<()>();
         let signal = async move { stopping.await.expect("the test sends the signal") };
         let watched = Arc::clone(&chat);
-        let server = tokio::spawn(serve(listener, app, chat, machines, signal));
+        let server = tokio::spawn(serve(listener, app, chat, machines, auth, signal));
 
         let client = reqwest::Client::new();
         let post = |path: &str, body: Value| {

@@ -15,4 +15,35 @@ created_at: string,
 /**
  * When it last signed in; `None`: never.
  */
-last_used_at: string | null, };
+last_used_at: string | null, 
+/**
+ * Who keeps it, as its browser said when it was made: "iCloud Keychain", "Bitwarden".
+ * `None`: unknown.
+ */
+provider: string | null, 
+/**
+ * Whether it syncs to its provider's other devices (its backup flag), as of its last use.
+ */
+synced: boolean, 
+/**
+ * The device it was added on: "Mac · Safari". `None`: unknown.
+ */
+added_on: string | null, 
+/**
+ * The device it last signed in on. `None`: never, or unknown.
+ */
+last_used_on: string | null, 
+/**
+ * Whether it was added or has signed in on a phone or tablet.
+ */
+on_phone: boolean, 
+/**
+ * Added from a limited login, it waits: its logins are limited too, and machines don't get
+ * it, until a full login keeps it (`POST /api/me/passkeys/:id/keep`).
+ */
+waiting: boolean, 
+/**
+ * For a passkey added from a limited login: where and how, shown next to Keep: "iPhone ·
+ * Safari, from 203.0.113.4, after an email sign-in".
+ */
+added_how: string | null, };

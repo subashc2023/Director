@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useNavigate, useRevalidator } from "react-router";
 import { api, json } from "./api";
 import { PASSWORD } from "./auth";
@@ -13,7 +13,13 @@ import type { RemovePasskey } from "./bindings/RemovePasskey";
 import type { UpdateProfile } from "./bindings/UpdateProfile";
 import type { User } from "./bindings/User";
 import { errorText, Loaded, useLoad } from "./load";
-import { createPasskey } from "./passkey";
+import type { AuthState } from "./bindings/AuthState";
+import type { CheckedPasskey } from "./bindings/CheckedPasskey";
+import type { EmailSignIn as EmailSignInInput } from "./bindings/EmailSignIn";
+import { Switch } from "./switch";
+import type { PasskeyCheck } from "./bindings/PasskeyCheck";
+import { aaguidOf, createPasskey, getPasskey, isAlreadyThere, madeOnPhone } from "./passkey";
+import { useShell } from "./shell-state";
 import { formatDateTime } from "./format";
 import { useSubmit, value } from "./form";
 
@@ -38,7 +44,9 @@ export function AccountSettings({
       </section>
       <section>
         <h3>Passkeys</h3>
+        <LimitedNote />
         <Passkeys domain={passkeys} />
+        <EmailSignIn />
       </section>
       <section>
         <h3>Sign-ins</h3>
@@ -180,25 +188,47 @@ function PasswordForm() {
 }
 
 /**
- * The account's passkeys, and adding or removing one, each with the password. With any, signing
- * in takes the password and then a passkey; the first one added signs out the other devices.
- * Passkeys work only on a page at `domain`, the server's own; `null`: the server can't offer them.
+ * The account's passkeys, where each lives and was used, and adding or removing one, each with
+ * the password. With any, signing in takes the password and then a passkey; the first one added
+ * signs out the other devices. Add a phone goes straight to the browser's phone sheet
+ * (`plans/sign-in-anywhere.md`, piece 3). Passkeys work only on a page at `domain`, the server's
+ * own; `null`: the server can't offer them.
  */
 function Passkeys({ domain }: { domain: string | null }) {
+  const { limited } = useShell();
   const [passkeys, reload] = useLoad<PasskeyInfo[]>("/me/passkeys");
-  const [added, setAdded] = useState<"first" | "more" | null>(null);
+  const [added, setAdded] = useState<"first" | "more" | "phone" | "there" | null>(null);
+  // Which button sent the form.
+  const phone = useRef(false);
   const { pending, error, onSubmit } = useSubmit(async (form) => {
     const first = passkeys.status === "ready" && passkeys.data.length === 0;
-    const start: AddPasskey = { password: value(form, "password") };
+    const toPhone = phone.current;
+    setAdded(null);
+    const password = value(form, "password");
+    const start: AddPasskey = { password: password === "" ? null : password };
     const adding = await api<AddingPasskey>("/me/passkeys", json("POST", start));
-    const credential = await createPasskey(adding.options);
-    const finish: FinishPasskey = { registration: adding.registration, name: value(form, "name"), credential };
+    let credential;
+    try {
+      credential = await createPasskey(adding.options, { phone: toPhone });
+    } catch (cause) {
+      if (!isAlreadyThere(cause)) throw cause;
+      setAdded("there");
+      return null;
+    }
+    const finish: FinishPasskey = {
+      registration: adding.registration,
+      name: value(form, "name"),
+      credential,
+      aaguid: aaguidOf(credential),
+      on_phone: madeOnPhone(credential),
+    };
     await api<PasskeyInfo>("/me/passkeys/finish", json("POST", finish));
     form.reset();
-    setAdded(first ? "first" : "more");
+    setAdded(first ? "first" : toPhone ? "phone" : "more");
     reload();
     return null;
   });
+  const onPhone = passkeys.status === "ready" && passkeys.data.some((passkey) => passkey.on_phone);
   if (domain === null) {
     return <p className="muted small">Unavailable: the server's address needs a domain name.</p>;
   }
@@ -210,7 +240,7 @@ function Passkeys({ domain }: { domain: string | null }) {
     );
   }
   return (
-    <div className="stack">
+    <div className="stack wide">
       <p className="muted small">A second sign-in step after your password.</p>
       <Loaded what="passkeys" state={passkeys} retry={reload} />
       {passkeys.status === "ready" && passkeys.data.length > 0 && (
@@ -233,7 +263,10 @@ function Passkeys({ domain }: { domain: string | null }) {
           </table>
         </div>
       )}
-      {passkeys.status === "ready" && passkeys.data.length === 1 && (
+      {passkeys.status === "ready" && passkeys.data.length > 0 && !onPhone && (
+        <p className="muted small">No phone has used one yet.</p>
+      )}
+      {passkeys.status === "ready" && passkeys.data.length === 1 && onPhone && (
         <p className="muted small">Add a backup on another device.</p>
       )}
       <form className="stack" onSubmit={(event) => void onSubmit(event)}>
@@ -243,14 +276,20 @@ function Passkeys({ domain }: { domain: string | null }) {
         </label>
         <label>
           Password
-          <input name="password" type="password" autoComplete="current-password" required />
+          <input name="password" type="password" autoComplete="current-password" />
         </label>
+        {limited && <p className="muted small">Not needed within 10 minutes of signing in.</p>}
         <div className="row">
-          <button type="submit" disabled={pending}>
+          <button type="submit" disabled={pending} onClick={() => (phone.current = false)}>
             Add passkey
+          </button>
+          <button type="submit" disabled={pending} onClick={() => (phone.current = true)}>
+            Add a phone
           </button>
           {added === "first" && <span role="status">Added. Other devices were signed out.</span>}
           {added === "more" && <span role="status">Added.</span>}
+          {added === "phone" && <span role="status">Added. Your phone can sign in.</span>}
+          {added === "there" && <span role="status">That device has one already.</span>}
         </div>
         {error && (
           <p role="alert" className="error">
@@ -262,8 +301,63 @@ function Passkeys({ domain }: { domain: string | null }) {
   );
 }
 
+/**
+ * Whether a sign-in may be approved by email, on a server that sends it
+ * (`plans/sign-in-anywhere.md`, piece 5). Changing it takes a full login.
+ */
+function EmailSignIn() {
+  const [auth, reload] = useLoad<AuthState>("/auth");
+  const [error, setError] = useState<string | null>(null);
+  if (auth.status !== "ready" || auth.data.email_sign_in === null) return null;
+  async function set(on: boolean) {
+    setError(null);
+    try {
+      const input: EmailSignInInput = { on };
+      await api<void>("/me/email-sign-in", json("PUT", input));
+      reload();
+    } catch (cause) {
+      setError(errorText(cause));
+    }
+  }
+  return (
+    <div className="stack">
+      <Switch checked={auth.data.email_sign_in} onChange={(on) => void set(on)}>
+        Sign in by email
+      </Switch>
+      <p className="muted small">When no passkey is at hand, an emailed link lets you in.</p>
+      {error !== null && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/** On a limited login, why the security settings below refuse. */
+function LimitedNote() {
+  const { limited } = useShell();
+  if (!limited) return null;
+  return <p className="muted small">Signed in without a passkey here: security settings are locked.</p>;
+}
+
 function PasskeyRow({ passkey, onRemoved }: { passkey: PasskeyInfo; onRemoved: () => void }) {
   const [confirming, setConfirming] = useState(false);
+  const [keeping, setKeeping] = useState<string | null>(null);
+  /** Trusts this waiting passkey, with a tap of one already trusted. */
+  async function keep() {
+    setKeeping("Waiting for your passkey…");
+    try {
+      const check = await api<PasskeyCheck>("/me/passkey-check", { method: "POST" });
+      const credential = await getPasskey(check.options);
+      const input: CheckedPasskey = { check: check.check, credential };
+      await api<void>(`/me/passkeys/${encodeURIComponent(passkey.id)}/keep`, json("POST", input));
+      setKeeping(null);
+      onRemoved();
+    } catch (cause) {
+      setKeeping(cause instanceof DOMException ? "Not kept." : errorText(cause));
+    }
+  }
   const { pending, error, onSubmit } = useSubmit(async (form) => {
     const input: RemovePasskey = { password: value(form, "password") };
     await api<void>(`/me/passkeys/${encodeURIComponent(passkey.id)}`, json("DELETE", input));
@@ -274,9 +368,18 @@ function PasskeyRow({ passkey, onRemoved }: { passkey: PasskeyInfo; onRemoved: (
     <tr>
       <td>
         {passkey.name}
-        <div className="muted small">Added {formatDateTime(passkey.created_at)}</div>
+        <span className="tag">{passkey.waiting ? "Waiting" : passkey.synced ? "Syncs" : "This device only"}</span>
+        {passkey.added_how !== null && passkey.waiting && <div className="small">{passkey.added_how}</div>}
+        <div className="muted small">
+          {passkey.provider !== null && `${passkey.provider} · `}
+          Added {formatDateTime(passkey.created_at)}
+          {passkey.added_on !== null && ` on ${passkey.added_on}`}
+        </div>
       </td>
-      <td>{passkey.last_used_at === null ? "Never" : formatDateTime(passkey.last_used_at)}</td>
+      <td>
+        {passkey.last_used_at === null ? "Never" : formatDateTime(passkey.last_used_at)}
+        {passkey.last_used_on !== null && <div className="muted small">{passkey.last_used_on}</div>}
+      </td>
       <td>
         {confirming ? (
           <form className="stack" onSubmit={(event) => void onSubmit(event)}>
@@ -296,10 +399,18 @@ function PasskeyRow({ passkey, onRemoved }: { passkey: PasskeyInfo; onRemoved: (
             </p>
           </form>
         ) : (
-          <button type="button" onClick={() => setConfirming(true)}>
-            Remove
-          </button>
+          <div className="row">
+            {passkey.waiting && (
+              <button type="button" onClick={() => void keep()}>
+                Keep
+              </button>
+            )}
+            <button type="button" onClick={() => setConfirming(true)}>
+              Remove
+            </button>
+          </div>
         )}
+        {keeping !== null && <p className="muted small">{keeping}</p>}
         {error && (
           <p role="alert" className="error">
             {error}
@@ -356,7 +467,11 @@ function LoginRow({ login, onSignedOut }: { login: Login; onSignedOut: () => voi
   return (
     <tr>
       <td>
-        {login.user_agent ?? <span className="muted">Unknown device</span>}
+        {login.device !== null || login.user_agent !== null ? (
+          <span title={login.user_agent ?? undefined}>{login.device ?? login.user_agent}</span>
+        ) : (
+          <span className="muted">Unknown device</span>
+        )}
         {login.current && <span className="tag">this device</span>}
         <div className="muted small">Signed in {formatDateTime(login.created_at)}</div>
       </td>

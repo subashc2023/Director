@@ -5,6 +5,7 @@
  */
 export type AddPasskey = { 
 /**
- * The account's password.
+ * The account's password; not needed within 10 minutes of signing in, when it was just
+ * typed (`plans/sign-in-anywhere.md`, piece 3).
  */
-password: string, };
+password?: string | null, };

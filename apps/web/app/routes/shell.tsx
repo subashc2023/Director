@@ -20,6 +20,7 @@ import { SettingsDialog } from "../settings-dialog";
 import { formatDateTime, timeAgo } from "../format";
 import { projectName } from "../labels";
 import { useShell, ShellProvider } from "../shell-state";
+import { SignInRequests } from "../signin-requests";
 import type { Route } from "./+types/shell";
 
 /** What a route says about itself to the shell, through `export const handle`. */
@@ -48,7 +49,13 @@ export async function clientLoader({ request }: Route.ClientLoaderArgs) {
     const { pathname, search } = new URL(request.url);
     throw redirect(`/signin?next=${encodeURIComponent(pathname + search)}`);
   }
-  return { user: auth.user, serverOwner: auth.server_owner, passkeys: auth.passkeys, storage: auth.storage };
+  return {
+    user: auth.user,
+    serverOwner: auth.server_owner,
+    passkeys: auth.passkeys,
+    storage: auth.storage,
+    limited: auth.limited,
+  };
 }
 
 /**
@@ -61,13 +68,14 @@ export function shouldRevalidate() {
 
 export default function Shell({ loaderData }: Route.ComponentProps) {
   return (
-    <ShellProvider user={loaderData.user}>
+    <ShellProvider user={loaderData.user} limited={loaderData.limited}>
       <Grid
         user={loaderData.user}
         serverOwner={loaderData.serverOwner}
         passkeys={loaderData.passkeys}
         storage={loaderData.storage}
       />
+      <SignInRequests limited={loaderData.limited} />
     </ShellProvider>
   );
 }
