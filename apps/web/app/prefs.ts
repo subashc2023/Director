@@ -26,7 +26,7 @@ export type RightTab = (typeof RIGHT_TABS)[number];
 /** How a finished tool call shows whether it worked: a green or red block, or only its border. */
 export const TOOL_STYLES = ["fill", "outline"] as const;
 export type ToolStyle = (typeof TOOL_STYLES)[number];
-/** How the user's own messages show: a blue bubble, or outlined in the accent. */
+/** How the user's own messages show: filled with the accent, or outlined in it. */
 export const USER_STYLES = ["bubble", "outline"] as const;
 export type UserStyle = (typeof USER_STYLES)[number];
 

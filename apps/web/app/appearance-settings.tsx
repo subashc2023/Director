@@ -13,8 +13,8 @@ const TOOL_STYLE_OPTIONS: { id: ToolStyle; label: string }[] = [
 ];
 
 const USER_STYLE_OPTIONS: { id: UserStyle; label: string }[] = [
-  { id: "bubble", label: "Blue bubble" },
-  { id: "outline", label: "Accent outline" },
+  { id: "bubble", label: "Filled" },
+  { id: "outline", label: "Outline" },
 ];
 
 /** Settings of this device, not of the account: they live in the browser and apply at once. */

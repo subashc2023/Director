@@ -2545,8 +2545,9 @@ tfoot :is(th, td) {
 }
 
 /*
- * The user's message: a blue bubble, or, with data-user-style="outline" on <html>, outlined in the
- * accent. A message being edited holds a text field, so it is always outlined.
+ * The user's message: filled with the accent (`bubble`, deepened on a dark palette), or, with
+ * data-user-style="outline" on <html>, only outlined in it. A message being edited holds a text
+ * field, so it is always outlined.
  */
 .msg.user {
   align-self: flex-end;
@@ -2554,10 +2555,10 @@ tfoot :is(th, td) {
   padding: var(--space-4) var(--space-6);
   color: var(--on-bubble);
   background: var(--bubble);
-  border: 1px solid var(--bubble);
+  border: 1px solid var(--accent);
 }
 
-/* The browser's highlight is blue too: selected text inverts instead. */
+/* The browser's highlight could match the fill: selected text inverts instead. */
 :root:not([data-user-style="outline"]) .msg.user:not(.editing)::selection {
   color: var(--bubble);
   background: var(--on-bubble);

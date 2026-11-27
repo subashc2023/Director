@@ -41,7 +41,15 @@ export type TokenName =
   | "backdrop";
 
 /** Tokens computed from the palette and accent rather than listed in them. */
-type Derived = "accent" | "on-accent" | "accent-tint" | "on-bubble" | "success-tint" | "danger-tint" | "info-tint";
+type Derived =
+  | "accent"
+  | "on-accent"
+  | "accent-tint"
+  | "bubble"
+  | "on-bubble"
+  | "success-tint"
+  | "danger-tint"
+  | "info-tint";
 
 export interface Palette {
   id: string;
@@ -79,7 +87,6 @@ export const PALETTES: readonly Palette[] = [
       success: "#166534",
       info: "#0369a1",
       tool: "#6d28d9",
-      bubble: "#2563eb",
       "glow-1": "#1d4ed8",
       "glow-2": "#7e22ce",
       "glow-3": "#be185d",
@@ -109,7 +116,6 @@ export const PALETTES: readonly Palette[] = [
       success: "#166534",
       info: "#0369a1",
       tool: "#6d28d9",
-      bubble: "#2563eb",
       "glow-1": "#1d4ed8",
       "glow-2": "#7e22ce",
       "glow-3": "#be185d",
@@ -139,7 +145,6 @@ export const PALETTES: readonly Palette[] = [
       success: "#4ade80",
       info: "#22d3ee",
       tool: "#c4b5fd",
-      bubble: "#2f6fe4",
       "glow-1": "#60a5fa",
       "glow-2": "#c084fc",
       "glow-3": "#f472b6",
@@ -169,7 +174,6 @@ export const PALETTES: readonly Palette[] = [
       success: "#4ade80",
       info: "#22d3ee",
       tool: "#c4b5fd",
-      bubble: "#2f6fe4",
       "glow-1": "#60a5fa",
       "glow-2": "#c084fc",
       "glow-3": "#f472b6",
@@ -199,7 +203,6 @@ export const PALETTES: readonly Palette[] = [
       success: "#4ade80",
       info: "#22d3ee",
       tool: "#c4b5fd",
-      bubble: "#2f6fe4",
       "glow-1": "#60a5fa",
       "glow-2": "#c084fc",
       "glow-3": "#f472b6",
@@ -247,6 +250,11 @@ function onAccent(accent: string): string {
 const TINT = 0.14;
 /** How much of the accent tints what is chosen: less, so muted text still reads on the Mono accent's grey. */
 const CHOSEN_TINT = 0.12;
+/**
+ * How much of the accent fills the user's own messages. A dark palette's accent is a light colour,
+ * made to be read on black: whole, a long message would glare, so it is deepened toward the surface.
+ */
+const BUBBLE: Record<ThemeMode, number> = { light: 1, dark: 0.4 };
 
 /** `top` laid over `base` at `alpha`, as #rrggbb, so the contrast check can test the result. */
 function mix(top: string, base: string, alpha: number): string {
@@ -261,12 +269,14 @@ function mix(top: string, base: string, alpha: number): string {
 export function themeTokens(palette: Palette, accent: Accent): Record<TokenName, string> {
   const fill = palette.mode === "light" ? accent.light : accent.dark;
   const { surface, success, danger, info } = palette.colors;
+  const bubble = mix(fill, surface, BUBBLE[palette.mode]);
   return {
     ...palette.colors,
     accent: fill,
     "on-accent": onAccent(fill),
     "accent-tint": mix(fill, surface, CHOSEN_TINT),
-    "on-bubble": onAccent(palette.colors.bubble),
+    bubble,
+    "on-bubble": onAccent(bubble),
     "success-tint": mix(success, surface, TINT),
     "danger-tint": mix(danger, surface, TINT),
     "info-tint": mix(info, surface, TINT),

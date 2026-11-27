@@ -44,7 +44,6 @@ const CONTRAST_RULES: readonly ContrastRule[] = [
   ...(["success", "danger", "info"] as const).map((fg): ContrastRule => ({ fg, on: CHOSEN, min: 3 })),
   { fg: "on-accent", on: ["accent"], min: 4.5 },
   { fg: "on-bubble", on: ["bubble"], min: 4.5 },
-  { fg: "bubble", on: ["bg"], min: 3 },
   ...GLOWS.map((fg): ContrastRule => ({ fg, on: SURFACES, min: 4.5 })),
   ...GLOWS.map((fg): ContrastRule => ({ fg, on: CHOSEN, min: 3 })),
   { fg: "line-strong", on: ["bg", "surface", "raised"], min: 3 },
@@ -58,11 +57,12 @@ const CONTRAST_RULES: readonly ContrastRule[] = [
 // neighbours readable. Accent vs danger is stricter, 0.12, because mixing up "primary action"
 // with "error" costs more than mixing up two meter segments; accent vs success is the same, so
 // green stays the colour of "worked" and never the user's own. `info` (running) sits beside the
-// accent (needs you), success, danger and the user's bubble, so it keeps the segments' 0.1 from each.
+// accent (needs you, and the edge of the user's own messages), success and danger, so it keeps the
+// segments' 0.1 from each.
 const MIN_SEGMENT_DISTANCE = 0.1;
 const MIN_ACCENT_STATUS_DISTANCE = 0.12;
 const ACCENT_STATUSES: readonly TokenName[] = ["danger", "success"];
-const INFO_NEIGHBOURS: readonly TokenName[] = ["accent", "bubble", "success", "danger"];
+const INFO_NEIGHBOURS: readonly TokenName[] = ["accent", "success", "danger"];
 
 const HEX = /^#[0-9a-f]{6}$/i;
 const HEX_TOKENS: readonly TokenName[] = [
