@@ -183,6 +183,7 @@ export const ACCENTS: readonly Accent[] = [
   { id: "amber", label: "Amber", light: "#a8680a", dark: "#f5b942" },
   { id: "blue", label: "Blue", light: "#2563eb", dark: "#60a5fa" },
   { id: "violet", label: "Violet", light: "#7c3aed", dark: "#a78bfa" },
+  { id: "fuchsia", label: "Fuchsia", light: "#a21caf", dark: "#e879f9" },
   { id: "mono", label: "Mono", light: "#18181b", dark: "#e4e4e7" },
 ];
 
