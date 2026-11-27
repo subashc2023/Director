@@ -41,6 +41,8 @@ const ADDING_FOR: Duration = Duration::from_secs(5 * 60);
 const SIGNING_IN_FOR: Duration = Duration::from_secs(10 * 60);
 /// Most ceremonies of one kind waiting at once, one per account; past it, 503.
 const MAX_PENDING: usize = 256;
+/// How long after signing in a login may add a passkey without the password again.
+const FRESH_LOGIN_MINUTES: u32 = 10;
 /// Longest passkey name, in characters.
 const NAME_MAX_CHARS: usize = 100;
 /// The columns `info_from_row` reads, in its order.
@@ -117,8 +119,11 @@ pub struct PasskeyInfo {
 #[ts(export)]
 #[serde(deny_unknown_fields)]
 pub struct AddPasskey {
-    /// The account's password.
-    pub password: String,
+    /// The account's password; not needed within 10 minutes of signing in, when it was just
+    /// typed (`plans/sign-in-anywhere.md`, piece 3).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub password: Option<String>,
 }
 
 /// The answer to `AddPasskey`: what the browser makes the passkey with.
@@ -149,6 +154,10 @@ pub struct FinishPasskey {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub aaguid: Option<String>,
+    /// The browser says a phone made it, through its phone sheet: a cross-platform
+    /// authenticator reached over hybrid. Like `aaguid`, only a label, for the phone nudge.
+    #[serde(default)]
+    pub on_phone: bool,
 }
 
 /// `DELETE /api/me/passkeys/:id`.
@@ -330,14 +339,28 @@ async fn list(
 }
 
 /// `POST /api/me/passkeys`: begins adding a passkey, once the caller's password checks out
-/// (`Auth::check_password`): what the browser makes it with, and the token `finish_adding` takes.
-/// 400 for a wrong password, or where the server can't offer passkeys.
+/// (`Auth::check_password`), or without it within 10 minutes of the caller's login being made:
+/// what the browser makes it with, and the token `finish_adding` takes. 400 for a wrong or
+/// missing password, or where the server can't offer passkeys.
 async fn start_adding(
     State(auth): State<Arc<Auth>>,
     Extension(user): Extension<UserId>,
+    Extension(Caller(caller)): Extension<Caller>,
     Json(input): Json<AddPasskey>,
 ) -> Result<Json<AddingPasskey>, ApiError> {
-    auth.check_password(user, input.password).await?;
+    match input.password {
+        Some(password) => auth.check_password(user, password).await?,
+        None => {
+            let login = caller.map(|login| login.id);
+            let fresh = auth
+                .db()
+                .call(move |conn| signed_in_lately(conn, login))
+                .await?;
+            if !fresh {
+                return Err(ApiError::bad_request("enter your password"));
+            }
+        }
+    }
     let webauthn = auth.passkeys().webauthn()?;
     let (handle, email, name, existing) = auth
         .db()
@@ -397,6 +420,7 @@ async fn finish_adding(
     let synced = backed_up(&passkey);
     let aaguid = input.aaguid.as_deref().and_then(parse_aaguid);
     let user_agent = auth::user_agent(&headers);
+    let on_phone = input.on_phone;
     // The login this request came with stays: it just proved the password and the passkey.
     let keep = caller.map_or(-1, |login| login.id);
     let added = auth
@@ -410,9 +434,10 @@ async fn finish_adding(
             )?;
             let inserted = tx.query_row(
                 &format!(
-                    "INSERT INTO passkeys
-                         (user_id, name, credential_id, passkey, aaguid, synced, added_user_agent)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    "INSERT INTO passkeys (user_id, name, credential_id, passkey, aaguid, synced,
+                         added_user_agent, phone_used_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                         CASE WHEN ?8 THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') END)
                      RETURNING {INFO_COLUMNS}"
                 ),
                 params![
@@ -422,7 +447,8 @@ async fn finish_adding(
                     json,
                     aaguid,
                     synced,
-                    user_agent
+                    user_agent,
+                    on_phone
                 ],
                 info_from_row,
             );
@@ -472,6 +498,22 @@ async fn remove(
         return Err(ApiError::new(StatusCode::NOT_FOUND, "no such passkey"));
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Whether `login` was made within `FRESH_LOGIN_MINUTES`, its password just typed.
+fn signed_in_lately(conn: &Connection, login: Option<i64>) -> rusqlite::Result<bool> {
+    let Some(login) = login else {
+        return Ok(false);
+    };
+    let fresh: Option<bool> = conn
+        .query_row(
+            "SELECT created_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2) FROM logins
+             WHERE id = ?1",
+            params![login, format!("-{FRESH_LOGIN_MINUTES} minutes")],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(fresh == Some(true))
 }
 
 /// `user`'s WebAuthn user handle, made the first time it's needed.

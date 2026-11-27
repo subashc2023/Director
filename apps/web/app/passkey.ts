@@ -127,3 +127,12 @@ export function aaguidOf(credential: RegistrationResponseJSON): string | null {
   if (view.length < 53 || ((view[32] ?? 0) & 0x40) === 0) return null;
   return Array.from(view.subarray(37, 53), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
+
+/**
+ * Whether a phone made a new passkey, through the browser's phone sheet: a cross-platform
+ * authenticator reached over hybrid. A security key says USB or NFC instead, and a computer's own
+ * keychain says it's the platform's.
+ */
+export function madeOnPhone(credential: RegistrationResponseJSON): boolean {
+  return credential.authenticatorAttachment === "cross-platform" && (credential.response.transports ?? []).includes("hybrid");
+}

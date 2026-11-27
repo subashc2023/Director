@@ -118,9 +118,10 @@ The exact steps are checked on a real iPhone and Android phone at that step.
   the code, Face ID, done: the phone keeps its own passkey. When the phone already has one of the
   account's passkeys, a synced one, the browser refuses it as already registered, and the page
   says **Your phone is ready.**
-- **A nudge:** after a sign-in on a computer, while none of the account's passkeys has been used
-  on a phone, a small banner says **Phone not set up · Add a phone · Not now**. Not now hides it
-  for the account.
+- **A nudge:** on a computer, under an empty draft, while none of the account's passkeys has been
+  made or used on a phone, a line says **Phone not set up · Add a phone · Not now**. Not now hides
+  it on that computer. A passkey counts as made on a phone when the browser says a cross-platform
+  authenticator made it over hybrid.
 - **Add a passkey here:** after any sign-in that didn't use a passkey on this device (pieces 4 and
   5), the page offers it first. Within 10 minutes of signing in it doesn't ask for the password
   again.
@@ -305,7 +306,8 @@ Each leaves `pnpm check` green and is about 200 lines. Each part is its own pull
 2. Web: the Passkeys list, Add a phone with the hybrid hint, Your phone is ready.
 3. Sign-in help: `providers` in the answer, Can't use your passkey?, Try again, the 10-minute
    attempt kept in `sessionStorage`. Checked on a real iPhone and Android phone.
-4. The phone nudge, and Add a passkey here with the 10-minute password rule. Tests for the rule.
+4. The phone nudge, and the 10-minute password rule. Tests for the rule. (Add a passkey here
+   comes with step 8, the first sign-in that needs it.)
 
 **Part B: the rules, then approval.**
 
@@ -320,7 +322,8 @@ Each leaves `pnpm check` green and is about 200 lines. Each part is its own pull
    account's request fails, a limited login can't approve, a request uses its attempt once, a
    fourth pending request is refused, the routes are public and limited as listed, and every wait
    has a time limit.
-8. Web: Approve on another device at both ends, tried on another port with its own data folder.
+8. Web: Approve on another device at both ends, and Add a passkey here after it, tried on another
+   port with its own data folder.
 
 **Part C: email.**
 

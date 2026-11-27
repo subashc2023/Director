@@ -2746,6 +2746,21 @@ mod tests {
         let wrong = json!({ "password": "not the password at all" });
         let (status, _, body) = call(&first, Method::POST, "/api/me/passkeys", Some(wrong)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        // Within 10 minutes of signing in, the password isn't asked again; after, it is.
+        let (status, _, body) =
+            call(&second, Method::POST, "/api/me/passkeys", Some(json!({}))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        db.call(|conn| {
+            conn.execute(
+                "UPDATE logins SET created_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-11 minutes')",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        let (status, _, body) =
+            call(&second, Method::POST, "/api/me/passkeys", Some(json!({}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         let start = || {
             let call = &call;
             let first = first.clone();
@@ -2767,6 +2782,7 @@ mod tests {
                 "name": name,
                 "credential": soft.register(&adding["options"]),
                 "aaguid": "D548826E79B4DB40A3D811116F7E8349",
+                "on_phone": true,
             })
         };
         // A blank name is refused before the request is used up.
@@ -2791,10 +2807,11 @@ mod tests {
             (&added["name"], &added["last_used_at"]),
             (&json!("Phone"), &json!(null))
         );
-        // The browser's AAGUID names who keeps it; a soft passkey doesn't sync.
+        // The browser's AAGUID names who keeps it; a soft passkey doesn't sync; the browser
+        // said a phone made it.
         assert_eq!(
-            (&added["provider"], &added["synced"]),
-            (&json!("Bitwarden"), &json!(false))
+            (&added["provider"], &added["synced"], &added["on_phone"]),
+            (&json!("Bitwarden"), &json!(false), &json!(true))
         );
         // Used once.
         let (status, _, _) = call(

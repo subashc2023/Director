@@ -13,7 +13,7 @@ import type { RemovePasskey } from "./bindings/RemovePasskey";
 import type { UpdateProfile } from "./bindings/UpdateProfile";
 import type { User } from "./bindings/User";
 import { errorText, Loaded, useLoad } from "./load";
-import { aaguidOf, createPasskey, isAlreadyThere } from "./passkey";
+import { aaguidOf, createPasskey, isAlreadyThere, madeOnPhone } from "./passkey";
 import { formatDateTime } from "./format";
 import { useSubmit, value } from "./form";
 
@@ -195,7 +195,8 @@ function Passkeys({ domain }: { domain: string | null }) {
     const first = passkeys.status === "ready" && passkeys.data.length === 0;
     const toPhone = phone.current;
     setAdded(null);
-    const start: AddPasskey = { password: value(form, "password") };
+    const password = value(form, "password");
+    const start: AddPasskey = { password: password === "" ? null : password };
     const adding = await api<AddingPasskey>("/me/passkeys", json("POST", start));
     let credential;
     try {
@@ -210,6 +211,7 @@ function Passkeys({ domain }: { domain: string | null }) {
       name: value(form, "name"),
       credential,
       aaguid: aaguidOf(credential),
+      on_phone: madeOnPhone(credential),
     };
     await api<PasskeyInfo>("/me/passkeys/finish", json("POST", finish));
     form.reset();
@@ -265,8 +267,9 @@ function Passkeys({ domain }: { domain: string | null }) {
         </label>
         <label>
           Password
-          <input name="password" type="password" autoComplete="current-password" required />
+          <input name="password" type="password" autoComplete="current-password" />
         </label>
+        <p className="muted small">Not needed within 10 minutes of signing in.</p>
         <div className="row">
           <button type="submit" disabled={pending} onClick={() => (phone.current = false)}>
             Add passkey
