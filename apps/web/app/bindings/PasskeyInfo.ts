@@ -36,4 +36,14 @@ last_used_on: string | null,
 /**
  * Whether it was added or has signed in on a phone or tablet.
  */
-on_phone: boolean, };
+on_phone: boolean, 
+/**
+ * Added from a limited login, it waits: its logins are limited too, and machines don't get
+ * it, until a full login keeps it (`POST /api/me/passkeys/:id/keep`).
+ */
+waiting: boolean, 
+/**
+ * For a passkey added from a limited login: where and how, shown next to Keep: "iPhone ·
+ * Safari, from 203.0.113.4, after an email sign-in".
+ */
+added_how: string | null, };

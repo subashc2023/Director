@@ -17,6 +17,18 @@ pub fn is_phone(user_agent: &str) -> bool {
     matches!(system(user_agent), Some("iPhone" | "iPad" | "Android"))
 }
 
+/// The address the proxy in front of the server saw, as text: the rightmost `X-Forwarded-For`
+/// entry, where the proxy appends; entries to its left come from the client. `None` when it
+/// isn't an IP address.
+pub fn forwarded_address(headers: &axum::http::HeaderMap) -> Option<String> {
+    let last = headers.get_all("x-forwarded-for").iter().next_back()?;
+    let entry = last.to_str().ok()?.rsplit(',').next()?.trim();
+    entry
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .map(|ip| ip.to_string())
+}
+
 /// The first match wins: Android's User-Agent also says Linux.
 fn system(user_agent: &str) -> Option<&'static str> {
     const SYSTEMS: [(&str, &str); 7] = [
@@ -57,6 +69,21 @@ fn first_match(user_agent: &str, names: &[(&str, &'static str)]) -> Option<&'sta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_address_is_the_one_the_proxy_appended() {
+        let mut headers = axum::http::HeaderMap::new();
+        assert_eq!(forwarded_address(&headers), None);
+        headers.append(
+            "x-forwarded-for",
+            "198.51.100.9, 203.0.113.4".parse().unwrap(),
+        );
+        assert_eq!(forwarded_address(&headers).as_deref(), Some("203.0.113.4"));
+        headers.append("x-forwarded-for", "2001:db8::7".parse().unwrap());
+        assert_eq!(forwarded_address(&headers).as_deref(), Some("2001:db8::7"));
+        headers.append("x-forwarded-for", "not an address".parse().unwrap());
+        assert_eq!(forwarded_address(&headers), None);
+    }
 
     #[test]
     fn a_user_agent_names_its_system_and_browser() {

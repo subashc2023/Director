@@ -41,13 +41,18 @@ const ADDING_FOR: Duration = Duration::from_secs(5 * 60);
 const SIGNING_IN_FOR: Duration = Duration::from_secs(10 * 60);
 /// Most ceremonies of one kind waiting at once, one per account; past it, 503.
 const MAX_PENDING: usize = 256;
+/// How long a passkey tap for an approval or a Keep may take.
+const CHECKING_FOR: Duration = Duration::from_secs(2 * 60);
+/// A passkey added from a limited login is trusted by itself after this many days in which no
+/// full login of the account was used: the case of losing every other device.
+const WAITS_DAYS: u32 = 7;
 /// How long after signing in a login may add a passkey without the password again.
 const FRESH_LOGIN_MINUTES: u32 = 10;
 /// Longest passkey name, in characters.
 const NAME_MAX_CHARS: usize = 100;
 /// The columns `info_from_row` reads, in its order.
 const INFO_COLUMNS: &str = "id, name, created_at, last_used_at, aaguid, synced, added_user_agent, \
-     used_user_agent, phone_used_at";
+     used_user_agent, phone_used_at, waiting_since IS NOT NULL, added_how";
 
 /// Passkey providers by the AAGUID their passkeys report when they're made, for the settings'
 /// labels and the sign-in help (`plans/sign-in-anywhere.md`, piece 1). From the community list,
@@ -76,6 +81,8 @@ pub struct Passkeys {
     site: Option<(Webauthn, String)>,
     adding: Mutex<Pending<Adding>>,
     signing_in: Mutex<Pending<SigningIn>>,
+    /// Passkey taps a full login makes before it approves a sign-in or keeps a waiting passkey.
+    checking: Mutex<Pending<SigningIn>>,
 }
 
 /// A passkey being added: whose, and the state webauthn-rs finishes it with.
@@ -112,6 +119,36 @@ pub struct PasskeyInfo {
     pub last_used_on: Option<String>,
     /// Whether it was added or has signed in on a phone or tablet.
     pub on_phone: bool,
+    /// Added from a limited login, it waits: its logins are limited too, and machines don't get
+    /// it, until a full login keeps it (`POST /api/me/passkeys/:id/keep`).
+    pub waiting: bool,
+    /// For a passkey added from a limited login: where and how, shown next to Keep: "iPhone ·
+    /// Safari, from 203.0.113.4, after an email sign-in".
+    pub added_how: Option<String>,
+}
+
+/// `POST /api/me/passkey-check`'s answer: a passkey tap to make before approving a sign-in or
+/// keeping a waiting passkey.
+#[derive(Serialize, TS)]
+#[ts(export)]
+pub struct PasskeyCheck {
+    /// For the request the tap is for, within 2 minutes.
+    pub check: String,
+    /// For `navigator.credentials.get`, over the account's trusted passkeys.
+    #[ts(type = "{ publicKey: PublicKeyCredentialRequestOptionsJSON }")]
+    pub options: RequestChallengeResponse,
+}
+
+/// A passkey tap, for a request that needs one (`PasskeyCheck`).
+#[derive(Deserialize, TS)]
+#[ts(export)]
+#[serde(deny_unknown_fields)]
+pub struct CheckedPasskey {
+    /// `PasskeyCheck::check`.
+    pub check: String,
+    /// What `navigator.credentials.get` signed, as JSON.
+    #[ts(type = "AuthenticationResponseJSON")]
+    pub credential: PublicKeyCredential,
 }
 
 /// `POST /api/me/passkeys`.
@@ -197,6 +234,7 @@ impl Passkeys {
             site,
             adding: Mutex::new(Pending::new(ADDING_FOR)),
             signing_in: Mutex::new(Pending::new(SIGNING_IN_FOR)),
+            checking: Mutex::new(Pending::new(CHECKING_FOR)),
         }
     }
 
@@ -246,6 +284,55 @@ impl Passkeys {
         Ok((signing_in.user, result))
     }
 
+    /// Begins a passkey tap by `user`, from a full login, before it approves a sign-in or keeps a
+    /// waiting passkey: what the browser signs with one of `passkeys` (their trusted ones), and
+    /// the check `finish_check` takes within 2 minutes.
+    pub fn start_check(
+        &self,
+        user: UserId,
+        passkeys: &[Passkey],
+    ) -> Result<(String, RequestChallengeResponse), ApiError> {
+        if passkeys.is_empty() {
+            return Err(ApiError::bad_request("this account has no trusted passkey"));
+        }
+        let (options, state) = self
+            .webauthn()?
+            .start_passkey_authentication(passkeys)
+            .map_err(failed)?;
+        let check = self
+            .checking()
+            .put(user, SigningIn { user, state }, Instant::now())?;
+        Ok((check, options))
+    }
+
+    /// The passkey that answered `user`'s `check` with `credential`: signed here, by one of the
+    /// passkeys it began with, with the user verified. A check is used once, right or wrong. 403
+    /// otherwise.
+    pub fn finish_check(
+        &self,
+        user: UserId,
+        check: &str,
+        credential: &PublicKeyCredential,
+    ) -> Result<AuthenticationResult, ApiError> {
+        let refused = || {
+            ApiError::new(
+                StatusCode::FORBIDDEN,
+                "the passkey didn't verify, or took too long; try again",
+            )
+        };
+        let checking = self
+            .checking()
+            .take(check, Instant::now())
+            .filter(|checking| checking.user == user)
+            .ok_or_else(refused)?;
+        self.webauthn()?
+            .finish_passkey_authentication(credential, &checking.state)
+            .map_err(|err| {
+                tracing::info!(error = ?err, "a passkey check was refused");
+                refused()
+            })
+    }
+
     /// The domain passkeys are made for, when the server offers them.
     pub fn domain(&self) -> Option<&str> {
         self.site.as_ref().map(|(_, domain)| domain.as_str())
@@ -271,6 +358,12 @@ impl Passkeys {
 
     fn signing_in(&self) -> MutexGuard<'_, Pending<SigningIn>> {
         self.signing_in
+            .lock()
+            .unwrap_or_else(|_| exit_on_poison("the passkeys lock"))
+    }
+
+    fn checking(&self) -> MutexGuard<'_, Pending<SigningIn>> {
+        self.checking
             .lock()
             .unwrap_or_else(|_| exit_on_poison("the passkeys lock"))
     }
@@ -327,6 +420,8 @@ pub fn routes() -> Router<Arc<Auth>> {
         .route("/me/passkeys", get(list).post(start_adding))
         .route("/me/passkeys/finish", post(finish_adding))
         .route("/me/passkeys/{id}", delete(remove))
+        .route("/me/passkeys/{id}/keep", post(keep))
+        .route("/me/passkey-check", post(start_check))
 }
 
 /// `GET /api/me/passkeys`: the caller's passkeys, oldest first.
@@ -334,7 +429,13 @@ async fn list(
     State(auth): State<Arc<Auth>>,
     Extension(user): Extension<UserId>,
 ) -> Result<Json<Vec<PasskeyInfo>>, ApiError> {
-    let listed = auth.db().call(move |conn| infos(conn, user)).await?;
+    let listed = auth
+        .db()
+        .call(move |conn| {
+            settle_waiting(conn, user)?;
+            infos(conn, user)
+        })
+        .await?;
     Ok(Json(listed))
 }
 
@@ -421,6 +522,12 @@ async fn finish_adding(
     let aaguid = input.aaguid.as_deref().and_then(parse_aaguid);
     let user_agent = auth::user_agent(&headers);
     let on_phone = input.on_phone;
+    // From a limited login, the passkey waits, and says where it came from.
+    let waits = caller.is_some_and(|login| login.limited);
+    let (device, address) = (
+        user_agent.as_deref().and_then(device::label),
+        auth.client_address(&headers),
+    );
     // The login this request came with stays: it just proved the password and the passkey.
     let keep = caller.map_or(-1, |login| login.id);
     let added = auth
@@ -432,12 +539,20 @@ async fn finish_adding(
                 [user.0],
                 |row| row.get::<_, bool>(0),
             )?;
+            // A login made by approval says so; one made with a waiting passkey, by it.
+            let method: Option<String> = tx
+                .query_row("SELECT method FROM logins WHERE id = ?1", [keep], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            let added_how = waits.then(|| added_how(device, address, method.as_deref()));
             let inserted = tx.query_row(
                 &format!(
                     "INSERT INTO passkeys (user_id, name, credential_id, passkey, aaguid, synced,
-                         added_user_agent, phone_used_at)
+                         added_user_agent, phone_used_at, waiting_since, added_how)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                         CASE WHEN ?8 THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') END)
+                         CASE WHEN ?8 THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') END,
+                         CASE WHEN ?9 THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') END, ?10)
                      RETURNING {INFO_COLUMNS}"
                 ),
                 params![
@@ -448,7 +563,9 @@ async fn finish_adding(
                     aaguid,
                     synced,
                     user_agent,
-                    on_phone
+                    on_phone,
+                    waits,
+                    added_how
                 ],
                 info_from_row,
             );
@@ -465,6 +582,16 @@ async fn finish_adding(
                 tx.execute(
                     "DELETE FROM logins WHERE user_id = ?1 AND id <> ?2",
                     (user.0, keep),
+                )?;
+            }
+            // A login made by approval moves onto the passkey it added: no longer a day's, it
+            // lasts as any other, limited while the passkey waits.
+            if matches!(method.as_deref(), Some("device" | "email")) {
+                tx.execute(
+                    "UPDATE logins SET method = 'passkey', passkey_id = ?2, ends_at = NULL,
+                         expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+30 days')
+                     WHERE id = ?1",
+                    (keep, info.id),
                 )?;
             }
             tx.commit()?;
@@ -500,6 +627,100 @@ async fn remove(
         return Err(ApiError::new(StatusCode::NOT_FOUND, "no such passkey"));
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/me/passkey-check`: a passkey tap the caller's device makes before approving a
+/// sign-in or keeping a waiting passkey, over the account's trusted passkeys. 403 from a limited
+/// login.
+async fn start_check(
+    State(auth): State<Arc<Auth>>,
+    Extension(user): Extension<UserId>,
+    Extension(caller): Extension<Caller>,
+) -> Result<Json<PasskeyCheck>, ApiError> {
+    caller.require_full()?;
+    let passkeys = auth.db().call(move |conn| trusted(conn, user)).await?;
+    let (check, options) = auth.passkeys().start_check(user, &passkeys)?;
+    Ok(Json(PasskeyCheck { check, options }))
+}
+
+/// `POST /api/me/passkeys/:id/keep`: trusts one of the caller's waiting passkeys, with a tap of a
+/// trusted one (`PasskeyCheck`), so its logins are full. 403 from a limited login, or for a tap
+/// that didn't verify; 404 when no such passkey waits.
+async fn keep(
+    State(auth): State<Arc<Auth>>,
+    Extension(user): Extension<UserId>,
+    Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(input): Json<CheckedPasskey>,
+) -> Result<StatusCode, ApiError> {
+    caller.require_full()?;
+    let tapped = auth
+        .passkeys()
+        .finish_check(user, &input.check, &input.credential)?;
+    let user_agent = auth::user_agent(&headers);
+    let kept = auth
+        .db()
+        .call(move |conn| {
+            let tx = conn.transaction()?;
+            // The tapping passkey, removed since: it proves nothing.
+            if mark_used(&tx, user, &tapped, user_agent.as_deref())?.is_none() {
+                return Ok(None);
+            }
+            let kept = tx.execute(
+                "UPDATE passkeys SET waiting_since = NULL
+                 WHERE id = ?1 AND user_id = ?2 AND waiting_since IS NOT NULL",
+                (id, user.0),
+            )?;
+            tx.commit()?;
+            Ok(Some(kept))
+        })
+        .await?;
+    match kept {
+        None => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "that passkey was removed; try again",
+        )),
+        Some(0) => Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "no such passkey is waiting",
+        )),
+        Some(_) => Ok(StatusCode::NO_CONTENT),
+    }
+}
+
+/// Where and how a passkey added from a limited login came: "iPhone · Safari, from
+/// 203.0.113.4, after an email sign-in", for the full logins deciding whether to keep it.
+fn added_how(device: Option<String>, address: Option<String>, method: Option<&str>) -> String {
+    let mut said = device.unwrap_or_else(|| "An unknown device".to_owned());
+    if let Some(address) = address {
+        said.push_str(&format!(", from {address}"));
+    }
+    said.push_str(match method {
+        Some("email") => ", after an email sign-in",
+        Some("device") => ", after an approval",
+        _ => ", from a login whose passkey waits",
+    });
+    said
+}
+
+/// Trusts `user`'s passkeys that have waited `WAITS_DAYS` while no full login of theirs was
+/// used: whoever added them has lost every other device. While any full login is in use, a
+/// waiting passkey waits until it's kept or removed. How many it trusted.
+pub fn settle_waiting(conn: &Connection, user: UserId) -> rusqlite::Result<usize> {
+    conn.execute(
+        &format!(
+            "UPDATE passkeys SET waiting_since = NULL
+             WHERE user_id = ?1 AND waiting_since IS NOT NULL
+                 AND waiting_since <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-{WAITS_DAYS} days')
+                 AND NOT EXISTS (
+                     SELECT 1 FROM logins
+                     WHERE logins.user_id = ?1 AND logins.last_seen_at > passkeys.waiting_since
+                         AND NOT {limited})",
+            limited = auth::LOGIN_LIMITED
+        ),
+        [user.0],
+    )
 }
 
 /// Whether `login` was made within `FRESH_LOGIN_MINUTES`, its password just typed.
@@ -559,6 +780,8 @@ fn info_from_row(row: &rusqlite::Row) -> rusqlite::Result<PasskeyInfo> {
         synced: row.get(5)?,
         added_on: added_user_agent.as_deref().and_then(device::label),
         last_used_on: used_user_agent.as_deref().and_then(device::label),
+        waiting: row.get(9)?,
+        added_how: row.get(10)?,
         on_phone: phone_used_at.is_some()
             || added_user_agent.as_deref().is_some_and(device::is_phone),
     })
@@ -652,15 +875,27 @@ pub fn turn_off(conn: &mut Connection, email: &str) -> rusqlite::Result<Option<(
     Ok(Some((passkeys, logins)))
 }
 
-/// `user`'s passkeys, as webauthn-rs reads them.
+/// `user`'s passkeys, as webauthn-rs reads them: every one signs in, a waiting one to a limited
+/// login.
 pub fn stored(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<Passkey>> {
-    conn.prepare_cached("SELECT passkey FROM passkeys WHERE user_id = ?1 ORDER BY id")?
-        .query_map([user.0], |row| {
-            let json: String = row.get(0)?;
-            serde_json::from_str(&json)
-                .map_err(|err| crate::db::column_error(0, rusqlite::types::Type::Text, err))
-        })?
-        .collect()
+    read_passkeys(conn, user, "")
+}
+
+/// `user`'s trusted passkeys, which alone may approve a sign-in or keep a waiting passkey.
+pub fn trusted(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<Passkey>> {
+    read_passkeys(conn, user, "AND waiting_since IS NULL")
+}
+
+fn read_passkeys(conn: &Connection, user: UserId, only: &str) -> rusqlite::Result<Vec<Passkey>> {
+    conn.prepare_cached(&format!(
+        "SELECT passkey FROM passkeys WHERE user_id = ?1 {only} ORDER BY id"
+    ))?
+    .query_map([user.0], |row| {
+        let json: String = row.get(0)?;
+        serde_json::from_str(&json)
+            .map_err(|err| crate::db::column_error(0, rusqlite::types::Type::Text, err))
+    })?
+    .collect()
 }
 
 /// Records that `user` signed in with the passkey `result` names, from `user_agent`: when, from
@@ -989,6 +1224,49 @@ mod tests {
             assert_eq!(parse_aaguid(aaguid).as_deref(), Some(aaguid));
             assert_eq!(PROVIDERS.iter().filter(|(a, _)| *a == aaguid).count(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn a_waiting_passkey_is_trusted_after_seven_days_without_a_full_login() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let settled = db
+            .call(|conn| {
+                let ann = crate::sessions::tests::insert_user(conn, "ann@example.com");
+                conn.execute(
+                    "INSERT INTO passkeys (user_id, name, credential_id, passkey, waiting_since)
+                     VALUES (?1, 'Phone', x'01', '{}',
+                         strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-8 days'))",
+                    [ann.0],
+                )?;
+                // Its own login is limited, so it doesn't count.
+                conn.execute(
+                    "INSERT INTO logins (user_id, token_hash, method, passkey_id, last_seen_at,
+                         expires_at)
+                     VALUES (?1, 'own', 'passkey', 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                         '9999-01-01T00:00:00.000Z')",
+                    [ann.0],
+                )?;
+                // A full login, used in the last day: it waits.
+                conn.execute(
+                    "INSERT INTO logins (user_id, token_hash, method, last_seen_at, expires_at)
+                     VALUES (?1, 'laptop', 'password',
+                         strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 day'),
+                         '9999-01-01T00:00:00.000Z')",
+                    [ann.0],
+                )?;
+                let while_used = settle_waiting(conn, ann)?;
+                // Not used since it was added: trusted.
+                conn.execute(
+                    "UPDATE logins SET last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now',
+                         '-9 days') WHERE token_hash = 'laptop'",
+                    [],
+                )?;
+                let unused = settle_waiting(conn, ann)?;
+                Ok((while_used, unused, infos(conn, ann)?[0].waiting))
+            })
+            .await
+            .unwrap();
+        assert_eq!(settled, (0, 1, false));
     }
 
     #[tokio::test]

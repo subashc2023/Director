@@ -2877,6 +2877,124 @@ mod tests {
         assert_eq!(ends(db).await.unwrap(), (expires, ends_at));
     }
 
+    /// Adds a software passkey from `cookie`'s login within 10 minutes of its sign-in, without
+    /// the password: the passkey's answer.
+    async fn add_passkey_fresh(app: &Router, cookie: &str) -> (StatusCode, Value) {
+        let soft = director_machine::lock::soft::SoftPasskey::new("http://localhost:7777");
+        let headers = [("cookie", cookie)];
+        let uri = "/api/me/passkeys";
+        let (status, _, body) =
+            send_with(app, Method::POST, uri, HOST, &headers, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let adding = json_of(&body);
+        let finish = json!({
+            "registration": adding["registration"],
+            "name": "Phone",
+            "credential": soft.register(&adding["options"]),
+        });
+        let uri = "/api/me/passkeys/finish";
+        let (status, _, body) =
+            send_with(app, Method::POST, uri, HOST, &headers, Some(finish)).await;
+        (status, json_of(&body))
+    }
+
+    /// A passkey added from a limited login waits, and so does the login, which moves onto it,
+    /// until a full login keeps it with a tap of a trusted passkey.
+    #[tokio::test]
+    async fn a_passkey_added_from_a_limited_login_waits_until_kept() {
+        let (app, db) = app_with_db();
+        let full = sign_up_as(&app, EMAIL).await;
+        let mut trusted = add_passkey(&app, &full).await;
+        let limited = login_made(&db, EMAIL, crate::auth::LoginHow::Email).await;
+        let (status, added) = add_passkey_fresh(&app, &limited).await;
+        assert_eq!(status, StatusCode::CREATED, "{added}");
+        assert_eq!(added["waiting"], true);
+        assert!(
+            added["added_how"]
+                .as_str()
+                .unwrap()
+                .ends_with("after an email sign-in"),
+            "{added}"
+        );
+        let call = |cookie: &str, method: Method, uri: &str, body: Option<Value>| {
+            let (app, cookie, uri) = (app.clone(), cookie.to_owned(), uri.to_owned());
+            async move { send_with(&app, method, &uri, HOST, &[("cookie", &cookie)], body).await }
+        };
+        let limited_now = |cookie: String| {
+            let call = &call;
+            async move {
+                json_of(&call(&cookie, Method::GET, "/api/auth", None).await.2)["limited"].clone()
+            }
+        };
+        assert_eq!(limited_now(limited.clone()).await, true);
+        let (_, _, body) = call(&full, Method::GET, "/api/me/logins", None).await;
+        assert_eq!(json_of(&body)[0]["method"], "passkey", "{body}");
+
+        // The waiting login may neither tap nor keep.
+        let check = "/api/me/passkey-check";
+        assert_eq!(
+            call(&limited, Method::POST, check, None).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let keep = format!("/api/me/passkeys/{}/keep", added["id"]);
+        let (_, _, body) = call(&full, Method::POST, check, None).await;
+        let tap = json_of(&body);
+        let kept = json!({ "check": tap["check"], "credential": trusted.sign(&tap["options"]) });
+        let (status, _, _) = call(&limited, Method::POST, &keep, Some(kept.clone())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // A full login keeps it, once; then its logins are full.
+        let (_, _, body) = call(&full, Method::POST, check, None).await;
+        let tap = json_of(&body);
+        let kept = json!({ "check": tap["check"], "credential": trusted.sign(&tap["options"]) });
+        let (status, _, body) = call(&full, Method::POST, &keep, Some(kept.clone())).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert_eq!(limited_now(limited.clone()).await, false);
+        let (_, _, body) = call(&full, Method::POST, check, None).await;
+        let tap = json_of(&body);
+        let again = json!({ "check": tap["check"], "credential": trusted.sign(&tap["options"]) });
+        assert_eq!(
+            call(&full, Method::POST, &keep, Some(again)).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    /// "Someone has your password; change it" clears them out: a new password removes every
+    /// waiting passkey, and the logins it made.
+    #[tokio::test]
+    async fn changing_the_password_removes_waiting_passkeys() {
+        let (app, db) = app_with_db();
+        let full = sign_up_as(&app, EMAIL).await;
+        add_passkey(&app, &full).await;
+        let limited = login_made(&db, EMAIL, crate::auth::LoginHow::Device).await;
+        let (status, added) = add_passkey_fresh(&app, &limited).await;
+        assert_eq!(status, StatusCode::CREATED, "{added}");
+        assert!(
+            added["added_how"]
+                .as_str()
+                .unwrap()
+                .ends_with("after an approval")
+        );
+        let headers = [("cookie", full.as_str())];
+        let change =
+            json!({ "current_password": PASSWORD, "new_password": "a new long passphrase" });
+        let (status, _, body) = send_with(
+            &app,
+            Method::POST,
+            "/api/me/password",
+            HOST,
+            &headers,
+            Some(change),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let (_, _, body) =
+            send_with(&app, Method::GET, "/api/me/passkeys", HOST, &headers, None).await;
+        let left = json_of(&body);
+        assert_eq!(left.as_array().unwrap().len(), 1, "{left}");
+        assert_eq!(left[0]["waiting"], false);
+        assert_eq!(get_me(&app, &limited).await.0, StatusCode::UNAUTHORIZED);
+    }
+
     /// A login made with a passkey goes when the passkey does.
     #[tokio::test]
     async fn removing_a_passkey_signs_out_the_logins_it_made() {
@@ -3707,6 +3825,18 @@ mod tests {
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pinned.passkey.cred_id()),
             soft.id()
         );
+        // A passkey still waiting isn't pinned.
+        db.call(|conn| {
+            conn.execute(
+                "INSERT INTO passkeys (user_id, name, credential_id, passkey, waiting_since)
+                 VALUES (1, 'Waiting', x'09', '{}', '2026-01-01T00:00:00.000Z')",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        let (_, body) = as_machine(&app, &machine, Method::GET, passkeys, None).await;
+        assert_eq!(json_of(&body).as_array().unwrap().len(), 1, "{body}");
         let (status, _) = as_owner(&app, &cookie, Method::GET, passkeys, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         let wrong = [("authorization", wrong.as_str())];

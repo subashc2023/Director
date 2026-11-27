@@ -115,7 +115,8 @@ pub(super) fn locked(machine: Option<&OnMachine>) -> ApiError {
 }
 
 /// `GET /api/machine/passkeys`, with a machine's token (`Authorization: Bearer`), never a login:
-/// its owner's passkeys, oldest first, for `director-machine lock on` to pin. Public keys only.
+/// its owner's trusted passkeys, oldest first, for `director-machine lock on` to pin: never one
+/// still waiting (`plans/sign-in-anywhere.md`, The rules). Public keys only.
 /// 401 for a token that isn't a machine's.
 pub(super) async fn account_passkeys(
     State(machines): State<Arc<Machines>>,
@@ -128,7 +129,7 @@ pub(super) async fn account_passkeys(
             conn.prepare_cached(
                 "SELECT p.name, p.created_at, p.passkey
                  FROM passkeys p JOIN machines m ON m.user_id = p.user_id
-                 WHERE m.id = ?1 ORDER BY p.id",
+                 WHERE m.id = ?1 AND p.waiting_since IS NULL ORDER BY p.id",
             )?
             .query_map([machine], |row| {
                 Ok((

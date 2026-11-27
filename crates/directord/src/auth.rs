@@ -67,7 +67,7 @@ const IN_30_DAYS: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+30 days')";
 const IN_A_DAY: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+1 day')";
 /// Whether the `logins` row in scope is limited: made by approval, or with a passkey that still
 /// waits (`plans/sign-in-anywhere.md`, The rules).
-const LOGIN_LIMITED: &str = "(logins.method IN ('device', 'email') OR EXISTS (
+pub(crate) const LOGIN_LIMITED: &str = "(logins.method IN ('device', 'email') OR EXISTS (
     SELECT 1 FROM passkeys WHERE passkeys.id = logins.passkey_id
         AND passkeys.waiting_since IS NOT NULL))";
 /// What a limited login is told when it tries to change a security setting.
@@ -419,6 +419,16 @@ impl Auth {
                 let Some((id, user_id, stale, limited, ends_in)) = row else {
                     return Ok(None);
                 };
+                // Once an hour, a waiting passkey nobody kept may have waited long enough.
+                let limited = if stale && passkeys::settle_waiting(conn, UserId(user_id))? > 0 {
+                    conn.query_row(
+                        &format!("SELECT {LOGIN_LIMITED} FROM logins WHERE id = ?1"),
+                        [id],
+                        |row| row.get(0),
+                    )?
+                } else {
+                    limited
+                };
                 if stale {
                     // A login with an end is never extended past it.
                     conn.execute(
@@ -450,6 +460,17 @@ impl Auth {
                 None => self.set_cookie(&token),
             }),
         }))
+    }
+
+    /// The client's address as the proxy in front of the server saw it (the rightmost
+    /// `X-Forwarded-For` entry), shown with a sign-in request or a waiting passkey. `None`
+    /// without a public URL (`Config::secure_cookies` is set exactly with one), where every
+    /// request comes from this computer and the header is the client's to write.
+    pub fn client_address(&self, headers: &HeaderMap) -> Option<String> {
+        if !self.config.secure_cookies {
+            return None;
+        }
+        crate::device::forwarded_address(headers)
     }
 
     /// The `Set-Cookie` value that keeps `token` for 30 days.
@@ -1015,6 +1036,12 @@ async fn change_password(
             tx.execute(
                 "UPDATE users SET password_hash = ?1 WHERE id = ?2",
                 (&new_hash, user_id.0),
+            )?;
+            // A passkey still waiting may be whoever knew the old password's: it goes, and the
+            // logins it made with it (`plans/sign-in-anywhere.md`, The rules).
+            tx.execute(
+                "DELETE FROM passkeys WHERE user_id = ?1 AND waiting_since IS NOT NULL",
+                [user_id.0],
             )?;
             tx.execute(
                 "DELETE FROM logins WHERE user_id = ?1 AND id <> ?2",

@@ -315,8 +315,9 @@ Each leaves `pnpm check` green and is about 200 lines. Each part is its own pull
    including org admin. Removing a passkey signs out its logins. A test for each setting and for
    the 1-day end.
 6. Waiting passkeys: Keep, the 7-day rule, the passkey check over trusted passkeys only, a password
-   change removing them, `/api/machine/passkeys` leaving them out, and `/api/me/events`. Tests for
-   each, including that a full login in use holds the wait open.
+   change removing them, and `/api/machine/passkeys` leaving them out. Tests for each, including
+   that a full login in use holds the wait open. (`/api/me/events` comes with step 7, which
+   needs it first.)
 7. Sign-in requests: the routes, the number, the long poll, the passkey on the approver, the
    `signin_request` event. Tests: the wrong number and My number isn't here end it, another
    account's request fails, a limited login can't approve, a request uses its attempt once, a
