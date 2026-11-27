@@ -12,9 +12,23 @@ const LAYOUT_VARS = [
   ...["xs", "sm", "md", "lg", "xl", "2xl"].map((size) => `text-${size}`),
 ];
 
-test("every palette and accent combination is a valid theme", () => {
-  const problems = themeProblems(PALETTES, ACCENTS, themeTokens);
-  assert.equal(problems.length, 0, `${problems.length} problem(s)\n  ${problems.join("\n  ")}`);
+test("every palette and accent combination is a valid theme, tinted and plain", () => {
+  for (const tinted of [true, false]) {
+    const problems = themeProblems(PALETTES, ACCENTS, (palette, accent) => themeTokens(palette, accent, tinted));
+    assert.equal(problems.length, 0, `${tinted ? "tinted" : "plain"}: ${problems.length} problem(s)\n  ${problems.join("\n  ")}`);
+  }
+});
+
+test("a tinted theme's backgrounds lean toward the accent; Mono, a coloured palette and Plain keep the palette's", () => {
+  const [zinc, navy] = ["zinc", "navy"].map((id) => PALETTES.find((palette) => palette.mode === "dark" && palette.id === id));
+  const [amber, mono] = ["amber", "mono"].map((id) => ACCENTS.find((accent) => accent.id === id));
+  const surface = (palette, accent, tinted) => themeTokens(palette, accent, tinted).surface;
+  assert.notEqual(surface(zinc, amber, true), zinc.colors.surface);
+  assert.equal(surface(zinc, amber, false), zinc.colors.surface);
+  assert.equal(surface(zinc, mono, true), zinc.colors.surface);
+  assert.equal(surface(navy, amber, true), navy.colors.surface);
+  // Text stays the palette's, so it reads as it did.
+  assert.equal(themeTokens(zinc, amber, true).fg, zinc.colors.fg);
 });
 
 test("green is success's: an accent near it is refused, in both modes", () => {

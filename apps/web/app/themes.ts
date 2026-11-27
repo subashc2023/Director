@@ -55,6 +55,8 @@ export interface Palette {
   id: string;
   label: string;
   mode: ThemeMode;
+  /** Its backgrounds have a colour of their own, which they keep whatever the accent. */
+  coloured?: true;
   colors: Record<Exclude<TokenName, Derived>, string>;
 }
 
@@ -159,6 +161,7 @@ export const PALETTES: readonly Palette[] = [
     id: "navy",
     label: "Navy",
     mode: "dark",
+    coloured: true,
     colors: {
       bg: "#11161f",
       surface: "#18202c",
@@ -225,6 +228,45 @@ function oklab(hex: string): [number, number, number] {
   ];
 }
 
+/** An OKLab colour as #rrggbb, held to what a screen can show. */
+function hexOf(l: number, a: number, b: number): string {
+  const [x, y, z] = [l + 0.3963377774 * a + 0.2158037573 * b, l - 0.1055613458 * a - 0.0638541728 * b, l - 0.0894841775 * a - 1.291485548 * b].map(
+    (root) => root ** 3,
+  ) as [number, number, number];
+  const linear = [
+    4.0767416621 * x - 3.3077115913 * y + 0.2309699292 * z,
+    -1.2684380046 * x + 2.6097574011 * y - 0.3413193965 * z,
+    -0.0041960863 * x - 0.7034186147 * y + 1.707614701 * z,
+  ];
+  let out = "#";
+  for (const value of linear) {
+    const v = Math.min(1, Math.max(0, value));
+    const encoded = v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055;
+    out += Math.round(encoded * 255).toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+/**
+ * How much of the accent's hue a tinted theme's backgrounds and lines take, as OKLab chroma: enough
+ * to see that the page is the accent's, not enough to read as a colour.
+ */
+const LEAN: Record<ThemeMode, number> = { light: 0.008, dark: 0.014 };
+/** The backgrounds and the line that lean; text and the strong line stay the palette's. */
+const LEANING = ["bg", "surface", "surface-2", "raised", "control", "line"] as const;
+
+/**
+ * `grey` moved `chroma` toward `fill`'s hue at the same lightness, so what is read on it reads as
+ * well as before. A grey accent (Mono) has no hue to lean toward.
+ */
+function lean(grey: string, fill: string, chroma: number): string {
+  const [, fa, fb] = oklab(fill);
+  const strength = Math.hypot(fa, fb);
+  if (strength < 0.02) return grey;
+  const [l, a, b] = oklab(grey);
+  return hexOf(l, a + (fa / strength) * chroma, b + (fb / strength) * chroma);
+}
+
 /** How far apart two #rrggbb colours look: their distance in OKLab. */
 export function distance(a: string, b: string): number {
   const [l1, a1, b1] = oklab(a);
@@ -275,13 +317,21 @@ function mix(top: string, base: string, alpha: number): string {
   return out;
 }
 
-export function themeTokens(palette: Palette, accent: Accent): Record<TokenName, string> {
+/**
+ * A theme's tokens. `tinted` leans a grey palette's backgrounds toward the accent (Appearance's
+ * Backgrounds choice); without it, and on a palette with a colour of its own, they are the palette's.
+ */
+export function themeTokens(palette: Palette, accent: Accent, tinted = true): Record<TokenName, string> {
   const fill = palette.mode === "light" ? accent.light : accent.dark;
-  const { surface, success, danger, info } = palette.colors;
+  const colors = { ...palette.colors };
+  if (tinted && !palette.coloured) {
+    for (const name of LEANING) colors[name] = lean(colors[name], fill, LEAN[palette.mode]);
+  }
+  const { surface, success, danger, info } = colors;
   const bubble = mix(fill, surface, BUBBLE[palette.mode]);
   const [hue1 = fill, hue2 = fill, hue3 = fill, hue4 = fill] = projectHues(palette.mode, [fill, success, danger, info]);
   return {
-    ...palette.colors,
+    ...colors,
     accent: fill,
     "on-accent": onAccent(fill),
     "accent-tint": mix(fill, surface, CHOSEN_TINT),

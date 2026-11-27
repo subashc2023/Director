@@ -11,8 +11,8 @@ import {
 import { readShares } from "./split";
 
 /**
- * Per-device preferences, kept in localStorage: the theme, how tool calls and the user's own
- * messages show, the chat width, which sidebars are open, how wide, which right-hand tab is
+ * Per-device preferences, kept in localStorage: the theme, whether its backgrounds lean toward the
+ * accent, how tool calls and the user's own messages show, the chat width, which sidebars are open, how wide, which right-hand tab is
  * showing, which chat groups are folded, and how the team page's panes share it.
  * Storage can be blocked or hold junk, so every read and write is guarded and falls back to the
  * defaults.
@@ -42,6 +42,8 @@ export interface Prefs {
   accent: string;
   toolStyle: ToolStyle;
   userStyle: UserStyle;
+  /** Whether the backgrounds lean toward the accent (`themeTokens`). */
+  tinted: boolean;
   /** In rem. */
   chatWidth: number;
   leftOpen: boolean;
@@ -102,6 +104,7 @@ const DEFAULTS: Prefs = {
   accent: DEFAULT_ACCENT,
   toolStyle: "quiet",
   userStyle: "bubble",
+  tinted: true,
   chatWidth: 48,
   leftOpen: true,
   rightOpen: false,
@@ -174,6 +177,7 @@ function parse(text: string | null): Prefs {
     accent,
     toolStyle,
     userStyle,
+    tinted,
     chatWidth,
     leftOpen,
     rightOpen,
@@ -194,6 +198,7 @@ function parse(text: string | null): Prefs {
     accent: isAccent(accent) ? accent : DEFAULTS.accent,
     toolStyle: isToolStyle(toolStyle) ? toolStyle : DEFAULTS.toolStyle,
     userStyle: isUserStyle(userStyle) ? userStyle : DEFAULTS.userStyle,
+    tinted: typeof tinted === "boolean" ? tinted : DEFAULTS.tinted,
     chatWidth:
       typeof chatWidth === "number" && chatWidth >= CHAT_WIDTH.min && chatWidth <= CHAT_WIDTH.max
         ? chatWidth
@@ -265,7 +270,7 @@ function apply(prefs: Prefs) {
   if (palette === undefined || accent === undefined) throw new Error(`Unknown theme ${mode}/${id}/${prefs.accent}`);
   const root = document.documentElement;
   root.style.colorScheme = mode;
-  for (const [name, value] of Object.entries(themeTokens(palette, accent))) {
+  for (const [name, value] of Object.entries(themeTokens(palette, accent, prefs.tinted))) {
     root.style.setProperty(`--${name}`, value);
   }
   root.dataset.toolStyle = prefs.toolStyle;

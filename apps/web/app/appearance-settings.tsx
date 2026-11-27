@@ -13,6 +13,11 @@ const TOOL_STYLE_OPTIONS: { id: ToolStyle; label: string }[] = [
   { id: "outline", label: "Outlines" },
 ];
 
+const TINT_OPTIONS: { id: "tinted" | "plain"; label: string }[] = [
+  { id: "tinted", label: "Tinted" },
+  { id: "plain", label: "Plain" },
+];
+
 const USER_STYLE_OPTIONS: { id: UserStyle; label: string }[] = [
   { id: "bubble", label: "Filled" },
   { id: "outline", label: "Outline" },
@@ -52,6 +57,13 @@ export function AppearanceSettings() {
           ))}
         </div>
       </fieldset>
+      <Segmented
+        legend="Backgrounds"
+        name="tinted"
+        options={TINT_OPTIONS}
+        value={prefs.tinted ? "tinted" : "plain"}
+        onChange={(value) => setPrefs({ tinted: value === "tinted" })}
+      />
       <Segmented
         legend="Tool calls that worked"
         name="tool-style"
