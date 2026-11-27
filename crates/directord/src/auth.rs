@@ -24,6 +24,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use ts_rs::TS;
 use webauthn_rs::prelude::{PublicKeyCredential, RequestChallengeResponse};
 
+use crate::approval;
 use crate::db::Db;
 use crate::http::ApiError;
 use crate::keys::Keys;
@@ -110,13 +111,6 @@ impl Caller {
 /// How a login was made (`logins.method`), which decides what it may change
 /// (`plans/sign-in-anywhere.md`, The rules).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "sign-in requests make Device and Email logins (step 7)"
-    )
-)]
 pub(crate) enum LoginHow {
     /// The password: an account without passkeys, sign-up, or a reset link.
     Password,
@@ -237,6 +231,9 @@ pub enum SignInAnswer {
         /// Who keeps the account's passkeys, when their browsers said: "Bitwarden", "iCloud
         /// Keychain". For help when this device can't reach any.
         providers: Vec<String>,
+        /// A full login used in the last 30 days may approve this sign-in instead
+        /// (`POST /api/auth/signin/approval`).
+        approve: bool,
     },
 }
 
@@ -322,6 +319,8 @@ pub struct Auth {
     /// The requests hashing or waiting to: `MAX_CONCURRENT_HASHES + MAX_WAITING_HASHES`.
     admitted: Semaphore,
     passkeys: Passkeys,
+    /// Sign-ins waiting for approval (`approval`).
+    requests: approval::Requests,
 }
 
 /// The server's settings for accounts.
@@ -378,6 +377,7 @@ impl Auth {
             throttle: Mutex::new(Throttle::default()),
             hashing: Semaphore::new(MAX_CONCURRENT_HASHES),
             admitted: Semaphore::new(MAX_CONCURRENT_HASHES + MAX_WAITING_HASHES),
+            requests: approval::Requests::default(),
         }
     }
 
@@ -473,6 +473,11 @@ impl Auth {
         crate::device::forwarded_address(headers)
     }
 
+    /// The `Set-Cookie` value for a login made by approval, which lasts a day.
+    pub(crate) fn limited_cookie(&self, token: &str) -> String {
+        self.cookie(token, 24 * 60 * 60)
+    }
+
     /// The `Set-Cookie` value that keeps `token` for 30 days.
     fn set_cookie(&self, token: &str) -> String {
         self.cookie(token, COOKIE_MAX_AGE_SECS)
@@ -545,6 +550,28 @@ impl Auth {
 
     pub(crate) fn db(&self) -> &Db {
         &self.db
+    }
+
+    pub(crate) fn requests(&self) -> &approval::Requests {
+        &self.requests
+    }
+
+    /// Counts a failed sign-in against `user`'s email, as a wrong password does: a denied or
+    /// wrongly numbered approval.
+    pub(crate) async fn record_failure_for(&self, user: UserId) -> Result<(), ApiError> {
+        let email: Option<String> = self
+            .db
+            .call(move |conn| {
+                conn.query_row("SELECT email FROM users WHERE id = ?1", [user.0], |row| {
+                    row.get(0)
+                })
+                .optional()
+            })
+            .await?;
+        if let Some(email) = email {
+            self.throttle().record_failure(&email, Instant::now());
+        }
+        Ok(())
     }
 
     pub(crate) fn passkeys(&self) -> &Passkeys {
@@ -652,6 +679,7 @@ pub fn routes() -> Router<Arc<Auth>> {
         .route("/accounts", get(list_accounts))
         .route("/accounts/{id}/reset-link", post(make_reset_link))
         .merge(passkeys::routes())
+        .merge(approval::routes())
 }
 
 async fn auth_state(
@@ -876,13 +904,14 @@ async fn sign_in(
     auth.throttle().clear(&email);
 
     // With passkeys, the password was only the first step.
-    let (passkeys, providers) = auth
+    let (passkeys, providers, approve) = auth
         .db
         .call(move |conn| {
             let user = UserId(user_id);
             Ok((
                 passkeys::stored(conn, user)?,
                 passkeys::providers(conn, user)?,
+                approval::may_approve(conn, user)?,
             ))
         })
         .await?;
@@ -892,6 +921,7 @@ async fn sign_in(
             attempt,
             options,
             providers,
+            approve,
         };
         return Ok(Json(answer).into_response());
     }
@@ -1398,7 +1428,7 @@ async fn current_user(db: &Db, user_id: UserId) -> Result<User, ApiError> {
         .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "sign in first"))
 }
 
-fn user_by_id(conn: &Connection, id: i64) -> rusqlite::Result<Option<User>> {
+pub(crate) fn user_by_id(conn: &Connection, id: i64) -> rusqlite::Result<Option<User>> {
     conn.query_row(
         "SELECT id, email, name, created_at FROM users WHERE id = ?1",
         [id],

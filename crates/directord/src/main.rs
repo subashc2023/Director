@@ -4,6 +4,7 @@
 mod agent_types;
 mod agents;
 mod anthropic;
+mod approval;
 mod arena;
 mod auth;
 mod budget;
@@ -307,14 +308,15 @@ async fn run() -> Result<(), BoxError> {
         machines: Arc::clone(&machines),
         requests: Arc::clone(&requests),
     };
+    let auth = Arc::new(auth::Auth::new(
+        db.clone(),
+        Arc::clone(&keys),
+        accounts,
+        passkeys::Passkeys::new(public_url.as_ref().map(|url| url.origin())),
+    ));
     let app = http::router(
         http::AppState {
-            auth: Arc::new(auth::Auth::new(
-                db.clone(),
-                Arc::clone(&keys),
-                accounts,
-                passkeys::Passkeys::new(public_url.as_ref().map(|url| url.origin())),
-            )),
+            auth: Arc::clone(&auth),
             orgs: Arc::new(orgs::Orgs::new(db.clone(), keys)),
             db,
             openrouter,
@@ -339,7 +341,7 @@ async fn run() -> Result<(), BoxError> {
     tokio::spawn(Arc::clone(&chat).run_woken());
     tokio::spawn(Arc::clone(&machines).follow_jobs_here());
     tokio::spawn(load::every_minute(load));
-    serve(listener, app, chat, machines, signal).await?;
+    serve(listener, app, chat, machines, auth, signal).await?;
     tracing::info!("directord stopped");
     Ok(())
 }
@@ -480,8 +482,8 @@ async fn close_once_stopped(
 }
 
 /// Serves `app` on `listener` until `signal`, then shuts down: stops the chat's turns and ends
-/// its event streams (`Chat::shutdown`), closes machines' links and stops this computer's
-/// background commands. Until then, requests are still served, and new turns are refused. Then
+/// its event streams (`Chat::shutdown`), ends the sign-in requests' waits and streams, closes
+/// machines' links and stops this computer's background commands. Until then, requests are still served, and new turns are refused. Then
 /// it stops taking connections (`Draining`), gives the open ones `SETTLE` to end after their
 /// next answer, and only then closes what's left, which is idle, and waits for what's busy.
 async fn serve(
@@ -489,6 +491,7 @@ async fn serve(
     app: axum::Router,
     chat: Arc<chat::Chat>,
     machines: Arc<machines::Machines>,
+    auth: Arc<auth::Auth>,
     signal: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let (stop, stopped) = watch::channel(false);
@@ -505,6 +508,7 @@ async fn serve(
             signal.await;
             tracing::info!("shutting down");
             chat.shutdown().await;
+            auth.requests().close();
             // Machines' links stay open until closed; close them, and fail the calls waiting.
             machines.close();
             machines.stop_jobs_here().await;
@@ -790,13 +794,14 @@ mod tests {
             sign_up: auth::SignUpRule::Closed,
             storage: crate::storage::Limits::DEFAULT,
         };
+        let auth = Arc::new(auth::Auth::new(
+            db.clone(),
+            Arc::clone(&keys),
+            accounts,
+            passkeys::Passkeys::new(None),
+        ));
         let state = http::AppState {
-            auth: Arc::new(auth::Auth::new(
-                db.clone(),
-                Arc::clone(&keys),
-                accounts,
-                passkeys::Passkeys::new(None),
-            )),
+            auth: Arc::clone(&auth),
             orgs: Arc::new(orgs::Orgs::new(db.clone(), keys)),
             db,
             openrouter,
@@ -812,7 +817,7 @@ mod tests {
         let (stop, stopping) = tokio::sync::oneshot::channel::<()>();
         let signal = async move { stopping.await.expect("the test sends the signal") };
         let watched = Arc::clone(&chat);
-        let server = tokio::spawn(serve(listener, app, chat, machines, signal));
+        let server = tokio::spawn(serve(listener, app, chat, machines, auth, signal));
 
         let client = reqwest::Client::new();
         let post = |path: &str, body: Value| {

@@ -333,6 +333,19 @@ impl Passkeys {
             })
     }
 
+    /// Whose sign-in `attempt` is, while it's good.
+    pub fn attempt_user(&self, attempt: &str) -> Option<UserId> {
+        self.signing_in().peek(attempt, Instant::now())
+    }
+
+    /// Whose sign-in `attempt` was, using it up: for a sign-in approved instead of signed with a
+    /// passkey (`approval`).
+    pub fn take_attempt(&self, attempt: &str) -> Option<UserId> {
+        self.signing_in()
+            .take(attempt, Instant::now())
+            .map(|signing_in| signing_in.user)
+    }
+
     /// The domain passkeys are made for, when the server offers them.
     pub fn domain(&self) -> Option<&str> {
         self.site.as_ref().map(|(_, domain)| domain.as_str())
@@ -406,6 +419,12 @@ impl<T> Pending<T> {
         let (token, _) = auth::new_token()?;
         self.by_token.insert(token.clone(), (now, user, value));
         Ok(token)
+    }
+
+    /// Whose value is under `token`, if it was kept less than `lasts` before `now`; it stays.
+    fn peek(&self, token: &str, now: Instant) -> Option<UserId> {
+        let (at, user, _) = self.by_token.get(token)?;
+        (now.duration_since(*at) < self.lasts).then_some(*user)
     }
 
     /// The value under `token`, once, if it was kept less than `lasts` before `now`.

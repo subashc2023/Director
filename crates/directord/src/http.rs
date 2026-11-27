@@ -438,6 +438,8 @@ fn is_public(method: &Method, path: &str) -> bool {
         "/api/auth/signup"
         | "/api/auth/signin"
         | "/api/auth/signin/passkey"
+        | "/api/auth/signin/approval"
+        | "/api/auth/signin/approval/wait"
         | "/api/auth/signout"
         | "/api/auth/reset" => *method == Method::POST,
         "/api/machines/join" | "/api/invites/lookup" => *method == Method::POST,
@@ -462,9 +464,11 @@ fn is_one_below(method: &Method, path: &str, prefix: &str) -> bool {
 
 /// The public requests `PublicLimit` counts: those that cost a password hash (sign-up, sign-in, a
 /// reset) or test a secret (a reset's or an invite's token, a machine's join code, a sign-in's
-/// passkey attempt), and downloads of `director-machine`, which can test a join code and each
-/// send megabytes, so the limit also caps what one address pulls. A machine's own routes, its link
-/// and its update's download among them, carry its token, which is checked by a SHA-256 alone.
+/// passkey attempt, which asking for approval also tests), and downloads of `director-machine`,
+/// which can test a join code and each send megabytes, so the limit also caps what one address
+/// pulls. A machine's own routes, its link and its update's download among them, carry its token,
+/// which is checked by a SHA-256 alone. Waiting for an approval isn't counted: it would use up the
+/// limit while it waits, and its request id, 256 random bits, leaves nothing to guess.
 fn is_limited(method: &Method, path: &str) -> bool {
     let posted = *method == Method::POST
         && matches!(
@@ -472,6 +476,7 @@ fn is_limited(method: &Method, path: &str) -> bool {
             "/api/auth/signup"
                 | "/api/auth/signin"
                 | "/api/auth/signin/passkey"
+                | "/api/auth/signin/approval"
                 | "/api/auth/reset"
                 | "/api/invites/lookup"
                 | "/api/machines/join"
@@ -2993,6 +2998,209 @@ mod tests {
         assert_eq!(left.as_array().unwrap().len(), 1, "{left}");
         assert_eq!(left[0]["waiting"], false);
         assert_eq!(get_me(&app, &limited).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    /// A sign-in that can't reach its passkey asks instead; a full login picks its number, taps
+    /// its passkey, and the waiting browser gets a limited login, once. The wrong number ends a
+    /// request; a limited login may neither see nor approve one.
+    #[tokio::test]
+    async fn a_full_login_approves_a_sign_in_that_shows_its_number() {
+        let (app, db) = app_with_db();
+        let full = sign_up_as(&app, EMAIL).await;
+        let mut trusted = add_passkey(&app, &full).await;
+        let call = |cookie: &str, method: Method, uri: &str, body: Option<Value>| {
+            let (app, cookie, uri) = (app.clone(), cookie.to_owned(), uri.to_owned());
+            async move { send_with(&app, method, &uri, HOST, &[("cookie", &cookie)], body).await }
+        };
+        let ask = |attempt: Value| {
+            let app = app.clone();
+            async move {
+                let input = json!({ "attempt": attempt, "by": "device" });
+                let uri = "/api/auth/signin/approval";
+                let (status, _, body) =
+                    send_with(&app, Method::POST, uri, HOST, &[], Some(input)).await;
+                (status, json_of(&body))
+            }
+        };
+        let wait = |request: Value| {
+            let app = app.clone();
+            async move {
+                let input = json!({ "request": request });
+                let uri = "/api/auth/signin/approval/wait";
+                send_with(&app, Method::POST, uri, HOST, &[], Some(input)).await
+            }
+        };
+        let tap = || {
+            let call = &call;
+            let full = full.clone();
+            async move {
+                json_of(
+                    &call(&full, Method::POST, "/api/me/passkey-check", None)
+                        .await
+                        .2,
+                )
+            }
+        };
+
+        let (step, _) = password_step(&app).await;
+        assert_eq!(step["approve"], true, "{step}");
+        let (status, asked) = ask(step["attempt"].clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "{asked}");
+        // It used up the attempt.
+        let answer = trusted.sign(&step["options"]);
+        assert_eq!(
+            passkey_step(&app, &step["attempt"], answer).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        // Waiting, it says so, and works without a login.
+        let waiting = tokio::spawn(wait(asked["request"].clone()));
+
+        let (_, _, body) = call(&full, Method::GET, "/api/me/signin-requests", None).await;
+        let listed = json_of(&body);
+        assert_eq!(listed[0]["id"], asked["request"]);
+        assert!(
+            listed[0]["numbers"]
+                .as_array()
+                .unwrap()
+                .contains(&asked["number"])
+        );
+        let uri = format!(
+            "/api/me/signin-requests/{}/approve",
+            asked["request"].as_str().unwrap()
+        );
+        let tapped = tap().await;
+        let approve = json!({
+            "number": asked["number"],
+            "check": tapped["check"],
+            "credential": trusted.sign(&tapped["options"]),
+        });
+        let (status, _, body) = call(&full, Method::POST, &uri, Some(approve)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let (status, headers, body) = tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let set = headers[header::SET_COOKIE].to_str().unwrap();
+        assert!(set.contains("Max-Age=86400"), "{set}");
+        let approved = cookie_pair(&headers);
+        let (_, _, body) = call(&approved, Method::GET, "/api/auth", None).await;
+        assert_eq!(json_of(&body)["limited"], true);
+        assert_eq!(
+            wait(asked["request"].clone()).await.0,
+            StatusCode::GONE,
+            "collected once"
+        );
+
+        // A limited login neither sees requests nor approves them.
+        let (status, _, _) = call(&approved, Method::GET, "/api/me/signin-requests", None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            call(&approved, Method::GET, "/api/me/events", None).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        // The wrong number ends it, and the waiting browser hears so.
+        let (step, _) = password_step(&app).await;
+        let (_, asked) = ask(step["attempt"].clone()).await;
+        let wrong = (10..=99).find(|n| json!(n) != asked["number"]).unwrap();
+        let tapped = tap().await;
+        let approve = json!({
+            "number": wrong,
+            "check": tapped["check"],
+            "credential": trusted.sign(&tapped["options"]),
+        });
+        let uri = format!(
+            "/api/me/signin-requests/{}/approve",
+            asked["request"].as_str().unwrap()
+        );
+        let (status, _, _) = call(&full, Method::POST, &uri, Some(approve)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(wait(asked["request"].clone()).await.0, StatusCode::GONE);
+
+        // With no full login used lately, nobody may approve, and the attempt still works.
+        db.call(|conn| {
+            conn.execute(
+                "UPDATE logins SET last_seen_at = '2000-01-01T00:00:00.000Z' WHERE method <> 'device'",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        let (step, _) = password_step(&app).await;
+        assert_eq!(step["approve"], false);
+        assert_eq!(ask(step["attempt"].clone()).await.0, StatusCode::CONFLICT);
+        let answer = trusted.sign(&step["options"]);
+        assert_eq!(
+            passkey_step(&app, &step["attempt"], answer).await.0,
+            StatusCode::OK
+        );
+    }
+
+    /// `/api/me/events` sends the requests waiting at once and when they change, and ends when
+    /// its login is signed out.
+    #[tokio::test]
+    async fn the_events_stream_tells_a_full_login_of_requests() {
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let (app, db) = app_with_db();
+        let full = sign_up_as(&app, EMAIL).await;
+        let mut trusted = add_passkey(&app, &full).await;
+        let request = axum::http::Request::builder()
+            .uri("/api/me/events")
+            .header("host", HOST)
+            .header("cookie", &full)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let mut buffer = String::new();
+        // The next event's data, or `None` once the stream ends; 10 s at most.
+        let mut next = async move || -> Option<Value> {
+            loop {
+                if let Some(end) = buffer.find("\n\n") {
+                    let block: String = buffer.drain(..end + 2).collect();
+                    if let Some(data) = block.lines().find_map(|line| line.strip_prefix("data: ")) {
+                        assert!(block.contains("event: signin_requests"), "{block}");
+                        return Some(serde_json::from_str(data).unwrap());
+                    }
+                    continue;
+                }
+                let frame = tokio::time::timeout(Duration::from_secs(10), body.frame())
+                    .await
+                    .expect("an event, or the end, within 10 s")?
+                    .unwrap();
+                if let Ok(data) = frame.into_data() {
+                    buffer.push_str(std::str::from_utf8(&data).unwrap());
+                }
+            }
+        };
+        assert_eq!(next().await, Some(json!([])));
+        let (step, _) = password_step(&app).await;
+        let input = json!({ "attempt": step["attempt"], "by": "device" });
+        let uri = "/api/auth/signin/approval";
+        let (status, _, body) = send_with(&app, Method::POST, uri, HOST, &[], Some(input)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let sent = next().await.unwrap();
+        assert_eq!(sent[0]["id"], json_of(&body)["request"]);
+        // Signed out, it ends at its next wake: another login of the account, made with the
+        // passkey, asks again.
+        let (step, _) = password_step(&app).await;
+        let answer = trusted.sign(&step["options"]);
+        assert_eq!(
+            passkey_step(&app, &step["attempt"], answer).await.0,
+            StatusCode::OK
+        );
+        db.call(|conn| conn.execute("DELETE FROM logins WHERE method = 'password'", []))
+            .await
+            .unwrap();
+        let (step, _) = password_step(&app).await;
+        let input = json!({ "attempt": step["attempt"], "by": "device" });
+        let (status, _, body) = send_with(&app, Method::POST, uri, HOST, &[], Some(input)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(next().await, None);
     }
 
     /// A login made with a passkey goes when the passkey does.

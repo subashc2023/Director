@@ -84,7 +84,8 @@ export default function InvitePage({ loaderData }: Route.ComponentProps) {
       const input: SignIn = { email: text(form, "email"), password: text(form, "password") };
       const answer = await api<SignInAnswer>("/auth/signin", json("POST", input));
       if (answer.step === "passkey") {
-        setPasskey({ attempt: answer.attempt, options: answer.options, providers: answer.providers });
+        const { step: _, ...attempt } = answer;
+        setPasskey(attempt);
         return;
       }
       setSignedIn(true);

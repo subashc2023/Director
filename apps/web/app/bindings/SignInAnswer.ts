@@ -9,4 +9,9 @@ export type SignInAnswer = { "step": "signed_in", user: User, } | { "step": "pas
  * Who keeps the account's passkeys, when their browsers said: "Bitwarden", "iCloud
  * Keychain". For help when this device can't reach any.
  */
-providers: Array<string>, };
+providers: Array<string>, 
+/**
+ * A full login used in the last 30 days may approve this sign-in instead
+ * (`POST /api/auth/signin/approval`).
+ */
+approve: boolean, };
