@@ -7,6 +7,7 @@ import type { TeamTotals } from "./bindings/TeamTotals";
 import type { TeamWhat } from "./bindings/TeamWhat";
 import { compactTokens, formatDuration } from "./format.ts";
 import { ROLE_NAMES } from "./labels.ts";
+import { modelAlias } from "./model-picker.ts";
 import { formatCost } from "./money.ts";
 import { archivedIds } from "./projects.ts";
 import { argsLine } from "./tool-args.ts";
@@ -100,7 +101,7 @@ export function reviewWords(review: Review, asked: string): string {
     case "screen":
       return `${jev} · ${outcome("ran")}`;
     case "review": {
-      const model = review.model === null ? "" : ` ${review.model}`;
+      const model = review.model === null ? "" : ` ${modelAlias(review.model)}`;
       const who = review.screen_p === null ? `Reviewer${model}` : `${jev} → reviewer${model}`;
       return [who, ...(review.risk === null ? [] : [`${review.risk} risk`]), outcome("allowed")].join(" · ");
     }
@@ -199,7 +200,7 @@ function tokenParts(what: Call): string[] {
 function callLines(what: Call, ms: number | null, measured: boolean): string[] {
   const tokens = tokenParts(what);
   return [
-    `Model call · ${what.model}`,
+    `Model call · ${modelAlias(what.model)}`,
     ...(tokens.length === 0 ? [] : [tokens.join(", ")]),
     ...(ms === null ? [] : [`${measured ? "" : "about "}${formatDuration(ms)}`]),
     ...(what.cost === null ? [] : [formatCost(what.cost)]),
@@ -268,7 +269,7 @@ export function timeline(team: Pick<Team, "agents" | "events">): Timeline {
             end: at,
             tone: "call",
             about: !event.measured,
-            lines: [`Compaction · ${what.model}`, ...times(event.ms), ...(what.cost === null ? [] : [formatCost(what.cost)])],
+            lines: [`Compaction · ${modelAlias(what.model)}`, ...times(event.ms), ...(what.cost === null ? [] : [formatCost(what.cost)])],
           });
         }
         busy.push({ start, end: at });
@@ -367,7 +368,7 @@ function liveOf(team: Pick<Team, "agents">, rowOf: ReadonlyMap<number, number>, 
     const call = events[index]?.what;
     const done = events.length - index - 1;
     const running = call?.kind === "call" ? call.tools[done] : undefined;
-    return [{ agent: agent.id, start, label: running === undefined ? `Calling ${agent.model}` : `Running ${running}` }];
+    return [{ agent: agent.id, start, label: running === undefined ? `Calling ${modelAlias(agent.model)}` : `Running ${running}` }];
   });
 }
 
@@ -491,8 +492,10 @@ export interface EventRow {
   /** When it ended, or happened. */
   at: string;
   kind: EventKind;
-  /** What it is: the model, the tool, who a message is from. */
+  /** What it is: the model by its short name (`modelAlias`), the tool, who a message is from. */
   label: string;
+  /** A model's whole id, for the label's tooltip; null for the rest. */
+  full: string | null;
   /** The rest in a line: the tokens, the arguments as `argsLine` words them, the message's first line. */
   head: string;
   ms: number | null;
@@ -577,7 +580,7 @@ export function eventRows(events: readonly TeamEvent[], agents: readonly BoardAg
   const rows: EventRow[] = [];
   for (const event of events) {
     const { what } = event;
-    const base = { session: event.session, at: event.at, ms: event.ms, about: event.ms !== null && !event.measured, review: null, error: false, reason: null, spend: [] };
+    const base = { session: event.session, at: event.at, ms: event.ms, about: event.ms !== null && !event.measured, review: null, error: false, reason: null, full: null, spend: [] };
     switch (what.kind) {
       case "message":
         rows.push({
@@ -593,7 +596,8 @@ export function eventRows(events: readonly TeamEvent[], agents: readonly BoardAg
           ...base,
           key: `c${what.entry}`,
           kind: "call",
-          label: what.model,
+          label: modelAlias(what.model),
+          full: what.model,
           head: callHead(what),
           spend: what.cost === null ? [] : [{ who: "Model", nanos: what.cost }],
         });
@@ -603,7 +607,8 @@ export function eventRows(events: readonly TeamEvent[], agents: readonly BoardAg
           ...base,
           key: `z${what.entry}`,
           kind: "compaction",
-          label: `Compaction · ${what.model}`,
+          label: `Compaction · ${modelAlias(what.model)}`,
+          full: what.model,
           head: `${compactTokens(what.tokens_before)} tokens summarized`,
           spend: what.cost === null ? [] : [{ who: "Model", nanos: what.cost }],
         });
@@ -648,6 +653,7 @@ export function eventRows(events: readonly TeamEvent[], agents: readonly BoardAg
       review: reviewWords(event.what, heldBy(byId.get(event.session), byId)),
       error: false,
       reason: null,
+      full: null,
       spend: sentinelSpend(event.what),
     });
   }

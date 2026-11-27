@@ -15,6 +15,7 @@ import { archivedIds, type Card, cards, projectHue, share } from "../projects";
 import { boardDot, PAUSED } from "../status";
 import { StatusDot } from "../status-dot";
 import { Loaded, useAction, useLoad } from "../load";
+import { modelAlias } from "../model-picker";
 import { formatUsd } from "../money";
 import { useShell } from "../shell-state";
 import { WARN_FROM } from "../storage";
@@ -224,7 +225,9 @@ function AgentCard({ card, all, titles }: { card: Card; all: BoardAgent[]; title
       <Link className="card-title" to={`/team/${agent.id}`}>
         {agent.title}
       </Link>
-      <div className="card-meta muted small">{[kind, agent.model, who].join(" · ")}</div>
+      <div className="card-meta muted small" title={agent.model}>
+        {[kind, modelAlias(agent.model), who].join(" · ")}
+      </div>
       <BudgetLine agent={agent} />
       <ContextLine agent={agent} />
       {held.length > 0 && <div className="small">Holds asks from {held.map((other) => other.title).join(", ")}</div>}

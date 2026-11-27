@@ -8,6 +8,7 @@ import { ChatMenu } from "./chat-menu";
 import { folderName } from "./folder-picker";
 import { formatDuration } from "./format";
 import { ICON_SIZE, toolIcon } from "./icons";
+import { modelAlias } from "./model-picker";
 import { formatCost, formatUsd } from "./money";
 import { archivedIds, projectHue } from "./projects";
 import { useShell } from "./shell-state";
@@ -383,7 +384,9 @@ export function TeamCards({ state, chosen }: { state: TeamState; chosen: number 
               {dot !== null && <StatusDot dot={dot} />}
               {archived.has(agent.id) ? "Archived" : (dot?.label ?? "Idle")}
             </div>
-            <div className="card-meta muted small">{agent.model}</div>
+            <div className="card-meta muted small" title={agent.model}>
+              {modelAlias(agent.model)}
+            </div>
             {steps !== null && <div className="small">{steps}</div>}
             {agent.spent !== null && <div className="muted small">{formatUsd(agent.spent)}</div>}
           </li>
@@ -573,7 +576,9 @@ const EventItem = memo(function EventItem({
       </div>
       <div className="event-body">
         <Icon className="event-icon" size={ICON_SIZE.inline} aria-hidden="true" />
-        <span className="event-label">{row.label}</span>
+        <span className="event-label" title={row.full ?? undefined}>
+          {row.label}
+        </span>
         {row.error && <span className="event-failed"> Failed</span>}
         {row.reason !== null && <span> {row.reason}</span>}
         {row.head !== "" && <span className="muted"> {row.head}</span>}

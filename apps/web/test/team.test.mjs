@@ -317,6 +317,13 @@ test("a chat you started asks you; the filters pick what failed, calls, tools, s
   assert.deepEqual(shown("all", 2), ["message", "call"]);
 });
 
+test("a model is named as the chat list names it, with its id kept for the tooltip", () => {
+  const [row] = eventRows([call(2, 7, 1000, { model: "anthropic/claude-sonnet-4.5" })], agents);
+  assert.deepEqual([row.label, row.full], ["Sonnet 4.5", "anthropic/claude-sonnet-4.5"]);
+  const [segment] = timeline({ agents: agents.map((a) => member(a)), events: [call(2, 7, 1000, { model: "anthropic/claude-sonnet-4.5" })] }).segments;
+  assert.equal(segment.lines[0], "Model call · Sonnet 4.5");
+});
+
 test("the totals line names models, Jev's screens, the reviews Jev passed on and paid tool work", () => {
   const totals = { models: 40_000_000, screens: 12, screen_cost: 3_100_000, reviews: 1, review_cost: 12_000_000, tools: 0 };
   assert.deepEqual(totalsLines(totals), ["Models 4¢", "Jev 12 screens · 0.31¢", "Reviewer 1 review · 1.2¢"]);
