@@ -33,6 +33,7 @@ export type TokenName =
   | "line-strong"
   | "accent"
   | "on-accent"
+  | "accent-tint"
   | "seg-system"
   | "seg-tools"
   | "seg-messages"
@@ -40,7 +41,7 @@ export type TokenName =
   | "backdrop";
 
 /** Tokens computed from the palette and accent rather than listed in them. */
-type Derived = "accent" | "on-accent" | "on-bubble" | "success-tint" | "danger-tint" | "info-tint";
+type Derived = "accent" | "on-accent" | "accent-tint" | "on-bubble" | "success-tint" | "danger-tint" | "info-tint";
 
 export interface Palette {
   id: string;
@@ -214,10 +215,10 @@ export const PALETTES: readonly Palette[] = [
   },
 ];
 
+/** No green: it means "worked", "done" and "online" (`success`), and theme-check.ts keeps accents away from it. */
 export const ACCENTS: readonly Accent[] = [
   { id: "amber", label: "Amber", light: "#a8680a", dark: "#f5b942" },
   { id: "blue", label: "Blue", light: "#2563eb", dark: "#60a5fa" },
-  { id: "green", label: "Green", light: "#15803d", dark: "#4ade80" },
   { id: "violet", label: "Violet", light: "#7c3aed", dark: "#a78bfa" },
   { id: "mono", label: "Mono", light: "#18181b", dark: "#e4e4e7" },
 ];
@@ -244,6 +245,8 @@ function onAccent(accent: string): string {
 
 /** How much of a status colour tints a tool call's block. */
 const TINT = 0.14;
+/** How much of the accent tints what is chosen: less, so muted text still reads on the Mono accent's grey. */
+const CHOSEN_TINT = 0.12;
 
 /** `top` laid over `base` at `alpha`, as #rrggbb, so the contrast check can test the result. */
 function mix(top: string, base: string, alpha: number): string {
@@ -262,6 +265,7 @@ export function themeTokens(palette: Palette, accent: Accent): Record<TokenName,
     ...palette.colors,
     accent: fill,
     "on-accent": onAccent(fill),
+    "accent-tint": mix(fill, surface, CHOSEN_TINT),
     "on-bubble": onAccent(palette.colors.bubble),
     "success-tint": mix(success, surface, TINT),
     "danger-tint": mix(danger, surface, TINT),

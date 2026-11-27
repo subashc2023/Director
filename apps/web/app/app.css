@@ -3911,8 +3911,13 @@ a.file-chip:hover {
   background: var(--surface-2);
 }
 
+/* The chosen agent is tinted with the accent, on its label, its row and its card; hover stays grey. */
 .tl-label button[aria-current] {
-  background: var(--surface-2);
+  background: var(--accent-tint);
+}
+
+.tl-label button[aria-current] .tl-title {
+  color: var(--fg);
 }
 
 .tl-label button:focus-visible {
@@ -3959,9 +3964,12 @@ a.file-chip:hover {
   cursor: pointer;
 }
 
-.tl-row:hover,
-.tl-row.chosen {
+.tl-row:hover {
   fill: var(--surface-2);
+}
+
+.tl-row.chosen {
+  fill: var(--accent-tint);
 }
 
 .tl-gap {
@@ -4104,7 +4112,7 @@ a.file-chip:hover {
 }
 
 .team-card[data-chosen] {
-  background: var(--surface-2);
+  background: var(--accent-tint);
   box-shadow: 0 0 0 2px var(--accent);
 }
 

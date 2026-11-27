@@ -17,6 +17,16 @@ test("every palette and accent combination is a valid theme", () => {
   assert.equal(problems.length, 0, `${problems.length} problem(s)\n  ${problems.join("\n  ")}`);
 });
 
+test("green is success's: an accent near it is refused, in both modes", () => {
+  const green = { id: "green", label: "Green", light: "#15803d", dark: "#4ade80" };
+  const problems = themeProblems(PALETTES, [green], themeTokens);
+  for (const palette of PALETTES) {
+    const label = `${palette.mode}/${palette.id} + green: accent vs success distance is`;
+    assert.ok(problems.some((problem) => problem.startsWith(label)), `${label} … is missing`);
+  }
+  assert.equal(ACCENTS.some((accent) => accent.id === "green"), false);
+});
+
 test("spacing and type take a step: a raw length is named; tokens, 0, 1px, em and calc of them pass", () => {
   const known = ["space-4", "text-sm", "bar"];
   assert.deepEqual(cssProblems(".a { padding: 10px; }", known), ["line 1: raw length 10px in padding"]);
