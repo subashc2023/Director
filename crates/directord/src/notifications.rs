@@ -151,6 +151,8 @@ pub struct PushDevice {
     pub id: i64,
     /// Its login's browser, as it named itself.
     pub user_agent: Option<String>,
+    /// A short name for it ("iPhone · Safari"), when its browser is one `device::label` knows.
+    pub device: Option<String>,
     pub created_at: String,
     /// The browser asking.
     pub this_device: bool,
@@ -223,9 +225,11 @@ fn devices(
          WHERE l.user_id = ?1 ORDER BY s.id",
     )?
     .query_map((user.0, login), |row| {
+        let user_agent: Option<String> = row.get(1)?;
         Ok(PushDevice {
             id: row.get(0)?,
-            user_agent: row.get(1)?,
+            device: user_agent.as_deref().and_then(crate::device::label),
+            user_agent,
             created_at: row.get(2)?,
             this_device: row.get(3)?,
         })

@@ -7,7 +7,11 @@ export type PushDevice = { id: number,
 /**
  * Its login's browser, as it named itself.
  */
-user_agent: string | null, created_at: string, 
+user_agent: string | null, 
+/**
+ * A short name for it ("iPhone · Safari"), when its browser is one `device::label` knows.
+ */
+device: string | null, created_at: string, 
 /**
  * The browser asking.
  */
