@@ -90,6 +90,10 @@ Then pick a client:
   http://127.0.0.1:7777. The daemon serves `apps/web/build/client` when it exists, using the
   compressed copies the build writes beside each file. Installed as an app from the browser, it
   opens in its own window.
+- **For UI work:** on the hot-reload server, http://localhost:7778/style shows every colour and
+  control of the theme in use. `python3 scripts/seed-ui.py <data folder>/director.db` fills a fresh
+  data folder (after its first account is made) with a sample team of agents; never run it on a
+  real one.
 
 The first time you open the UI it asks you to create the owner account, with a password of 15 to 256
 characters. After that, accounts are made with an invite: in Settings → Organizations, make an
