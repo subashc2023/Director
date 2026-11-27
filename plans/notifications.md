@@ -1,6 +1,7 @@
 # Notifications: Director tells you when it needs you
 
-Status: approved 2026-11-27 with the four picks as written; building on branch `notifications`.
+Status: done. Approved 2026-11-27 with the four picks as written, built on branch `notifications`,
+merged as `d17acb7` and deployed as director-0.1.0-d17acb7a1f the same day. Progress is at the end.
 
 Four plans put this off: the company ("web push on the PWA"), the super-agent and wake timers
 ("when an agent waits for you"), and the cleanup ("or a report lands with the Director"). The
@@ -313,6 +314,10 @@ Each is one commit of about 200 lines, with its tests in the file it tests.
   message queued for a chat means it isn't finished. Kept: another account's login may take over a
   subscription by its endpoint, since that's the same browser signed in there, and endpoints are
   secret.
-- Not tried yet: real delivery to Apple's, Google's or Mozilla's push services. The browser pane
-  denies notifications, so only the section's Blocked and Off states were seen there, on the QA
-  daemon (7791).
+- Not tried before the deploy: real delivery to Apple's, Google's or Mozilla's push services. The
+  browser pane denies notifications, so only the section's Blocked and Off states were seen there,
+  on the QA daemon (7791).
+- 2026-11-27: merged as `d17acb7` (pull request 15) and deployed as director-0.1.0-d17acb7a1f. The
+  server made its push key on start. Settings' test push then arrived on the user's Mac and on
+  their iPhone, from the Home Screen app. Not seen yet in real use: an ask, a pause or finished
+  work arriving while away, and the email.
