@@ -67,6 +67,7 @@ const tool = (session, seconds, ms, callId, fields = {}) =>
     tool: "shell",
     head: "ls",
     is_error: false,
+    error: null,
     spend: null,
     ...fields,
   });
@@ -294,19 +295,23 @@ test("a review's words for each stage", () => {
   assert.equal(reviewWords({ ...base, stage: "allowance" }, "you"), "Run anyway · you allowed it");
 });
 
-test("a chat you started asks you; the filters pick calls, tools, sentinel rows, messages and one agent", () => {
+test("a chat you started asks you; the filters pick what failed, calls, tools, sentinel rows, messages and one agent", () => {
   const events = [
     review(1, 5, 300, "x", { stage: "unreviewed", verdict: "ask_user", screen_p: null, cost: 0, screen_cost: null }),
     tool(1, 6, 100, "x"),
     call(2, 7, 1000),
     message(2, 8, 1, "brief"),
+    tool(3, 9, 40, "y", { is_error: true, error: "shell: no such folder" }),
   ];
   const rows = eventRows(events, agents);
-  assert.equal(rows.find((r) => r.kind === "tool").review, "Not reviewed · asked you");
+  assert.equal(rows.find((r) => r.kind === "tool" && !r.error).review, "Not reviewed · asked you");
   const shown = (filter, who = null) => rows.filter((r) => showsRow(r, filter, who)).map((r) => r.kind);
-  assert.deepEqual(shown("all"), ["message", "call", "tool"]);
+  assert.deepEqual(shown("all"), ["tool", "message", "call", "tool"]);
   assert.deepEqual(shown("calls"), ["call"]);
-  assert.deepEqual(shown("tools"), ["tool"]);
+  assert.deepEqual(shown("tools"), ["tool", "tool"]);
+  // What failed, with why: the tool's own name isn't said twice.
+  assert.deepEqual(rows.filter((r) => showsRow(r, "failed", null)).map((r) => [r.label, r.error, r.reason]), [["shell", true, "no such folder"]]);
+  assert.equal(rows.find((r) => r.kind === "tool" && !r.error).reason, null);
   assert.deepEqual(shown("sentinel"), ["tool"]);
   assert.deepEqual(shown("messages"), ["message"]);
   assert.deepEqual(shown("all", 2), ["message", "call"]);

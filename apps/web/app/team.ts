@@ -282,7 +282,13 @@ export function timeline(team: Pick<Team, "agents" | "events">): Timeline {
             end: at,
             tone: what.is_error ? "error" : "tool",
             about: false,
-            lines: [`Tool · ${what.tool}`, ...(what.head === "" ? [] : [argsLine(what.head)]), ...times(event.ms), ...(what.spend === null ? [] : [formatCost(what.spend)])],
+            lines: [
+              `Tool · ${what.tool}`,
+              ...(what.head === "" ? [] : [argsLine(what.head)]),
+              ...(what.is_error ? [`Failed${failureOf(what) === null ? "" : `: ${failureOf(what)}`}`] : []),
+              ...times(event.ms),
+              ...(what.spend === null ? [] : [formatCost(what.spend)]),
+            ],
           });
         }
         busy.push({ start, end: at });
@@ -496,10 +502,12 @@ export interface EventRow {
   review: string | null;
   /** A tool call that failed: the row says so in a word, and its name stays the text's colour. */
   error: boolean;
+  /** Why it failed, in a line; null when it worked, or the daemon didn't say. */
+  reason: string | null;
   spend: Spend[];
 }
 
-export type EventFilter = "all" | "calls" | "tools" | "sentinel" | "messages";
+export type EventFilter = "all" | "failed" | "calls" | "tools" | "sentinel" | "messages";
 
 /** Whether `row` shows under `filter`, and, when `only` is an agent's id, only if it is that agent's. */
 export function showsRow(row: EventRow, filter: EventFilter, only: number | null): boolean {
@@ -507,6 +515,8 @@ export function showsRow(row: EventRow, filter: EventFilter, only: number | null
   switch (filter) {
     case "all":
       return true;
+    case "failed":
+      return row.error;
     case "calls":
       return row.kind === "call" || row.kind === "compaction";
     case "tools":
@@ -534,6 +544,16 @@ function sentinelSpend(review: Review): Spend[] {
   ];
 }
 
+/**
+ * Why a tool failed, in a line, without its own name in front: tools start their errors with it
+ * ("shell: no such folder"), and the row has just said it.
+ */
+export function failureOf(what: Pick<Tool, "tool" | "error">): string | null {
+  if (what.error == null) return null;
+  const named = `${what.tool}: `;
+  return what.error.startsWith(named) ? what.error.slice(named.length) : what.error;
+}
+
 function callHead(what: Call): string {
   return [...tokenParts(what), ...(what.tools.length === 0 ? [] : [`→ ${what.tools.join(", ")}`])].join(" · ");
 }
@@ -557,7 +577,7 @@ export function eventRows(events: readonly TeamEvent[], agents: readonly BoardAg
   const rows: EventRow[] = [];
   for (const event of events) {
     const { what } = event;
-    const base = { session: event.session, at: event.at, ms: event.ms, about: event.ms !== null && !event.measured, review: null, error: false, spend: [] };
+    const base = { session: event.session, at: event.at, ms: event.ms, about: event.ms !== null && !event.measured, review: null, error: false, reason: null, spend: [] };
     switch (what.kind) {
       case "message":
         rows.push({
@@ -598,6 +618,7 @@ export function eventRows(events: readonly TeamEvent[], agents: readonly BoardAg
           label: what.tool,
           head: argsLine(what.head),
           error: what.is_error,
+          reason: failureOf(what),
           review: review === undefined ? null : reviewWords(review.what, heldBy(byId.get(event.session), byId)),
           spend: [
             ...(review === undefined ? [] : sentinelSpend(review.what)),
@@ -626,6 +647,7 @@ export function eventRows(events: readonly TeamEvent[], agents: readonly BoardAg
       head: "",
       review: reviewWords(event.what, heldBy(byId.get(event.session), byId)),
       error: false,
+      reason: null,
       spend: sentinelSpend(event.what),
     });
   }

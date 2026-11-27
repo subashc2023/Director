@@ -476,6 +476,7 @@ function TaskList({ branch, top = false }: { branch: TaskBranch; top?: boolean }
 
 const FILTERS: readonly { id: EventFilter; text: string }[] = [
   { id: "all", text: "All" },
+  { id: "failed", text: "Failed" },
   { id: "calls", text: "Calls" },
   { id: "tools", text: "Tools" },
   { id: "sentinel", text: "Sentinel" },
@@ -541,7 +542,7 @@ const KIND_ICONS: Record<Exclude<EventKind, "tool">, LucideIcon> = {
 /**
  * One event: on its first line the time, whose it is and what it took; under it what it is and
  * the rest (the arguments, the tokens, the message), then the sentinel's review. A failed tool
- * call says "Failed" in the error colour; its name stays as the others'.
+ * call says "Failed" in the error colour, then why; its name stays as the others'.
  */
 const EventItem = memo(function EventItem({
   row,
@@ -574,6 +575,7 @@ const EventItem = memo(function EventItem({
         <Icon className="event-icon" size={ICON_SIZE.inline} aria-hidden="true" />
         <span className="event-label">{row.label}</span>
         {row.error && <span className="event-failed"> Failed</span>}
+        {row.reason !== null && <span> {row.reason}</span>}
         {row.head !== "" && <span className="muted"> {row.head}</span>}
       </div>
       {row.review !== null && <div className="event-review small">{row.review}</div>}
