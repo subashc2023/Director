@@ -207,6 +207,7 @@ function ChatRow({ chat: { session, dot }, all, flat, open }: { chat: Chat; all:
               {project}
             </span>
           )}
+          {session.schedule_id !== null && <span className="tag">Scheduled</span>}
           {dot !== null && <StatusDot dot={dot} />}
           <span className="nav-model" title={session.model}>
             {modelAlias(session.model)}

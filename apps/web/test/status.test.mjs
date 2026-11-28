@@ -2,7 +2,7 @@
 // precedence, with the same words in the chat list and on the Agents page.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { boardDot, keyDot, machineDot, sessionDot } from "../app/status.ts";
+import { boardDot, keyDot, machineDot, pausedNote, sessionDot } from "../app/status.ts";
 
 /** A session as the list streams it, with only what the dot reads; idle unless told otherwise. */
 const session = (fields) => ({
@@ -55,4 +55,15 @@ test("a machine is online or offline, and a key set, not set or unreadable", () 
   assert.equal(keyDot({ source: "environment" }).label, "Set");
   assert.deepEqual(keyDot({ source: "missing" }), { tone: "muted", shape: "ring", label: "Not set" });
   assert.deepEqual(keyDot({ source: "unreadable" }), { tone: "danger", shape: "solid", label: "Unreadable" });
+});
+
+test("the pause note says the account's limit on turns, the usual one while it loads", () => {
+  assert.match(pausedNote("unattended", null, 25), /^Paused after 25 turns on its own/);
+  assert.match(pausedNote("unattended", null, null), /^Paused after 100 turns on its own/);
+});
+
+test("a chat with the Director paused on budget names its allowance; an agent says to raise it", () => {
+  assert.match(pausedNote("budget", { parent_id: null, budget: 2_000_000_000 }, null), /^Paused at its \$2\.00 allowance/);
+  assert.match(pausedNote("budget", { parent_id: 4, budget: 2_000_000_000 }, null), /^Paused: its budget ran short/);
+  assert.match(pausedNote("stopped", null, null), /^Paused: you stopped it/);
 });
