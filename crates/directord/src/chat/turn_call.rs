@@ -16,6 +16,8 @@ use super::live::{Live, NEXT_CALL};
 use super::prompt::{request_head, tool_chars};
 use super::turn::{TurnStats, notice};
 use super::turns::{StopReason, stop_asked, stop_reason, stopped};
+use crate::agents;
+use crate::auth::UserId;
 use crate::budget;
 use crate::chat::{Chat, MAX_RETRY_WAIT, MODEL_ATTEMPTS, NOT_IN_TEAM};
 use crate::chat_completions::{
@@ -27,11 +29,13 @@ use crate::db::Db;
 use crate::files;
 use crate::inference::{Ended, Inference, Route};
 use crate::keys::Keys;
+use crate::machines::OnMachine;
 use crate::money::UsdNanos;
-use crate::providers::{self, Base};
+use crate::providers::{self, Base, ProviderDef};
 use crate::sessions::{self, Paused};
 use crate::storage;
 use crate::tiers::{self, Tier};
+use crate::tools;
 
 /// What the session's next model call is made from, read as one: its branch's system prompt and
 /// tools (`request_head`), its history, and its settings. The turn and `Chat::next_request` both
@@ -897,6 +901,71 @@ fn written(reply: &Completion) -> Option<&str> {
         .as_deref()
         .map(str::trim)
         .filter(|text| !text.is_empty())
+}
+
+/// A model choice resolved (`Chat::resolve_choice`).
+pub(super) struct Resolved {
+    pub provider: &'static ProviderDef,
+    pub model: String,
+    /// For a machine's model, its machine.
+    pub machine: Option<OnMachine>,
+    /// For a harness, the `on` the choice gave, if any.
+    pub harness_on: Option<Option<String>>,
+}
+
+impl Chat {
+    /// What model `choice` (as `agents_overview` lists models) names for `user`'s chats in team
+    /// `team`: its provider, its model, and for a machine's model the machine; for a harness, its
+    /// `on` as given, which only the hire's machine can check. `Err` with why, for the model.
+    pub(super) async fn resolve_choice(
+        &self,
+        user: UserId,
+        team: i64,
+        choice: tools::ModelChoice,
+    ) -> rusqlite::Result<Result<Resolved, String>> {
+        let provider = match providers::check_provider(&choice.provider)
+            .and_then(|p| providers::check_model(p, &choice.model).map(|()| p))
+        {
+            Ok(provider) => provider,
+            Err(why) => return Ok(Err(why)),
+        };
+        let (machine, harness_on) = match (provider.base, choice.on) {
+            (Base::Harness(_), on) => (None, Some(on)),
+            (Base::Machine, Some(name)) => {
+                let named = name.clone();
+                let found = self
+                    .db
+                    .call(move |conn| agents::model_machine_named(conn, user, team, &named))
+                    .await?;
+                match found {
+                    Some(machine) => (Some(machine), None),
+                    None => {
+                        return Ok(Err(format!(
+                            "no machine named {name:?}; agents_overview lists them"
+                        )));
+                    }
+                }
+            }
+            (Base::Machine, None) => {
+                return Ok(Err(
+                    "a machine's model needs on: its machine, as agents_overview lists it".into(),
+                ));
+            }
+            (_, Some(_)) => {
+                return Ok(Err(format!(
+                    "on is for a machine's model, not {}'s",
+                    provider.label
+                )));
+            }
+            (_, None) => (None, None),
+        };
+        Ok(Ok(Resolved {
+            provider,
+            model: choice.model,
+            machine,
+            harness_on,
+        }))
+    }
 }
 
 /// Where a session's calls go (its team, its provider and its model's machine), or the notice

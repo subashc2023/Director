@@ -23,7 +23,7 @@ use crate::inference::Route;
 use crate::machines::{self, OnMachine};
 use crate::money::UsdNanos;
 use crate::pins;
-use crate::providers::{self, Base, ProviderDef};
+use crate::providers::{self, Base};
 use crate::sessions::{self, AgentRef, Paused, Role, SessionUpdate};
 use crate::tasks;
 use crate::tiers::{self, Tier};
@@ -38,16 +38,6 @@ struct Briefing<'a> {
     tier: Option<Tier>,
     /// What it is told, as written.
     text: &'a str,
-}
-
-/// A model choice resolved (`Chat::resolve_choice`).
-pub(super) struct Resolved {
-    pub provider: &'static ProviderDef,
-    pub model: String,
-    /// For a machine's model, its machine.
-    pub machine: Option<OnMachine>,
-    /// For a harness, the `on` the choice gave, if any.
-    pub harness_on: Option<Option<String>>,
 }
 
 impl Chat {
@@ -623,59 +613,6 @@ impl Chat {
     /// Each change is one transaction with the call's result and a notice in the asker's chat, and
     /// counts only while `session` still holds the ask (`agents::decided`, `agents::passed`), so
     /// the user's answer, or anyone's before, wins over a stale one. None is the user's word.
-    /// What model `choice` (as `agents_overview` lists models) names for `user`'s chats in team
-    /// `team`: its provider, its model, and for a machine's model the machine; for a harness, its
-    /// `on` as given, which only the hire's machine can check. `Err` with why, for the model.
-    pub(super) async fn resolve_choice(
-        &self,
-        user: UserId,
-        team: i64,
-        choice: tools::ModelChoice,
-    ) -> rusqlite::Result<Result<Resolved, String>> {
-        let provider = match providers::check_provider(&choice.provider)
-            .and_then(|p| providers::check_model(p, &choice.model).map(|()| p))
-        {
-            Ok(provider) => provider,
-            Err(why) => return Ok(Err(why)),
-        };
-        let (machine, harness_on) = match (provider.base, choice.on) {
-            (Base::Harness(_), on) => (None, Some(on)),
-            (Base::Machine, Some(name)) => {
-                let named = name.clone();
-                let found = self
-                    .db
-                    .call(move |conn| agents::model_machine_named(conn, user, team, &named))
-                    .await?;
-                match found {
-                    Some(machine) => (Some(machine), None),
-                    None => {
-                        return Ok(Err(format!(
-                            "no machine named {name:?}; agents_overview lists them"
-                        )));
-                    }
-                }
-            }
-            (Base::Machine, None) => {
-                return Ok(Err(
-                    "a machine's model needs on: its machine, as agents_overview lists it".into(),
-                ));
-            }
-            (_, Some(_)) => {
-                return Ok(Err(format!(
-                    "on is for a machine's model, not {}'s",
-                    provider.label
-                )));
-            }
-            (_, None) => (None, None),
-        };
-        Ok(Ok(Resolved {
-            provider,
-            model: choice.model,
-            machine,
-            harness_on,
-        }))
-    }
-
     pub(super) async fn decide_for(
         self: &Arc<Self>,
         session: i64,
