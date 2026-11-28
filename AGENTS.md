@@ -24,8 +24,9 @@ Facts for agents working on this repository; the standing rules are in your glob
   every wait in a test has a time limit.
 - **Change size:** one goal per commit, aiming at about 200 lines of diff, moves not counted. Anything bigger, or that changes
   a schema, public interface, dependency or security boundary, starts as a plan in `plans/`.
-- **Don't touch:** the migrations already in `db.rs` (add new ones); `apps/web/app/bindings` by
-  hand (`cargo test` writes them); and `data/`.
+- **Don't touch:** the schema's baseline (`crates/directord/src/db/baseline.sql`) and the
+  migrations already in `db.rs` (add new ones); `apps/web/app/bindings` and
+  `crates/directord/schema.sql` by hand (`cargo test` writes them); and `data/`.
 
 ## Local rules
 

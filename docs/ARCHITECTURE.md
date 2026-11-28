@@ -35,6 +35,14 @@ run on an appliance, and none is needed at this scale. Tenancy lives in the same
 (organizations and teams, `plans/organizations-and-machines.md`): one VPS holds a few thousand
 accounts that way.
 
+The schema is a baseline and the migrations after it (`plans/collapse-migrations.md`). A new
+database gets `crates/directord/src/db/baseline.sql`, the schema the first 67 migrations made, at
+version 67; `MIGRATIONS` in `db.rs` holds the ones after it, numbered from 68, and
+`PRAGMA user_version` counts them. A database from before the baseline (1 to 66) is refused until
+director-0.1.0-7ef1364a16 has brought it to 67. `cargo test` writes the whole current schema to
+`crates/directord/schema.sql`. "Migration 13" and the like below name those first 67, which are
+in `db.rs` at director-0.1.0-7ef1364a16 and earlier.
+
 **3. The API contract is generated from Rust.** API types derive `ts_rs::TS`. `cargo test`
 writes them to `apps/web/app/bindings`, and `pnpm check` typechecks the UI against them, so
 client/daemon drift is a compile error. *Rejected for now:* OpenAPI (utoipa). Worth it once
@@ -1226,7 +1234,7 @@ When you're away, Director tells your phone or computer that work waits for you,
 ## Not built
 
 Each item below becomes a module in `directord` (or its own crate once a second binary needs
-it), with its tables in `db.rs` migrations and its types in `bindings/`.
+it), with its tables in a new `db.rs` migration and its types in `bindings/`.
 
 - **Channels.** Discord, Telegram, SMS and email adapters each map an incoming message to the
   one Director conversation, after checking that the sender is an authorized user.

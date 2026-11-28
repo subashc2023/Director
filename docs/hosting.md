@@ -184,6 +184,11 @@ built.
 It keeps the last three releases. Stopping sends SIGTERM: turns stop, then the daemon exits.
 Requests that arrive during the restart wait, about 0.2 s, and are answered by the new daemon.
 
+**Schema versions.** The daemon refuses a database a newer build has migrated, and one from before
+its schema's baseline (version 67, docs/ARCHITECTURE.md, principle 2). director-0.1.0-7ef1364a16,
+the last release from before the baseline, made the same schema at 67, so a rollback to it works
+as before. A database below 67 needs one run of that release first.
+
 **Stopping it by hand** takes both units: `systemctl stop directord.socket directord`. With the
 socket still open, the next connection starts the daemon again.
 

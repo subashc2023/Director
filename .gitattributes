@@ -12,3 +12,8 @@ docs/manual/*.md text eol=lf
 # The binary builds this in (include_str!) and runs it as `python -c`: a checkout with CRLF would
 # put carriage returns in the kernel's source, and a release built from one would carry them.
 crates/director-machine/src/kernel.py text eol=lf
+# The server builds the baseline in (include_str!) and a new database stores its SQL as written:
+# with CRLF, a release built from that checkout would make databases unlike the server's. `cargo
+# test` writes schema.sql with LF.
+crates/directord/src/db/baseline.sql text eol=lf
+crates/directord/schema.sql text eol=lf

@@ -27,6 +27,7 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [cheap-compaction](cheap-compaction.md) | done; deployed as director-0.1.0-be1a138f13 | ARCHITECTURE: The chat (compaction) |
 | [ci-releases](ci-releases.md) | done; deployed as director-0.1.0-021b1c3950. Three checks wait: reusing machine builds, a Mac's download, release-linux.ps1 on the Windows PC | hosting (On a Linux server); machines (Getting the program) |
 | [cleanup](cleanup.md) | done; deployed 2026-11-19 as director-0.1.0-08b6b987b1 | Each doc as it lands; this run restructured ARCHITECTURE and split the README |
+| [collapse-migrations](collapse-migrations.md) | active | AGENTS.md (Don't touch); `crates/directord/schema.sql` |
 | [compaction-warnings](compaction-warnings.md) | done; deployed with cheap-compaction | ARCHITECTURE: The chat (the context window) |
 | [direct-providers](direct-providers.md) | done | ARCHITECTURE: Providers and models |
 | [director-chat](director-chat.md) | done | ARCHITECTURE: The chat, Turns |
