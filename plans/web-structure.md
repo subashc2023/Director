@@ -1,6 +1,6 @@
 # The web app: a linter, component tests, then smaller pieces
 
-Status: proposed 2026-11-28, waiting for approval.
+Status: approved 2026-11-28 with every pick as written; the reformat (step 13) waits for step 1's count.
 
 This is the web app's line in `plans/repo-cleanup.md`'s Next plans. CI exists now, so each refactor
 here is checked on every pull request. Five items are left; the sixth, app.css split by area, is
