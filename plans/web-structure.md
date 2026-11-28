@@ -272,8 +272,8 @@ Each step is one commit of about 200 lines, not counting the lockfile or moves, 
 
 ## Progress
 
-- 2026-11-28: approved with every pick (`fa79a76`). Steps 1 to 12 are built on the branch
-  `web-structure`; step 13, the reformat, waits for your answer to step 1's count.
+- 2026-11-28: approved with every pick (`fa79a76`). All 13 steps are built on the branch
+  `web-structure`; you said yes to the reformat after step 1's count.
 - Step 1 (`5d5b20e`): Biome 2.6.9. The first run found 69: `noArrayIndexKey` 18,
   `useExhaustiveDependencies` 12, `useSemanticElements` 9, `useAriaPropsSupportedByRole` 8,
   `noAutofocus` 6, `useKeyWithClickEvents` 4, two each of `useTemplate`, `useOptionalChain`,
@@ -310,3 +310,7 @@ Each step is one commit of about 200 lines, not counting the lockfile or moves, 
   a harness chat's list was new each render, and would have changed the catalogs with every view.
 - Step 12 (`96f8c85`): Vitest runs the module tests as a project in Node and the components in
   happy-dom: 157 and 41, 198 in all. The README, AGENTS.md and ARCHITECTURE (The web app) say so.
+- Step 13 (`ff9597d`, then `1b02f61`): the reformat, on the branch's code, changed 73 of 145 files,
+  +843 −323, in a commit with nothing else, listed in `.git-blame-ignore-revs`. The next commit
+  turns the formatter on in `biome.jsonc` and has the web check run `biome ci`, so unformatted
+  code now fails it.

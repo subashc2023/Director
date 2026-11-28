@@ -82,6 +82,6 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [unified-director](unified-director.md) | done; deployed as director-0.1.0-2fc313afc3 | ARCHITECTURE: Agents, The chat (the system entry), The web app (the Agents page) |
 | [v1-roadmap](v1-roadmap.md) | done: phases A to E built, with deploy day's item 10 still waiting | The phase plans above |
 | [wake-timers](wake-timers.md) | done | ARCHITECTURE: Agents (waking later), Tools and approvals (`wake`) |
-| [web-structure](web-structure.md) | active; steps 1 to 12 built, the reformat waits for an answer | ARCHITECTURE: The web app (its streams and shared state); README (checks); AGENTS.md (Tests) |
+| [web-structure](web-structure.md) | active; all 13 steps built, waiting to merge | ARCHITECTURE: The web app (its streams and shared state); README (checks); AGENTS.md (Tests) |
 | [workspace](workspace.md) | done | ARCHITECTURE: Accounts, orgs, teams, keys; The chat; The web app |
 | [workspaces-and-tools](workspaces-and-tools.md) | done | ARCHITECTURE: Tools and approvals (the sentinel), Machines |
