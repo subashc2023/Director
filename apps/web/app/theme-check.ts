@@ -207,7 +207,7 @@ export function cssProblems(css: string, knownVars: readonly string[]): string[]
   for (const { property, value, offset } of declarations(blankOpaque(text))) {
     for (const re of [HEX_COLOR, COLOR_FUNCTION, NAMED_COLOR]) {
       for (const m of value.matchAll(re)) {
-        const literal = m[0].endsWith("(") ? m[0].slice(0, -1) + "()" : m[0];
+        const literal = m[0].endsWith("(") ? `${m[0].slice(0, -1)}()` : m[0];
         found.push({ offset: offset + (m.index ?? 0), message: `colour literal ${literal}` });
       }
     }

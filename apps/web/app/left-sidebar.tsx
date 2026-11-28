@@ -209,7 +209,7 @@ function ChatRow({ chat: { session, dot }, all, flat, open }: { chat: Chat; all:
             </span>
           )}
           {session.schedule_id !== null && (
-            <span className="nav-scheduled" title="Scheduled" aria-label="Scheduled">
+            <span className="nav-scheduled" title="Scheduled" role="img" aria-label="Scheduled">
               <CalendarClock size={ICON_SIZE.inline} aria-hidden="true" />
             </span>
           )}
@@ -287,7 +287,7 @@ export function UserCorner({
           </>
         )}
       </button>
-      <div id={MENU_ID} popover="auto" ref={menu} className="menu" aria-label="Account menu">
+      <div id={MENU_ID} popover="auto" ref={menu} className="menu" role="group" aria-label="Account menu">
         <button
           type="button"
           onClick={() => {

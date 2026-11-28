@@ -155,7 +155,7 @@ function PasskeyStep({
   async function signIn() {
     setBusy(true);
     setError(null);
-    let credential;
+    let credential: AuthenticationResponseJSON;
     try {
       credential = await getPasskey(attempt.options);
     } catch {

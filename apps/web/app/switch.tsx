@@ -19,6 +19,7 @@ export function Switch({
     <label className="switch" title={title}>
       <input
         type="checkbox"
+        // biome-ignore lint/a11y/useAriaPropsForRole: a checkbox's own checked state is the switch's
         role="switch"
         checked={checked}
         disabled={disabled}

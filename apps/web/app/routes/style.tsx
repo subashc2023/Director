@@ -81,6 +81,7 @@ export default function Style() {
             </button>
           ))}
           <span className="tag">Tag</span>
+          {/* biome-ignore lint/a11y/noAmbiguousAnchorText: a sample of the link style */}
           <a href="#top">Link</a>
           <span className="error">Error</span>
         </div>

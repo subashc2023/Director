@@ -142,8 +142,13 @@ export function UserMessage({
             >
               ‹
             </button>
-            <span aria-label={`Version ${position + 1} of ${entry.versions.length}`}>
-              {position + 1} / {entry.versions.length}
+            <span>
+              <span aria-hidden="true">
+                {position + 1} / {entry.versions.length}
+              </span>
+              <span className="visually-hidden">
+                Version {position + 1} of {entry.versions.length}
+              </span>
             </span>
             <button
               type="button"
@@ -313,6 +318,7 @@ function ActionSheet({
   }, []);
 
   return (
+    // biome-ignore lint/a11y/useKeyWithClickEvents: Escape closes a dialog; a click here is on its backdrop
     <dialog
       ref={dialog}
       className="sheet"
@@ -386,7 +392,7 @@ function CopyMenu({ answer, all }: { answer: string | null; all: string }) {
       <button type="button" ref={caret} popoverTarget={id} aria-label="Copy options">
         ▾
       </button>
-      <div id={id} popover="auto" ref={menu} className="menu anchored" aria-label="Copy options">
+      <div id={id} popover="auto" ref={menu} className="menu anchored" role="group" aria-label="Copy options">
         <button type="button" disabled={answer === null} onClick={() => answer !== null && choose(answer)}>
           Copy <span className="muted small">the final answer</span>
         </button>

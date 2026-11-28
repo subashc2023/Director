@@ -207,7 +207,7 @@ function Passkeys({ domain }: { domain: string | null }) {
     const password = value(form, "password");
     const start: AddPasskey = { password: password === "" ? null : password };
     const adding = await api<AddingPasskey>("/me/passkeys", json("POST", start));
-    let credential;
+    let credential: RegistrationResponseJSON;
     try {
       credential = await createPasskey(adding.options, { phone: toPhone });
     } catch (cause) {

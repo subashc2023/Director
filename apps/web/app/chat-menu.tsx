@@ -20,10 +20,8 @@ export function tree(sessions: Session[], chat: Session): Row[] {
   const rows: Row[] = [];
   const add = (session: Session, depth: number) => {
     rows.push({ session, depth });
-    sessions
-      .filter((s) => s.parent_id === session.id)
-      .sort((a, b) => a.id - b.id)
-      .forEach((child) => add(child, depth + 1));
+    const children = sessions.filter((s) => s.parent_id === session.id).sort((a, b) => a.id - b.id);
+    for (const child of children) add(child, depth + 1);
   };
   add(chat, 0);
   return rows;
@@ -105,7 +103,7 @@ export function ChatMenu({ chat, all }: { chat: Session; all: Session[] }) {
       <button type="button" ref={button} className="nav-more" popoverTarget={id} aria-label={`${chat.title}: menu`}>
         <Ellipsis size={ICON_SIZE.menu} aria-hidden="true" />
       </button>
-      <div id={id} popover="auto" ref={menu} className="menu anchored" aria-label="Chat menu">
+      <div id={id} popover="auto" ref={menu} className="menu anchored" role="group" aria-label="Chat menu">
         {yours && (
           <button type="button" onClick={() => void mark({ starred: !chat.starred })}>
             {chat.starred ? <StarOff size={ICON_SIZE.menu} aria-hidden="true" /> : <Star size={ICON_SIZE.menu} aria-hidden="true" />}

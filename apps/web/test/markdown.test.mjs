@@ -24,7 +24,7 @@ function walk(blocks) {
   const block = (node) => {
     assert.ok(BLOCK_KINDS.has(node.kind), `block kind ${node.kind}`);
     if (node.kind === "quote") node.children.forEach(block);
-    else if (node.kind === "list") node.items.forEach((entry) => entry.children.forEach(block));
+    else if (node.kind === "list") for (const entry of node.items) entry.children.forEach(block);
     else if (node.kind === "table") [node.header, ...node.rows].flat(2).forEach(inline);
     else if ("children" in node) node.children.forEach(inline);
   };

@@ -77,7 +77,7 @@ export function typedFolder(text: string): string | null {
   if (splitTyped(trimmed) === null) return null;
   const bare = trimmed.replace(/[\\/]+$/, "");
   if (bare === "") return "/";
-  return /^[A-Za-z]:$/.test(bare) ? bare + "\\" : bare;
+  return /^[A-Za-z]:$/.test(bare) ? `${bare}\\` : bare;
 }
 
 /**

@@ -192,7 +192,7 @@ export function ScheduleEditor({
         {utc !== null && <p className="muted small">{time} your time ({clock(utc.minute)} UTC)</p>}
         <p className="muted small">Runs move an hour when daylight saving changes.</p>
       </div>
-      <div className="config-chips" aria-label="Model, folders and team">
+      <div className="config-chips" role="group" aria-label="Model, folders and team">
         <FolderMenu view={view} />
         <ModelMenu view={view} />
       </div>

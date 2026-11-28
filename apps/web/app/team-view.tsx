@@ -184,6 +184,7 @@ export function TeamTimeline({
         </ol>
         <LabelsDivider />
         <div className="tl-chart" ref={chart}>
+          {/* biome-ignore lint/a11y/useKeyWithClickEvents: the names list beside the chart has a button per agent */}
           <svg
             width={width}
             height={height}
@@ -264,6 +265,7 @@ const Chart = memo(function Chart({
           />
         ) : null,
       )}
+      {/* biome-ignore lint/a11y/noAriaHiddenOnFocusable: an SVG group can't take focus */}
       <g className="tl-axis" aria-hidden="true">
         {axis.pieces.map((piece) =>
           piece.gap ? (

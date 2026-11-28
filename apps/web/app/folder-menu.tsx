@@ -113,8 +113,8 @@ export function FolderMenu({ view }: { view: ChatView }) {
   /** Listings are kept by machine and folder: the same path on two machines is two folders. */
   const listedKey = dir === null ? null : `${machineId ?? ""}|${dir}`;
   // Each folder is fetched once while the menu is open; typing a name's start filters it here. A
-  // failed one is fetched again when the typed path comes back to it. `listed` isn't a dependency:
-  // storing that failure must not ask again at once.
+  // failed one is fetched again when the typed path comes back to it.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: storing a failure in `listed` must not ask again at once
   useEffect(() => {
     if (dir === null || listedKey === null || !needsListing(listed.get(listedKey))) return;
     const at = opening.current;
@@ -378,7 +378,7 @@ export function FolderMenu({ view }: { view: ChatView }) {
                 {machine.name} is offline: start <code>director-machine run</code> there.
               </p>
             )}
-            {machine !== null && machine.online && machine.lock.state === "locked" && (
+            {machine?.online && machine.lock.state === "locked" && (
               <>
                 <p className="menu-note muted small">{machine.name} is locked: chats can't use its folders.</p>
                 <LockButton machine={machine} className="menu-row" onChange={reloadMachines} />

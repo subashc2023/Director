@@ -77,7 +77,7 @@ function Raw({ sessionId }: { sessionId: number }) {
         </p>
       )}
       {request !== null && (
-        <pre className="raw-request" aria-label={`Body sent to ${request.provider}`}>
+        <pre className="raw-request" role="group" aria-label={`Body sent to ${request.provider}`}>
           {JSON.stringify(request.body, null, 2)}
         </pre>
       )}

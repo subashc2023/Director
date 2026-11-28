@@ -174,7 +174,7 @@ function ReachButton({ view }: { view: ChatView }) {
         {/* No crossed-out plane in the icon set: off, it is only dimmed. */}
         <Plane size={ICON_SIZE.inline} aria-hidden="true" data-off={view.autopilot ? undefined : ""} />
       </button>
-      <div id={id} popover="auto" className="menu reach-menu" aria-label="Memory, tools and autopilot">
+      <div id={id} popover="auto" className="menu reach-menu" role="group" aria-label="Memory, tools and autopilot">
         <ReachSwitches view={view} />
       </div>
     </>

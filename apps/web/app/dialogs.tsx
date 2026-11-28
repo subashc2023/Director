@@ -100,6 +100,7 @@ function Shown({ asked, onClosed }: { asked: Asked; onClosed: () => void }) {
 
   const typed = asked.kind === "text";
   return (
+    // biome-ignore lint/a11y/useKeyWithClickEvents: Escape closes a dialog; a click here is on its backdrop
     <dialog
       ref={dialog}
       className="ask"

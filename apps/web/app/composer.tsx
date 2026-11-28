@@ -389,7 +389,7 @@ function ConfigLine({
     view.machineId === null || machines.status !== "ready"
       ? undefined
       : machines.data.machines.find((m) => m.id === view.machineId);
-  const locked = machine !== undefined && machine.online && machine.lock.state === "locked";
+  const locked = machine?.online === true && machine.lock.state === "locked";
   const stop = (
     <button type="button" className="send danger" onClick={onStop} disabled={stopping}>
       <Square size={ICON_SIZE.inline} aria-hidden="true" />
