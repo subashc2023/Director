@@ -591,6 +591,8 @@ async fn begin_turn(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
     use crate::chat::test_support::{
         SEARCH, SESSION, assert_valid, brief_by_hand, calls_reply, harness, harness_limited, hire,

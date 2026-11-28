@@ -2,7 +2,32 @@
 //! what a hirer is shown. A child of `chat`, so it shares the turn engine's private state; the
 //! rules that need no chat (depth, reports, machine names) are in `agents`.
 
-use super::*;
+use std::sync::Arc;
+
+use director_machine::Outcome;
+use serde_json::{Value, json};
+use tokio::time::Instant;
+
+use super::error::told;
+use super::tool_calls::{denied, store_result};
+use super::turn::Allowed;
+use super::turns::Start;
+use crate::agent_types;
+use crate::agents;
+use crate::auth::UserId;
+use crate::budget;
+use crate::chat::{Chat, NOT_IN_TEAM, PAUSED_MEANWHILE};
+use crate::chat_completions::{CallOptions, ToolCall};
+use crate::chat_store::{self, TurnKind};
+use crate::inference::Route;
+use crate::machines::{self, OnMachine};
+use crate::money::UsdNanos;
+use crate::pins;
+use crate::providers::{self, Base, ProviderDef};
+use crate::sessions::{self, AgentRef, Paused, Role, SessionUpdate};
+use crate::tasks;
+use crate::tiers::{self, Tier};
+use crate::tools::{self, Delegation, Hire, NewAgent, Policy};
 
 /// A brief to an agent the caller hired (`Chat::brief`).
 struct Briefing<'a> {
@@ -1282,7 +1307,7 @@ fn harness_hire(
 #[cfg(test)]
 mod tests {
     use axum::http::Method;
-    use serde_json::Value;
+    use serde_json::{Value, json};
 
     use super::super::*;
     use crate::chat::messages::Decision;

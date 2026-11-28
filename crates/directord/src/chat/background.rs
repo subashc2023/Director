@@ -2,11 +2,24 @@
 //! Stop's cancels, and the wakes their ends bring (`run_woken`). A child of `chat`, so it shares
 //! the turn engine's private state; the rows and reports are in `crate::jobs`.
 
-use director_machine::jobs::StartCall;
+use std::sync::Arc;
 
-use super::*;
+use director_machine::Outcome;
+use director_machine::jobs::StartCall;
+use director_machine::protocol::{Answer, Op};
+use tokio::time::Instant;
+
+use super::error::SessionError;
+use super::tool_calls::{CallStep, store_result};
+use crate::agents;
+use crate::auth::UserId;
+use crate::chat::Chat;
+use crate::chat_completions::ToolCall;
+use crate::chat_store;
 use crate::jobs;
+use crate::machines;
 use crate::relay::RelayError;
+use crate::sessions;
 
 /// What a machine said to a cancel it understood.
 enum Cancelled {
@@ -272,7 +285,8 @@ impl Chat {
 #[cfg(test)]
 mod tests {
     use axum::http::Method;
-    use serde_json::Value;
+    use director_machine::protocol::Answer;
+    use serde_json::{Value, json};
 
     use super::super::*;
     use crate::chat::test_support::{

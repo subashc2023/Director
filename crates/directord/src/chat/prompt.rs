@@ -343,6 +343,7 @@ impl Chat {
 #[cfg(test)]
 mod tests {
     use axum::http::Method;
+    use serde_json::json;
 
     use super::*;
     use crate::chat::messages::Decision;

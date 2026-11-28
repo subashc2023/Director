@@ -4,18 +4,21 @@ use axum::body::Body;
 use axum::http::{Method, Request, header};
 use axum::{Extension, Router};
 use http_body_util::BodyExt;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tower::ServiceExt;
 
 use super::messages::{Decision, SendReply};
 use super::*;
 use crate::budget::AgentBudget;
+use crate::chat_completions::ToolCall;
 use crate::chat_completions::fake::{FakeEndpoint, Reply};
 use crate::openrouter::{INFERENCE_KEY_VAR, OpenRouter};
 use crate::pricing::PriceBook;
+use crate::sentinel;
 use crate::sessions::QueuedMessage;
 use crate::sessions::tests::{insert_user, owner};
+use crate::web;
 
 /// The id of the session `harness` creates for its user.
 pub(super) const SESSION: i64 = 1;

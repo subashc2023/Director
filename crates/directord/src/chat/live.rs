@@ -329,7 +329,7 @@ impl Follow {
 mod tests {
     use axum::body::Body;
     use axum::http::Request;
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use tokio::sync::Notify;
     use tower::ServiceExt;
 

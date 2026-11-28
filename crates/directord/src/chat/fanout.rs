@@ -1,11 +1,33 @@
 //! `llm_map`'s run (`fanout`): its model, its items, its hold on the budget, its calls
 //! `fanout::IN_FLIGHT` at a time, its output file, and what it spent.
 
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
+use std::sync::Arc;
 
-use super::*;
+use director_machine::Outcome;
+use director_machine::protocol::{Answer, Op};
+use serde_json::json;
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+
+use super::tool_calls::{CallStep, skip};
+use super::turn_call::callable;
+use super::turns::StopReason;
+use crate::auth::UserId;
+use crate::budget;
+use crate::chat::{Chat, NOT_IN_TEAM};
+use crate::chat_completions::{Call, CallOptions, ChatError, Delta, Message, ToolCall};
+use crate::chat_store;
+use crate::compaction;
 use crate::fanout::{self, Items, MapCall, Outcome as Item, Pick};
+use crate::inference::{Ended, Inference, Route};
+use crate::machines;
+use crate::money::UsdNanos;
+use crate::providers::Base;
+use crate::sessions;
+use crate::teams::{self, Team};
+use crate::tiers::{self, Tier};
+use crate::tools::Policy;
 
 /// How one item's call went.
 enum Called {
@@ -456,7 +478,7 @@ async fn stopped_or_never(stop: &mut watch::Receiver<Option<StopReason>>) {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::Value;
+    use serde_json::{Value, json};
 
     use super::super::*;
     use crate::chat::test_support::{

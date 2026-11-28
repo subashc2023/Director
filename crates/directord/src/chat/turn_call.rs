@@ -979,7 +979,8 @@ pub(super) fn cut_reply(live: &Live, model: &str, cost: Option<UsdNanos>) -> Com
 #[cfg(test)]
 mod tests {
     use axum::http::Method;
-    use serde_json::Value;
+    use director_machine::Outcome;
+    use serde_json::{Value, json};
     use tokio::sync::Notify;
 
     use super::*;
@@ -991,6 +992,7 @@ mod tests {
         read_prices_from_the_fake, results, retrying_after, review_reply, streams_then_holds,
         text_reply, text_reply_with_tokens, until, usd, vendor_model_prices,
     };
+    use crate::chat_completions::ToolCall;
     use crate::chat_completions::fake::Reply;
     use crate::openrouter::OpenRouter;
     use crate::pricing::PriceBook;

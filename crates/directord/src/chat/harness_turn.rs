@@ -756,8 +756,9 @@ fn unseen(conn: &rusqlite::Connection, session: i64, provider: &str) -> rusqlite
 
 #[cfg(test)]
 mod tests {
+    use director_machine::Outcome;
     use director_machine::harness_runs::{ClaudeSession, Launch, MAX_PROMPT_CHARS};
-    use serde_json::Value;
+    use serde_json::{Value, json};
 
     use super::super::*;
     use super::{fit_prompt, instructions, unseen};
@@ -766,6 +767,9 @@ mod tests {
         Harness, SESSION, assert_valid, brief_by_hand, harness, harness_with_storage, kinds,
         notice_text, review_reply, screen_reply,
     };
+    use crate::chat_completions::ToolCall;
+    use crate::sentinel;
+    use crate::sessions::SessionUpdate;
     use crate::sessions::tests::owner;
 
     /// Sends `text` to `SESSION` while its turn runs, expecting it queued.

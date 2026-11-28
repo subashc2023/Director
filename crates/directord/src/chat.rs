@@ -35,11 +35,10 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
-use director_machine::Outcome;
-use director_machine::protocol::{Answer, McpServer, Op};
+use director_machine::protocol::{McpServer, Op};
 use futures_util::FutureExt;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -51,8 +50,7 @@ use crate::arena::{self, Arena};
 use crate::auth::UserId;
 use crate::budget;
 use crate::chat_completions::{
-    Call, CallOptions, ChatError, Completion, Delta, FinishReason, Message, ToolCall, ToolSpec,
-    tools_json,
+    Call, CallOptions, ChatError, Completion, Delta, FinishReason, Message, ToolSpec, tools_json,
 };
 use crate::chat_store::{self, ChatEntry, NewCompaction, TurnKind};
 use crate::compaction;
@@ -65,20 +63,18 @@ use crate::keys::Keys;
 use crate::machines::{self, Machines, OnMachine};
 use crate::money::UsdNanos;
 use crate::notes;
-use crate::pins;
 use crate::poison::exit_on_poison;
-use crate::providers::{self, Base, NotReady, ProviderDef};
-use crate::sentinel::{self, DENIALS_IN_A_ROW, Sentinel, Stage, Verdict};
-use crate::sessions::{self, AgentRef, Paused, Role, Session, SessionUpdate};
+use crate::providers::{self, Base, NotReady};
+use crate::sentinel::Sentinel;
+use crate::sessions::{self, Paused, Role, Session};
 use crate::storage;
 use crate::tasks;
 use crate::teams::{self, Team};
 use crate::tiers::{self, Tier};
 use crate::timers;
-use crate::tools::{self, Delegation, Hire, NewAgent, Policy, Tool, ToolSettings};
-use crate::web::{self, Web};
+use crate::tools::{self, Policy, ToolSettings};
+use crate::web::Web;
 use crate::wiki::{self, Library};
-use director_machine::terminal;
 
 mod background;
 mod error;

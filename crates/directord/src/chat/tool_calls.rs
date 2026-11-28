@@ -1,7 +1,35 @@
 //! Answering the tool calls of a reply: `answer_pending` and `run_tool`, which gates a call and runs
 //! it on the daemon or on a machine.
 
-use super::*;
+use std::sync::Arc;
+use std::time::Duration;
+
+use director_machine::protocol::{Answer, Op};
+use director_machine::{Outcome, terminal};
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+use super::error::SessionError;
+use super::turns::{StopReason, stop_asked};
+use crate::agents;
+use crate::budget;
+use crate::chat::{Chat, MAX_TOOL_CALLS_PER_REPLY, NOT_IN_TEAM};
+use crate::chat_completions::ToolCall;
+use crate::chat_store;
+use crate::compaction;
+use crate::db::Db;
+use crate::machines;
+use crate::money::UsdNanos;
+use crate::notes;
+use crate::providers;
+use crate::sentinel::{self, DENIALS_IN_A_ROW, Stage, Verdict};
+use crate::sessions::{self, Role};
+use crate::tasks;
+use crate::teams;
+use crate::timers;
+use crate::tools::{self, Policy, Tool};
+use crate::web;
+use crate::wiki;
 
 /// Answers the newest reply's tool calls that have no result yet, in order, each by the rules in
 /// `run_tool`. `approved` is the call just allowed; `note`, what its result ends with (who
@@ -1022,10 +1050,14 @@ pub(super) async fn notice(db: &Db, session: i64, text: impl Into<String>) -> ru
 
 #[cfg(test)]
 mod tests {
-    use axum::http::Method;
-    use serde_json::Value;
+    use std::collections::HashMap;
+
+    use axum::http::{Method, StatusCode};
+    use director_machine::protocol::Op;
+    use serde_json::{Value, json};
 
     use super::*;
+    use crate::chat::DEFAULT_MAX_TURNS;
     use crate::chat::messages::Decision;
     use crate::chat::test_support::{
         Harness, SEARCH, SESSION, app, assert_valid, awaiting, call, calls_reply, decide_call,
@@ -1033,10 +1065,15 @@ mod tests {
         patch_tools, read_prices_from_the_fake, results, retrying_after, review_reply, running,
         screen_reply, team_of, text_reply, timed, vendor_model_prices,
     };
+    use crate::chat_completions::CallOptions;
     use crate::chat_completions::fake::Reply;
+    use crate::chat_store::ChatEntry;
+    use crate::inference::Inference;
+    use crate::keys::Keys;
     use crate::openrouter::{INFERENCE_KEY_VAR, OpenRouter};
     use crate::pricing::PriceBook;
     use crate::sessions::tests::{insert_user, owner};
+    use crate::web::Web;
 
     #[tokio::test]
     async fn a_tool_call_runs_stores_its_result_and_the_model_answers() {

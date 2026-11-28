@@ -451,6 +451,7 @@ pub(super) fn stop_reason(stop: &watch::Receiver<Option<StopReason>>) -> StopRea
 #[cfg(test)]
 mod tests {
     use axum::http::Method;
+    use serde_json::json;
 
     use super::*;
     use crate::chat::test_support::{

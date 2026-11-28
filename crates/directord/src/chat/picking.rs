@@ -2,15 +2,23 @@
 //! value for a kind of job. A child of `chat`, as `hiring` is; the scores are `arena`'s and the
 //! frontier is `picking`'s.
 
+use director_machine::Outcome;
 use director_machine::harness::{HarnessKind, HarnessReport};
+use serde_json::json;
 
-use super::*;
-use crate::arena::TaskScores;
-use crate::inference::list_failure;
+use crate::agents;
+use crate::arena::{self, TaskScores};
+use crate::chat::{Chat, NOT_IN_TEAM};
+use crate::inference::{Route, list_failure};
+use crate::machines::{self, OnMachine};
 use crate::openrouter::{Price, TokenPrices};
 use crate::picking::{self, Candidate, Cost, Mark};
 use crate::pricing;
-use crate::providers::{Dialect, Pricing, Wire};
+use crate::providers::{self, Base, Dialect, Pricing, Wire};
+use crate::sessions;
+use crate::teams::Team;
+use crate::tiers::{self, Tier};
+use crate::tools;
 use crate::visibility;
 
 /// What a pick says of its Claude Code and Codex rows.
@@ -403,7 +411,7 @@ fn cost(prices: Option<&TokenPrices>) -> Cost {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::Value;
+    use serde_json::{Value, json};
 
     use super::super::*;
     use crate::chat::test_support::{
