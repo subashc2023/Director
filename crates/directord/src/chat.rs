@@ -26,24 +26,19 @@
 //! every slot, and agents can't take the user's last. Ownership is checked here, once per
 //! request: a session that is someone else's is `NotFound`, the same as a missing one.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::convert::Infallible;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
-use axum::{Extension, Json, Router};
 use director_machine::Outcome;
-use director_machine::context::LoadedContext;
-use director_machine::lock::LockState;
 use director_machine::protocol::{Answer, McpServer, Op};
-use futures_util::{FutureExt, StreamExt, stream};
-use serde::{Deserialize, Serialize};
+use futures_util::FutureExt;
+use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, watch};
 use tokio::task::JoinHandle;
@@ -63,28 +58,24 @@ use crate::chat_store::{self, ChatEntry, NewCompaction, TurnKind};
 use crate::compaction;
 use crate::context::{self, ChatContext, ContextSnapshot};
 use crate::db::Db;
-use crate::director;
 use crate::files::{self, FileStore};
 use crate::http::{ApiError, ApiErrorBody};
 use crate::inference::{Ended, Inference, Route};
 use crate::keys::Keys;
-use crate::machines::{self, Machines, ModelAccess, OnMachine};
+use crate::machines::{self, Machines, OnMachine};
 use crate::money::UsdNanos;
 use crate::notes;
 use crate::pins;
 use crate::poison::exit_on_poison;
 use crate::providers::{self, Base, NotReady, ProviderDef};
 use crate::sentinel::{self, DENIALS_IN_A_ROW, Sentinel, Stage, Verdict};
-use crate::sessions::{
-    self, AgentRef, NewSession, NewSessionReply, Paused, QueuedMessage, Role, Session,
-    SessionContext, SessionDefaults, SessionState, SessionUpdate,
-};
+use crate::sessions::{self, AgentRef, Paused, Role, Session, SessionUpdate};
 use crate::storage;
 use crate::tasks;
 use crate::teams::{self, Team};
 use crate::tiers::{self, Tier};
 use crate::timers;
-use crate::tools::{self, Delegation, Hire, NewAgent, Policy, Tool, ToolSettings, ToolsetInfo};
+use crate::tools::{self, Delegation, Hire, NewAgent, Policy, Tool, ToolSettings};
 use crate::web::{self, Web};
 use crate::wiki::{self, Library};
 use director_machine::terminal;
@@ -113,14 +104,11 @@ mod turn_call;
 mod turns;
 mod wake;
 use self::error::*;
-use self::export::*;
 pub use self::finished::Finished;
 use self::live::*;
-use self::messages::*;
 use self::prompt::*;
 pub use self::routes::routes;
 use self::slots::*;
-use self::team::*;
 use self::tool_calls::*;
 use self::turn::*;
 use self::turn_call::*;

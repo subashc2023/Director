@@ -3,10 +3,23 @@
 //! (`chat_context`, the notes, the machines) and by the same function (`context::system_parts`), with
 //! a placeholder in place of what each project and each chat fills in.
 
-use super::*;
-use crate::agent_types::{AgentType, TypeRef};
-use crate::context::MAX_INDEX_CHARS;
-use crate::notes::{MAX_NOTE_CHARS, Note};
+use axum::http::StatusCode;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use super::prompt::{chat_context, offered, tool_chars};
+use crate::agent_types::{self, AgentType, TypeRef};
+use crate::agents;
+use crate::auth::UserId;
+use crate::chat::Chat;
+use crate::context::{self, ChatContext, MAX_INDEX_CHARS};
+use crate::director;
+use crate::http::ApiError;
+use crate::machines;
+use crate::notes::{self, MAX_NOTE_CHARS, Note};
+use crate::sessions::Role;
+use crate::teams;
+use crate::wiki;
 
 /// `GET /api/prompt`'s query.
 #[derive(Deserialize)]
@@ -330,9 +343,11 @@ fn chat_pieces(role: Role, wiki: bool, hires: bool) -> Vec<PromptPiece> {
 #[cfg(test)]
 mod tests {
     use axum::http::Method;
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::chat::test_support::{app, call, priced_harness, text_reply, vendor_model_prices};
+    use crate::chat_store;
     use crate::sessions::tests::insert_user;
 
     /// The Director's preview is what a new chat with it is told: its fixed part and the

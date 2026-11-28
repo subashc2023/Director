@@ -227,6 +227,7 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+    use crate::chat::messages::Decision;
     use crate::chat::test_support::{
         Harness, SEARCH, SESSION, app, app_as, asks_go_to_the_user, brief_by_hand, call,
         calls_reply, delta, gated, harness, hire, kinds, make_foreman, message_at, notice_text,
@@ -234,6 +235,7 @@ mod tests {
         text_reply, unattended_of, until, vendor_model_prices,
     };
     use crate::chat_completions::fake::{FakeEndpoint, Reply};
+    use crate::director;
     use crate::sessions::tests::insert_user;
 
     /// A worker that stopped to ask about a tool call goes on once the user denies the call, as

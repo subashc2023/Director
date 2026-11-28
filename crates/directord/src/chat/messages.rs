@@ -1,8 +1,25 @@
 //! What the user does to a chat's transcript: send, take back a queued message, decide a call, run
 //! a denied call anyway, compact by hand, show another branch.
 
-use super::*;
-use crate::files::{Attach, FileInfo, NewFile, NewStored, Reads};
+use std::sync::Arc;
+
+use director_machine::Outcome;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use super::error::{SessionError, check_text, no_such_message};
+use super::tool_calls::{denied, on_harness};
+use super::turn::Allowed;
+use super::turn_call::callable;
+use super::turns::Start;
+use crate::auth::UserId;
+use crate::chat::{Chat, DENIED_BY_USER};
+use crate::chat_store::{self, ChatEntry, TurnKind};
+use crate::compaction;
+use crate::files::{self, Attach, FileInfo, NewFile, NewStored, Reads};
+use crate::providers;
+use crate::sentinel;
+use crate::sessions::{self, QueuedMessage, SessionState};
 
 #[derive(Deserialize, TS)]
 #[ts(export)]
@@ -597,8 +614,11 @@ impl Chat {
 
 #[cfg(test)]
 mod tests {
-    use axum::http::Method;
-    use serde_json::Value;
+    use std::collections::HashSet;
+
+    use axum::Extension;
+    use axum::http::{Method, StatusCode, header};
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::chat::test_support::{
@@ -608,8 +628,17 @@ mod tests {
         priced_harness, queue, results, streams_then_holds, team_of, text_reply, texts, timed,
         vendor_model_prices, wait_on, waiting,
     };
+    use crate::chat::turns::TurnState;
+    use crate::chat::{DEFAULT_MAX_TURNS, MAX_USER_CHARS, TURN_LIMITS, routes};
+    use crate::chat_completions::CallOptions;
     use crate::chat_completions::fake::FakeEndpoint;
+    use crate::context;
+    use crate::db::Db;
+    use crate::keys::Keys;
+    use crate::machines::Machines;
     use crate::sessions::tests::{insert_user, owner};
+    use crate::storage;
+    use crate::tools;
 
     /// Machines for a test chat: this computer serves the system's temp folder.
     fn temp_machines(db: &Db) -> Arc<Machines> {

@@ -1285,6 +1285,7 @@ mod tests {
     use serde_json::Value;
 
     use super::super::*;
+    use crate::chat::messages::Decision;
     use crate::chat::test_support::{
         Harness, SEARCH, SESSION, agent_budget, app, asks_go_to_the_user, brief_by_hand, call,
         calls_reply, delta, gated, give_folder, harness, hire, kinds, make_foreman, notice_text,

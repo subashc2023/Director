@@ -1,7 +1,31 @@
 //! A chat's settings: readiness, team, machine and folder checks, `create` and `update`.
 
-use super::*;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use director_machine::context::LoadedContext;
+use director_machine::lock::LockState;
+use director_machine::protocol::{Answer, Op};
+
+use super::error::{SessionError, check_text};
+use super::prompt::{offered, searches};
+use super::turns::Start;
+use crate::auth::UserId;
+use crate::chat::{
+    Chat, HIRE_KEEPS_ITS_TITLE, HIRES_GO_WITH, NEEDS_MODEL_MACHINE, NO_HARNESS_MACHINE, NOT_IN_TEAM,
+};
+use crate::chat_completions::CallOptions;
+use crate::chat_store::{self, TurnKind};
+use crate::context;
+use crate::director;
 use crate::files::Reads;
+use crate::inference::Route;
+use crate::machines::{self, ModelAccess, OnMachine};
+use crate::providers::{self, Base, ProviderDef};
+use crate::sessions::{self, NewSession, NewSessionReply, Session, SessionUpdate};
+use crate::storage;
+use crate::teams::{self, Team};
+use crate::tools::{self, ToolSettings};
 
 impl Chat {
     /// `NotConfigured` when session `id`'s team can't use `provider` now (or, on provider
@@ -764,21 +788,35 @@ impl Chat {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use axum::Extension;
     use axum::body::Body;
-    use axum::http::{Method, Request, header};
-    use serde_json::Value;
+    use axum::http::{Method, Request, StatusCode, header};
+    use director_machine::protocol::Op;
+    use serde_json::{Value, json};
     use tokio::sync::Notify;
     use tower::ServiceExt;
 
     use super::*;
+    use crate::chat::messages::SendReply;
     use crate::chat::test_support::{
         SEARCH, SESSION, app, app_as, brief_by_hand, call, calls_reply, delta, gated, harness,
         hire, kinds, make_foreman, messages_uri, notice_text, paused_of, priced_harness, prices_of,
         read_prices_from_the_fake, results, running, second_team, set_director_tools,
         streams_then_holds, team_of, text_reply, texts, vendor_model_prices,
     };
+    use crate::chat::{MAX_USER_CHARS, MODEL_ATTEMPTS};
     use crate::chat_completions::fake::{FakeEndpoint, Reply};
+    use crate::chat_store::ChatEntry;
+    use crate::db::Db;
+    use crate::money::UsdNanos;
+    use crate::notes;
+    use crate::providers::NotReady;
+    use crate::sessions::Paused;
     use crate::sessions::tests::insert_user;
+    use crate::tools::Policy;
+    use crate::wiki;
 
     #[tokio::test]
     async fn creating_a_session_stores_its_first_message_titles_it_and_starts_its_turn() {

@@ -597,6 +597,7 @@ mod tests {
         kinds, make_foreman, notice_text, paused_of, read_prices_from_the_fake, reply, team_of,
         text_reply, unattended_of, until, vendor_model_prices,
     };
+    use crate::director;
 
     #[tokio::test]
     async fn a_plain_answer_is_stored_with_model_cost_and_tokens() {

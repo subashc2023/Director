@@ -334,6 +334,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+    use crate::chat::messages::SendReply;
     use crate::chat::test_support::{
         EventStream, SEARCH, SESSION, SentEvent, app, app_as, calls_reply, gated, harness,
         text_reply,
