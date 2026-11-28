@@ -1,7 +1,7 @@
 // Guards the theme data and app.css.
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
-import { test } from "node:test";
+import { test } from "vitest";
 import { ACCENTS, PALETTES, themeTokens } from "../app/themes.ts";
 import { cssProblems, themeProblems } from "../app/theme-check.ts";
 

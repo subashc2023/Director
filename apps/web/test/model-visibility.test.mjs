@@ -1,7 +1,7 @@
 // Tests for how the account's model-visibility rules apply (app/model-visibility.ts), which
 // decides what the model picker lists and what the settings' Models tree shows as checked.
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import { isShown, pickable, setScope, tri } from "../app/model-visibility.ts";
 
 const rule = (provider, group, family, model, shown) => ({ provider, group, family, model, shown });

@@ -1,6 +1,6 @@
 // Tests for the message box's file checks (app/attachments.ts), which mirror the daemon's (files.rs).
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import { messageProblem, problemOf, readsProblem, scaledSize, sniff } from "../app/attachments.ts";
 
 const bytes = (...values) => new Uint8Array(values);

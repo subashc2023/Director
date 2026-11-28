@@ -1,6 +1,6 @@
 // Tests for reading a new passkey's provider out of its authenticator data (app/passkey.ts).
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import { aaguidOf } from "../app/passkey.ts";
 
 /** Unpadded base64url of `bytes`. */

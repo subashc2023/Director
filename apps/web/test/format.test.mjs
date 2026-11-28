@@ -1,6 +1,6 @@
 // Tests for the shared formatters (app/format.ts).
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import { compactionLabel, compactTokens, formatDateTime, ledgerTokens } from "../app/format.ts";
 
 test("a token count has a lowercase k, one decimal at most, and M from a million", () => {

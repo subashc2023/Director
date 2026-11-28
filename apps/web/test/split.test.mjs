@@ -1,6 +1,6 @@
 // Tests for the dividers' math (app/split.ts).
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import { moveDivider, readShares, sharesOf } from "../app/split.ts";
 
 test("a divider moves room between its two panes and leaves the others", () => {

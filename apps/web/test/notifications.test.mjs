@@ -1,6 +1,6 @@
 // Guards which state Settings shows for this device, the key's decoding, and when a tab counts as here.
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import { base64urlBytes, DEVICE_STATE_TEXT, deviceState, sameBytes } from "../app/notifications.ts";
 import { isHere, USED_WITHIN_MS } from "../app/presence.ts";
 

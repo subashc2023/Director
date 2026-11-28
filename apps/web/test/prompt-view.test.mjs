@@ -1,6 +1,6 @@
 // Tests for the Prompt tab's pure helpers (app/prompt-view.ts).
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import { promptHref, sizeLine, sizeOf, writer } from "../app/prompt-view.ts";
 
 test("the footer rounds tokens to the hundred and counts four characters to one", () => {

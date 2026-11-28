@@ -1,6 +1,6 @@
 // Tests for what the model dropdown lists and what choosing from it sets (app/model-picker.ts).
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import {
   agentMachineName,
   chipName,

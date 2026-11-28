@@ -1,6 +1,6 @@
 // Tests for the first run's checklist (app/first-run.ts).
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import { firstRunSteps } from "../app/first-run.ts";
 
 test("a new account is offered a key, then a machine", () => {

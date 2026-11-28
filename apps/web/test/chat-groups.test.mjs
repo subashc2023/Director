@@ -1,6 +1,6 @@
 // Tests for the left sidebar's groups and a chat's tree dot (app/chat-groups.ts).
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import { chatGroups, rootOf, teamRootOf, THIS_COMPUTER } from "../app/chat-groups.ts";
 
 let next = 1;

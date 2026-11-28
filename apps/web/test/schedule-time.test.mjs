@@ -1,6 +1,6 @@
 // Tests for the weekly times of schedules (app/schedule-time.ts).
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import { clock, daysLabel, localToUtc, parseClock, runsPerMonth, timeUntil, utcToLocal } from "../app/schedule-time.ts";
 
 const MON = 1;

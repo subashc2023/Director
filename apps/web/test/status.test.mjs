@@ -1,7 +1,7 @@
 // Tests for the status vocabulary (app/status.ts): each state maps to one dot, in order of
 // precedence, with the same words in the chat list and on the Agents page.
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import { boardDot, keyDot, machineDot, pausedNote, sessionDot } from "../app/status.ts";
 
 /** A session as the list streams it, with only what the dot reads; idle unless told otherwise. */

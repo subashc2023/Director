@@ -1,6 +1,6 @@
 // Tests for what the folder menu lists and what choosing from it sets (app/folder-picker.ts).
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import {
   childPath,
   enteredFolder,

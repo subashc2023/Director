@@ -1,6 +1,6 @@
 // Tests for the team view's data work (app/team.ts).
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import {
   axisOf,
   BREAK_PX,

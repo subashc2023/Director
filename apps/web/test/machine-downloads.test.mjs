@@ -1,6 +1,6 @@
 // Tests for the Add a machine section's download guess and command lines (app/machine-downloads.ts).
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import { downloadPath, guessTarget, joinLines } from "../app/machine-downloads.ts";
 
 const ALL = ["linux-x86_64", "windows-x86_64", "macos-aarch64"];

@@ -1,6 +1,6 @@
 // Tests for the Agents page's cards (app/projects.ts).
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import { archivedIds, cards, projectHue, share } from "../app/projects.ts";
 
 /** An agent as the board lists it, idle and hired by nobody unless told otherwise. */

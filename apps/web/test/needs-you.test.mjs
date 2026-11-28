@@ -1,6 +1,6 @@
 // Tests for the count of what waits for you (app/needs-you.ts), which follows the Agents page.
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import { needsYou } from "../app/needs-you.ts";
 
 let next = 1;

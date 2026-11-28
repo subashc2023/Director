@@ -6,7 +6,7 @@
     "dev": "react-router dev",
     "build": "react-router build && node scripts/compress.mjs",
     "typecheck": "react-router typegen && tsc",
-    "check": "biome lint && pnpm run typecheck && node --test \"test/*.test.mjs\" && vitest run"
+    "check": "biome lint && pnpm run typecheck && vitest run"
   },
   "dependencies": {
     "isbot": "5.2.3",

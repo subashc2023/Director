@@ -1,7 +1,7 @@
 // Tests for what parseMarkdown makes of markdown (app/markdown.ts), above all of untrusted
 // markdown: every construct, unsafe links and raw HTML kept as text, and random input.
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import { parseMarkdown, safeUrl, sameBlock } from "../app/markdown.ts";
 
 const text = (value) => ({ kind: "text", text: value });
