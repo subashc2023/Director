@@ -510,7 +510,7 @@ fn newest_context(
 /// How much of a chat's context was read for `refresh_context`.
 #[derive(Debug)]
 pub enum Read {
-    /// Only what its settings give (`chat::prompt::chat_context`), as between checkpoints
+    /// Only what its settings give (`chat::engine::prompt::chat_context`), as between checkpoints
     /// (`is_checkpoint`), where the branch's newest entry gives the rest.
     Settings,
     /// All of it, as at a checkpoint. `unread`: why its folders' instruction files, skills and
@@ -530,7 +530,7 @@ fn told(conn: &Connection, session: i64) -> rusqlite::Result<Option<(ChatContext
 
 /// Whether the branch on screen's next message is a checkpoint (`checkpoint`), given the chat's
 /// context `now` as its settings give it: only then is its prompt data read
-/// (`chat::prompt::message_context`). `refresh_context` decides the same way.
+/// (`chat::engine::prompt::message_context`). `refresh_context` decides the same way.
 pub fn is_checkpoint(conn: &Connection, session: i64, now: &ChatContext) -> rusqlite::Result<bool> {
     Ok(match told(conn, session)? {
         Some((before, frozen)) => checkpoint(&before, &frozen, now),

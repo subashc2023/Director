@@ -279,7 +279,7 @@ impl Codex {
                     Some("commandExecution") => {
                         let output = item["aggregatedOutput"].as_str().unwrap_or_default();
                         // Never "not run…": the driver takes that for Director's own results,
-                        // which the CLI hasn't seen (`chat::harness_turn::unseen`).
+                        // which the CLI hasn't seen (`chat::engine::harness_turn::unseen`).
                         let (output, is_error) = match (status, item["exitCode"].as_i64()) {
                             ("completed", Some(0)) => (output.to_owned(), false),
                             ("declined", _) => ("declined".to_owned(), true),

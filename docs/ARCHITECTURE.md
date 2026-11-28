@@ -275,12 +275,12 @@ program. Stop interrupts a cell; for a send it ends only the wait.
   (`machines.mcp_json`, migration 40), so a machine offline keeps its tools offered. A chat on that
   machine is offered them after the built-in tools (`tools::mcp_specs`), names and toolsets taken by
   their syntax, since what a machine offers changes; a call goes as `Op::McpCall` through the
-  machine-tool path in `run_tool` (`chat/tool_calls.rs`): marked running, cut by Stop, refused while
+  machine-tool path in `run_tool` (`chat/calls/tool_calls.rs`): marked running, cut by Stop, refused while
   locked. The daemon's own disk runs none.
 
 ### Harness workers
 
-- **Harness workers** (`chat/harness_turn.rs`, `harness.rs`, `plans/subscription-workers.md`).
+- **Harness workers** (`chat/engine/harness_turn.rs`, `harness.rs`, `plans/subscription-workers.md`).
   A hire on provider `codex` or `claude-code` runs each turn in
   that CLI on its machine, signed in there by its owner: the machine starts it
   (`director-machine`'s `harness_runs`, `Op::Harness`) and passes its JSON lines both ways;
@@ -433,24 +433,47 @@ turned on at the computer, so a stolen login or a compromised server can't open 
 
 **The Director chat** (`chat.rs` and `chat/`, `sessions.rs`, `chat_store.rs`, `tools.rs`, `/chat`).
 
-`chat.rs` holds the modules, the constants, `Chat` and `ToolEnv`; the rest of the agent loop is in
-`chat/`, one file per job:
+`chat.rs` holds the modules, the constants, `Chat` and `ToolEnv`. The rest of the agent loop is in
+`chat/`, in three areas, each a folder with one file per job (`plans/chat-split.md`):
 
-- `error.rs`: `SessionError` and its texts.
-- `slots.rs`: the turn slots.
-- `live.rs`: the live call, the event streams and following.
-- `export.rs`: the request view and the exports.
-- `prompt.rs`: the context, the tools offered and the frozen prompt.
-- `settings.rs`: readiness, team, machine, folders, `create` and `update`.
-- `messages.rs`: `send`, unqueue, `decide`, run anyway, compact and branch.
-- `turns.rs`: claims, launch, stop, delete, settle and shutdown.
-- `wake.rs`: wakes, timers, agents' messages and reports.
-- `turn.rs`: `run_turn` and `drive_turn`.
-- `turn_call.rs`: the reserve, the estimate, compaction, the model call and its retries.
-- `tool_calls.rs`: answering calls and `run_tool`.
-- `routes.rs`: the HTTP handlers.
-- `background.rs`, `hiring.rs`, `fanout.rs`, `picking.rs` and `harness_turn.rs`: background jobs,
-  hiring, `llm_map`, `models_pick` and harness turns.
+- `engine/`, how a turn runs:
+  - `turns.rs`: claims, launch, stop, delete, settle and shutdown.
+  - `slots.rs`: the turn slots.
+  - `turn.rs`: `run_turn`, `drive_turn` and `notice`.
+  - `turn_call.rs`: the reserve, the estimate, compaction, the model call and its retries, and
+    the model a choice names.
+  - `harness_turn.rs`: a turn run by Claude Code or Codex.
+  - `prompt.rs`: the context, the tools offered and the frozen prompt.
+  - `folders.rs`: checking a chat's folders, making one, and reading their files.
+  - `live.rs`: the call in flight.
+  - `wake.rs`: wakes, timers, agents' messages and reports.
+  - `finished.rs`: telling the notifier a chat's work is done.
+- `calls/`, what a tool call does:
+  - `tool_calls.rs`: answering calls and `run_tool`.
+  - `hiring.rs`, `fanout.rs`, `picking.rs` and `background.rs`: hiring, `llm_map`, `models_pick`
+    and background jobs.
+- `api/`, what a request does:
+  - `routes.rs`: the HTTP handlers.
+  - `messages.rs`: `send`, unqueue, `decide`, run anyway, compact and branch.
+  - `settings.rs`: readiness, team, machine, `create` and `update`.
+  - `export.rs` and `prompt_view.rs`: the request view, the exports and the Prompt tab.
+  - `team.rs`: the team view and its stream.
+  - `streams.rs`: the event streams and following.
+- Shared: `error.rs` (`SessionError` and its texts) and `test_support.rs` (the tests' helpers).
+
+How the areas are held apart:
+
+- **Imports by name.** A file imports what it uses by name; only a `mod tests` may take its own
+  file's names with a wildcard.
+- **Marks.** An area offers the others only what it marks `pub(in crate::chat)`: 57 marks in
+  `engine`, 12 in `calls`, none in `api`.
+- **Direction.** `engine` and `calls` import nothing from `api`. A test in `chat.rs` fails when
+  one does, or when a wildcard import comes back.
+- **Where they meet.** `engine` hands a reply's tool calls to `answer_pending`, stops a chat's
+  background commands (`cancel_jobs`) and runs compaction's shortening calls through
+  `fanout::run_calls`. `calls` starts and wakes turns. `calls` uses `api` once: switching a
+  hire's model goes through `Chat::update`, the user's own checked path. The test can't see a
+  call to a method of `Chat`, so these are held by review.
 
 - Each user has many sessions with the Director, an LLM with tools.
 - **Versions and branches.** A session's entries form a tree (`parent_id`). Editing or retrying
@@ -715,7 +738,7 @@ lowercase letters, and `mcp` is left for MCP servers' tools, `mcp__<server>__<to
   chat's folders (`shell_start` in the background: waking later, in Agents);
 - `agents`: `agents_delegate`, `agents_overview` and `agents_decide`, offered only to the
   Director or a manager (in Agents);
-- `models` (`chat/picking.rs`, `picking.rs`, `arena.rs`): `models_pick` scores the models a
+- `models` (`chat/calls/picking.rs`, `picking.rs`, `arena.rs`): `models_pick` scores the models a
   chat may hire on LMArena's public leaderboards and lists their cost/quality frontier
   (`plans/model-picking.md`). Each board is a parquet file from Hugging Face, read at most
   daily, parsed off the async threads and kept in memory; names are matched by key, a model
@@ -738,7 +761,7 @@ lowercase letters, and `mcp` is left for MCP servers' tools, `mcp__<server>__<to
   (`chat_store::url_seen`); any other asks, since a URL can carry data out. `web_search` asks
   Tavily with the team's key, is offered only with one, and holds and records $0.008 a search
   (`tool_spend`, in Agents);
-- `llm` (`chat/fanout.rs`, `fanout.rs`): `llm_map` runs one prompt over up to 100 items
+- `llm` (`chat/calls/fanout.rs`, `fanout.rs`): `llm_map` runs one prompt over up to 100 items
   inline, or 1,000 from a `.jsonl` file in the folders (`Op::ReadText`), a model call each, 8
   at a time, at the model's lowest thinking level. Its worst case is held against the budget
   before any call; its results come back inline or as a `.jsonl` file in the folders;
@@ -762,7 +785,7 @@ Each built-in tool's name, toolset, summary, whether it writes, and its machine'
 row of `tools::TOOLS` (`plans/tool-definitions.md`). tools.rs's first comment lists everything
 else a new tool takes.
 
-Every call of a chat carries its tools' definitions, so a test (`chat/prompt.rs`) holds the
+Every call of a chat carries its tools' definitions, so a test (`chat/engine/prompt.rs`) holds the
 Director's, with every built-in toolset on, to 29,000 characters. A new tool or a longer
 description that passes it raises the number in the same change, with the reason.
 
@@ -896,7 +919,7 @@ Config changes its own.
   allowance. A parent may hand out more than it has: its agents then share what's left.
 - Unknown costs count as zero, as in the spend, and a review counts once it has run, so a
   budget can be passed by those.
-- **Hiring** (`chat/hiring.rs` and `agents.rs`, the `agents` toolset, offered only to the
+- **Hiring** (`chat/calls/hiring.rs` and `agents.rs`, the `agents` toolset, offered only to the
   Director or a manager). `agents_delegate` hires a worker or a manager, with the hirer's tool
   settings and, unless the call names others, its machine, folders and model (and on the same
   model its thinking level and reply limit), and a budget no larger than the hirer's own; or
@@ -927,7 +950,7 @@ Config changes its own.
   again on each list the session stream sends. `agents_delegate` needs a `title` to hire, at
   most 60 characters; a chat whose frozen tools predate that is told the brief's first line is
   the default, and gets it, cut at a word boundary before 48 characters (`tools::title_needed`).
-  `GET /api/sessions/:id/team?window=run|all&after=<cursor>` (`chat/team.rs`, `plans/team-view.md`)
+  `GET /api/sessions/:id/team?window=run|all&after=<cursor>` (`chat/api/team.rs`, `plans/team-view.md`)
   serves a whole tree to the team view: any agent's id gives its root's tree, 404 for another
   account's. It has the tree's board (`agents::Scope::Tree`: no idle cut-off), a `live` mark on
   each agent whose turn runs (since its newest entry; whether it waits for a slot) and the
@@ -1041,7 +1064,7 @@ Config changes its own.
   models can't loop unwatched.
 - **Waking later** (`plans/wake-timers.md`). `wake_after` sets a chat's one timer (`chat_timers`,
   migration 45), and `shell_start` runs a command in the background on the chat's machine
-  (`shell_jobs`, migration 46). When the timer is due (`Chat::run_timers`, `chat/wake.rs`), or the
+  (`shell_jobs`, migration 46). When the timer is due (`Chat::run_timers`, `chat/engine/wake.rs`), or the
   command ends, its message is queued from the chat itself (`from_session_id` its own id) and wakes
   it as a report does, so it is never the user's word: it renews no allowance, the sentinel never
   hears it as the user, and it counts as an unattended turn. A machine reports its jobs in a

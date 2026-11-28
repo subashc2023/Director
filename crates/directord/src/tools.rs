@@ -7,13 +7,13 @@
 //!   its `*_specs` in `specs`, and an icon in the web app's `TOOLSET_ICONS` (icons.ts);
 //! - its spec in its toolset's `*_specs`, in the rows' order;
 //! - an arm in `Tool::parse`, and a valid call in the tests' `valid_arguments`;
-//! - a `Tool` variant if none fits, with its arm in `daemon_tool` (chat/tool_calls.rs). A
+//! - a `Tool` variant if none fits, with its arm in `daemon_tool` (chat/calls/tool_calls.rs). A
 //!   machine's tool goes in `Tool::writes`, `run_tool` and `gate` instead, and in
 //!   `director-machine`;
 //! - its line in docs/manual/tools.md, and its name in the tests' list of every tool.
 //!
-//! If the tools' definitions then outgrow `MOST_DIRECTOR_TOOL_CHARS` (chat/prompt.rs), raise it
-//! in the same change, with the reason.
+//! If the tools' definitions then outgrow `MOST_DIRECTOR_TOOL_CHARS` (chat/engine/prompt.rs),
+//! raise it in the same change, with the reason.
 
 use std::collections::BTreeMap;
 

@@ -4,7 +4,7 @@ import type { Team } from "./bindings/Team";
 import { errorText } from "./load";
 import { mergeTeam } from "./team.ts";
 
-/** Which part of a tree's history the team view shows (`Window` in chat/team.rs). */
+/** Which part of a tree's history the team view shows (`Window` in chat/api/team.rs). */
 export type TeamWindow = "run" | "all";
 
 /** The team as the page has it, and how far its clock is from the daemon's. */
