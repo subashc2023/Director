@@ -562,10 +562,12 @@ fn due_from_row(row: &rusqlite::Row) -> rusqlite::Result<Due> {
     })
 }
 
+/// `late` counts whole seconds: a difference of `julianday` doubles can fall a hair short, so a run
+/// due 95 minutes ago would say 94.
 const DUE_COLUMNS: &str = "id, user_id, team_id, name, budget_nanos, spec, next_run_at, \
                            CAST(strftime('%s', next_run_at) AS INTEGER) AS due, \
-                           CAST((julianday('now') - julianday(next_run_at)) * 1440 AS INTEGER) \
-                               AS late";
+                           (CAST(strftime('%s', 'now') AS INTEGER) - \
+                               CAST(strftime('%s', next_run_at) AS INTEGER)) / 60 AS late";
 
 /// Every schedule due now, each with its next run moved past now, so a run that came due several
 /// times while the server was down runs once. Call it in a transaction, and start the runs after
@@ -884,6 +886,26 @@ mod tests {
             );
             assert!(delete(conn, ann, saved.id)?);
             assert!(insert(conn, ann, &fields(team))?.is_some());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_run_due_n_minutes_ago_is_n_minutes_late_even_read_in_the_same_millisecond() {
+        let db = Db::open_in_memory().unwrap();
+        db.call(|conn| {
+            // One statement reads one 'now', so the due time and the reading share a millisecond.
+            let sql = format!(
+                "SELECT late FROM (SELECT {DUE_COLUMNS} FROM (SELECT 0 AS id, 0 AS user_id,
+                     0 AS team_id, '' AS name, 0 AS budget_nanos, '' AS spec,
+                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-' || ?1 || ' minutes') AS next_run_at))"
+            );
+            for minutes in 0..=1440_i64 {
+                let late: i64 = conn.query_row(&sql, [minutes], |row| row.get(0))?;
+                assert_eq!(late, minutes);
+            }
             Ok(())
         })
         .await
