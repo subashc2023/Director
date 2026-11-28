@@ -4,8 +4,17 @@
     // app/bindings is written by `cargo test`.
     "includes": ["app/**", "test/**", "scripts/**", "*.ts", "!app/bindings"]
   },
-  // Off until the reformat (plans/web-structure.md, step 13).
-  "formatter": { "enabled": false },
+  // The style the code had by hand: two spaces, 120 columns, double quotes, trailing commas.
+  "formatter": { "enabled": true, "indentStyle": "space", "indentWidth": 2, "lineWidth": 120 },
+  "javascript": {
+    "formatter": {
+      "quoteStyle": "double",
+      "jsxQuoteStyle": "double",
+      "trailingCommas": "all",
+      "semicolons": "always",
+      "arrowParentheses": "always"
+    }
+  },
   "assist": { "enabled": false },
   "css": { "linter": { "enabled": false }, "formatter": { "enabled": false } },
   "json": { "linter": { "enabled": false }, "formatter": { "enabled": false } },
