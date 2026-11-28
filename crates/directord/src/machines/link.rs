@@ -1,7 +1,43 @@
 //! A machine's link: the WebSocket it opens to the daemon, what it says first, and the reports it
 //! sends over it.
 
-use super::*;
+use axum::extract::State;
+use axum::extract::ws::Message;
+use axum::extract::ws::WebSocket;
+use axum::extract::ws::WebSocketUpgrade;
+use axum::http::HeaderMap;
+use axum::http::StatusCode;
+use axum::http::header;
+use axum::response::Response;
+use director_machine::folders::SharedFolder;
+use director_machine::harness;
+use director_machine::harness::HarnessKind;
+use director_machine::harness::HarnessReport;
+use director_machine::lock::LockState;
+use director_machine::mcp_servers;
+use director_machine::protocol;
+use director_machine::protocol::Build;
+use director_machine::protocol::FromMachine;
+use director_machine::protocol::McpServer;
+use director_machine::protocol::Offered;
+use director_machine::protocol::Sent;
+use futures_util::stream::SplitSink;
+use futures_util::stream::SplitStream;
+use rusqlite::Connection;
+use rusqlite::params;
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::Machines;
+use super::NOW;
+use crate::auth;
+use crate::db::Db;
+use crate::http::ApiError;
+use crate::providers::NotReady;
+use crate::relay::Link;
+use futures_util::SinkExt;
+use futures_util::StreamExt;
+use rusqlite::OptionalExtension;
 
 /// Most bytes in one message from a machine. An answer is a tool's output (cut to 20,000
 /// characters), a folder listing, a chat's instruction files, or a file read whole as input,
@@ -453,11 +489,40 @@ mod tests {
     use super::*;
     use crate::auth;
     use crate::auth::UserId;
+    use crate::db::Db;
     use crate::http::router;
     use crate::http::test_support::{
         EMAIL, HOST, add_passkey, json_of, send_with, sign_up_as, test_state,
     };
+    use crate::machines::Machines;
+    use crate::machines::list;
+    use crate::machines::remove;
+    use crate::machines::routes;
+    use crate::relay::StreamError;
+    use crate::relay::Streamed;
     use crate::sessions::tests::insert_user;
+    use axum::Extension;
+    use axum::Json;
+    use axum::extract::Path as UrlPath;
+    use axum::extract::State;
+    use axum::http::header;
+    use director_machine::folders::Roots;
+    use director_machine::harness::HarnessReport;
+    use director_machine::jobs::Job;
+    use director_machine::lock::LockState;
+    use director_machine::protocol;
+    use director_machine::protocol::Answer;
+    use director_machine::protocol::FromMachine;
+    use director_machine::protocol::McpServer;
+    use director_machine::protocol::Offered;
+    use director_machine::protocol::Op;
+    use director_machine::protocol::Shared;
+    use futures_util::SinkExt;
+    use futures_util::StreamExt;
+    use rusqlite::params;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::mpsc;
 
     /// On a real socket, with a ping every 100 ms and silence ending a link after 400 ms: a link
     /// opens with what its machine offers, and carries a model call's reply, its body in binary

@@ -9,34 +9,23 @@
 //! `/api/machines/join` takes the join code, and `/api/machines/download/{target}` a login or the
 //! join code.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::body::Body;
-use axum::extract::rejection::PathRejection;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as UrlPath, Query, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::Response;
+use axum::extract::{Path as UrlPath, State};
+use axum::http::StatusCode;
 use axum::routing::{get, patch, post, put};
 use axum::{Extension, Json, Router};
-use director_machine::folders::{FolderListing, Roots, SharedFolder};
-use director_machine::harness::{self, HarnessKind, HarnessReport};
+use director_machine::folders::{Roots, SharedFolder};
+use director_machine::harness::HarnessReport;
 use director_machine::jobs::Job;
-use director_machine::lock::{AccountPasskey, LockState};
-use director_machine::mcp_servers;
-use director_machine::protocol::{
-    self, Answer, Build, FromMachine, Join, Joined, McpServer, Offered, Op, Running, Sent, Shared,
-};
-use futures_util::stream::{SplitSink, SplitStream};
-use futures_util::{SinkExt, StreamExt};
+use director_machine::lock::LockState;
+use director_machine::protocol::{self, Answer, Join, Joined, McpServer, Offered, Op, Shared};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
-use tower_http::services::ServeFile;
 use ts_rs::TS;
-use webauthn_rs::prelude::{PublicKeyCredential, RequestChallengeResponse};
 
 use crate::auth::{self, Caller, UserId};
 use crate::context::MachineFacts;
@@ -44,8 +33,7 @@ use crate::db::Db;
 use crate::http::ApiError;
 use crate::jobs;
 use crate::passkeys;
-use crate::providers::NotReady;
-use crate::relay::{Link, Relay, RelayError, StreamError, Streamed};
+use crate::relay::{Relay, RelayError, StreamError, Streamed};
 use crate::teams;
 
 mod folders;

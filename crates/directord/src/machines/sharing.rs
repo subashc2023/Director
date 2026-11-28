@@ -1,6 +1,24 @@
 //! Sharing a machine's models with a team, and who may run a model on a machine.
 
-use super::*;
+use axum::Extension;
+use axum::Json;
+use axum::extract::Path as UrlPath;
+use axum::extract::State;
+use axum::http::StatusCode;
+use rusqlite::Connection;
+use rusqlite::params;
+use serde::Serialize;
+use std::sync::Arc;
+use ts_rs::TS;
+
+use super::Machines;
+use super::OnMachine;
+use super::find;
+use super::no_such_machine;
+use crate::auth::UserId;
+use crate::http::ApiError;
+use crate::teams;
+use rusqlite::OptionalExtension;
 
 /// `GET /api/teams/:id/machines`: a machine whose models the team's chats may run on because its
 /// owner shares them with the team. Never its folders, lock, OS or model server.
@@ -270,11 +288,15 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::db::Db;
     use crate::http::router;
     use crate::http::test_support::{
         EMAIL, acme_with_invite, as_account, sign_up_as, sign_up_invited, team_id, test_state,
     };
+    use crate::machines::OnMachine;
     use crate::sessions::tests::insert_user;
+    use crate::teams;
+    use rusqlite::params;
 
     /// Who may run a model on a machine: its owner in any team, and others only in a team its
     /// owner shares it with, while the owner may still use that team.

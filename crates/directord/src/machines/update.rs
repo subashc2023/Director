@@ -1,7 +1,38 @@
 //! Updating a machine's program: the builds this server offers, how a machine's compares, and
 //! the update itself.
 
-use super::*;
+use axum::Extension;
+use axum::Json;
+use axum::body::Body;
+use axum::extract::Path as UrlPath;
+use axum::extract::Request;
+use axum::extract::State;
+use axum::extract::rejection::PathRejection;
+use axum::http::HeaderValue;
+use axum::http::StatusCode;
+use axum::http::header;
+use axum::response::Response;
+use director_machine::protocol::Answer;
+use director_machine::protocol::Build;
+use director_machine::protocol::Op;
+use director_machine::protocol::Running;
+use serde::Deserialize;
+use serde::Serialize;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tower_http::services::ServeFile;
+use ts_rs::TS;
+
+use super::Machines;
+use super::lock::locked;
+use super::no_such_machine;
+use super::unavailable;
+use crate::auth::Caller;
+use crate::auth::UserId;
+use crate::http::ApiError;
+use crate::relay::RelayError;
 
 use director_machine::update;
 
@@ -357,7 +388,18 @@ mod tests {
         sign_up_as, signed_in_over, state_offering,
     };
     use crate::http::{PublicUrl, router};
+    use crate::machines::Machine;
+    use crate::machines::Machines;
+    use crate::machines::routes;
     use crate::sessions::tests::insert_user;
+    use director_machine::lock::LockState;
+    use director_machine::protocol::Build;
+    use director_machine::protocol::FromMachine;
+    use futures_util::SinkExt;
+    use rusqlite::params;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     /// A machine's program, by its hello's build, against the builds offered.
     #[test]

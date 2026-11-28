@@ -1,7 +1,31 @@
 //! The folder menu: listing the folders a machine (or this computer) shares, and making a new
 //! one in them.
 
-use super::*;
+use axum::Extension;
+use axum::Json;
+use axum::extract::Path as UrlPath;
+use axum::extract::Query;
+use axum::extract::State;
+use axum::http::StatusCode;
+use director_machine::folders::FolderListing;
+use director_machine::folders::SharedFolder;
+use director_machine::protocol::Answer;
+use director_machine::protocol::Op;
+use serde::Deserialize;
+use serde::Serialize;
+use std::sync::Arc;
+use ts_rs::TS;
+
+use super::FOLDER_TIMEOUT;
+use super::Machines;
+use super::OnMachine;
+use super::lock::locked;
+use super::no_such_machine;
+use super::unanswered_tool;
+use super::unavailable;
+use crate::auth::UserId;
+use crate::http::ApiError;
+use crate::relay::RelayError;
 
 #[derive(Deserialize)]
 pub(super) struct ListQuery {
@@ -164,8 +188,24 @@ mod tests {
     use serde_json::Value;
     use tower::ServiceExt;
 
-    use super::*;
+    use crate::auth::UserId;
+    use crate::db::Db;
+    use crate::machines::FOLDER_TIMEOUT;
+    use crate::machines::Machines;
+    use crate::machines::NO_THIS_COMPUTER;
+    use crate::machines::routes;
     use crate::sessions::tests::insert_user;
+    use axum::Extension;
+    use axum::http::StatusCode;
+    use axum::http::header;
+    use director_machine::folders::Roots;
+    use director_machine::protocol::Answer;
+    use director_machine::protocol::Op;
+    use director_machine::protocol::Shared;
+    use rusqlite::params;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     #[tokio::test]
     async fn the_route_takes_the_path_from_the_query_for_the_operator_alone() {

@@ -1,6 +1,17 @@
 //! Stand-ins for `director-machine` that tests put behind a machine's link.
 
-use super::*;
+use director_machine::folders::Roots;
+use director_machine::folders::SharedFolder;
+use director_machine::protocol;
+use director_machine::protocol::Answer;
+use director_machine::protocol::FromMachine;
+use director_machine::protocol::Offered;
+use director_machine::protocol::Op;
+use director_machine::protocol::Sent;
+use director_machine::protocol::Shared;
+use std::sync::Arc;
+
+use super::Machines;
 
 /// A test's CLI behind `Op::Harness` (`Machines::serve_fake_harness`): from its launch, the lines
 /// written to its input (`None`: closed), and where its own lines go, the run, which ends when it
