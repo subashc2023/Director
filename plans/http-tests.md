@@ -1,6 +1,6 @@
 # http.rs's tests go to the files they test, and machines/ names its imports
 
-Status: proposed 2026-11-27, waiting for approval.
+Status: approved 2026-11-28 as written: the 13 tests go where listed, and part B is in this change.
 
 This is open question 4 of `plans/chat-split.md`, answered "a short plan of its own: each route
 test moves to the file whose routes it tests, with no `lib.rs`". Part B gives `machines/` the
