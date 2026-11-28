@@ -43,6 +43,7 @@ mod providers;
 mod public_limit;
 mod push;
 mod relay;
+mod schedules;
 mod secret;
 mod sentinel;
 mod sentinel_eval;

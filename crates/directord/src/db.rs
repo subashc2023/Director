@@ -1521,6 +1521,40 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE users ADD COLUMN notify_email INTEGER NOT NULL DEFAULT 0
         CHECK (notify_email IN (0, 1));
     ALTER TABLE chat_sessions ADD COLUMN notified TEXT;",
+    // 67: scheduled agents (`plans/scheduled-agents.md`). A schedule is an account's saved
+    // new-chat request (`spec`, JSON: `schedules::Spec`) that starts a chat with the Director on
+    // the days set in `days` (bit 0 Monday to bit 6 Sunday, UTC) at `minute` (of the UTC day),
+    // with `budget_nanos` as that chat's allowance. `next_run_at` is set exactly while it's on.
+    // The last run's outcome and why, failed runs in a row (3 switch it off), and the
+    // `last_run_at` of the failure last told (`notified`). A run's chat names its schedule; it
+    // stays when the schedule goes. Only adds.
+    "CREATE TABLE schedules (
+        id           INTEGER PRIMARY KEY,
+        user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        team_id      INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+        name         TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 80),
+        spec         TEXT NOT NULL CHECK (json_valid(spec) AND json_type(spec) = 'object'),
+        days         INTEGER NOT NULL CHECK (days BETWEEN 1 AND 127),
+        minute       INTEGER NOT NULL CHECK (minute BETWEEN 0 AND 1439),
+        budget_nanos INTEGER NOT NULL CHECK (budget_nanos > 0),
+        enabled      INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+        next_run_at  TEXT,
+        last_run_at  TEXT,
+        last_outcome TEXT CHECK (last_outcome IN ('started', 'skipped', 'failed')),
+        last_reason  TEXT,
+        failures     INTEGER NOT NULL DEFAULT 0 CHECK (failures >= 0),
+        notified     TEXT,
+        created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        CHECK ((next_run_at IS NULL) = (enabled = 0))
+    ) STRICT;
+    CREATE INDEX schedules_by_user ON schedules (user_id);
+    CREATE INDEX schedules_by_team ON schedules (team_id);
+    CREATE INDEX schedules_by_next_run ON schedules (next_run_at)
+        WHERE next_run_at IS NOT NULL;
+    ALTER TABLE chat_sessions ADD COLUMN schedule_id INTEGER
+        REFERENCES schedules(id) ON DELETE SET NULL;
+    CREATE INDEX chat_sessions_by_schedule ON chat_sessions (schedule_id)
+        WHERE schedule_id IS NOT NULL;",
 ];
 
 /// The schema version this build writes: the number of migrations.
@@ -3999,14 +4033,15 @@ mod tests {
                         ELSE parent_id IS NULL END)",
             );
             // Migration 60, which runs after, lifts the archived rule (its own test is below), and
-            // migrations 61 and 66 add the `tasks` and `notified` columns to the end of the
-            // table's SQL.
+            // migrations 61, 66 and 67 add the `tasks`, `notified` and `schedule_id` columns to
+            // the end of the table's SQL; 67 adds an index too.
             let archived =
                 strip("archived_at TEXT CHECK (archived_at IS NULL OR parent_id IS NULL),");
             let end = "parent_idISNULL)))STRICT";
             let tasks = "parent_idISNULL)),tasksTEXTCHECK(tasksISNULLOR(json_valid(tasks)\
-                         ANDjson_type(tasks)='array')),notifiedTEXT)STRICT";
-            let expected: Vec<String> = before
+                         ANDjson_type(tasks)='array')),notifiedTEXT,\
+                         schedule_idINTEGERREFERENCESschedules(id)ONDELETESETNULL)STRICT";
+            let mut expected: Vec<String> = before
                 .iter()
                 .map(|entry| {
                     entry
@@ -4015,6 +4050,12 @@ mod tests {
                         .replace(end, tasks)
                 })
                 .collect();
+            expected.push(
+                "index chat_sessions_by_schedule: CREATEINDEXchat_sessions_by_scheduleON\
+                 chat_sessions(schedule_id)WHEREschedule_idISNOTNULL"
+                    .to_owned(),
+            );
+            expected.sort();
             assert_ne!(expected, before, "the old rule was found");
             assert_eq!(schema_of(conn, "chat_sessions"), expected);
             let roles: Vec<(i64, Option<String>)> = conn
