@@ -144,7 +144,10 @@ function Grid({
   const { view, sessions, setBottomSlot, settings, setSettings, waiting } = useShell();
   // The team page (`routes/team.tsx`) links to the chosen agent's chat; a chat links to its team
   // while its tree has a hire.
-  const onTeam = useLocation().pathname.startsWith("/team/");
+  const { pathname } = useLocation();
+  const onTeam = pathname.startsWith("/team/");
+  // The schedule form shows its pickers by being the open draft, but isn't a new chat.
+  const onAgents = pathname.startsWith("/agents");
   const hasTeam =
     sessions.status === "ready" && view?.session != null && teamRootOf(sessions.data, view.session.id) !== undefined;
   const matches = useMatches();
@@ -181,6 +184,7 @@ function Grid({
             Manager · {project}
           </span>
         )}
+        {shown?.schedule_id != null && <span className="tag">Scheduled</span>}
         {shown && (
           <time
             className="when"
@@ -209,7 +213,7 @@ function Grid({
         <LeftSidebar />
       </aside>
       {leftOpen && <SidebarEdge side="left" />}
-      {view?.session === null && <Backdrop />}
+      {view?.session === null && !onAgents && <Backdrop />}
       <main data-fill={handle.fill ? "" : undefined}>
         <Outlet />
       </main>

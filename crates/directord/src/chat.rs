@@ -32,6 +32,7 @@
 //! imports what it uses by name, and an area offers the others only what it marks
 //! `pub(in crate::chat)`.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -142,8 +143,9 @@ const EVENTS_LIFETIME: Duration = Duration::from_secs(15 * 60);
 /// changed or deleted elsewhere. One query per open tab; `Chat::list_changed` covers turns.
 const SESSIONS_CHECK: Duration = Duration::from_secs(5);
 /// The longest the firing task (`Chat::run_timers`) sleeps before it looks at the timers again,
-/// so a change of the system clock delays a timer by at most this.
-const TIMER_CHECK: Duration = Duration::from_secs(60);
+/// so a change of the system clock delays a timer by at most this. The schedules' task
+/// (`Chat::run_schedules`) too.
+pub(in crate::chat) const TIMER_CHECK: Duration = Duration::from_secs(60);
 
 /// The sessions' turns. One lock guards all turn state, so "is this session busy" and claiming it
 /// are one atomic step, and the lock is never held across an await.
@@ -169,6 +171,10 @@ pub struct Chat {
     /// Told when a timer is set, so the firing task (`run_timers`) looks at the timers again
     /// before it would have.
     timer_set: Notify,
+    /// Told when a schedule is saved, so the schedules' task (`run_schedules`) looks again.
+    schedules_changed: Notify,
+    /// The schedules whose run is starting now, by the loop or Run now: one at a time.
+    starting: Mutex<HashSet<i64>>,
 }
 
 /// What the tools and the turn loop need besides the database and the model.
@@ -222,6 +228,8 @@ impl Chat {
             finished: broadcast::channel(finished::FINISHED_BACKLOG).0,
             streams: Arc::default(),
             timer_set: Notify::new(),
+            schedules_changed: Notify::new(),
+            starting: Mutex::default(),
         }
     }
 

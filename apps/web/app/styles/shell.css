@@ -389,6 +389,41 @@ pre.wiki-text {
   margin-top: var(--space-8);
 }
 
+.schedule-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.schedule-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-5) var(--space-6);
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.schedule-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+}
+
+.schedule-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.schedule-actions {
+  flex-wrap: wrap;
+  margin-top: var(--space-2);
+}
+
 /* What waits for you is the accent's: an ask's card has its edge. */
 .ask-card {
   margin-bottom: var(--space-6);
@@ -980,6 +1015,11 @@ main[data-fill] {
   font-size: var(--text-xs);
 }
 
+/* A schedule's run: a calendar glyph, so its title keeps the room. */
+.nav-scheduled {
+  display: inline-flex;
+}
+
 /* The project a chat you started manages (labels.ts `projectName`): a short tag, cut if long. */
 .nav-project {
   max-width: 8rem;
@@ -1139,4 +1179,34 @@ main[data-fill] {
 
 .menu :is(a, button):hover {
   background: var(--surface-2);
+}
+
+.schedule-form {
+  margin: var(--space-4) 0;
+  padding: var(--space-6);
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.schedule-days {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.schedule-days .row {
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+/* Time and budget: the label above its field, as Name's and Message's are. */
+.schedule-form > div > label {
+  display: block;
+  margin-bottom: var(--space-2);
+}
+
+.schedule-form label.check {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
 }

@@ -76,6 +76,7 @@ pub fn routes() -> Router<Arc<Chat>> {
         .route("/tools", get(list_tools))
         .route("/agents", get(agents_page))
         .route("/prompt", get(prompt_view))
+        .merge(super::schedules::routes())
 }
 
 /// `GET /api/prompt?kind=director|<type>&team=<id>`: what every new chat of that kind is told

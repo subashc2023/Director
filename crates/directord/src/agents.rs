@@ -572,12 +572,13 @@ pub fn board(conn: &Connection, scope: Scope, busy: &HashSet<i64>) -> rusqlite::
     const OLD: &str = "SELECT *, COALESCE(newest, created_at)
                               < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2) AS old FROM";
     let (sql, key, top_level) = match scope {
-        // A chat with the Director that hired no one is just a chat; a manager the user started
-        // is listed from the start, as its project's.
+        // A chat with the Director that hired no one is just a chat, unless a schedule started
+        // it: nobody watched it start. A manager the user started is listed from the start, as
+        // its project's.
         Scope::Account(user) => (
             format!(
                 "{OLD} ({SELECT} WHERE s.user_id = ?1 AND s.role IS NOT NULL
-                   AND (s.parent_id IS NOT NULL OR s.role = 'manager'
+                   AND (s.parent_id IS NOT NULL OR s.role = 'manager' OR s.schedule_id IS NOT NULL
                         OR EXISTS (SELECT 1 FROM chat_sessions c WHERE c.parent_id = s.id)))"
             ),
             user.0,
@@ -1158,20 +1159,30 @@ mod tests {
     }
 
     /// A manager the user started is on the account's board from the start, as its project's,
-    /// though it hired no one; a chat with the Director that hired no one isn't.
+    /// though it hired no one, and so is a schedule's run; a chat with the Director that hired no
+    /// one isn't.
     #[tokio::test]
-    async fn the_board_lists_a_manager_the_user_started_before_it_hires() {
+    async fn the_board_lists_a_manager_the_user_started_and_a_scheduled_run_before_they_hire() {
         let db = crate::db::Db::open_in_memory().unwrap();
         let account = db
             .call(|conn| {
                 let ann = crate::sessions::tests::insert_user(conn, "ann@example.com");
                 insert_agent(conn, 1, ann, None, "manager", "+0 days");
                 insert_agent(conn, 2, ann, None, "foreman", "+0 days");
+                insert_agent(conn, 3, ann, None, "foreman", "+0 days");
+                conn.execute(
+                    "INSERT INTO schedules (id, user_id, team_id, name, spec, days, minute,
+                                            budget_nanos, enabled, next_run_at)
+                     SELECT 1, ?1, team_id, 'Nightly', '{\"text\":\"go\"}', 127, 0, 1, 0, NULL
+                     FROM chat_sessions WHERE id = 3",
+                    [ann.0],
+                )?;
+                conn.execute("UPDATE chat_sessions SET schedule_id = 1 WHERE id = 3", [])?;
                 board(conn, Scope::Account(ann), &HashSet::new())
             })
             .await
             .unwrap();
-        assert_eq!(ids_and_levels(&account), [(1, 0)]);
+        assert_eq!(ids_and_levels(&account), [(3, 0), (1, 0)]);
     }
 
     /// An account's board is every tree whose top hired anyone, depth first with hires oldest

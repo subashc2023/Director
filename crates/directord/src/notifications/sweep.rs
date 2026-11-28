@@ -14,6 +14,7 @@ use super::Notifier;
 use super::send::Urgency;
 use crate::auth::UserId;
 use crate::push::Message;
+use crate::schedules::{self, Failure};
 
 /// The sweep runs this often whatever happens, which is what finds you leaving.
 const EVERY: Duration = Duration::from_secs(30);
@@ -41,8 +42,8 @@ pub struct News {
 }
 
 /// What waits for `user`, as `needs-you.ts` counts it: each ask they hold (`agents::held_asks`),
-/// and each paused agent the board lists (one that hired someone or was hired) with no ask
-/// waiting in it, outside an archived tree.
+/// and each paused agent the board lists (one that hired someone or was hired, or a schedule's
+/// run) with no ask waiting in it, outside an archived tree.
 pub fn waiting(conn: &Connection, user: UserId) -> rusqlite::Result<Waiting> {
     let asks = crate::agents::held_asks(conn, user)?;
     let mut waiting = Waiting::default();
@@ -61,7 +62,7 @@ pub fn waiting(conn: &Connection, user: UserId) -> rusqlite::Result<Waiting> {
             "SELECT id, title, paused FROM chat_sessions s
              WHERE user_id = ?1 AND paused IS NOT NULL AND role IS NOT NULL
                AND awaiting_call_id IS NULL
-               AND (parent_id IS NOT NULL
+               AND (parent_id IS NOT NULL OR schedule_id IS NOT NULL
                     OR EXISTS (SELECT 1 FROM chat_sessions c WHERE c.parent_id = s.id))
              ORDER BY id",
         )?
@@ -149,10 +150,11 @@ impl Notifier {
         away: bool,
         now: Instant,
     ) -> rusqlite::Result<()> {
-        let (waiting, sent) = self
+        let (waiting, sent, failures) = self
             .db
             .call(move |conn| {
                 let waiting = waiting(conn, user)?;
+                let failures = schedules::untold_failures(conn, user)?;
                 let sent: HashMap<i64, String> = conn
                     .prepare_cached(
                         "SELECT id, notified FROM chat_sessions
@@ -173,13 +175,18 @@ impl Notifier {
                         )?;
                     }
                 }
-                Ok((waiting, sent))
+                Ok((waiting, sent, failures))
             })
             .await?;
         if !away {
             return Ok(());
         }
         let mut sends = JoinSet::new();
+        for failure in failures {
+            let me = Arc::clone(&self);
+            let count = waiting.count;
+            sends.spawn(async move { me.send_failure(user, failure, count, now).await });
+        }
         for news in waiting.news {
             if sent.get(&news.session) != Some(&news.key) {
                 let me = Arc::clone(&self);
@@ -205,8 +212,9 @@ impl Notifier {
             url: format!("/chat/{}", news.session),
             count: Some(count),
         };
+        let topic = format!("chat-{}", news.session);
         let sent = self
-            .notify(user, news.session, &message, news.urgency, now)
+            .notify(user, &topic, &message, news.urgency, now)
             .await?;
         if sent.delivered == 0 && sent.failed > 0 {
             return Ok(());
@@ -221,6 +229,40 @@ impl Notifier {
             })
             .await?;
         Ok(())
+    }
+}
+
+impl Notifier {
+    /// A schedule's run that couldn't start, once, linking to the Agents page where schedules
+    /// are. Kept as told unless the push failed for a passing reason on every device.
+    async fn send_failure(
+        &self,
+        user: UserId,
+        failure: Failure,
+        count: i64,
+        now: Instant,
+    ) -> rusqlite::Result<()> {
+        let mut body = format!("Didn't run: {}", failure.reason);
+        if failure.switched_off {
+            body.push_str(". Off after 3 failures");
+        }
+        let message = Message {
+            title: failure.name,
+            body,
+            url: "/agents".to_owned(),
+            count: Some(count),
+        };
+        let topic = format!("schedule-{}", failure.id);
+        let sent = self
+            .notify(user, &topic, &message, Urgency::Normal, now)
+            .await?;
+        if sent.delivered == 0 && sent.failed > 0 {
+            return Ok(());
+        }
+        let (id, at) = (failure.id, failure.at);
+        self.db
+            .call(move |conn| schedules::told(conn, id, &at))
+            .await
     }
 }
 
@@ -377,6 +419,54 @@ mod tests {
         let sent = opened(&got, &key);
         assert_eq!(sent.len(), 1);
         assert_eq!(notified(&db, 2).await.as_deref(), Some("ask:b"));
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_runs_pause_and_a_run_that_didnt_start_are_each_sent_once() {
+        let (db, ada, got, key, notifier) = team().await;
+        db.call(move |conn| {
+            // A run that hired nobody, paused at its budget.
+            insert_agent(conn, 3, ada, None, "foreman");
+            let fields = schedules::Fields {
+                name: "Wiki lint".into(),
+                team: crate::sessions::tests::owner(conn, ada).team.id,
+                days: schedules::EVERY_DAY,
+                minute: 120,
+                budget: crate::money::UsdNanos::from_nanos(1000).unwrap(),
+                enabled: true,
+                spec: schedules::Spec {
+                    text: "go".into(),
+                    ..Default::default()
+                },
+            };
+            let id = schedules::insert(conn, ada, &fields)?.unwrap().id;
+            conn.execute(
+                "UPDATE chat_sessions SET schedule_id = ?1, paused = 'budget' WHERE id = 3",
+                [id],
+            )?;
+            schedules::record(conn, id, schedules::Outcome::Failed, Some("no key"))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        notifier.sweep(Instant::now()).await.unwrap();
+        let mut sent = opened(&got, &key);
+        sent.sort_by(|a, b| a.1.cmp(&b.1));
+        let paused = serde_json::json!({
+            "title": "Agent 3", "body": "Paused: out of budget", "url": "/chat/3", "count": 1
+        });
+        let failed = serde_json::json!({
+            "title": "Wiki lint", "body": "Didn't run: no key", "url": "/agents", "count": 1
+        });
+        assert_eq!(
+            sent,
+            [
+                ("normal".into(), "chat-3".into(), paused),
+                ("normal".into(), "schedule-1".into(), failed)
+            ]
+        );
+        notifier.sweep(Instant::now()).await.unwrap();
+        assert!(opened(&got, &key).is_empty(), "each once");
     }
 
     #[tokio::test]

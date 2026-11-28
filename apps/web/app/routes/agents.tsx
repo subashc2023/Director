@@ -17,6 +17,7 @@ import { StatusDot } from "../status-dot";
 import { Loaded, useAction, useLoad } from "../load";
 import { modelAlias } from "../model-picker";
 import { formatUsd } from "../money";
+import { SchedulesSection } from "../schedules-section";
 import { useShell } from "../shell-state";
 import { WARN_FROM } from "../storage";
 import type { UsableTeam } from "../teams";
@@ -106,6 +107,7 @@ export default function Agents() {
         {board.idle_left_out > 0 && <p className="muted small">{board.idle_left_out} idle for a week, not listed.</p>}
         {board.past_the_cap > 0 && <p className="muted small">{board.past_the_cap} more past the first 200.</p>}
       </section>
+      <SchedulesSection tick={tick} />
       <section>
         <h2>Papercuts</h2>
         {usable.map((team) => (

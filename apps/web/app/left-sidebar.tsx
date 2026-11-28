@@ -1,5 +1,6 @@
 import {
   BookOpen,
+  CalendarClock,
   ChartColumn,
   ChevronRight,
   ChevronUp,
@@ -205,6 +206,11 @@ function ChatRow({ chat: { session, dot }, all, flat, open }: { chat: Chat; all:
           {project !== null && (
             <span className="nav-project" title={`Manager of ${session.folders[0] ?? project}`}>
               {project}
+            </span>
+          )}
+          {session.schedule_id !== null && (
+            <span className="nav-scheduled" title="Scheduled" aria-label="Scheduled">
+              <CalendarClock size={ICON_SIZE.inline} aria-hidden="true" />
             </span>
           )}
           {dot !== null && <StatusDot dot={dot} />}

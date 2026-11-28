@@ -48,6 +48,39 @@ impl Chat {
     }
 }
 
+impl Chat {
+    /// Whether chat `id`, one the user started, still works or waits: the opposite of finished
+    /// (`tell_if_finished`). False once it's deleted, and once Stop or Archive ended it and its
+    /// own turn is over: they leave an ask unanswered and hires' reports queued, which would
+    /// otherwise count as waiting.
+    pub(in crate::chat) async fn still_going(&self, id: i64) -> rusqlite::Result<bool> {
+        let found = self
+            .db
+            .call(move |conn| {
+                let ended: Option<bool> = conn
+                    .query_row(
+                        "SELECT ifnull(paused, '') = 'stopped' OR archived_at IS NOT NULL
+                         FROM chat_sessions WHERE id = ?1",
+                        [id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                Ok(match ended {
+                    None => None,
+                    Some(true) => Some((true, None)),
+                    Some(false) => Some((false, idle_tree(conn, id)?)),
+                })
+            })
+            .await?;
+        Ok(match found {
+            None => false,
+            Some((true, _)) => self.lock().is_busy(id),
+            Some((false, None)) => true,
+            Some((false, Some((_, tree)))) => tree.iter().any(|&id| self.lock().is_busy(id)),
+        })
+    }
+}
+
 /// `id` as `Finished`, with the ids of its whole tree, when it is a chat the user started and
 /// nothing in its tree waits.
 fn idle_tree(conn: &Connection, id: i64) -> rusqlite::Result<Option<(Finished, Vec<i64>)>> {

@@ -335,6 +335,11 @@ impl Chat {
         self.list_changed();
     }
 
+    /// Whether the server is shutting down (`shutdown`), so no turn starts.
+    pub(in crate::chat) fn closing(&self) -> bool {
+        self.lock().closing
+    }
+
     /// Refuses new turns (`ShuttingDown`), stops every running turn as `stop` does, and waits up
     /// to `SHUTDOWN_GRACE` in total for them, and for starts still storing their message, to
     /// end; then aborts the rest. An aborted turn is repaired by the next message in its session.

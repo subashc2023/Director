@@ -9,7 +9,6 @@ import type { LiveUpdate } from "./bindings/LiveUpdate";
 import type { NewChatMessage } from "./bindings/NewChatMessage";
 import type { NewSession } from "./bindings/NewSession";
 import type { NewSessionReply } from "./bindings/NewSessionReply";
-import type { Paused } from "./bindings/Paused";
 import type { QueuedMessage } from "./bindings/QueuedMessage";
 import type { RunAnyway } from "./bindings/RunAnyway";
 import type { SendReply } from "./bindings/SendReply";
@@ -20,7 +19,7 @@ import type { ShowBranch } from "./bindings/ShowBranch";
 import { Composer, useDraftFiles } from "./composer";
 import { errorText } from "./load";
 import { MessageRail } from "./message-rail";
-import { formatUsd } from "./money";
+import { pausedNote } from "./status";
 import { providerReady, useShell, type ChatView, type ConfigPatch, type ToolPolicies } from "./shell-state";
 import { firstRunSteps, type FirstRunStep } from "./first-run";
 import { PasskeyNotes } from "./passkey-notes";
@@ -59,24 +58,6 @@ function parsed<T>(event: MessageEvent<string>): T {
 /** Every agent below session `id`: those it hired, and theirs. */
 function below(sessions: Session[], id: number): Session[] {
   return sessions.filter((s) => s.parent_id === id).flatMap((child) => [child, ...below(sessions, child.id)]);
-}
-
-/** Why a paused agent waits, above its composer. */
-const PAUSED: Record<Paused, string> = {
-  stopped: "Paused: you stopped it. A message resumes it.",
-  unattended: "Paused after 100 turns on its own. A message resumes it.",
-  budget: "Paused: its budget ran short. Raise it in Config, then send a message.",
-};
-
-/**
- * `PAUSED`, except that a chat with the Director (one nobody hired) has an allowance, which your
- * next message renews (budget.rs).
- */
-function pausedNote(paused: Paused, session: Session | null): string {
-  if (paused !== "budget" || session === null || session.parent_id !== null || session.budget === null) {
-    return PAUSED[paused];
-  }
-  return `Paused at its ${formatUsd(session.budget)} allowance for your message. A message resumes it.`;
 }
 
 /**
@@ -146,6 +127,8 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
   const sharedTools = session === null || (session.role !== null && session.parent_id === null);
   const memory = session?.memory ?? draftMemory;
   const saveDirector = director.save;
+  /** The account's limit on turns on their own, for the pause note; the usual one until it has loaded. */
+  const unattendedTurns = director.settings.status === "ready" ? director.settings.data.unattended_turns : null;
 
   // The open chat as the list has it, which is fresher than this page for a turn an agent's
   // message starts, and for a pause made from a chat above it.
@@ -695,7 +678,7 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
       error={error}
       stopLabel={agents.length > 0 ? "Stop all" : "Stop"}
       agentsWorking={agentsWorking}
-      note={paused === null ? null : pausedNote(paused, listedSession ?? session)}
+      note={paused === null ? null : pausedNote(paused, listedSession ?? session, unattendedTurns)}
       timer={timer}
       onCancelTimer={() => void cancelTimer()}
       jobs={jobs}

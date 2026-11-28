@@ -225,6 +225,9 @@ pub struct Session {
     /// whose policy is ask), instead of the user. Set on a chat nobody hired; a hire shows its
     /// chat's.
     pub autopilot: bool,
+    /// The schedule (`GET /api/schedules`) whose run this chat is; `null` for any other chat and
+    /// once that schedule is deleted.
+    pub schedule_id: Option<i64>,
     /// Whether a turn is running in this session.
     pub running: bool,
     /// The timer it set (`wake_after`), until it fires or is cancelled (`DELETE
@@ -570,7 +573,7 @@ fn context_limits(conn: &Connection, user: Option<i64>) -> rusqlite::Result<Cont
 const COLUMNS: &str = "id, title, role, budget_nanos, parent_id, paused, model, hidden_toolsets, \
                        tool_policies, awaiting_call_id, awaiting_with, provider, model_machine_id, effort, \
                        max_output_tokens, folders, machine_id, team_id, created_at, updated_at, \
-                       agent_type, starred_at, archived_at, \
+                       agent_type, starred_at, archived_at, schedule_id, \
                        (WITH RECURSIVE up(id, parent_id) AS ( \
                             SELECT chat_sessions.id, chat_sessions.parent_id \
                             UNION ALL \
@@ -629,6 +632,7 @@ fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
         starred: row.get::<_, Option<String>>("starred_at")?.is_some(),
         archived: row.get::<_, Option<String>>("archived_at")?.is_some(),
         autopilot: row.get("tree_autopilot")?,
+        schedule_id: row.get("schedule_id")?,
         running: false,
         timer: match (row.get("timer_due_at")?, row.get("timer_note")?) {
             (Some(due_at), Some(note)) => Some(Timer { due_at, note }),
@@ -848,6 +852,27 @@ pub fn make_director(conn: &Connection, user: UserId, id: i64) -> rusqlite::Resu
         params![id, user.0, allowance.nanos()],
         session_from_row,
     )
+}
+
+/// Makes session `id`, a chat with the Director just made (`make_director`), schedule
+/// `schedule`'s run, with `budget` as its allowance instead of the account's. `None` when that
+/// schedule is gone.
+pub fn mark_scheduled(
+    conn: &Connection,
+    id: i64,
+    schedule: i64,
+    budget: UsdNanos,
+) -> rusqlite::Result<Option<Session>> {
+    conn.query_row(
+        &format!(
+            "UPDATE chat_sessions SET schedule_id = ?2, budget_nanos = ?3
+             WHERE id = ?1 AND EXISTS (SELECT 1 FROM schedules WHERE id = ?2)
+             RETURNING {COLUMNS}"
+        ),
+        params![id, schedule, budget.nanos()],
+        session_from_row,
+    )
+    .optional()
 }
 
 /// Makes session `id`, just created in the account and team of agent `parent`, an agent of

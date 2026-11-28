@@ -3,6 +3,7 @@ import type { KeyInfo } from "./bindings/KeyInfo";
 import type { Machine } from "./bindings/Machine";
 import type { Paused } from "./bindings/Paused";
 import type { Session } from "./bindings/Session";
+import { formatUsd } from "./money.ts";
 
 /**
  * Statuses as one vocabulary, the same in the chat list, on the Agents page, for machines and for
@@ -21,6 +22,23 @@ export interface Dot {
 
 /** Why an agent paused, in the words its dot and the Agents page use. */
 export const PAUSED: Record<Paused, string> = { stopped: "Stopped", unattended: "Out of turns", budget: "Out of budget" };
+
+/** The turns on their own a chat has before it pauses, until the account's own limit has loaded. */
+const USUAL_TURNS = 100;
+
+/**
+ * Why a paused agent waits, above its composer. `turns` is the account's limit on turns on their
+ * own (`DirectorSettings::unattended_turns`), null while it loads. A chat with the Director (one
+ * nobody hired) has an allowance, which your next message renews (budget.rs).
+ */
+export function pausedNote(paused: Paused, session: Session | null, turns: number | null): string {
+  if (paused === "stopped") return "Paused: you stopped it. A message resumes it.";
+  if (paused === "unattended") return `Paused after ${turns ?? USUAL_TURNS} turns on its own. A message resumes it.`;
+  if (session === null || session.parent_id !== null || session.budget === null) {
+    return "Paused: its budget ran short. Raise it in Config, then send a message.";
+  }
+  return `Paused at its ${formatUsd(session.budget)} allowance for your message. A message resumes it.`;
+}
 
 const WORKING: Dot = { tone: "info", shape: "pulse", label: "Working" };
 export const NEEDS_YOU: Dot = { tone: "accent", shape: "solid", label: "Needs you" };

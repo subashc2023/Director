@@ -38,7 +38,10 @@ that runs on each computer, wired together end to end. They support these featur
   and when a chat you started is done, only while no tab of yours is in use. Safari on a Mac,
   Chrome, Edge and Firefox take them in the browser; an iPhone or iPad (iOS 16.4 or later) needs
   Director on its Home Screen first (Share, Add to Home Screen), then turning them on in that app.
-  With mail set up, they can come by email too, at most one an hour for each chat. Agents file what gets
+  With mail set up, they can come by email too, at most one an hour for each chat. **Schedules**
+  (the Agents page) start a chat with the Director from a saved message on the days and at the
+  time you pick, with a budget for each run: a nightly wiki lint, a weekly report. You hear about
+  each run as about any chat, and about one that couldn't start. Agents file what gets
   in their way as papercuts/ pages in the wiki. Stop on an agent stops and pauses everything below
   it too. Chats can be starred, renamed, archived and deleted; a deleted chat's spend still counts. Agents
   can also search and read the web (search with a Tavily key), run one prompt over many items on a
