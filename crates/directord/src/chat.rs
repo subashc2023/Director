@@ -49,6 +49,7 @@ mod error;
 mod export;
 mod fanout;
 mod finished;
+mod folders;
 mod harness_turn;
 mod hiring;
 mod live;
