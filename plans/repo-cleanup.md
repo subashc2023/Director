@@ -2,7 +2,8 @@
 
 Status: approved 2026-11-25 with every pick as written; done 2026-11-25. Steps 1 to 8 reached
 `main` in pull request #3; step 9, and the terminal fix it led to, on branch
-`terminal-session-kill`. Open question 9 still waits; only Next plans need it.
+`terminal-session-kill`. Open question 9 was answered yes on 2026-11-28, for
+plans/collapse-migrations.md.
 
 You asked why the repo is still on `direct-providers`, and for a cleanup that sets it up for
 success, no holds barred. The 2026-11-19 cleanup (plans/cleanup.md) swept the code; this one is
@@ -320,7 +321,7 @@ One plan each, after CI exists, so each refactor is checked on all three platfor
    (react-router 8 asks for 22.22 or later), and `.node-version` (26, the current LTS) is what CI
    and a new clone use. The Windows PC only has to be at or above the floor.
 9. Is the Debian server's database the only Director database? Collapsing the migrations depends on
-   it.
+   it. Answered 2026-11-28: yes (plans/collapse-migrations.md).
 10. Tag the 17 past deploys too: yes.
 
 ## Progress
