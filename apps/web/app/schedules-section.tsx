@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { api, json } from "./api";
 import type { NewSessionReply } from "./bindings/NewSessionReply";
@@ -9,6 +10,7 @@ import { Loaded, useAction, useLoad } from "./load";
 import { formatUsd } from "./money";
 import { clock, daysLabel, timeUntil, utcToLocal } from "./schedule-time";
 import { useShell } from "./shell-state";
+import { ScheduleEditor } from "./schedule-editor";
 import { Switch } from "./switch";
 
 /**
@@ -18,16 +20,30 @@ import { Switch } from "./switch";
  */
 export function SchedulesSection({ tick }: { tick: number }) {
   const [schedules, reload] = useLoad<Schedule[]>("/schedules", String(tick));
+  /** The form's schedule: "new" for a new one, null while it is closed. */
+  const [editing, setEditing] = useState<Schedule | "new" | null>(null);
   return (
     <section>
       <h2>Schedules</h2>
+      {editing === null && (
+        <button type="button" onClick={() => setEditing("new")}>
+          New schedule
+        </button>
+      )}
+      {editing === "new" && <ScheduleEditor schedule={null} done={() => setEditing(null)} saved={reload} />}
       <Loaded what="the schedules" state={schedules} retry={reload} />
       {schedules.status === "ready" && schedules.data.length === 0 && <p className="muted">No schedules yet.</p>}
       {schedules.status === "ready" && schedules.data.length > 0 && (
         <ul className="schedule-list">
-          {schedules.data.map((schedule) => (
-            <ScheduleRow key={schedule.id} schedule={schedule} changed={reload} />
-          ))}
+          {schedules.data.map((schedule) =>
+            editing !== null && editing !== "new" && editing.id === schedule.id ? (
+              <li key={schedule.id}>
+                <ScheduleEditor schedule={schedule} done={() => setEditing(null)} saved={reload} />
+              </li>
+            ) : (
+              <ScheduleRow key={schedule.id} schedule={schedule} changed={reload} edit={() => setEditing(schedule)} />
+            ),
+          )}
         </ul>
       )}
     </section>
@@ -61,7 +77,7 @@ function LastRun({ schedule }: { schedule: Schedule }) {
   );
 }
 
-function ScheduleRow({ schedule, changed }: { schedule: Schedule; changed: () => void }) {
+function ScheduleRow({ schedule, changed, edit }: { schedule: Schedule; changed: () => void; edit: () => void }) {
   const navigate = useNavigate();
   const { refreshSessions } = useShell();
   const action = useAction(changed);
@@ -116,6 +132,9 @@ function ScheduleRow({ schedule, changed }: { schedule: Schedule; changed: () =>
       <div className="row schedule-actions">
         <button type="button" disabled={action.pending} onClick={() => void runNow()}>
           Run now
+        </button>
+        <button type="button" disabled={action.pending} onClick={edit}>
+          Edit
         </button>
         <button type="button" className="danger" disabled={action.pending} onClick={() => void remove()}>
           Delete

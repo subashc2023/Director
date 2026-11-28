@@ -1175,3 +1175,27 @@ main[data-fill] {
 .menu :is(a, button):hover {
   background: var(--surface-2);
 }
+
+.schedule-form {
+  margin: var(--space-4) 0;
+  padding: var(--space-6);
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.schedule-days {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.schedule-days .row {
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.schedule-form label.check {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
