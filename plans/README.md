@@ -47,7 +47,7 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [model-picker](model-picker.md) | done | ARCHITECTURE: Providers and models (pins), The web app |
 | [model-picking](model-picking.md) | done | ARCHITECTURE: Tools and approvals (the `models` toolset) |
 | [model-visibility](model-visibility.md) | done | ARCHITECTURE: Providers and models |
-| [notifications](notifications.md) | active: steps 1 to 7 built 2026-11-27 on branch `notifications`; real delivery not tried | ARCHITECTURE: Notifications; README; hosting |
+| [notifications](notifications.md) | done; deployed as director-0.1.0-d17acb7a1f; a test push reached the Mac and the iPhone | ARCHITECTURE: Notifications; README; hosting |
 | [openai-responses](openai-responses.md) | done | ARCHITECTURE: Providers and models |
 | [openrouter-supply](openrouter-supply.md) | done; the cleanup run cut it to a balance and key panel in Settings → Providers | ARCHITECTURE: Providers and models |
 | [organizations-and-machines](organizations-and-machines.md) | done | ARCHITECTURE: Accounts, orgs, teams, keys; Machines; docs/hosting.md; docs/machines.md |
