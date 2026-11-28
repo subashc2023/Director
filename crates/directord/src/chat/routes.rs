@@ -15,10 +15,10 @@ use serde::Deserialize;
 
 use super::error::SessionError;
 use super::export::NextRequest;
-use super::live::{OpenStream, SessionsFollow};
 use super::messages::{
     CompactRequest, Decision, NewChatMessage, Outgoing, RunAnyway, SendReply, ShowBranch,
 };
+use super::streams::{OpenStream, SessionsFollow};
 use super::team::{TeamStreamQuery, get_team};
 use crate::agents;
 use crate::auth::UserId;

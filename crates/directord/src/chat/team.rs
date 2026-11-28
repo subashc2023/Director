@@ -15,7 +15,7 @@ use tokio::sync::watch;
 use ts_rs::TS;
 
 use super::error::SessionError;
-use super::live::OpenStream;
+use super::streams::OpenStream;
 use crate::agents;
 use crate::auth::UserId;
 use crate::chat::{Chat, EVENTS_CHECK, SESSIONS_CHECK};

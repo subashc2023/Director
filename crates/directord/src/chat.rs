@@ -59,6 +59,7 @@ mod prompt_view;
 mod routes;
 mod settings;
 mod slots;
+mod streams;
 mod team;
 #[cfg(test)]
 mod test_support;
