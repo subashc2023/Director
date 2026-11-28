@@ -20,27 +20,27 @@ const EMAIL_GAP: Duration = Duration::from_secs(60 * 60);
 const SUBJECT_CHARS: usize = 120;
 
 impl Notifier {
-    /// `message`, about `session`, to each of `user`'s devices, and by email when they asked.
+    /// `message`, about `topic` (`chat-<id>` or `schedule-<id>`), to each of `user`'s devices,
+    /// and by email when they asked.
     pub(super) async fn notify(
         &self,
         user: UserId,
-        session: i64,
+        topic: &str,
         message: &Message,
         urgency: Urgency,
         now: Instant,
     ) -> rusqlite::Result<Sent> {
-        let topic = format!("chat-{session}");
-        let sent = self.push(user, None, message, urgency, &topic).await?;
-        self.email(user, session, message, now).await?;
+        let sent = self.push(user, None, message, urgency, topic).await?;
+        self.email(user, topic, message, now).await?;
         Ok(sent)
     }
 
     /// `message` by email, when this server sends mail, the account turned email on, and its
-    /// chat wasn't emailed about in the last hour. A failure is logged (`Mailer::send`).
+    /// topic wasn't emailed about in the last hour. A failure is logged (`Mailer::send`).
     async fn email(
         &self,
         user: UserId,
-        session: i64,
+        topic: &str,
         message: &Message,
         now: Instant,
     ) -> rusqlite::Result<()> {
@@ -66,10 +66,10 @@ impl Notifier {
                 .lock()
                 .unwrap_or_else(|_| exit_on_poison("the emailed chats"));
             emailed.retain(|_, at| now.saturating_duration_since(*at) < EMAIL_GAP);
-            if emailed.contains_key(&session) {
+            if emailed.contains_key(topic) {
                 return Ok(());
             }
-            emailed.insert(session, now);
+            emailed.insert(topic.to_owned(), now);
         }
         let subject = push::cut(
             &format!("{}: {}", message.title, message.body),
@@ -153,7 +153,8 @@ impl Notifier {
             url: format!("/chat/{}", finished.session),
             count: Some(waiting),
         };
-        self.notify(user, finished.session, &message, Urgency::Normal, now)
+        let topic = format!("chat-{}", finished.session);
+        self.notify(user, &topic, &message, Urgency::Normal, now)
             .await?;
         Ok(())
     }

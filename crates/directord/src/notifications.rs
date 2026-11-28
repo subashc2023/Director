@@ -41,8 +41,8 @@ pub struct Notifier {
     subject: String,
     /// How this server sends mail, when it does, for the email setting.
     mailer: Option<Mailer>,
-    /// When each chat was last emailed about: at most once an hour.
-    emailed: Mutex<HashMap<i64, Instant>>,
+    /// When each chat or schedule was last emailed about, by push topic: at most once an hour.
+    emailed: Mutex<HashMap<String, Instant>>,
     /// Held to `web_fetch`'s guard (`web::guarded_client`).
     client: reqwest::Client,
     /// Pushes to loopback over http, in a test.
