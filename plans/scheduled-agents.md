@@ -1,6 +1,7 @@
 # Scheduled agents: a saved message that starts a chat on a schedule
 
-Status: approved 2026-11-28 with every pick as written.
+Status: approved 2026-11-28 with every pick as written; built 2026-11-28 on branch `scheduled-agents`,
+not merged or deployed (schema 66 to 67 needs a deploy).
 
 Every plan since wake timers has deferred this: "a recurring run needs a budget of its own and a
 schedule editor" (`plans/wake-timers.md:423`, `plans/cleanup.md:499`). Notifications are in, so a
@@ -261,3 +262,31 @@ Each step is one or two commits of about 200 lines, with its tests.
   - the first line passing 20,000 characters;
   - a failure repeating every night;
   - the SQL-text test and the editor's form.
+- 2026-11-28: built in 14 commits on `scheduled-agents` (server 5, web 6, docs 1, plan 2). Where it
+  differs from the design above:
+  - **Columns.** Besides `last_outcome` (`started`, `skipped`, `failed`) the table has
+    `last_reason` and `failures` (in a row). A new failure clears `notified`, which the sweep sets
+    once it's told; a timestamp mark could miss a second failure in the same millisecond.
+  - **A third place holds the pause rule.** The Agents board (`agents::board`) lists a run from the
+    start too, or a run that paused alone would push and count without showing under Needs you.
+  - **Shutdown.** The loop starts nothing once the server is closing, so a due run stays due. If the
+    shutdown refuses a run after its chat was made, that chat is deleted and `next_run_at` goes back.
+  - **Run now** records a start, not a refusal: its refusal is the route's answer. It works on a
+    schedule that's off and doesn't move the next run.
+  - **Saving** checks the provider, model, reply limit, team, the model's machine, the key and the
+    folders' machine; not the folders, which need that machine online.
+  - **Tests** call the loop's step (`start_due`) on schedules made due in the database, as the
+    timers' tests do, rather than on tokio's paused clock.
+  - **Web.** The editor's pickers read the shell's open chat view, so the editor publishes a draft
+    view while it's open; the right rail and the new-chat backdrop ignore it on the Agents page. A
+    run is marked in the chat list with a calendar glyph, and in the chat's header with a tag.
+- 2026-11-28: the local trial (port 7791, its own data folder, a stand-in model on the `ollama`
+  provider) passed all four:
+  - a schedule two minutes ahead ran at 06:00:00, titled "Nightly check, 28 Nov", with its $0.50
+    budget and the first line, and its next run moved to the next day;
+  - Run now while that run waited on a timer was a 409, and a run due then was skipped ("the last
+    run was still going") with no second chat;
+  - a run on a machine that wasn't linked failed with "qa-laptop is offline; …", recorded, with no
+    chat left behind; the push itself wasn't seen (no device locally; the sweep's test covers it);
+  - a restart over a run due 30 minutes before started it once, "30 min late".
+  The Schedules section and the editor were checked in the built-in browser (Chromium), not Safari.
