@@ -44,7 +44,12 @@ test("a card for each Director chat and manager, its hires as rows; what needs y
     // Its hirer isn't listed (past the cap): a card of its own.
     agent(7, { hired_by: 99, level: 1 }),
   ];
-  const shown = cards(board).map((card) => [card.agent.id, card.hires.map((hire) => hire.id), card.project, card.needsYou]);
+  const shown = cards(board).map((card) => [
+    card.agent.id,
+    card.hires.map((hire) => hire.id),
+    card.project,
+    card.needsYou,
+  ]);
   assert.deepEqual(shown, [
     [5, [6], "C:\\p", true],
     [1, [2, 4], null, false],

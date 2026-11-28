@@ -50,7 +50,11 @@ export function LeftToggle() {
       aria-controls="left-sidebar"
       onClick={() => (leftOpen ? setPrefs({ leftOpen: false }) : openLeft())}
     >
-      {leftOpen ? <PanelLeftClose size={ICON_SIZE.bar} aria-hidden="true" /> : <PanelLeftOpen size={ICON_SIZE.bar} aria-hidden="true" />}
+      {leftOpen ? (
+        <PanelLeftClose size={ICON_SIZE.bar} aria-hidden="true" />
+      ) : (
+        <PanelLeftOpen size={ICON_SIZE.bar} aria-hidden="true" />
+      )}
     </button>
   );
 }
@@ -129,26 +133,25 @@ function ChatList() {
         ))}
       </ul>
     );
-    shown =
-      all.every((s) => s.parent_id !== null) ? (
-        <p className="muted">No chats yet.</p>
-      ) : (
-        <>
-          {groups.starred.length > 0 && group("starred", "Starred", 0, list(groups.starred, true))}
-          {groups.director.length > 0 && group("director", "Director", 0, list(groups.director, false))}
-          {groups.machines.map((machine) =>
-            group(
-              machine.key,
-              machine.name,
-              0,
-              machine.projects.map((project) =>
-                group(project.key, project.label, 1, list(project.chats, false), project.path),
-              ),
+    shown = all.every((s) => s.parent_id !== null) ? (
+      <p className="muted">No chats yet.</p>
+    ) : (
+      <>
+        {groups.starred.length > 0 && group("starred", "Starred", 0, list(groups.starred, true))}
+        {groups.director.length > 0 && group("director", "Director", 0, list(groups.director, false))}
+        {groups.machines.map((machine) =>
+          group(
+            machine.key,
+            machine.name,
+            0,
+            machine.projects.map((project) =>
+              group(project.key, project.label, 1, list(project.chats, false), project.path),
             ),
-          )}
-          {groups.archived.length > 0 && group("archived", "Archived", 0, list(groups.archived, true))}
-        </>
-      );
+          ),
+        )}
+        {groups.archived.length > 0 && group("archived", "Archived", 0, list(groups.archived, true))}
+      </>
+    );
   }
   return (
     <>
@@ -197,7 +200,17 @@ function Group({
 }
 
 /** One chat you started: its dot sums up its tree, then its model; its menu is beside it. `open`: it, or an agent under it, is open. */
-function ChatRow({ chat: { session, dot }, all, flat, open }: { chat: Chat; all: Session[]; flat: boolean; open: boolean }) {
+function ChatRow({
+  chat: { session, dot },
+  all,
+  flat,
+  open,
+}: {
+  chat: Chat;
+  all: Session[];
+  flat: boolean;
+  open: boolean;
+}) {
   const project = flat ? projectName(session) : null;
   return (
     <li className="nav-row">

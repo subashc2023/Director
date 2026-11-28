@@ -276,7 +276,15 @@ function ToolRow({
   const tone = result === null ? "" : result.is_error ? " error" : " ok";
   // A running call is `info` and a failed one red; one that worked is plain or green (the toolStyle preference).
   const outcome =
-    result !== null ? (result.is_error ? " failed" : " ok") : asking ? " asking" : approval === null && running ? " running" : "";
+    result !== null
+      ? result.is_error
+        ? " failed"
+        : " ok"
+      : asking
+        ? " asking"
+        : approval === null && running
+          ? " running"
+          : "";
   return (
     <div className={`call${outcome}${whole ? " whole" : ""}`}>
       <div className="call-line">

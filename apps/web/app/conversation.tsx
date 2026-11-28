@@ -20,7 +20,16 @@ import { errorText } from "./load";
 import { MessageRail } from "./message-rail";
 import { useSessionEvents } from "./session-events";
 import { pausedNote } from "./status";
-import { providerReady, useOpenChat, useChatList, useCatalogs, usePage, type ChatView, type ConfigPatch, type ToolPolicies } from "./shell-state";
+import {
+  providerReady,
+  useOpenChat,
+  useChatList,
+  useCatalogs,
+  usePage,
+  type ChatView,
+  type ConfigPatch,
+  type ToolPolicies,
+} from "./shell-state";
 import { firstRunSteps, type FirstRunStep } from "./first-run";
 import { PasskeyNotes } from "./passkey-notes";
 import { PhoneNudge } from "./phone-nudge";
@@ -223,7 +232,13 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
         return;
       }
       setConfigError(null);
-      const update: SessionUpdate = { model: null, hidden_toolsets: null, tool_policies: null, provider: null, autopilot: on };
+      const update: SessionUpdate = {
+        model: null,
+        hidden_toolsets: null,
+        tool_policies: null,
+        provider: null,
+        autopilot: on,
+      };
       try {
         setSession(await api<Session>(`/sessions/${sessionId}`, json("PATCH", update)));
         refreshSessions();
@@ -264,7 +279,8 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
   // may still use it, else in its personal team (listed first).
   const usable = teams.status === "ready" ? teams.data : null;
   const newest = sessions.status === "ready" ? sessions.data[0]?.team_id : undefined;
-  const fallback = usable === null ? null : (usable.find((team) => team.id === newest) ?? usable[0] ?? null)?.id ?? null;
+  const fallback =
+    usable === null ? null : ((usable.find((team) => team.id === newest) ?? usable[0] ?? null)?.id ?? null);
   const teamId = session !== null ? session.team_id : (draft.teamId ?? fallback);
   const view = useMemo<ChatView>(
     () => ({

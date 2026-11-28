@@ -140,4 +140,3 @@ export function SettingsDialog({
     </dialog>
   );
 }
-

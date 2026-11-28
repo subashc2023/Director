@@ -61,10 +61,7 @@ export function useDraftFiles() {
     }
   }, []);
   const remove = useCallback((key: number) => setFiles((current) => current.filter((f) => f.key !== key)), []);
-  const drop = useCallback(
-    (keys: number[]) => setFiles((current) => current.filter((f) => !keys.includes(f.key))),
-    [],
-  );
+  const drop = useCallback((keys: number[]) => setFiles((current) => current.filter((f) => !keys.includes(f.key))), []);
   return { files, attach, remove, drop };
 }
 

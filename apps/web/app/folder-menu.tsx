@@ -475,7 +475,8 @@ export function FolderMenu({ view }: { view: ChatView }) {
                 </button>
                 {homeError !== null && (
                   <p className="menu-note error">
-                    Couldn't open {machineName === null ? "your home folder" : `a folder on ${machineName}`}: {homeError}
+                    Couldn't open {machineName === null ? "your home folder" : `a folder on ${machineName}`}:{" "}
+                    {homeError}
                   </p>
                 )}
               </>

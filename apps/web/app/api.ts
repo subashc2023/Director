@@ -27,11 +27,7 @@ export class ApiError extends Error {
  * machine has done something long (an update). A 401 (no valid login) also sends the page to
  * /signin; the `/auth/*` calls are exempt, since there a 401 means "wrong email or password".
  */
-export async function api<T>(
-  path: string,
-  init: RequestInit = {},
-  timeoutMs: number = TIMEOUT_MS,
-): Promise<T> {
+export async function api<T>(path: string, init: RequestInit = {}, timeoutMs: number = TIMEOUT_MS): Promise<T> {
   let res: Response;
   try {
     res = await fetch(`/api${path}`, {
@@ -90,10 +86,5 @@ async function errorMessage(res: Response): Promise<string> {
 }
 
 function isApiErrorBody(value: unknown): value is ApiErrorBody {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    "error" in value &&
-    typeof value.error === "string"
-  );
+  return typeof value === "object" && value !== null && "error" in value && typeof value.error === "string";
 }

@@ -6,7 +6,10 @@ import { promptHref, sizeLine, sizeOf, writer } from "../app/prompt-view.ts";
 test("the footer rounds tokens to the hundred and counts four characters to one", () => {
   const view = { fixed: { chars: 3000 }, yours: { chars: 4600 }, tool_chars: 28_400 };
   assert.equal(sizeLine(view), "≈ 1,900 tokens before tools; tools ≈ 7,100");
-  assert.equal(sizeLine({ fixed: { chars: 200 }, yours: { chars: 0 }, tool_chars: 0 }), "≈ 50 tokens before tools; tools ≈ 0");
+  assert.equal(
+    sizeLine({ fixed: { chars: 200 }, yours: { chars: 0 }, tool_chars: 0 }),
+    "≈ 50 tokens before tools; tools ≈ 0",
+  );
 });
 
 test("agents and soul are yours, the other notes the Director's", () => {

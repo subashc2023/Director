@@ -8,7 +8,13 @@ import { fakeTimers } from "./support/time";
 
 /** A team of tree `root` whose events are just ids: what the merge looks at. */
 const team = (root: number, events: number[]) =>
-  ({ root, window_start: "2026-11-28T10:00:00Z", events: events.map((id) => ({ id })), left_out: 0, now: "2026-11-28T10:05:00Z" }) as unknown as Team;
+  ({
+    root,
+    window_start: "2026-11-28T10:00:00Z",
+    events: events.map((id) => ({ id })),
+    left_out: 0,
+    now: "2026-11-28T10:05:00Z",
+  }) as unknown as Team;
 const ids = (state: TeamState | null) => state?.team.events.map((event) => (event as unknown as { id: number }).id);
 
 beforeEach(fakeEventSource);

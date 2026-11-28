@@ -43,7 +43,11 @@ export function RightCorner() {
         aria-controls="right-sidebar"
         onClick={() => (rightOpen ? setPrefs({ rightOpen: false }) : openRight(rightTab))}
       >
-        {rightOpen ? <PanelRightClose size={ICON_SIZE.bar} aria-hidden="true" /> : <PanelRightOpen size={ICON_SIZE.bar} aria-hidden="true" />}
+        {rightOpen ? (
+          <PanelRightClose size={ICON_SIZE.bar} aria-hidden="true" />
+        ) : (
+          <PanelRightOpen size={ICON_SIZE.bar} aria-hidden="true" />
+        )}
       </button>
     </>
   );

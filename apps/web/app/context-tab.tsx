@@ -102,15 +102,7 @@ function callTokens(count: number | null): string {
  * (`meterRows`) and a table, then where the conversation compacts and a button to do it now. A
  * row the context hasn't reached is drawn as a thin line.
  */
-function Window({
-  context,
-  running,
-  onCompact,
-}: {
-  context: SessionContext;
-  running: boolean;
-  onCompact: () => void;
-}) {
+function Window({ context, running, onCompact }: { context: SessionContext; running: boolean; onCompact: () => void }) {
   const usage = contextUsage(context);
   const rows: { key: string; label: string; tokens: number }[] = [
     { key: "system", label: "System prompt", tokens: context.system_prompt_tokens },

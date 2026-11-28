@@ -165,7 +165,13 @@ export async function readFile(file: File): Promise<ReadFile> {
   if (kind === null || problem !== null) return { kind, bytes: bytes.length, data: "", preview: null, problem };
   const type = imageType(kind);
   const url = await dataUrl(new Blob([bytes], { type: type ?? "application/octet-stream" }));
-  return { kind, bytes: bytes.length, data: url.slice(url.indexOf(",") + 1), preview: type === null ? null : url, problem };
+  return {
+    kind,
+    bytes: bytes.length,
+    data: url.slice(url.indexOf(",") + 1),
+    preview: type === null ? null : url,
+    problem,
+  };
 }
 
 /** `image`, of `kind`, scaled down to `scaledSize` in its own type; null when it needn't be. */

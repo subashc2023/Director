@@ -76,7 +76,13 @@ export function ChatMenu({ chat, all }: { chat: Session; all: Session[] }) {
     }
   }
   const mark = (fields: Pick<SessionUpdate, "starred" | "archived" | "title">) => {
-    const update: SessionUpdate = { model: null, hidden_toolsets: null, tool_policies: null, provider: null, ...fields };
+    const update: SessionUpdate = {
+      model: null,
+      hidden_toolsets: null,
+      tool_policies: null,
+      provider: null,
+      ...fields,
+    };
     return act(() => api<Session>(`/sessions/${chat.id}`, json("PATCH", update)));
   };
   // Each closes the menu first, which puts focus back on its button, where the dialog returns it.
@@ -106,7 +112,11 @@ export function ChatMenu({ chat, all }: { chat: Session; all: Session[] }) {
       <div id={id} popover="auto" ref={menu} className="menu anchored" role="group" aria-label="Chat menu">
         {yours && (
           <button type="button" onClick={() => void mark({ starred: !chat.starred })}>
-            {chat.starred ? <StarOff size={ICON_SIZE.menu} aria-hidden="true" /> : <Star size={ICON_SIZE.menu} aria-hidden="true" />}
+            {chat.starred ? (
+              <StarOff size={ICON_SIZE.menu} aria-hidden="true" />
+            ) : (
+              <Star size={ICON_SIZE.menu} aria-hidden="true" />
+            )}
             {chat.starred ? "Unstar" : "Star"}
           </button>
         )}

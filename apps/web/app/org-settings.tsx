@@ -91,7 +91,14 @@ function NameForm({
   return (
     <form className="stack" onSubmit={save}>
       <div className="row">
-        <input name="name" aria-label={label} placeholder={label} defaultValue={initial} maxLength={NAME_MAX} required />
+        <input
+          name="name"
+          aria-label={label}
+          placeholder={label}
+          defaultValue={initial}
+          maxLength={NAME_MAX}
+          required
+        />
         <button type="submit" disabled={action.pending}>
           {submit}
         </button>
@@ -153,13 +160,7 @@ function OrgSection({ org, me, onChange }: { org: Org; me: number; onChange: () 
           </thead>
           <tbody>
             {org.members.map((member) => (
-              <MemberRow
-                key={member.user_id}
-                org={org}
-                member={member}
-                me={me}
-                onChange={onChange}
-              />
+              <MemberRow key={member.user_id} org={org} member={member} me={me} onChange={onChange} />
             ))}
           </tbody>
         </table>
@@ -433,7 +434,8 @@ function Invites({ org }: { org: Org }) {
           <legend>Teams</legend>
           {org.teams.map((team) => (
             <label key={team.id}>
-              <input type="checkbox" name="team" value={team.id} defaultChecked={team.name === "Everyone"} /> {team.name}
+              <input type="checkbox" name="team" value={team.id} defaultChecked={team.name === "Everyone"} />{" "}
+              {team.name}
             </label>
           ))}
         </fieldset>

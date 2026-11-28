@@ -65,7 +65,6 @@ async function updateProgram(machine: Machine): Promise<boolean> {
   throw new Error(`${machine.name} didn't come back on the new build within a minute`);
 }
 
-
 /**
  * Settings → Machines: the computers running `director-machine` whose folders chats can work in,
  * whether each is online and offers models, whether it runs the server's own build of the
@@ -213,7 +212,13 @@ function MachineRow({
     <tr>
       <td>
         <form className="row" onSubmit={(event) => void rename(event)}>
-          <input name="name" aria-label={`Name of ${machine.name}`} defaultValue={machine.name} maxLength={100} required />
+          <input
+            name="name"
+            aria-label={`Name of ${machine.name}`}
+            defaultValue={machine.name}
+            maxLength={100}
+            required
+          />
           <button type="submit" disabled={pending}>
             Rename
           </button>
@@ -243,9 +248,7 @@ function MachineRow({
         </span>
         {machine.online && machine.lock.state !== "off" && (
           <div className="row">
-            <span>
-              {machine.lock.state === "locked" ? "Locked" : `Unlocked · ${timeLeft(machine.lock.for_secs)}`}
-            </span>
+            <span>{machine.lock.state === "locked" ? "Locked" : `Unlocked · ${timeLeft(machine.lock.for_secs)}`}</span>
             <LockButton machine={machine} onChange={onChange} />
           </div>
         )}
@@ -346,7 +349,9 @@ function ModelTeams({ machine, onChange }: { machine: Machine; onChange: () => v
   if (choices.length === 0 || !(machine.offers_models || shared)) return null;
 
   function toggle(team: number, share: boolean) {
-    void action.run(() => api<void>(`/machines/${machine.id}/model-teams/${team}`, { method: share ? "PUT" : "DELETE" }));
+    void action.run(() =>
+      api<void>(`/machines/${machine.id}/model-teams/${team}`, { method: share ? "PUT" : "DELETE" }),
+    );
   }
 
   return (
@@ -396,14 +401,14 @@ function JoinCommand({ downloads }: { downloads: DownloadTarget[] }) {
     <div className="stack">
       {downloads.length === 0 ? (
         <p className="muted small">
-          Get <code>director-machine</code> from whoever runs this server. On the computer, run the join command,
-          then <code>director-machine run</code>. Run it alone to list its other commands.
+          Get <code>director-machine</code> from whoever runs this server. On the computer, run the join command, then{" "}
+          <code>director-machine run</code>. Run it alone to list its other commands.
         </p>
       ) : (
         <>
           <p className="muted small">
-            On the computer, run the join command, then the program with <code>run</code>. Run alone, it lists its
-            other commands.
+            On the computer, run the join command, then the program with <code>run</code>. Run alone, it lists its other
+            commands.
           </p>
           <div className="row small">
             <span>Download</span>

@@ -128,7 +128,12 @@ export function PageEditor({
             void save(editing);
           }}
         >
-          <textarea aria-label={`${path}'s text`} rows={20} value={editing} onChange={(event) => setDraft(event.target.value)} />
+          <textarea
+            aria-label={`${path}'s text`}
+            rows={20}
+            value={editing}
+            onChange={(event) => setDraft(event.target.value)}
+          />
           <div className="row">
             <button type="submit">Save</button>
             {current !== null && (
@@ -152,12 +157,20 @@ function History({ url }: { url: string }) {
     <ol className="wiki-history" aria-label="History">
       {revisions.data.revisions.map((done) => (
         <li key={done.revision}>
-          <button type="button" className="link" onClick={() => setShown(shown === done.revision ? null : done.revision)}>
+          <button
+            type="button"
+            className="link"
+            onClick={() => setShown(shown === done.revision ? null : done.revision)}
+          >
             Revision {done.revision}
           </button>{" "}
           {done.text === null ? "deleted by" : "by"}{" "}
-          {done.agent === null ? (done.by ?? "someone gone") : <Link to={`/chat/${done.agent}`}>{done.by ?? `agent #${done.agent}`}</Link>},{" "}
-          {formatDateTime(done.created_at)}
+          {done.agent === null ? (
+            (done.by ?? "someone gone")
+          ) : (
+            <Link to={`/chat/${done.agent}`}>{done.by ?? `agent #${done.agent}`}</Link>
+          )}
+          , {formatDateTime(done.created_at)}
           {shown === done.revision && done.text !== null && <pre className="wiki-text">{done.text}</pre>}
         </li>
       ))}

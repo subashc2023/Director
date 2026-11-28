@@ -18,8 +18,7 @@ const POLICIES: { id: Policy; label: string }[] = [
 export function useToolsets(view: ChatView): Loadable<ToolsetInfo[]> {
   const { tools, machines } = useCatalogs();
   if (tools.status !== "ready") return tools;
-  const machine =
-    machines.status === "ready" ? machines.data.machines.find((m) => m.id === view.machineId) : undefined;
+  const machine = machines.status === "ready" ? machines.data.machines.find((m) => m.id === view.machineId) : undefined;
   const mcp: ToolsetInfo[] = (machine?.mcp ?? [])
     .filter((server) => server.tools.length > 0)
     .map((server) => ({
@@ -115,11 +114,7 @@ export function ToolsTab({ view }: { view: ChatView }) {
                   hidden.has(toolset.id) && <span className="tag">hidden</span>
                 )}
               </Switch>
-              <PolicyPicker
-                label={toolset.label}
-                value={shared(names)}
-                onChange={(p) => setPolicy(names, p)}
-              />
+              <PolicyPicker label={toolset.label} value={shared(names)} onChange={(p) => setPolicy(names, p)} />
             </div>
             <ul className="tool-list">
               {toolset.tools.map((tool) => (
@@ -127,7 +122,11 @@ export function ToolsTab({ view }: { view: ChatView }) {
                   <div className="tool-head">
                     <span className="switch-label tool-name">
                       <span className="tool-kind" title={tool.writes ? "Writes" : "Reads"}>
-                        {tool.writes ? <PenLine size={ICON_SIZE.inline} aria-hidden="true" /> : <Eye size={ICON_SIZE.inline} aria-hidden="true" />}
+                        {tool.writes ? (
+                          <PenLine size={ICON_SIZE.inline} aria-hidden="true" />
+                        ) : (
+                          <Eye size={ICON_SIZE.inline} aria-hidden="true" />
+                        )}
                         <span className="visually-hidden">{tool.writes ? "writes" : "reads"}</span>
                       </span>
                       <ToolName name={tool.name} />
@@ -170,8 +169,23 @@ function ToolName({ name }: { name: string }) {
 }
 
 /** Allow / ask / deny as one radio group; `value` null selects none (the tools below differ). */
-function PolicyPicker({ label, value, onChange }: { label: string; value: Policy | null; onChange: (policy: Policy) => void }) {
+function PolicyPicker({
+  label,
+  value,
+  onChange,
+}: {
+  label: string;
+  value: Policy | null;
+  onChange: (policy: Policy) => void;
+}) {
   return (
-    <Segmented compact className="policy" label={`${label}: when the model calls it`} options={POLICIES} value={value} onChange={onChange} />
+    <Segmented
+      compact
+      className="policy"
+      label={`${label}: when the model calls it`}
+      options={POLICIES}
+      value={value}
+      onChange={onChange}
+    />
   );
 }

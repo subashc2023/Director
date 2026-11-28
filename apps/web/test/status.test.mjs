@@ -63,7 +63,10 @@ test("the pause note says the account's limit on turns, the usual one while it l
 });
 
 test("a chat with the Director paused on budget names its allowance; an agent says to raise it", () => {
-  assert.match(pausedNote("budget", { parent_id: null, budget: 2_000_000_000 }, null), /^Paused at its \$2\.00 allowance/);
+  assert.match(
+    pausedNote("budget", { parent_id: null, budget: 2_000_000_000 }, null),
+    /^Paused at its \$2\.00 allowance/,
+  );
   assert.match(pausedNote("budget", { parent_id: 4, budget: 2_000_000_000 }, null), /^Paused: its budget ran short/);
   assert.match(pausedNote("stopped", null, null), /^Paused: you stopped it/);
 });

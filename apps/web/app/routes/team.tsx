@@ -64,7 +64,14 @@ export default function Team({ loaderData }: Route.ComponentProps) {
         )
       ) : (
         <>
-          <TeamTimeline state={state} error={error} chosen={id} onChoose={choose} window={window} onWindow={setWindow} />
+          <TeamTimeline
+            state={state}
+            error={error}
+            chosen={id}
+            onChoose={choose}
+            window={window}
+            onWindow={setWindow}
+          />
           <TimelineDivider />
         </>
       )}

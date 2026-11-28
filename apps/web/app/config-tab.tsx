@@ -127,9 +127,7 @@ function AgentSection({ view }: { view: ChatView }) {
             <dt>{director ? "Spent since your message / left" : "Spent / left"}</dt>
             <dd>
               {formatUsd(money.spent)} / {formatUsd(money.left)}
-              {money.capped_by !== null && (
-                <span className="muted small"> (capped by {money.capped_by.title})</span>
-              )}
+              {money.capped_by !== null && <span className="muted small"> (capped by {money.capped_by.title})</span>}
             </dd>
           </div>
         )}

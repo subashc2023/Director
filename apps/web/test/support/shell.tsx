@@ -4,13 +4,7 @@ import type { ChatEntry } from "../../app/bindings/ChatEntry";
 import type { Session } from "../../app/bindings/Session";
 import type { SessionState } from "../../app/bindings/SessionState";
 import { LOADING } from "../../app/load";
-import {
-  CatalogsContext,
-  ChatListContext,
-  OpenChatContext,
-  PageContext,
-  type ShellState,
-} from "../../app/shell-state";
+import { CatalogsContext, ChatListContext, OpenChatContext, PageContext, type ShellState } from "../../app/shell-state";
 
 const noop = () => {};
 

@@ -2,14 +2,7 @@ import { act, render, renderHook } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
 import type { Org } from "../app/bindings/Org";
 import type { User } from "../app/bindings/User";
-import {
-  type ChatView,
-  ShellProvider,
-  useCatalogs,
-  useChatList,
-  useOpenChat,
-  usePage,
-} from "../app/shell-state";
+import { type ChatView, ShellProvider, useCatalogs, useChatList, useOpenChat, usePage } from "../app/shell-state";
 import { fakeEventSource } from "./support/event-source";
 import { ok, stubFetch } from "./support/fetch";
 import { session } from "./support/shell";
@@ -33,7 +26,8 @@ function answer(path: string) {
 }
 
 /** A chat view with only what the shell reads from it. */
-const view = (fields: Partial<ChatView>) => ({ session: null, teamId: null, running: false, lastEntryId: 0, ...fields }) as ChatView;
+const view = (fields: Partial<ChatView>) =>
+  ({ session: null, teamId: null, running: false, lastEntryId: 0, ...fields }) as ChatView;
 
 let shell: { setView: ReturnType<typeof useOpenChat>["setView"]; refreshSessions: () => void };
 function Probe() {

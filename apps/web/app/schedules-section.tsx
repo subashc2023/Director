@@ -100,7 +100,11 @@ function ScheduleRow({ schedule, changed, edit }: { schedule: Schedule; changed:
   }
 
   async function remove() {
-    const question = { message: `Delete the schedule “${schedule.name}”? Its past runs stay.`, action: "Delete", danger: true };
+    const question = {
+      message: `Delete the schedule “${schedule.name}”? Its past runs stay.`,
+      action: "Delete",
+      danger: true,
+    };
     if (!(await confirmDialog(question))) return;
     await action.run(() => api<void>(`/schedules/${schedule.id}`, { method: "DELETE" }));
   }

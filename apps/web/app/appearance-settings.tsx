@@ -32,12 +32,7 @@ export function AppearanceSettings() {
   return (
     <>
       <p className="muted small">Saved on this device.</p>
-      <Choice
-        legend="Mode"
-        options={MODES}
-        value={prefs.theme}
-        onChange={(theme) => setPrefs({ theme })}
-      />
+      <Choice legend="Mode" options={MODES} value={prefs.theme} onChange={(theme) => setPrefs({ theme })} />
       <PalettePicker mode="dark" selected={prefs.darkPalette} accentFill={accent?.dark} />
       <PalettePicker mode="light" selected={prefs.lightPalette} accentFill={accent?.light} />
       <fieldset className="setting">

@@ -50,7 +50,7 @@ const SAMPLE = [
   "> over two lines",
   "",
   "```rust",
-  "fn main() { println!(\"<b>hi</b> & bye\"); }",
+  'fn main() { println!("<b>hi</b> & bye"); }',
   "```",
   "",
   "| Name | Count | Note |",
@@ -106,7 +106,7 @@ const tests = {
     assert.deepEqual(parseMarkdown("    indented"), [{ kind: "code", lang: null, text: "indented" }]);
   },
 
-  "quotes"() {
+  quotes() {
     assert.deepEqual(parseMarkdown("> q\n> r"), [
       { kind: "quote", children: [paragraph(text("q"), lineBreak, text("r"))] },
     ]);
@@ -154,7 +154,9 @@ const tests = {
     assert.deepEqual(parseMarkdown("[the guide](https://x.test/g)"), [
       paragraph(link("https://x.test/g", text("the guide"))),
     ]);
-    assert.deepEqual(parseMarkdown("[ref][1]\n\n[1]: https://x.test"), [paragraph(link("https://x.test/", text("ref")))]);
+    assert.deepEqual(parseMarkdown("[ref][1]\n\n[1]: https://x.test"), [
+      paragraph(link("https://x.test/", text("ref"))),
+    ]);
     assert.deepEqual(parseMarkdown("see https://x.test/a?b=1&c=2, www.x.test and a@b.test"), [
       paragraph(
         text("see "),
@@ -168,7 +170,9 @@ const tests = {
   },
 
   "a link with no label shows its URL; a link can't hold a link"() {
-    assert.deepEqual(parseMarkdown("[](https://x.test/a)"), [paragraph(link("https://x.test/a", text("https://x.test/a")))]);
+    assert.deepEqual(parseMarkdown("[](https://x.test/a)"), [
+      paragraph(link("https://x.test/a", text("https://x.test/a"))),
+    ]);
     assert.deepEqual(parseMarkdown("[![alt](https://x.test/p.png) more](https://x.test/out)"), [
       paragraph(link("https://x.test/out", text("alt more"))),
     ]);

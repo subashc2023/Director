@@ -7,14 +7,7 @@ import type { AuthState } from "../bindings/AuthState";
 import { teamRootOf } from "../chat-groups";
 import { ICON_SIZE } from "../icons";
 import { LeftSidebar, LeftToggle, UserCorner } from "../left-sidebar";
-import {
-  clampSidebarWidth,
-  previewSidebarWidth,
-  SIDEBAR_WIDTH,
-  type Side,
-  setPrefs,
-  usePrefs,
-} from "../prefs";
+import { clampSidebarWidth, previewSidebarWidth, SIDEBAR_WIDTH, type Side, setPrefs, usePrefs } from "../prefs";
 import { RightBottomCorner, RightCorner, RightSidebar } from "../right-sidebar";
 import { SettingsDialog } from "../settings-dialog";
 import { formatDateTime, timeAgo } from "../format";

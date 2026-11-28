@@ -26,9 +26,7 @@ export function ProviderSettings() {
   const chats = managed.find((team) => team.id === view?.teamId);
   const team = picked ?? chats?.id ?? managed[0]?.id ?? null;
   const [providers, reload] = useLoad<ProviderInfo[]>(team === null ? null : `/providers?team=${team}`);
-  const [services, reloadServices] = useLoad<ServiceInfo[]>(
-    team === null ? null : `/providers/services?team=${team}`,
-  );
+  const [services, reloadServices] = useLoad<ServiceInfo[]>(team === null ? null : `/providers/services?team=${team}`);
   // The open chat may run in this team: its model menu reads the shell's copy.
   const changed = () => {
     reload();

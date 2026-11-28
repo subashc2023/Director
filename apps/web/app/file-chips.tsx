@@ -29,11 +29,7 @@ export function FileChip({
 }) {
   return (
     <li className={problem === null ? "file-chip" : "file-chip refused"}>
-      {preview === null ? (
-        <FileText size={ICON_SIZE.inline} aria-hidden="true" />
-      ) : (
-        <img src={preview} alt="" />
-      )}
+      {preview === null ? <FileText size={ICON_SIZE.inline} aria-hidden="true" /> : <img src={preview} alt="" />}
       <span className="file-name" title={name}>
         {name}
       </span>

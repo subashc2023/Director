@@ -62,9 +62,7 @@ export function Dialogs() {
   }, []);
   const first = queue[0];
   if (first === undefined) return null;
-  return (
-    <Shown key={first.id} asked={first} onClosed={() => setQueue((queue) => queue.filter((q) => q !== first))} />
-  );
+  return <Shown key={first.id} asked={first} onClosed={() => setQueue((queue) => queue.filter((q) => q !== first))} />;
 }
 
 /**

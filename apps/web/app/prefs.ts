@@ -1,13 +1,5 @@
 import { useSyncExternalStore } from "react";
-import {
-  ACCENTS,
-  DEFAULT_ACCENT,
-  DEFAULT_DARK,
-  DEFAULT_LIGHT,
-  PALETTES,
-  themeTokens,
-  type ThemeMode,
-} from "./themes";
+import { ACCENTS, DEFAULT_ACCENT, DEFAULT_DARK, DEFAULT_LIGHT, PALETTES, themeTokens, type ThemeMode } from "./themes";
 import { readShares } from "./split";
 
 /**
@@ -355,5 +347,9 @@ function subscribe(listener: () => void) {
 }
 
 export function usePrefs(): Prefs {
-  return useSyncExternalStore(subscribe, () => current, () => DEFAULTS);
+  return useSyncExternalStore(
+    subscribe,
+    () => current,
+    () => DEFAULTS,
+  );
 }

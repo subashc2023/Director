@@ -209,7 +209,12 @@ function callLines(what: Call, ms: number | null, measured: boolean): string[] {
 
 /** " (87% cached)", or nothing when none of the prompt was. */
 function cachedShare(what: Call): string {
-  if (what.prompt_tokens === null || what.prompt_tokens === 0 || what.cached_tokens === null || what.cached_tokens === 0) {
+  if (
+    what.prompt_tokens === null ||
+    what.prompt_tokens === 0 ||
+    what.cached_tokens === null ||
+    what.cached_tokens === 0
+  ) {
     return "";
   }
   return ` (${Math.round((what.cached_tokens / what.prompt_tokens) * 100)}% cached)`;
@@ -255,7 +260,15 @@ export function timeline(team: Pick<Team, "agents" | "events">): Timeline {
     switch (what.kind) {
       case "call":
         if (listed) {
-          segments.push({ kind: "call", agent: event.session, start, end: at, tone: "call", about: !event.measured, lines: callLines(what, event.ms, event.measured) });
+          segments.push({
+            kind: "call",
+            agent: event.session,
+            start,
+            end: at,
+            tone: "call",
+            about: !event.measured,
+            lines: callLines(what, event.ms, event.measured),
+          });
         }
         busy.push({ start, end: at });
         worked(event);
@@ -269,7 +282,11 @@ export function timeline(team: Pick<Team, "agents" | "events">): Timeline {
             end: at,
             tone: "call",
             about: !event.measured,
-            lines: [`Compaction · ${modelAlias(what.model)}`, ...times(event.ms), ...(what.cost === null ? [] : [formatCost(what.cost)])],
+            lines: [
+              `Compaction · ${modelAlias(what.model)}`,
+              ...times(event.ms),
+              ...(what.cost === null ? [] : [formatCost(what.cost)]),
+            ],
           });
         }
         busy.push({ start, end: at });
@@ -304,7 +321,12 @@ export function timeline(team: Pick<Team, "agents" | "events">): Timeline {
             end: at,
             tone: reviewTone(what),
             about: false,
-            lines: [`Review · ${what.tool}`, reviewWords(what, "someone"), ...times(event.ms), ...(what.cost === 0 ? [] : [formatCost(what.cost)])],
+            lines: [
+              `Review · ${what.tool}`,
+              reviewWords(what, "someone"),
+              ...times(event.ms),
+              ...(what.cost === 0 ? [] : [formatCost(what.cost)]),
+            ],
           });
         }
         busy.push({ start, end: at });
@@ -357,7 +379,11 @@ export function timeline(team: Pick<Team, "agents" | "events">): Timeline {
 const entryOf = (event: TeamEvent) => ("entry" in event.what ? event.what.entry : 0);
 
 /** The running turns: what each is doing, from its newest stored entry. */
-function liveOf(team: Pick<Team, "agents">, rowOf: ReadonlyMap<number, number>, work: ReadonlyMap<number, TeamEvent[]>): LiveSegment[] {
+function liveOf(
+  team: Pick<Team, "agents">,
+  rowOf: ReadonlyMap<number, number>,
+  work: ReadonlyMap<number, TeamEvent[]>,
+): LiveSegment[] {
   return team.agents.flatMap(({ agent, live }): LiveSegment[] => {
     if (live === null || !rowOf.has(agent.id)) return [];
     const start = Date.parse(live.since);
@@ -368,7 +394,13 @@ function liveOf(team: Pick<Team, "agents">, rowOf: ReadonlyMap<number, number>, 
     const call = events[index]?.what;
     const done = events.length - index - 1;
     const running = call?.kind === "call" ? call.tools[done] : undefined;
-    return [{ agent: agent.id, start, label: running === undefined ? `Calling ${modelAlias(agent.model)}` : `Running ${running}` }];
+    return [
+      {
+        agent: agent.id,
+        start,
+        label: running === undefined ? `Calling ${modelAlias(agent.model)}` : `Running ${running}`,
+      },
+    ];
   });
 }
 
@@ -440,7 +472,11 @@ export function axisOf(busy: readonly Interval[], end: number | null, width: num
 /** Where time `t` falls on the axis, in px; inside a break, proportionally across it. */
 export function xAt(axis: Axis, t: number): number {
   for (const piece of axis.pieces) {
-    if (t <= piece.to) return piece.x + (piece.to === piece.from ? 0 : (Math.max(t, piece.from) - piece.from) / (piece.to - piece.from)) * piece.w;
+    if (t <= piece.to)
+      return (
+        piece.x +
+        (piece.to === piece.from ? 0 : (Math.max(t, piece.from) - piece.from) / (piece.to - piece.from)) * piece.w
+      );
   }
   return axis.width;
 }
@@ -581,14 +617,27 @@ export function eventRows(events: readonly TeamEvent[], agents: readonly BoardAg
   const rows: EventRow[] = [];
   for (const event of events) {
     const { what } = event;
-    const base = { session: event.session, at: event.at, ms: event.ms, about: event.ms !== null && !event.measured, review: null, error: false, reason: null, full: null, spend: [] };
+    const base = {
+      session: event.session,
+      at: event.at,
+      ms: event.ms,
+      about: event.ms !== null && !event.measured,
+      review: null,
+      error: false,
+      reason: null,
+      full: null,
+      spend: [],
+    };
     switch (what.kind) {
       case "message":
         rows.push({
           ...base,
           key: `m${what.entry}`,
           kind: "message",
-          label: what.from === null || what.sort === "wake" ? MESSAGES[what.sort] : `${MESSAGES[what.sort]} from ${name(what.from)}`,
+          label:
+            what.from === null || what.sort === "wake"
+              ? MESSAGES[what.sort]
+              : `${MESSAGES[what.sort]} from ${name(what.from)}`,
           head: what.head,
         });
         break;

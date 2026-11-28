@@ -103,7 +103,12 @@ interface Scene {
  * background; a shader the driver rejects is logged.
  */
 function drawGrid(canvas: HTMLCanvasElement): () => void {
-  const gl = canvas.getContext("webgl", { antialias: false, depth: false, stencil: false, powerPreference: "low-power" });
+  const gl = canvas.getContext("webgl", {
+    antialias: false,
+    depth: false,
+    stencil: false,
+    powerPreference: "low-power",
+  });
   if (gl === null) return () => {};
   let scene = setup(gl);
   let accent = readAccent();

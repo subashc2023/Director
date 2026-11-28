@@ -75,7 +75,9 @@ function renderBlock(block: Block, key: number): ReactNode {
                 <tr key={index}>
                   {row.map((cell, column) => (
                     <td key={column} className={alignClass(block.align[column])}>
-                      <div style={{ minWidth: `${Math.min(longestLine(cell), CELL_FLOOR)}ch` }}>{renderInlines(cell)}</div>
+                      <div style={{ minWidth: `${Math.min(longestLine(cell), CELL_FLOOR)}ch` }}>
+                        {renderInlines(cell)}
+                      </div>
                     </td>
                   ))}
                 </tr>

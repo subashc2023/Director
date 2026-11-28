@@ -1,4 +1,15 @@
-import { Ban, Circle, CircleCheck, FoldVertical, Info, LoaderCircle, MessageSquare, Shield, Sparkles, type LucideIcon } from "lucide-react";
+import {
+  Ban,
+  Circle,
+  CircleCheck,
+  FoldVertical,
+  Info,
+  LoaderCircle,
+  MessageSquare,
+  Shield,
+  Sparkles,
+  type LucideIcon,
+} from "lucide-react";
 import { memo, useEffect, useMemo, useRef, useState, type MouseEvent, type PointerEvent } from "react";
 import { Link } from "react-router";
 import type { BoardAgent } from "./bindings/BoardAgent";
@@ -98,7 +109,10 @@ export function TeamTimeline({
   const { team, skew } = state;
   const built = useMemo(() => timeline(team), [team]);
   const hues = useMemo(() => projects(agentsOf(team.agents)), [team.agents]);
-  const titles = useMemo(() => new Map(team.agents.map((member) => [member.agent.id, member.agent.title])), [team.agents]);
+  const titles = useMemo(
+    () => new Map(team.agents.map((member) => [member.agent.id, member.agent.title])),
+    [team.agents],
+  );
   const live = built.live.length > 0;
   const [now, setNow] = useState(() => Date.now() + skew);
   useEffect(() => {
@@ -113,14 +127,17 @@ export function TeamTimeline({
   useEffect(() => {
     const element = chart.current;
     if (element === null) return;
-    const observer = new ResizeObserver(([entry]) => entry !== undefined && setWidth(Math.max(120, Math.floor(entry.contentRect.width))));
+    const observer = new ResizeObserver(
+      ([entry]) => entry !== undefined && setWidth(Math.max(120, Math.floor(entry.contentRect.width))),
+    );
     observer.observe(element);
     return () => observer.disconnect();
   }, []);
 
   const grown = useMemo(() => liveSegments(built.live, now), [built.live, now]);
   const axis = useMemo(
-    () => axisOf([...built.busy, ...built.live.map((item) => ({ start: item.start, end: now }))], live ? now : null, width),
+    () =>
+      axisOf([...built.busy, ...built.live.map((item) => ({ start: item.start, end: now }))], live ? now : null, width),
     [built, live, now, width],
   );
   const segments = useMemo(() => [...built.segments, ...grown], [built.segments, grown]);
@@ -335,7 +352,10 @@ export function TeamCards({ state, chosen }: { state: TeamState; chosen: number 
   const archived = archivedIds(agents);
   const hues = projects(agents);
   const titles = new Map(agents.map((agent) => [agent.id, agent.title]));
-  const ordered = [...agents.filter((agent) => !archived.has(agent.id)), ...agents.filter((agent) => archived.has(agent.id))];
+  const ordered = [
+    ...agents.filter((agent) => !archived.has(agent.id)),
+    ...agents.filter((agent) => archived.has(agent.id)),
+  ];
   return (
     <ul className="team-cards" aria-label="Agents">
       {ordered.map((agent) => {
@@ -357,7 +377,11 @@ export function TeamCards({ state, chosen }: { state: TeamState; chosen: number 
               </span>
               {chat !== undefined && <ChatMenu chat={chat} all={chats} />}
             </div>
-            <Link className="card-title" to={`/team/${agent.id}`} aria-current={agent.id === chosen ? "true" : undefined}>
+            <Link
+              className="card-title"
+              to={`/team/${agent.id}`}
+              aria-current={agent.id === chosen ? "true" : undefined}
+            >
               {agent.title}
             </Link>
             <div className="card-state small">
@@ -389,7 +413,15 @@ export function TeamTasks({ state }: { state: TeamState }) {
 }
 
 /** The team's events, a column of its own. */
-export function TeamEvents({ state, chosen, onChoose }: { state: TeamState; chosen: number; onChoose: (id: number) => void }) {
+export function TeamEvents({
+  state,
+  chosen,
+  onChoose,
+}: {
+  state: TeamState;
+  chosen: number;
+  onChoose: (id: number) => void;
+}) {
   return (
     <section className="team-column team-events" aria-label="Events">
       <header className="tl-head">
@@ -400,8 +432,18 @@ export function TeamEvents({ state, chosen, onChoose }: { state: TeamState; chos
   );
 }
 
-const TASK_ICONS: Record<TaskStatus, typeof Circle> = { pending: Circle, working: LoaderCircle, done: CircleCheck, dropped: Ban };
-const TASK_WORDS: Record<TaskStatus, string> = { pending: "To do", working: "Working", done: "Done", dropped: "Dropped" };
+const TASK_ICONS: Record<TaskStatus, typeof Circle> = {
+  pending: Circle,
+  working: LoaderCircle,
+  done: CircleCheck,
+  dropped: Ban,
+};
+const TASK_WORDS: Record<TaskStatus, string> = {
+  pending: "To do",
+  working: "Working",
+  done: "Done",
+  dropped: "Dropped",
+};
 
 /**
  * Agent `from`'s task list, each task handed to an agent opening into that agent's own list: the
@@ -428,7 +470,11 @@ function TaskList({ branch, top = false }: { branch: TaskBranch; top?: boolean }
       {!top && (
         <div className="task-agent small">
           <Link to={`/team/${agent.id}`}>{tagOf(agent)}</Link>
-          {steps !== null ? <span>{steps}</span> : <span className="muted">{[dot?.label ?? "Idle", agent.title].join(" · ")}</span>}
+          {steps !== null ? (
+            <span>{steps}</span>
+          ) : (
+            <span className="muted">{[dot?.label ?? "Idle", agent.title].join(" · ")}</span>
+          )}
         </div>
       )}
       {(branch.items.length > 0 || branch.others.length > 0) && (
@@ -539,10 +585,13 @@ const EventItem = memo(function EventItem({
   onChoose: (id: number) => void;
 }) {
   const agent = agents.find((candidate) => candidate.id === row.session);
-  const spend = row.spend.map((part) => (part.who === "Model" ? formatCost(part.nanos) : `${part.who} ${formatCost(part.nanos)}`));
+  const spend = row.spend.map((part) =>
+    part.who === "Model" ? formatCost(part.nanos) : `${part.who} ${formatCost(part.nanos)}`,
+  );
   const meta = [...(row.ms === null ? [] : [`${row.about ? "about " : ""}${formatDuration(row.ms)}`]), ...spend];
   const { tools } = useCatalogs();
-  const Icon = row.kind === "tool" ? toolIcon(row.label, tools.status === "ready" ? tools.data : []) : KIND_ICONS[row.kind];
+  const Icon =
+    row.kind === "tool" ? toolIcon(row.label, tools.status === "ready" ? tools.data : []) : KIND_ICONS[row.kind];
   return (
     <li className="event" data-kind={row.kind} data-error={row.error ? "" : undefined}>
       <div className="event-top">

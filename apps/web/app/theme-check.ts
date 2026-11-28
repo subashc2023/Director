@@ -69,8 +69,25 @@ const INFO_NEIGHBOURS: readonly TokenName[] = ["accent", "success", "danger"];
 
 const HEX = /^#[0-9a-f]{6}$/i;
 const HEX_TOKENS: readonly TokenName[] = [
-  "bg", "surface", "surface-2", "raised", "control", "fg", "fg-muted", "danger", "success", "info",
-  "line", "line-strong", "accent", "on-accent", "bubble", "on-bubble", ...TINTS, ...CHOSEN, ...HUES,
+  "bg",
+  "surface",
+  "surface-2",
+  "raised",
+  "control",
+  "fg",
+  "fg-muted",
+  "danger",
+  "success",
+  "info",
+  "line",
+  "line-strong",
+  "accent",
+  "on-accent",
+  "bubble",
+  "on-bubble",
+  ...TINTS,
+  ...CHOSEN,
+  ...HUES,
 ];
 
 function linear(hex: string, at: number): number {
@@ -121,7 +138,9 @@ export function themeProblems(
       for (const status of ACCENT_STATUSES) {
         const d = distance(t.accent, t[status]);
         if (d < MIN_ACCENT_STATUS_DISTANCE) {
-          problems.push(`${label}: accent vs ${status} distance is ${d.toFixed(3)}, needs ${MIN_ACCENT_STATUS_DISTANCE}`);
+          problems.push(
+            `${label}: accent vs ${status} distance is ${d.toFixed(3)}, needs ${MIN_ACCENT_STATUS_DISTANCE}`,
+          );
         }
       }
       for (const [i, hue] of HUES.entries()) {
@@ -191,7 +210,11 @@ function declarations(text: string): Declaration[] {
       const segment = text.slice(start, i);
       const colon = segment.indexOf(":");
       if (colon >= 0 && !segment.trimStart().startsWith("@")) {
-        found.push({ property: segment.slice(0, colon).trim(), value: segment.slice(colon + 1), offset: start + colon + 1 });
+        found.push({
+          property: segment.slice(0, colon).trim(),
+          value: segment.slice(colon + 1),
+          offset: start + colon + 1,
+        });
       }
       start = i + 1;
     }
@@ -225,7 +248,5 @@ export function cssProblems(css: string, knownVars: readonly string[]): string[]
       found.push({ offset: m.index ?? 0, message: `unknown variable --${name}` });
     }
   }
-  return found
-    .sort((a, b) => a.offset - b.offset)
-    .map(({ offset, message }) => `line ${lineAt(offset)}: ${message}`);
+  return found.sort((a, b) => a.offset - b.offset).map(({ offset, message }) => `line ${lineAt(offset)}: ${message}`);
 }

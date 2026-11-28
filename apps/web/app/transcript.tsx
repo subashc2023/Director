@@ -1,6 +1,14 @@
 import { useState } from "react";
 import type { ChatEntry } from "./bindings/ChatEntry";
-import { AgentMessage, type Approval, EntryView, type LiveCall, LiveReply, type Rerun, type ToolResult } from "./entry-view";
+import {
+  AgentMessage,
+  type Approval,
+  EntryView,
+  type LiveCall,
+  LiveReply,
+  type Rerun,
+  type ToolResult,
+} from "./entry-view";
 import { type MessageActions, ReplyActions, type Turn, type UserEntry, UserMessage } from "./message-actions";
 
 /** A turn is a user message and everything the Director did in answer to it. */

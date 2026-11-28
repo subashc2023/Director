@@ -22,7 +22,9 @@ export function SignInRequests({ limited }: { limited: boolean }) {
   });
   const first = waiting[0];
   if (first === undefined) return null;
-  return <Approve key={first.id} request={first} onDone={() => setWaiting((now) => now.filter((r) => r.id !== first.id))} />;
+  return (
+    <Approve key={first.id} request={first} onDone={() => setWaiting((now) => now.filter((r) => r.id !== first.id))} />
+  );
 }
 
 function Approve({ request, onDone }: { request: SignInRequest; onDone: () => void }) {
@@ -68,11 +70,15 @@ function Approve({ request, onDone }: { request: SignInRequest; onDone: () => vo
 
   const device = request.device ?? "a device";
   return (
-    <dialog ref={dialog} className="ask" role="alertdialog" aria-labelledby={id} onCancel={(event) => event.preventDefault()}>
+    <dialog
+      ref={dialog}
+      className="ask"
+      role="alertdialog"
+      aria-labelledby={id}
+      onCancel={(event) => event.preventDefault()}
+    >
       <h2 id={id}>Sign in on {device}?</h2>
-      <p className="muted small">
-        {request.address !== null && `From ${request.address}. `}Pick the number it shows.
-      </p>
+      <p className="muted small">{request.address !== null && `From ${request.address}. `}Pick the number it shows.</p>
       <div className="ask-actions">
         {request.numbers.map((number) => (
           <button key={number} type="button" className="primary" disabled={busy} onClick={() => void pick(number)}>

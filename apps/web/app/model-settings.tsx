@@ -117,13 +117,17 @@ function TierSettings() {
               <option value={-1}>Not set</option>
               {groups.map((group) => {
                 const options = choices.flatMap((choice, index) =>
-                  choice.group === group ? [
-                    <option key={index} value={index}>
-                      {choice.label}
-                    </option>,
-                  ] : [],
+                  choice.group === group
+                    ? [
+                        <option key={index} value={index}>
+                          {choice.label}
+                        </option>,
+                      ]
+                    : [],
                 );
-                return group === null ? options : (
+                return group === null ? (
+                  options
+                ) : (
                   <optgroup key={group} label={group}>
                     {options}
                   </optgroup>
@@ -220,9 +224,7 @@ function ProviderTree({
             {model.prices === null
               ? "no price"
               : `${formatPrice(model.prices.prompt)} / ${formatPrice(model.prices.completion)}`}
-            {provider.pricing === "estimated" && model.prices !== null && (
-              <EstimateInfo pricedAs={model.priced_as} />
-            )}
+            {provider.pricing === "estimated" && model.prices !== null && <EstimateInfo pricedAs={model.priced_as} />}
           </span>
         </label>
       ))}

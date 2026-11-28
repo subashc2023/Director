@@ -22,7 +22,11 @@ export function archivedIn(sessions: readonly Session[]): Set<number> {
   const byId = new Map(sessions.map((session) => [session.id, session]));
   const archived = new Set<number>();
   for (const session of sessions) {
-    for (let at: Session | undefined = session; at !== undefined; at = at.parent_id === null ? undefined : byId.get(at.parent_id)) {
+    for (
+      let at: Session | undefined = session;
+      at !== undefined;
+      at = at.parent_id === null ? undefined : byId.get(at.parent_id)
+    ) {
       if (at.archived) {
         archived.add(session.id);
         break;

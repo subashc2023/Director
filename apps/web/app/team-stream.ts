@@ -35,7 +35,10 @@ export function useTeam(session: number | null, window: TeamWindow): [TeamState 
   }, [url]);
   const show = (team: Team, whole: boolean) => {
     setError(null);
-    setState((shown) => ({ team: mergeTeam(shown?.team ?? null, team, whole), skew: Date.parse(team.now) - Date.now() }));
+    setState((shown) => ({
+      team: mergeTeam(shown?.team ?? null, team, whole),
+      skew: Date.parse(team.now) - Date.now(),
+    }));
   };
   useEventSource(url, {
     onOpen: () => {

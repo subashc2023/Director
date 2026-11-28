@@ -392,7 +392,9 @@ function ProviderMenu({ view }: { view: ChatView }) {
             type="button"
             className="menu-row"
             data-row
-            aria-current={onMachine && view.modelMachineId === machine.id && view.model === model.id ? "true" : undefined}
+            aria-current={
+              onMachine && view.modelMachineId === machine.id && view.model === model.id ? "true" : undefined
+            }
             title={model.id}
             onClick={() => choose(pickOnMachine(machine.id, model, view.effort))}
           >

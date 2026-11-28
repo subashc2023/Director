@@ -71,9 +71,7 @@ test("a drop says the connection was lost until the next event; a renew's drop s
   show(asked);
   const source = latest();
   source.drop();
-  expect(screen.getByRole("alert").textContent).toBe(
-    "Lost touch with directord, retrying: the connection dropped",
-  );
+  expect(screen.getByRole("alert").textContent).toBe("Lost touch with directord, retrying: the connection dropped");
   source.open();
   source.send("live", live("Back"));
   expect(screen.queryByRole("alert")).toBeNull();

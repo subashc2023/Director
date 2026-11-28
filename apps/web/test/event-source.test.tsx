@@ -45,7 +45,11 @@ test("a new handler is used without reopening the stream", () => {
 test("the query is read at each open and added to the URL", async () => {
   fakeTimers();
   let after = 1;
-  follow("/api/s/events", { events: {}, query: () => `after=${after}`, refused: { read: async () => "", onRead: () => {}, onFailed: () => {} } });
+  follow("/api/s/events", {
+    events: {},
+    query: () => `after=${after}`,
+    refused: { read: async () => "", onRead: () => {}, onFailed: () => {} },
+  });
   expect(latest().url).toBe("/api/s/events?after=1");
   after = 5;
   await latest().refuse();
@@ -79,7 +83,11 @@ test("a refusal with a read gives its answer, or why it failed, and opens a new 
   let answer: Promise<string> = Promise.resolve("read");
   follow("/api/one", {
     events: {},
-    refused: { read: () => answer, onRead: (value) => heard.push(value), onFailed: (cause) => heard.push(String(cause)) },
+    refused: {
+      read: () => answer,
+      onRead: (value) => heard.push(value),
+      onFailed: (cause) => heard.push(String(cause)),
+    },
   });
   await latest().refuse();
   expect(heard).toEqual(["read"]);

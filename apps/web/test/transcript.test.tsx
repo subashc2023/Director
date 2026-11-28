@@ -13,7 +13,10 @@ const actions: MessageActions = {
   sendVersion: async () => true,
 };
 
-function show(entries: ChatEntry[], { running = false, live = null as LiveCall | null, approval = null as Approval | null } = {}) {
+function show(
+  entries: ChatEntry[],
+  { running = false, live = null as LiveCall | null, approval = null as Approval | null } = {},
+) {
   return render(
     <InShell value={shellState()}>
       <Transcript
@@ -38,7 +41,9 @@ test("a tool call waiting for approval shows Allow and Deny, which answer it", (
     text: null,
     tool_calls: [{ id: "call-1", name: "shell", arguments: '{"command":"ls"}' }],
   };
-  show([userEntry(1, "List the files"), asks], { approval: { callId: "call-1", review: null, deciding: false, decide } });
+  show([userEntry(1, "List the files"), asks], {
+    approval: { callId: "call-1", review: null, deciding: false, decide },
+  });
   fireEvent.click(screen.getByRole("button", { name: "Allow" }));
   expect(decide).toHaveBeenCalledWith(true);
   fireEvent.click(screen.getByRole("button", { name: "Deny" }));
@@ -47,7 +52,10 @@ test("a tool call waiting for approval shows Allow and Deny, which answer it", (
 
 test("each user message starts a turn, and the streamed reply shows under the last while it runs", () => {
   const live: LiveCall = { call: 1, thinking: "", text: "Still typing", entry: null, waiting: false };
-  const { container } = show([userEntry(1, "One"), reply(2, "First answer"), userEntry(3, "Two")], { running: true, live });
+  const { container } = show([userEntry(1, "One"), reply(2, "First answer"), userEntry(3, "Two")], {
+    running: true,
+    live,
+  });
   const turns = container.querySelectorAll("section.turn");
   expect([...turns].map((turn) => turn.getAttribute("data-turn"))).toEqual(["1", "3"]);
   expect(turns[0]?.textContent).toContain("First answer");

@@ -239,7 +239,9 @@ export function ReplyActions({ turn, sheet, onSheetClose }: { turn: Turn; sheet:
         <ActionSheet label="Reply actions" text={all} onClose={onSheetClose}>
           <SheetCopy text={answer} onCopied={onSheetClose}>
             Copy{" "}
-            <span className="muted small">{answer === null ? "this reply has no answer text" : "the final answer"}</span>
+            <span className="muted small">
+              {answer === null ? "this reply has no answer text" : "the final answer"}
+            </span>
           </SheetCopy>
           <SheetCopy text={all} onCopied={onSheetClose}>
             Copy all <span className="muted small">with thinking</span>
