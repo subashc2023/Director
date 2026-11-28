@@ -1,6 +1,6 @@
 # Scheduled agents: a saved message that starts a chat on a schedule
 
-Status: proposed 2026-11-27, waiting for approval.
+Status: approved 2026-11-28 with every pick as written.
 
 Every plan since wake timers has deferred this: "a recurring run needs a budget of its own and a
 schedule editor" (`plans/wake-timers.md:423`, `plans/cleanup.md:499`). Notifications are in, so a
