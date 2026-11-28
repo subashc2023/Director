@@ -406,6 +406,19 @@ mod tests {
         }
     }
 
+    /// The baseline is what the server's database was made by, so a new database comes out the
+    /// same only while it doesn't change; schema.sql, made from it, can't catch an edit. A change
+    /// to the schema is a migration after it.
+    #[test]
+    fn the_baseline_is_never_edited() {
+        use sha2::{Digest, Sha256};
+        assert_eq!(
+            format!("{:x}", Sha256::digest(BASELINE.as_bytes())),
+            "a40cec6b5520bb2efb90c5c6748c97ba80328b50cd816b79e44c1d772a4ec3bc",
+            "db/baseline.sql changed: put the change in MIGRATIONS instead"
+        );
+    }
+
     fn query<T: rusqlite::types::FromSql>(db: &Db, sql: &str) -> Vec<T> {
         rows(&db.conn.lock().unwrap(), sql)
     }
@@ -1530,7 +1543,12 @@ mod tests {
         let path = database_at(dir.path(), BASELINE_VERSION);
         let before = snapshot(&path);
 
-        drop(Db::open(&path).unwrap());
+        let db = Db::open(&path).unwrap();
+        let foreign_keys: bool = db
+            .call_now(|conn| conn.pragma_query_value(None, "foreign_keys", |row| row.get(0)))
+            .unwrap();
+        assert!(foreign_keys, "on, though nothing was migrated");
+        drop(db);
 
         assert_eq!(snapshot(&path), before);
         assert_eq!((before.0, before.3), (67, vec!["kept".to_string()]));

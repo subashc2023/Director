@@ -197,3 +197,13 @@ elsewhere, a local failure on a stale one, or ARCHITECTURE's numbers rewritten.
     README's checks list.
   - **`pnpm check`** passed with the docs in: 1,111 server tests (1,124 before the branch), the machine
     program's, 157 web tests and the web build, with no change to the bindings or `schema.sql`.
+- 2026-11-28, after a review (no blockers; the 20 rule tests each kept every rule the old ones
+  asserted):
+  - **Line endings:** `baseline.sql` and `schema.sql` are LF in `.gitattributes`. `include_str!`
+    keeps a file's bytes, where the migrations' Rust strings lost any CR. A release built from a
+    CRLF checkout (`release-linux.ps1` on the Windows PC) would otherwise make databases unlike the
+    server's.
+  - **`the_baseline_is_never_edited`:** pins the baseline's SHA-256. schema.sql is made from the
+    baseline, so it can't catch an edit.
+  - **Foreign keys:** the test of a database at 67 checks they're on after it opens, as the old
+    test of migrations 57 and 58 did.
