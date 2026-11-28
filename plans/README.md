@@ -27,7 +27,7 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [cheap-compaction](cheap-compaction.md) | done; deployed as director-0.1.0-be1a138f13 | ARCHITECTURE: The chat (compaction) |
 | [ci-releases](ci-releases.md) | done; deployed as director-0.1.0-021b1c3950. Three checks wait: reusing machine builds, a Mac's download, release-linux.ps1 on the Windows PC | hosting (On a Linux server); machines (Getting the program) |
 | [cleanup](cleanup.md) | done; deployed 2026-11-19 as director-0.1.0-08b6b987b1 | Each doc as it lands; this run restructured ARCHITECTURE and split the README |
-| [collapse-migrations](collapse-migrations.md) | active | AGENTS.md (Don't touch); `crates/directord/schema.sql` |
+| [collapse-migrations](collapse-migrations.md) | done; deployed as director-0.1.0-8617e4f5f1 (schema 67, unchanged) | AGENTS.md (Don't touch); hosting (Schema versions); `crates/directord/schema.sql` |
 | [compaction-warnings](compaction-warnings.md) | done; deployed with cheap-compaction | ARCHITECTURE: The chat (the context window) |
 | [direct-providers](direct-providers.md) | done | ARCHITECTURE: Providers and models |
 | [director-chat](director-chat.md) | done | ARCHITECTURE: The chat, Turns |
@@ -58,7 +58,7 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [prompt-layers](prompt-layers.md) | done; deployed as director-0.1.0-15a1fd6321 | ARCHITECTURE: The chat (the system entry) |
 | [providers-and-tool-policy](providers-and-tool-policy.md) | done | ARCHITECTURE: Tools and approvals, Accounts, orgs, teams, keys (keys), Providers and models |
 | [reply-length](reply-length.md) | done | ARCHITECTURE: Providers and models |
-| [repo-cleanup](repo-cleanup.md) | done; open question 9 waits for the Next plans that need it | AGENTS.md (Landing); README (prerequisites); hosting (releases and tags, rollback); machines (The lock, Running it as its own user, Python and the terminal); `.github/workflows/` |
+| [repo-cleanup](repo-cleanup.md) | done; open question 9 answered 2026-11-28 (yes), and collapse-migrations used it | AGENTS.md (Landing); README (prerequisites); hosting (releases and tags, rollback); machines (The lock, Running it as its own user, Python and the terminal); `.github/workflows/` |
 | [restart-gap](restart-gap.md) | done | ARCHITECTURE: Turns (stopping the daemon); docs/hosting.md (upgrades) |
 | [robust-tools](robust-tools.md) | done, except the real Tavily search, which waits for the owner's OK | ARCHITECTURE: Tools and approvals, Machines; docs/machines.md |
 | [scheduled-agents](scheduled-agents.md) | done; deployed as director-0.1.0-7ef1364a16 (schema 67) | ARCHITECTURE: Principles (8), Agents (Scheduled runs), Notifications; README; the manual's limits.md |

@@ -2,6 +2,8 @@
 
 Status: approved 2026-11-28. Open question 9 of `plans/repo-cleanup.md` asked whether the Debian
 server's database is the only Director database; you answered yes, and "Collapse the migrations".
+Done 2026-11-28: merged in pull request #25 as `8617e4f` and deployed as director-0.1.0-8617e4f5f1,
+which left the server's database as it was.
 
 This is the first of repo-cleanup's Next plans ("Collapse the 62 migrations"; there are 67 now).
 It changes how a database is created, not what is in one: the server's database is left exactly as
@@ -207,3 +209,7 @@ elsewhere, a local failure on a stale one, or ARCHITECTURE's numbers rewritten.
     baseline, so it can't catch an edit.
   - **Foreign keys:** the test of a database at 67 checks they're on after it opens, as the old
     test of migrations 57 and 58 did.
+- 2026-11-28: merged in pull request #25 (`8617e4f`) once its CI and then `main`'s passed, and
+  deployed as director-0.1.0-8617e4f5f1. On the server, `user_version` (67), the schema cookie
+  (`PRAGMA schema_version`, 236) and a hash of every `sqlite_master` row were the same before and
+  after the upgrade, and the daemon logged no warnings.
