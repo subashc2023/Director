@@ -272,3 +272,41 @@ Each step is one commit of about 200 lines, not counting the lockfile or moves, 
 
 ## Progress
 
+- 2026-11-28: approved with every pick (`fa79a76`). Steps 1 to 12 are built on the branch
+  `web-structure`; step 13, the reformat, waits for your answer to step 1's count.
+- Step 1 (`5d5b20e`): Biome 2.6.9. The first run found 69: `noArrayIndexKey` 18,
+  `useExhaustiveDependencies` 12, `useSemanticElements` 9, `useAriaPropsSupportedByRole` 8,
+  `noAutofocus` 6, `useKeyWithClickEvents` 4, two each of `useTemplate`, `useOptionalChain`,
+  `noImplicitAnyLet` and `useIterableCallbackReturn`, and one each of `useHookAtTopLevel`,
+  `noAmbiguousAnchorText`, `useAriaPropsForRole` and `noAriaHiddenOnFocusable`. 16 are fixed; 9
+  keep a `biome-ignore` with its reason; 44 are rules switched off in the config with theirs:
+  `noAutofocus`, `useSemanticElements`, `noArrayIndexKey`, and the dependency rule's report of a
+  dependency an effect doesn't read (11 of its 12, each an effect listed to run again, which
+  React's own lint allows). So the `reconnects` ignores the plan expected were never needed. The
+  config is `biome.jsonc`: Biome refuses comments in `biome.json`.
+- The reformat, measured read-only (two spaces, 120 columns, double quotes, trailing commas): 66
+  of the 129 files, +804 −311 lines. 93 of the lines it replaces are over 120 columns; the rest
+  are joins and re-indents.
+- Step 2 (`5e0c197`): Vitest 5.1.2, happy-dom 21.0.4, @testing-library/react 16.3.3 and /dom
+  10.4.2. `node --test` had to name its files, since Node also runs the `.ts` under `test/`. The
+  support adds a fetch stub whose responses read on promises alone, and `settle()`. Locally Biome
+  lints in under 0.1 s and the component tests run in about half a second; CI's added time shows
+  on the pull request.
+- Steps 3 (`596b535`) and 4 (`1d69e73`) as planned. Each new test was checked by breaking the code
+  it covers.
+- Step 5 (`9d4289d`): the hook reads the newest entry and the state handler through React's
+  `useEffectEvent`, not a ref.
+- Step 6 (`8134ef3`): `useEventSource` reopens inside its effect, so no counter in state. It also
+  takes a `query` read at each open (the chat's `after=`) and gives each event's handler a way to
+  close the stream (a state that isn't running).
+- Step 7 (`8207064`): one change you could notice in a log, none on screen: the sign-in stream no
+  longer opens a new EventSource on `renew`; the browser reconnects when the daemon ends it, as for
+  the other three. Its renew test says so, and a new one checks that a refused stream isn't asked
+  again.
+- Step 8 (`ecc2abb`): `Conversation` is 561 lines, not about 450: the plan counted more than
+  moved. The rest is its config and its actions (question 6).
+- Steps 9 to 11 (`c48da10`, `8b7c329`, `aeb5389`, `8aea3d8`): one `ShellProvider` keeps the state
+  and gives four memoized values, so no nesting of providers was needed. `models` is memoized now:
+  a harness chat's list was new each render, and would have changed the catalogs with every view.
+- Step 12 (`96f8c85`): Vitest runs the module tests as a project in Node and the components in
+  happy-dom: 157 and 41, 198 in all. The README, AGENTS.md and ARCHITECTURE (The web app) say so.
