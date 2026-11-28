@@ -1868,6 +1868,101 @@ mod tests {
         assert_eq!(version, SCHEMA_VERSION);
     }
 
+    /// What `schema.sql` holds for the database on `conn`: its `user_version`, then the SQL of each
+    /// object SQLite didn't make itself, in the order SQLite holds them (the order to make them in).
+    fn schema_text(conn: &Connection) -> String {
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        let mut text = format!(
+            "-- The schema a new database has. `cargo test` writes this file\n\
+             -- (db.rs, `schema_sql_is_what_a_new_database_has`); don't edit it.\n\
+             -- user_version {version}\n"
+        );
+        let sqls: Vec<String> = rows(
+            conn,
+            "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
+             ORDER BY rowid",
+        );
+        for sql in sqls {
+            text.push_str(&format!("\n{sql};\n"));
+        }
+        text
+    }
+
+    /// Every row of the schema on `conn`, SQLite's own included, in the order SQLite holds them.
+    fn master_rows(conn: &Connection) -> Vec<(String, String, String, Option<String>)> {
+        conn.prepare("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Writes `crates/directord/schema.sql`, as `cargo test` writes the bindings. A stale copy
+    /// fails in CI, which checks out what was committed.
+    #[test]
+    fn schema_sql_is_what_a_new_database_has() {
+        let db = Db::open_in_memory().unwrap();
+        let text = db.call_now(|conn| Ok(schema_text(conn))).unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("schema.sql");
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+            std::fs::write(&path, &text).unwrap();
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "crates/directord/schema.sql was out of date; `cargo test` rewrote it, so commit it"
+            );
+        }
+    }
+
+    /// `schema.sql`'s text, run on an empty database, makes exactly the schema the migrations
+    /// make: every row of `sqlite_master` the same, in the same order, and no rows anywhere.
+    #[test]
+    fn schema_sql_makes_the_schema_the_migrations_make() {
+        let migrated = Db::open_in_memory().unwrap();
+        let (text, expected, tables) = migrated
+            .call_now(|conn| {
+                let tables: Vec<String> = rows(
+                    conn,
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name != 'sqlite_sequence'
+                     ORDER BY name",
+                );
+                Ok((schema_text(conn), master_rows(conn), tables))
+            })
+            .unwrap();
+        for table in &tables {
+            assert_eq!(
+                query::<i64>(&migrated, &format!("SELECT count(*) FROM \"{table}\"")),
+                [0],
+                "{table} has rows on a new database"
+            );
+        }
+        // Migration 20's `INSERT INTO teams … SELECT`, copying no rows, left a counter at 0. A
+        // missing counter means the same: the next team is 1 either way.
+        assert_eq!(
+            query::<String>(&migrated, "SELECT name || '=' || seq FROM sqlite_sequence"),
+            ["teams=0"]
+        );
+
+        let replayed = Connection::open_in_memory().unwrap();
+        replayed.execute_batch(&text).unwrap();
+        assert_eq!(master_rows(&replayed), expected);
+        // As many of each as the server's database had at 67.
+        let count = |ty: &str| {
+            expected
+                .iter()
+                .filter(|(t, name, ..)| t == ty && !name.starts_with("sqlite_"))
+                .count()
+        };
+        assert_eq!(
+            (count("table"), count("index"), count("trigger")),
+            (34, 48, 24)
+        );
+    }
+
     /// A database as version 3 left it, with `inserts` run against its `chat_entries`.
     fn version_3_database(path: &Path, inserts: &[&str]) {
         let conn = Connection::open(path).unwrap();
