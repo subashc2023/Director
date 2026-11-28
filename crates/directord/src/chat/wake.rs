@@ -1,6 +1,16 @@
 //! Waking a chat: agents' messages, timers and the reports a finished turn sends its hirer.
 
-use super::*;
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::error::SessionError;
+use super::turns::Start;
+use crate::agents;
+use crate::auth::UserId;
+use crate::chat::{Chat, TIMER_CHECK};
+use crate::chat_store::{self, TurnKind};
+use crate::sessions::{self, Paused};
+use crate::timers;
 
 impl Chat {
     /// Cancels the timer of `user`'s session `id`, the timer line's ×. A hire that waited on it
@@ -223,10 +233,12 @@ impl Chat {
 
 #[cfg(test)]
 mod tests {
-    use axum::http::Method;
+    use axum::http::{Method, StatusCode};
     use serde_json::{Value, json};
+    use tokio::time::Instant;
 
     use super::*;
+    use crate::budget;
     use crate::chat::messages::Decision;
     use crate::chat::test_support::{
         Harness, SEARCH, SESSION, app, app_as, asks_go_to_the_user, brief_by_hand, call,
@@ -235,7 +247,9 @@ mod tests {
         text_reply, unattended_of, until, vendor_model_prices,
     };
     use crate::chat_completions::fake::{FakeEndpoint, Reply};
+    use crate::chat_store::ChatEntry;
     use crate::director;
+    use crate::money::UsdNanos;
     use crate::sessions::tests::insert_user;
 
     /// A worker that stopped to ask about a tool call goes on once the user denies the call, as

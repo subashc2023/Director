@@ -1,6 +1,28 @@
 //! The turn task: `run_turn` and the loop of model calls and tool calls in `drive_turn`.
 
-use super::*;
+use std::sync::Arc;
+
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+use super::harness_turn;
+use super::live::Live;
+use super::prompt::offered_tools;
+use super::slots::Slot;
+use super::tool_calls::{answer_pending, notice};
+use super::turn_call::{
+    Called, Compacted, Turn, call_options, callable, cut_reply, head_tokens, hours_or_minutes,
+    read_request, request_messages, window_of,
+};
+use super::turns::{Start, StopReason, TurnState, stop_asked, stop_reason};
+use crate::budget;
+use crate::chat::{Chat, NOT_IN_TEAM};
+use crate::chat_completions::{Call, ChatError, Delta, FinishReason, ToolSpec};
+use crate::chat_store;
+use crate::compaction;
+use crate::money::UsdNanos;
+use crate::providers;
+use crate::sessions;
 
 /// What a turn cost, for the log.
 pub(super) struct TurnStats {
@@ -591,6 +613,8 @@ async fn begin_turn(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use serde_json::json;
 
     use super::*;
@@ -599,7 +623,11 @@ mod tests {
         kinds, make_foreman, notice_text, paused_of, read_prices_from_the_fake, reply, team_of,
         text_reply, unattended_of, until, vendor_model_prices,
     };
+    use crate::chat::{TURN_LIMITS, TurnLimits};
+    use crate::chat_store::ChatEntry;
+    use crate::context;
     use crate::director;
+    use crate::sessions::Paused;
 
     #[tokio::test]
     async fn a_plain_answer_is_stored_with_model_cost_and_tokens() {

@@ -1,6 +1,23 @@
 //! What a chat's model is told and offered: its context, the tools offered, the frozen prompt.
 
-use super::*;
+use director_machine::protocol::McpServer;
+
+use crate::agent_types::{self, HiredAs};
+use crate::agents;
+use crate::auth::UserId;
+use crate::chat::Chat;
+use crate::chat_completions::{ToolSpec, tools_json};
+use crate::chat_store;
+use crate::context::{self, ChatContext, ContextSnapshot};
+use crate::keys::Keys;
+use crate::machines::{self, OnMachine};
+use crate::notes;
+use crate::providers;
+use crate::sessions::{self, Role};
+use crate::tasks;
+use crate::teams::{self, Team};
+use crate::tools::{self, Policy, ToolSettings};
+use crate::wiki::{self, Library};
 
 /// Who a chat is: its role, the agent that hired it, and its type as it was at the hire.
 type Who = (Option<Role>, Option<i64>, Option<HiredAs>);
@@ -342,7 +359,7 @@ impl Chat {
 
 #[cfg(test)]
 mod tests {
-    use axum::http::Method;
+    use axum::http::{Method, StatusCode};
     use serde_json::json;
 
     use super::*;
@@ -352,6 +369,7 @@ mod tests {
         hire, kinds, make_foreman, patch_tools, priced_harness, read_prices_from_the_fake, results,
         second_team, set_director_tools, team_of, text_reply, vendor_model_prices,
     };
+    use crate::chat_store::ChatEntry;
 
     #[tokio::test]
     async fn a_hidden_toolset_is_not_offered_not_listed_and_not_run_if_called_anyway() {

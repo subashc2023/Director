@@ -1,23 +1,29 @@
 //! The chat tests' harness, fakes and helpers, shared by the `mod tests` of the chat modules.
 
 use axum::body::Body;
-use axum::http::{Method, Request, header};
+use axum::http::{Method, Request, StatusCode, header};
 use axum::{Extension, Router};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
+use tokio::time::Instant;
 use tower::ServiceExt;
 
 use super::messages::{Decision, SendReply};
 use super::*;
 use crate::budget::AgentBudget;
-use crate::chat_completions::ToolCall;
 use crate::chat_completions::fake::{FakeEndpoint, Reply};
+use crate::chat_completions::{CallOptions, FinishReason, ToolCall};
+use crate::chat_store::{self, ChatEntry};
+use crate::keys::Keys;
+use crate::machines;
+use crate::money::UsdNanos;
 use crate::openrouter::{INFERENCE_KEY_VAR, OpenRouter};
 use crate::pricing::PriceBook;
 use crate::sentinel;
-use crate::sessions::QueuedMessage;
 use crate::sessions::tests::{insert_user, owner};
+use crate::sessions::{Paused, QueuedMessage};
+use crate::teams::{self, Team};
 use crate::web;
 
 /// The id of the session `harness` creates for its user.

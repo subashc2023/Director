@@ -1,6 +1,19 @@
 //! The call in flight (`Live`), the events streams that follow it, and the session list stream.
 
-use super::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+use axum::response::sse::Event;
+use serde::Serialize;
+use tokio::sync::watch;
+use tokio::time::Instant;
+use ts_rs::TS;
+
+use super::error::SessionError;
+use super::turns::TurnState;
+use crate::auth::UserId;
+use crate::chat::{Chat, EVENTS_CHECK, EVENTS_ENDED_WAIT, LIVE_BATCH, SESSIONS_CHECK};
+use crate::chat_store::ChatEntry;
 
 /// Numbers each model call, so an update for one call is never taken as more of another's, in
 /// this session or the next turn.
@@ -327,13 +340,16 @@ impl Follow {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use axum::body::Body;
-    use axum::http::Request;
+    use axum::http::{Request, StatusCode};
     use serde_json::{Value, json};
     use tokio::sync::Notify;
     use tower::ServiceExt;
 
     use super::*;
+    use crate::chat::EVENTS_LIFETIME;
     use crate::chat::messages::SendReply;
     use crate::chat::test_support::{
         EventStream, SEARCH, SESSION, SentEvent, app, app_as, calls_reply, gated, harness,

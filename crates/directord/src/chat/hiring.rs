@@ -1308,8 +1308,11 @@ fn harness_hire(
 mod tests {
     use axum::http::Method;
     use serde_json::{Value, json};
+    use tokio::time::Instant;
 
     use super::super::*;
+    use crate::agent_types;
+    use crate::agents;
     use crate::chat::messages::Decision;
     use crate::chat::test_support::{
         Harness, SEARCH, SESSION, agent_budget, app, asks_go_to_the_user, brief_by_hand, call,
@@ -1318,8 +1321,15 @@ mod tests {
         read_prices_from_the_fake_limited, results, retrying_after, set_director_tools, team_of,
         text_reply, until, usd, vendor_model_prices,
     };
+    use crate::chat_completions::CallOptions;
     use crate::chat_completions::fake::{FakeEndpoint, Reply};
+    use crate::chat_store::{self, ChatEntry};
+    use crate::notes;
+    use crate::sessions::Paused;
     use crate::sessions::tests::insert_user;
+    use crate::teams;
+    use crate::timers;
+    use crate::wiki;
 
     /// A teammate's foreman on a machine shared with its team sees it in `agents_overview` as
     /// `gufo (Test)`, for models only; a hire on its model, or naming it so, runs there; a machine

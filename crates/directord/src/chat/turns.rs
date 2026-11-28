@@ -1,7 +1,25 @@
 //! The running turns: claiming a chat for one, launching, stopping, deleting, settling and shutting
 //! down.
 
-use super::*;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use director_machine::protocol::Op;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use super::error::SessionError;
+use super::live::Live;
+use super::turn::{Allowed, run_turn};
+use crate::auth::UserId;
+use crate::chat::{Chat, DELETE_WAIT, HIRES_GO_WITH, SHUTDOWN_GRACE};
+use crate::machines;
+use crate::sessions;
+
+#[cfg(test)]
+use crate::chat::TEST_TURN_LIMIT;
 
 /// What stopped a turn, which its notices and the calls it skips say.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -450,7 +468,7 @@ pub(super) fn stop_reason(stop: &watch::Receiver<Option<StopReason>>) -> StopRea
 
 #[cfg(test)]
 mod tests {
-    use axum::http::Method;
+    use axum::http::{Method, StatusCode};
     use serde_json::json;
 
     use super::*;
@@ -460,7 +478,10 @@ mod tests {
         paused_of, read_prices_from_the_fake, results, streams_then_holds, text_reply,
         vendor_model_prices,
     };
+    use crate::chat_store;
+    use crate::sessions::Paused;
     use crate::sessions::tests::insert_user;
+    use crate::tools;
 
     #[tokio::test]
     async fn two_sessions_have_separate_histories_and_repairs() {

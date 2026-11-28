@@ -26,55 +26,23 @@
 //! every slot, and agents can't take the user's last. Ownership is checked here, once per
 //! request: a session that is someone else's is `NotFound`, the same as a missing one.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::Json;
-use axum::http::StatusCode;
-use axum::response::sse::Event;
-use axum::response::{IntoResponse, Response};
-use director_machine::protocol::{McpServer, Op};
-use futures_util::FutureExt;
-use serde::Serialize;
-use serde_json::Value;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, watch};
-use tokio::task::JoinHandle;
-use tokio::time::Instant;
-use ts_rs::TS;
+use tokio::sync::{Notify, broadcast, watch};
 
-use crate::agent_types::{self, HiredAs};
-use crate::agents;
 use crate::arena::{self, Arena};
 use crate::auth::UserId;
-use crate::budget;
-use crate::chat_completions::{
-    Call, CallOptions, ChatError, Completion, Delta, FinishReason, Message, ToolSpec, tools_json,
-};
-use crate::chat_store::{self, ChatEntry, NewCompaction, TurnKind};
-use crate::compaction;
-use crate::context::{self, ChatContext, ContextSnapshot};
 use crate::db::Db;
-use crate::files::{self, FileStore};
-use crate::http::{ApiError, ApiErrorBody};
-use crate::inference::{Ended, Inference, Route};
-use crate::keys::Keys;
-use crate::machines::{self, Machines, OnMachine};
-use crate::money::UsdNanos;
-use crate::notes;
+use crate::files::FileStore;
+use crate::inference::Inference;
+use crate::machines::Machines;
 use crate::poison::exit_on_poison;
-use crate::providers::{self, Base, NotReady};
 use crate::sentinel::Sentinel;
-use crate::sessions::{self, Paused, Role, Session};
+use crate::sessions::{self, Session};
 use crate::storage;
-use crate::tasks;
-use crate::teams::{self, Team};
-use crate::tiers::{self, Tier};
-use crate::timers;
-use crate::tools::{self, Policy, ToolSettings};
 use crate::web::Web;
-use crate::wiki::{self, Library};
 
 mod background;
 mod error;
@@ -102,12 +70,10 @@ mod wake;
 use self::error::*;
 pub use self::finished::Finished;
 use self::live::*;
-use self::prompt::*;
 pub use self::routes::routes;
 use self::slots::*;
 use self::tool_calls::*;
 use self::turn::*;
-use self::turn_call::*;
 use self::turns::*;
 
 /// How far one turn may go before it stops and says so, and how long it waits to retry a failed

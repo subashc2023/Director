@@ -1,6 +1,12 @@
 //! `SessionError`: what a chat request can fail with, and the text and status each gets.
 
-use super::*;
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+
+use crate::chat::MAX_USER_CHARS;
+use crate::http::{ApiError, ApiErrorBody};
+use crate::providers::NotReady;
 
 /// Why a session request was refused. Nothing was stored, except for `Db`, which may have been.
 #[derive(Debug)]

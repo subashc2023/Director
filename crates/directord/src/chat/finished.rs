@@ -5,7 +5,10 @@
 use rusqlite::{Connection, OptionalExtension as _};
 use tokio::sync::broadcast;
 
-use super::*;
+use crate::auth::UserId;
+use crate::chat::Chat;
+use crate::chat_store;
+use crate::sessions;
 
 /// How many finished chats wait for a slow listener before the oldest are dropped.
 pub(super) const FINISHED_BACKLOG: usize = 64;
@@ -113,6 +116,7 @@ mod tests {
 
     use super::super::test_support::*;
     use super::*;
+    use crate::chat::turns::{Start, TurnState};
 
     /// Session `id`, a worker of `parent`'s.
     async fn hire(h: &Harness, id: i64, parent: i64) {

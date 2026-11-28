@@ -2,10 +2,37 @@
 //! retries.
 
 use std::borrow::Cow;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
-use super::*;
-use crate::chat_store::CompactionSource;
-use crate::compaction::{Compactor, Made, Transcript};
+use futures_util::FutureExt;
+use serde_json::Value;
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+use super::fanout;
+use super::live::{Live, NEXT_CALL};
+use super::prompt::{request_head, tool_chars};
+use super::tool_calls::notice;
+use super::turn::TurnStats;
+use super::turns::{StopReason, stop_asked, stop_reason, stopped};
+use crate::budget;
+use crate::chat::{Chat, MAX_RETRY_WAIT, MODEL_ATTEMPTS, NOT_IN_TEAM};
+use crate::chat_completions::{
+    Call, CallOptions, ChatError, Completion, Delta, FinishReason, Message,
+};
+use crate::chat_store::{self, CompactionSource, NewCompaction};
+use crate::compaction::{self, Compactor, Made, Transcript};
+use crate::db::Db;
+use crate::files;
+use crate::inference::{Ended, Inference, Route};
+use crate::keys::Keys;
+use crate::money::UsdNanos;
+use crate::providers::{self, Base};
+use crate::sessions::{self, Paused};
+use crate::storage;
+use crate::tiers::{self, Tier};
 
 /// What the session's next model call is made from, read as one: its branch's system prompt and
 /// tools (`request_head`), its history, and its settings. The turn and `Chat::next_request` both
@@ -978,13 +1005,14 @@ pub(super) fn cut_reply(live: &Live, model: &str, cost: Option<UsdNanos>) -> Com
 
 #[cfg(test)]
 mod tests {
-    use axum::http::Method;
+    use axum::http::{Method, StatusCode};
     use director_machine::Outcome;
     use serde_json::{Value, json};
     use tokio::sync::Notify;
 
     use super::*;
     use crate::budget::AgentBudget;
+    use crate::chat::DEFAULT_MAX_TURNS;
     use crate::chat::test_support::{
         Harness, SEARCH, SESSION, STOPPED_UNPRICED, agent_budget, app, assert_valid, brief_by_hand,
         call, calls_reply, delta, flagged, gated, harness, harness_limited, harness_with_storage,
@@ -994,8 +1022,11 @@ mod tests {
     };
     use crate::chat_completions::ToolCall;
     use crate::chat_completions::fake::Reply;
+    use crate::chat_store::ChatEntry;
     use crate::openrouter::OpenRouter;
     use crate::pricing::PriceBook;
+    use crate::providers::NotReady;
+    use crate::tools;
 
     /// A 4xx/5xx answer with an OpenRouter-shaped error message.
     fn failure(status: u16, message: &str) -> Reply {

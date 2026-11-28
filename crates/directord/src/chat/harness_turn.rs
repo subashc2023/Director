@@ -767,10 +767,15 @@ mod tests {
         Harness, SESSION, assert_valid, brief_by_hand, harness, harness_with_storage, kinds,
         notice_text, review_reply, screen_reply,
     };
-    use crate::chat_completions::ToolCall;
+    use crate::chat_completions::{CallOptions, Completion, FinishReason, ToolCall};
+    use crate::chat_store::{self, ChatEntry};
+    use crate::machines;
+    use crate::money::UsdNanos;
+    use crate::notes;
     use crate::sentinel;
     use crate::sessions::SessionUpdate;
     use crate::sessions::tests::owner;
+    use crate::teams;
 
     /// Sends `text` to `SESSION` while its turn runs, expecting it queued.
     /// A fake Codex behind `Machines::serve_fake_harness`: it answers the handshake, and in each

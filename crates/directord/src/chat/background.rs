@@ -284,9 +284,10 @@ impl Chat {
 
 #[cfg(test)]
 mod tests {
-    use axum::http::Method;
-    use director_machine::protocol::Answer;
+    use axum::http::{Method, StatusCode};
+    use director_machine::protocol::{Answer, Op};
     use serde_json::{Value, json};
+    use tokio::time::Instant;
 
     use super::super::*;
     use crate::chat::test_support::{
@@ -294,6 +295,7 @@ mod tests {
         hire, kinds, make_foreman, message_at, on_machine, queued_of, read_prices_from_the_fake,
         results, screen_reply, text_reply, unattended_of, until, vendor_model_prices,
     };
+    use crate::machines;
     use crate::sessions::tests::insert_user;
 
     /// The command of a `shell_start` call these tests make: PowerShell's on Windows.
