@@ -1,6 +1,7 @@
 # Splitting the chat module: each file says what it uses
 
-Status: approved 2026-11-27, with the four open questions answered as picked.
+Status: done 2026-11-27: steps 1 to 10 built on branch `chat-split`. Not deployed, and nothing
+requires one. Progress says where the work differs from what is written below.
 
 This is the "Split the chat module" item from the Next plans list in `plans/repo-cleanup.md:254`
 ("the turn engine, the agent tree and the API, with explicit imports"). `plans/tool-definitions.md`
@@ -275,3 +276,38 @@ Answered 2026-11-27: all four as picked.
   then restored with `git checkout`); the baseline check, clean in 27 s. Estimated from a text
   search: which file uses which, and so the size of each area's interface.
 - 2026-11-27: approved as written. Built on branch `chat-split`.
+- 2026-11-27: built, steps 1 to 10.
+  - **Tests.** The server has 1,099 tests, not "about 920". All passed at every commit, and
+    1,100 from step 8, which adds one. No test body changed: test modules differ from `main` in
+    import lines only, apart from the four stream tests that moved with their code. `pnpm check`
+    passes.
+  - **Steps 1 to 4** were done by a script that read the compiler's errors and imported each
+    name from where `chat.rs` had it. `engine/turns.rs` imports `TEST_TURN_LIMIT` under
+    `#[cfg(test)]`: only its test helpers use it.
+  - **Step 5, where it differs.** `Chat::live_receiver` stayed in `live.rs`: it reads the
+    running turn, and the streams call it. The folder checks had no tests of their own to
+    move. `resolve_choice` went to `turn_call.rs`, beside `callable`; it had sat in the middle
+    of `decide_for`'s doc comment, which is whole again.
+  - **A third meeting point.** The plan says the engine uses calls at two points. There are
+    three: compaction's shortening runs its calls through `fanout::run_calls`
+    (`engine/turn_call.rs`). The text search missed it because the code names the module, not
+    the function. It is named in `engine.rs`, in ARCHITECTURE.md and in the test's list. Moving
+    `run_calls` into the engine would make it two again; that is a fifth move, not done here.
+  - **The marks, counted.** `engine` has 57 `pub(in crate::chat)` marks (23 items, 23 methods,
+    11 fields), `calls` 12, `api` none: `Chat::update` was already `pub`. The plan's "about 35,
+    6 and 1" counted items only.
+  - **The test** reads each import as the full paths it names, so a grouped import can't hide
+    one. Six planted violations each fail it: a wildcard, a nested wildcard, `api` imported
+    plainly, in a group and by `super::super`, a path to `api` written in place, and a new
+    import of `calls` in the engine.
+  - **Step 10.** A QA daemon on port 7791 with a new data folder, and a stand-in model server
+    behind the Ollama provider, so no provider key: a reply streamed and was stored; a
+    `history_search` call ran; Stop cut a streaming turn, kept its text and wrote "Stopped.",
+    and the next message worked; the team view, the export and the request view answered; the
+    chat page showed all of it. Nothing at error level in the daemon's log. Not tried there: a
+    machine's tools, hiring, a harness turn. The tests cover those.
+  - **Review.** A second reviewer compared what every import names with `main`, the four moves
+    token by token, and the set of tests, and found no change in behavior. Its four findings
+    were in the test and the docs, and are fixed: grouped imports in the test, three module
+    comments that still said "a child of `chat`", what `calls` uses of `engine`, and a claim in
+    `api.rs` the test doesn't hold.
