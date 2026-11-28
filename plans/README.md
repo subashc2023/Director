@@ -37,7 +37,7 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [hire-asks](hire-asks.md) | done; deployed as director-0.1.0-008e447889 | ARCHITECTURE: The chat (a manager's notes), Tools and approvals (deny) |
 | [hire-new-folder](hire-new-folder.md) | done | ARCHITECTURE: Agents (hiring); docs/machines.md (New folder) |
 | [host-load-and-tenancy](host-load-and-tenancy.md) | done | ARCHITECTURE: Turns (event streams), Security and access; docs/hosting.md (the load line) |
-| [http-tests](http-tests.md) | active: built on its branch, not merged; nothing requires a deploy | AGENTS.md (Tests); http.rs's test_support and the wildcard test |
+| [http-tests](http-tests.md) | done; merged as aaf3cb2, deployed with director-0.1.0-7ef1364a16 | AGENTS.md (Tests); http.rs's test_support and the wildcard test |
 | [machine-downloads](machine-downloads.md) | done | docs/machines.md (Getting the program) |
 | [machine-self-update](machine-self-update.md) | done | ARCHITECTURE: Machines; docs/machines.md (Updating it) |
 | [machine-trust](machine-trust.md) | done | ARCHITECTURE: Machines, Security and access; docs/machines.md (The lock); README (Passkeys) |
@@ -60,7 +60,7 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [repo-cleanup](repo-cleanup.md) | done; open question 9 waits for the Next plans that need it | AGENTS.md (Landing); README (prerequisites); hosting (releases and tags, rollback); machines (The lock, Running it as its own user, Python and the terminal); `.github/workflows/` |
 | [restart-gap](restart-gap.md) | done | ARCHITECTURE: Turns (stopping the daemon); docs/hosting.md (upgrades) |
 | [robust-tools](robust-tools.md) | done, except the real Tavily search, which waits for the owner's OK | ARCHITECTURE: Tools and approvals, Machines; docs/machines.md |
-| [scheduled-agents](scheduled-agents.md) | active: built on its branch, not merged or deployed | ARCHITECTURE: Principles (8), Agents (Scheduled runs), Notifications; README; the manual's limits.md |
+| [scheduled-agents](scheduled-agents.md) | done; deployed as director-0.1.0-7ef1364a16 (schema 67) | ARCHITECTURE: Principles (8), Agents (Scheduled runs), Notifications; README; the manual's limits.md |
 | [self-fix-loop](self-fix-loop.md) | done through step 5; step 7, the paid run, waits for the owner's OK | ARCHITECTURE: Agents (the team wiki's `director/self-fix`) |
 | [shared-machine-models](shared-machine-models.md) | done; deployed in the super-agent build (its own Status line, not edited, says not deployed) | ARCHITECTURE: Machines (sharing models); docs/machines.md |
 | [sign-in-anywhere](sign-in-anywhere.md) | done; deployed as director-0.1.0-fd67d371c3 | README (Passkeys); ARCHITECTURE: Security and access (Signing in anywhere); hosting (Mail); machines (The lock) |

@@ -1,6 +1,8 @@
 # http.rs's tests go to the files they test, and machines/ names its imports
 
-Status: approved 2026-11-28 as written: the 13 tests go where listed, and part B is in this change.
+Status: done. Approved 2026-11-28 as written (the 13 tests go where listed, and part B is in this
+change), merged as `aaf3cb2` and deployed with director-0.1.0-7ef1364a16 the same day, though
+nothing in it needed a deploy.
 
 This is open question 4 of `plans/chat-split.md`, answered "a short plan of its own: each route
 test moves to the file whose routes it tests, with no `lib.rs`". Part B gives `machines/` the
@@ -120,3 +122,7 @@ Every test passes at every commit.
   `no_wildcard_imports_outside_test_modules`, in `machines.rs`). All 75 tests moved out of `http.rs`'s
   `mod tests` (or kept there) with identical text, once each, by a script that compares every test
   function by name. `http.rs` is now 1,744 lines. `cargo test -p directord` passed at every commit.
+- 2026-11-28: merged as `aaf3cb2` (pull request 18), after `scheduled-agents`. The two branches
+  together passed `pnpm check` before either landed, so it was merged before its own CI run ended.
+  `main`'s CI then failed on `aaf3cb2` from a bug in scheduled runs, not from this change; pull
+  request 20 fixed it, and the release was built from that merge.

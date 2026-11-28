@@ -1,7 +1,8 @@
 # Scheduled agents: a saved message that starts a chat on a schedule
 
-Status: approved 2026-11-28 with every pick as written; built 2026-11-28 on branch `scheduled-agents`,
-not merged or deployed (schema 66 to 67 needs a deploy).
+Status: done. Approved 2026-11-28 with every pick as written, built on branch `scheduled-agents`,
+merged as `459fbb7` and deployed as director-0.1.0-7ef1364a16 the same day (schema 67), with a fix
+to a run's lateness. Progress is at the end.
 
 Every plan since wake timers has deferred this: "a recurring run needs a budget of its own and a
 schedule editor" (`plans/wake-timers.md:423`, `plans/cleanup.md:499`). Notifications are in, so a
@@ -303,3 +304,12 @@ Each step is one or two commits of about 200 lines, with its tests.
     now match the exact value they expect.
   - Also from it: a saved request that a later build can't read fails its own run, not every
     schedule's.
+- 2026-11-28: merged as `459fbb7` (pull request 19), with `http-tests` merged after it. The two
+  branches together passed `pnpm check` (1,119 server tests) before either landed. `main`'s CI then
+  failed twice. On `459fbb7` it was a shutdown test that was already flaky
+  (`stopping_stops_the_turns_ends_the_streams_and_returns`, not fixed here). On `aaf3cb2` it was
+  this plan's own bug: a run due 95 minutes ago could say "94 min late", because `late` subtracted
+  two `julianday` doubles, which can fall a hair short. Pull request 20, merged as `7ef1364`, counts
+  whole seconds instead, with a test over every minute of a day. Deployed as
+  director-0.1.0-7ef1364a16; the server's database went from schema 66 to 67. Not seen yet in real
+  use: a schedule's run on the server, the failure push on a device, and the pages in Safari.
