@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use director_machine::lock::LockState;
 
+use super::schedules::Scheduled;
 use crate::auth::UserId;
 use crate::chat::engine::prompt::{offered, searches};
 use crate::chat::engine::turns::Start;
@@ -150,30 +151,16 @@ impl Chat {
         }
     }
 
-    /// Creates `user`'s session, in the team it names or their personal team, from its first
-    /// message and starts that message's turn.
-    pub async fn create(
-        self: &Arc<Self>,
-        user: UserId,
-        input: NewSession,
-    ) -> Result<NewSessionReply, SessionError> {
-        check_text(&input.text, !input.files.is_empty())?;
-        let limits = self.storage;
-        let used = self
-            .db
-            .call(move |conn| storage::chats(conn, limits, user))
-            .await?;
-        if let Some(why) = storage::chats_refused(used) {
-            return Err(SessionError::StorageFull(why));
-        }
-        let provider = providers::check_provider(
-            input
-                .provider
-                .as_deref()
-                .unwrap_or(providers::DEFAULT_PROVIDER),
-        )
-        .map_err(SessionError::Invalid)?;
-        let model = match input.model {
+    /// The provider `provider` names, or the default, and the model `model` names on it, or
+    /// `DIRECTOR_MODEL` on OpenRouter, as a new chat checks them.
+    pub(super) fn provider_and_model(
+        &self,
+        provider: Option<&str>,
+        model: Option<String>,
+    ) -> Result<(&'static ProviderDef, String), SessionError> {
+        let provider = providers::check_provider(provider.unwrap_or(providers::DEFAULT_PROVIDER))
+            .map_err(SessionError::Invalid)?;
+        let model = match model {
             Some(model) => {
                 providers::check_model(provider, &model).map_err(SessionError::Invalid)?;
                 model
@@ -189,6 +176,38 @@ impl Chat {
                 )));
             }
         };
+        Ok((provider, model))
+    }
+
+    /// Creates `user`'s session, in the team it names or their personal team, from its first
+    /// message and starts that message's turn.
+    pub async fn create(
+        self: &Arc<Self>,
+        user: UserId,
+        input: NewSession,
+    ) -> Result<NewSessionReply, SessionError> {
+        self.create_as(user, input, None).await
+    }
+
+    /// `create`, and with `run`, a schedule's run (`super::schedules`): titled as `run` says, with
+    /// its schedule and its budget as the allowance. A run the server's shutdown refuses leaves no
+    /// chat, so it can start at the next start.
+    pub(super) async fn create_as(
+        self: &Arc<Self>,
+        user: UserId,
+        input: NewSession,
+        run: Option<Scheduled>,
+    ) -> Result<NewSessionReply, SessionError> {
+        check_text(&input.text, !input.files.is_empty())?;
+        let limits = self.storage;
+        let used = self
+            .db
+            .call(move |conn| storage::chats(conn, limits, user))
+            .await?;
+        if let Some(why) = storage::chats_refused(used) {
+            return Err(SessionError::StorageFull(why));
+        }
+        let (provider, model) = self.provider_and_model(input.provider.as_deref(), input.model)?;
         // Its own tool settings are only its No memory choice; the Director's apply on top
         // (`sessions::settings`).
         let tools = ToolSettings {
@@ -261,10 +280,12 @@ impl Chat {
             .await?;
 
         // A first message of files alone is titled by its first file.
-        let title = match attaching.first_name() {
-            Some(name) if input.text.trim().is_empty() => sessions::title_from(name),
+        let title = match (&run, attaching.first_name()) {
+            (Some(run), _) => run.title.clone(),
+            (None, Some(name)) if input.text.trim().is_empty() => sessions::title_from(name),
             _ => sessions::title_from(&input.text),
         };
+        let scheduled = run.as_ref().map(|run| (run.schedule, run.budget));
         let text = input.text;
         let autopilot = input.autopilot;
         let options = CallOptions {
@@ -327,6 +348,16 @@ impl Chat {
                     session = sessions::update(&tx, user, session.id, &changes)?
                         .expect("the session was created in this transaction");
                 }
+                if let Some((schedule, budget)) = scheduled {
+                    match sessions::mark_scheduled(&tx, session.id, schedule, budget)? {
+                        Some(marked) => session = marked,
+                        None => {
+                            return Ok(Err(SessionError::Invalid(
+                                "its schedule was deleted meanwhile".to_owned(),
+                            )));
+                        }
+                    }
+                }
                 let entry = chat_store::insert_first(&tx, session.id, &text, &attach)?;
                 let read = chat_store::Read::All { unread };
                 chat_store::refresh_context(&tx, session.id, context, read)?;
@@ -338,7 +369,17 @@ impl Chat {
         // Nothing else knows the new session yet, so it can't be busy. A shutdown that began
         // since the message was stored refuses it, and the next start repairs the turn as
         // interrupted (`agents::repair_interrupted`), as after a crash.
-        let reservation = self.reserve(session.id)?;
+        let reservation = match self.reserve(session.id) {
+            Ok(reservation) => reservation,
+            Err(SessionError::ShuttingDown) if scheduled.is_some() => {
+                let id = session.id;
+                self.db
+                    .call(move |conn| sessions::delete(conn, user, id))
+                    .await?;
+                return Err(SessionError::ShuttingDown);
+            }
+            Err(err) => return Err(err),
+        };
         self.launch(reservation, session.id, Start::Message);
         session.running = true;
         Ok(NewSessionReply { session, entry })

@@ -124,6 +124,11 @@ archived: boolean,
  */
 autopilot: boolean, 
 /**
+ * The schedule (`GET /api/schedules`) whose run this chat is; `null` for any other chat and
+ * once that schedule is deleted.
+ */
+schedule_id: number | null, 
+/**
  * Whether a turn is running in this session.
  */
 running: boolean, 

@@ -48,6 +48,29 @@ impl Chat {
     }
 }
 
+impl Chat {
+    /// Whether chat `id`, one the user started, still works or waits: the opposite of finished
+    /// (`tell_if_finished`). False once it's deleted. Stop and Archive end it.
+    pub(in crate::chat) async fn still_going(&self, id: i64) -> rusqlite::Result<bool> {
+        let (exists, idle) = self
+            .db
+            .call(move |conn| {
+                let exists: bool = conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM chat_sessions WHERE id = ?1)",
+                    [id],
+                    |row| row.get(0),
+                )?;
+                Ok((exists, idle_tree(conn, id)?))
+            })
+            .await?;
+        Ok(match (exists, idle) {
+            (false, _) => false,
+            (true, None) => true,
+            (true, Some((_, tree))) => tree.iter().any(|&id| self.lock().is_busy(id)),
+        })
+    }
+}
+
 /// `id` as `Finished`, with the ids of its whole tree, when it is a chat the user started and
 /// nothing in its tree waits.
 fn idle_tree(conn: &Connection, id: i64) -> rusqlite::Result<Option<(Finished, Vec<i64>)>> {

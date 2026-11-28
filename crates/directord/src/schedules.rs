@@ -589,12 +589,10 @@ pub fn take_due(conn: &Connection) -> rusqlite::Result<Vec<Due>> {
 /// Schedule `id` of `user`, as Run now starts it: due now.
 pub fn due_now(conn: &Connection, user: UserId, id: i64) -> rusqlite::Result<Option<Due>> {
     conn.query_row(
-        &format!(
-            "SELECT id, user_id, team_id, name, budget_nanos, spec,
-                    strftime('%Y-%m-%dT%H:%M:%fZ', 'now') AS next_run_at,
-                    CAST(strftime('%s', 'now') AS INTEGER) AS due, 0 AS late
-             FROM schedules WHERE id = ?1 AND user_id = ?2"
-        ),
+        "SELECT id, user_id, team_id, name, budget_nanos, spec,
+                strftime('%Y-%m-%dT%H:%M:%fZ', 'now') AS next_run_at,
+                CAST(strftime('%s', 'now') AS INTEGER) AS due, 0 AS late
+         FROM schedules WHERE id = ?1 AND user_id = ?2",
         params![id, user.0],
         due_from_row,
     )
@@ -852,7 +850,7 @@ mod tests {
                     .ends_with("T02:00:00.000Z")
             );
             assert_eq!(saved.last_session_id, None);
-            assert_eq!(list(conn, ann)?, [saved.clone()]);
+            assert_eq!(list(conn, ann)?, std::slice::from_ref(&saved));
             assert!(list(conn, bob)?.is_empty());
             assert_eq!(get(conn, bob, saved.id)?, None);
             assert_eq!(update(conn, bob, saved.id, &fields(team))?, None);

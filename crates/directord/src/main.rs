@@ -364,6 +364,7 @@ async fn run() -> Result<(), BoxError> {
         .await
         .map_err(|err| format!("waking the agents with messages waiting: {err}"))?;
     tokio::spawn(Arc::clone(&chat).run_timers());
+    tokio::spawn(Arc::clone(&chat).run_schedules());
     tokio::spawn(Arc::clone(&chat).run_woken());
     let (changed, closed) = chat.watch_list();
     tokio::spawn(Arc::clone(&notifier).run_sweeps(changed, closed));

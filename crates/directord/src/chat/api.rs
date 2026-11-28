@@ -9,6 +9,7 @@ pub(super) mod export;
 pub(super) mod messages;
 pub(super) mod prompt_view;
 pub(super) mod routes;
+pub(super) mod schedules;
 pub(super) mod settings;
 pub(super) mod streams;
 pub(super) mod team;
