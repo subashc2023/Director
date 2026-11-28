@@ -35,7 +35,10 @@ export function deviceState(env: PushEnvironment): DeviceState {
 
 /** The bytes of a base64url string, as `applicationServerKey` takes them. */
 export function base64urlBytes(text: string): Uint8Array<ArrayBuffer> {
-  const base64 = text.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(text.length / 4) * 4, "=");
+  const base64 = text
+    .replace(/-/g, "+")
+    .replace(/_/g, "/")
+    .padEnd(Math.ceil(text.length / 4) * 4, "=");
   return Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
 }
 
@@ -49,9 +52,11 @@ export function sameBytes(subscribed: ArrayBuffer | null, key: Uint8Array): bool
 /** This browser's environment, read now. */
 export function pushEnvironment(subscribed: boolean): PushEnvironment {
   const push = "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
-  const apple = /iPhone|iPad/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+  const apple =
+    /iPhone|iPad/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
   const standalone =
-    window.matchMedia("(display-mode: standalone)").matches || ("standalone" in navigator && navigator.standalone === true);
+    window.matchMedia("(display-mode: standalone)").matches ||
+    ("standalone" in navigator && navigator.standalone === true);
   return { push, apple, standalone, permission: "Notification" in window ? Notification.permission : null, subscribed };
 }
 

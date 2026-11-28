@@ -3,6 +3,7 @@ import { api, json } from "./api";
 import type { ApproveSignIn } from "./bindings/ApproveSignIn";
 import type { PasskeyCheck } from "./bindings/PasskeyCheck";
 import type { SignInRequest } from "./bindings/SignInRequest";
+import { useEventSource } from "./event-source";
 import { errorText } from "./load";
 import { getPasskey } from "./passkey";
 
@@ -10,34 +11,20 @@ import { getPasskey } from "./passkey";
  * On a full login, the account's sign-ins waiting for approval (`plans/sign-in-anywhere.md`,
  * piece 4), from `/api/me/events`: the oldest shows in a dialog with three numbers, My number
  * isn't here, and Deny. The right number asks this device for a passkey tap, and the waiting
- * device is in. A limited login gets no stream (403), and the browser stops asking.
+ * device is in. A limited login opens no stream; one that becomes limited is refused (403), and
+ * the browser stops asking. The stream lasts 15 minutes, then a `renew` ends it and the browser
+ * opens it again.
  */
 export function SignInRequests({ limited }: { limited: boolean }) {
   const [waiting, setWaiting] = useState<SignInRequest[]>([]);
-  useEffect(() => {
-    if (limited) return;
-    let source: EventSource | null = null;
-    let closed = false;
-    const open = () => {
-      source = new EventSource("/api/me/events");
-      source.addEventListener("signin_requests", (event) => {
-        setWaiting(JSON.parse((event as MessageEvent<string>).data) as SignInRequest[]);
-      });
-      // The stream lasts 15 minutes, then says to open it again.
-      source.addEventListener("renew", () => {
-        source?.close();
-        if (!closed) open();
-      });
-    };
-    open();
-    return () => {
-      closed = true;
-      source?.close();
-    };
-  }, [limited]);
+  useEventSource(limited ? null : "/api/me/events", {
+    events: { signin_requests: (data) => setWaiting(JSON.parse(data) as SignInRequest[]) },
+  });
   const first = waiting[0];
   if (first === undefined) return null;
-  return <Approve key={first.id} request={first} onDone={() => setWaiting((now) => now.filter((r) => r.id !== first.id))} />;
+  return (
+    <Approve key={first.id} request={first} onDone={() => setWaiting((now) => now.filter((r) => r.id !== first.id))} />
+  );
 }
 
 function Approve({ request, onDone }: { request: SignInRequest; onDone: () => void }) {
@@ -83,11 +70,15 @@ function Approve({ request, onDone }: { request: SignInRequest; onDone: () => vo
 
   const device = request.device ?? "a device";
   return (
-    <dialog ref={dialog} className="ask" role="alertdialog" aria-labelledby={id} onCancel={(event) => event.preventDefault()}>
+    <dialog
+      ref={dialog}
+      className="ask"
+      role="alertdialog"
+      aria-labelledby={id}
+      onCancel={(event) => event.preventDefault()}
+    >
       <h2 id={id}>Sign in on {device}?</h2>
-      <p className="muted small">
-        {request.address !== null && `From ${request.address}. `}Pick the number it shows.
-      </p>
+      <p className="muted small">{request.address !== null && `From ${request.address}. `}Pick the number it shows.</p>
       <div className="ask-actions">
         {request.numbers.map((number) => (
           <button key={number} type="button" className="primary" disabled={busy} onClick={() => void pick(number)}>

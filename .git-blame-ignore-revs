@@ -1,0 +1,5 @@
+# Commits that only reformat, which `git blame` and GitHub's blame skip.
+# Locally: git config blame.ignoreRevsFile .git-blame-ignore-revs
+
+# Web: reformat with Biome (plans/web-structure.md, step 13)
+ff9597dff602bee710105a26f6aca3bfcbb513f3

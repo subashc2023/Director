@@ -12,7 +12,7 @@ Facts for agents working on this repository; the standing rules are in your glob
   compiled into the server. `plans/`: one plan per significant change, with its Progress.
 - **Setup:** `pnpm install`.
 - **Fast checks:** `cargo test -p directord <test name>`, `cargo test -p director-machine <test
-  name>`, `pnpm --filter @director/web check` (typecheck and tests).
+  name>`, `pnpm --filter @director/web check` (lint, typecheck and tests).
 - **Full checks** (before reporting done): `pnpm check` (the plans index, format, clippy with
   warnings as errors, every test, the web checks and its build).
 - **Landing:** work goes on a branch and reaches `main` through a pull request. CI
@@ -20,8 +20,8 @@ Facts for agents working on this repository; the standing rules are in your glob
   and Windows when it changes. Merge it; don't squash, so each step's commit stays.
 - **Run locally:** `cargo run -p directord` on 127.0.0.1:7777 (`DIRECTOR_ADDR`, `DIRECTOR_DATA_DIR`).
   Try a change on another port with its own data folder, never the real one.
-- **Tests:** in the file they test (`mod tests`). Every behavior change in `crates/` gets one, and
-  every wait in a test has a time limit.
+- **Tests:** in the file they test (`mod tests`); the web app's are in `apps/web/test` (Vitest).
+  Every behavior change in `crates/` gets one, and every wait in a test has a time limit.
 - **Change size:** one goal per commit, aiming at about 200 lines of diff, moves not counted. Anything bigger, or that changes
   a schema, public interface, dependency or security boundary, starts as a plan in `plans/`.
 - **Don't touch:** the schema's baseline (`crates/directord/src/db/baseline.sql`) and the

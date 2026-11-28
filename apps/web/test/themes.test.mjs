@@ -1,13 +1,15 @@
 // Guards the theme data and app.css.
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
-import { test } from "node:test";
+import { test } from "vitest";
 import { ACCENTS, PALETTES, themeTokens } from "../app/themes.ts";
 import { cssProblems, themeProblems } from "../app/theme-check.ts";
 
 const LAYOUT_VARS = [
   ...["bar", "chat-width", "left-w", "right-w", "left-open-w", "right-open-w", "left-phone-w", "avatar", "table-bg"],
-  ...["cols-1", "cols-2", "cols-3", "side-1", "side-2", "stack-1", "stack-2", "timeline-h", "labels-w"].map((name) => `team-${name}`),
+  ...["cols-1", "cols-2", "cols-3", "side-1", "side-2", "stack-1", "stack-2", "timeline-h", "labels-w"].map(
+    (name) => `team-${name}`,
+  ),
   ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((step) => `space-${step}`),
   ...["xs", "sm", "md", "lg", "xl", "2xl"].map((size) => `text-${size}`),
 ];
@@ -15,12 +17,18 @@ const LAYOUT_VARS = [
 test("every palette and accent combination is a valid theme, tinted and plain", () => {
   for (const tinted of [true, false]) {
     const problems = themeProblems(PALETTES, ACCENTS, (palette, accent) => themeTokens(palette, accent, tinted));
-    assert.equal(problems.length, 0, `${tinted ? "tinted" : "plain"}: ${problems.length} problem(s)\n  ${problems.join("\n  ")}`);
+    assert.equal(
+      problems.length,
+      0,
+      `${tinted ? "tinted" : "plain"}: ${problems.length} problem(s)\n  ${problems.join("\n  ")}`,
+    );
   }
 });
 
 test("a tinted theme's backgrounds lean toward the accent; Mono, a coloured palette and Plain keep the palette's", () => {
-  const [zinc, navy] = ["zinc", "navy"].map((id) => PALETTES.find((palette) => palette.mode === "dark" && palette.id === id));
+  const [zinc, navy] = ["zinc", "navy"].map((id) =>
+    PALETTES.find((palette) => palette.mode === "dark" && palette.id === id),
+  );
   const [amber, mono] = ["amber", "mono"].map((id) => ACCENTS.find((accent) => accent.id === id));
   const surface = (palette, accent, tinted) => themeTokens(palette, accent, tinted).surface;
   assert.notEqual(surface(zinc, amber, true), zinc.colors.surface);
@@ -36,15 +44,24 @@ test("green is success's: an accent near it is refused, in both modes", () => {
   const problems = themeProblems(PALETTES, [green], themeTokens);
   for (const palette of PALETTES) {
     const label = `${palette.mode}/${palette.id} + green: accent vs success distance is`;
-    assert.ok(problems.some((problem) => problem.startsWith(label)), `${label} … is missing`);
+    assert.ok(
+      problems.some((problem) => problem.startsWith(label)),
+      `${label} … is missing`,
+    );
   }
-  assert.equal(ACCENTS.some((accent) => accent.id === "green"), false);
+  assert.equal(
+    ACCENTS.some((accent) => accent.id === "green"),
+    false,
+  );
 });
 
 test("a project's colour is never the accent's: Blue's projects skip the blue the others start with", () => {
   const dark = PALETTES.find((palette) => palette.mode === "dark");
   const hues = (id) => {
-    const tokens = themeTokens(dark, ACCENTS.find((accent) => accent.id === id));
+    const tokens = themeTokens(
+      dark,
+      ACCENTS.find((accent) => accent.id === id),
+    );
     return [tokens["hue-1"], tokens["hue-2"], tokens["hue-3"], tokens["hue-4"]];
   };
   assert.equal(hues("amber")[0], "#60a5fa");
@@ -52,8 +69,15 @@ test("a project's colour is never the accent's: Blue's projects skip the blue th
   assert.equal(new Set(hues("blue")).size, 4);
   // A theme the pool can't serve is named, not let through: every project colour is near this accent or a state.
   const purple = { id: "purple", label: "Purple", light: "#9333ea", dark: "#c084fc" };
-  const crowded = themeProblems([{ ...dark, colors: { ...dark.colors, info: "#60a5fa", success: "#bef264", danger: "#f9a8d4" } }], [purple], themeTokens);
-  assert.ok(crowded.some((problem) => /hue-\d vs \S+ distance is/.test(problem)), crowded.join("\n"));
+  const crowded = themeProblems(
+    [{ ...dark, colors: { ...dark.colors, info: "#60a5fa", success: "#bef264", danger: "#f9a8d4" } }],
+    [purple],
+    themeTokens,
+  );
+  assert.ok(
+    crowded.some((problem) => /hue-\d vs \S+ distance is/.test(problem)),
+    crowded.join("\n"),
+  );
 });
 
 test("spacing and type take a step: a raw length is named; tokens, 0, 1px, em and calc of them pass", () => {
@@ -64,7 +88,9 @@ test("spacing and type take a step: a raw length is named; tokens, 0, 1px, em an
   font-size: 0.8rem;
 }`;
   assert.deepEqual(cssProblems(lines, known), ["line 3: raw length 0.8rem in font-size"]);
-  assert.deepEqual(cssProblems(".a { margin-top: calc(-1 * 12px); }", known), ["line 1: raw length 12px in margin-top"]);
+  assert.deepEqual(cssProblems(".a { margin-top: calc(-1 * 12px); }", known), [
+    "line 1: raw length 12px in margin-top",
+  ]);
   const fine = `.a { margin: 0 auto 1px; margin-left: -1px; gap: var(--space-4); font-size: var(--text-sm);
     padding: 0.5em calc(var(--bar) - 1px); width: 37px; --custom: 13px; }`;
   assert.deepEqual(cssProblems(fine, known), []);
@@ -76,8 +102,20 @@ test("the stylesheets have no colour literals, use only known variables, and tak
   // app.css only lists the files of styles/, in the cascade's order.
   const files = [...app.matchAll(/^@import "\.\/(styles\/[\w-]+\.css)";$/gm)].map((match) => match[1]);
   assert.ok(files.length > 1, "app.css imports the files of styles/");
-  assert.equal(app.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^@import "[^"]+";$/gm, "").trim(), "", "app.css holds only imports");
-  assert.deepEqual([...files].sort(), readdirSync(new URL("../app/styles/", import.meta.url)).map((name) => `styles/${name}`).sort());
+  assert.equal(
+    app
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/^@import "[^"]+";$/gm, "")
+      .trim(),
+    "",
+    "app.css holds only imports",
+  );
+  assert.deepEqual(
+    [...files].sort(),
+    readdirSync(new URL("../app/styles/", import.meta.url))
+      .map((name) => `styles/${name}`)
+      .sort(),
+  );
   // The development-only style page's rules are held to the same.
   const problems = [...files, "routes/style.css"].flatMap((file) => {
     const css = readFileSync(new URL(`../app/${file}`, import.meta.url), "utf8");

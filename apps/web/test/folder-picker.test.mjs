@@ -1,6 +1,6 @@
 // Tests for what the folder menu lists and what choosing from it sets (app/folder-picker.ts).
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import {
   childPath,
   enteredFolder,
@@ -60,7 +60,17 @@ const tests = {
     assert.deepEqual(splitTyped("~/"), { dir: "~/", prefix: "" });
     assert.deepEqual(splitTyped("~/dev/Di"), { dir: "~/dev/", prefix: "Di" });
     assert.deepEqual(splitTyped("~\\Documents"), { dir: "~\\", prefix: "Documents" });
-    for (const text of ["", "Director", "dev\\Director", "C:", "C:dev", "\\\\server\\share", "//server/share", "~", "~me/x"]) {
+    for (const text of [
+      "",
+      "Director",
+      "dev\\Director",
+      "C:",
+      "C:dev",
+      "\\\\server\\share",
+      "//server/share",
+      "~",
+      "~me/x",
+    ]) {
       assert.equal(splitTyped(text), null, text);
     }
   },

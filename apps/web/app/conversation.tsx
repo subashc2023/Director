@@ -5,7 +5,6 @@ import type { ChatEntry } from "./bindings/ChatEntry";
 import type { CompactRequest } from "./bindings/CompactRequest";
 import type { Decision } from "./bindings/Decision";
 import type { DirectorUpdate } from "./bindings/DirectorUpdate";
-import type { LiveUpdate } from "./bindings/LiveUpdate";
 import type { NewChatMessage } from "./bindings/NewChatMessage";
 import type { NewSession } from "./bindings/NewSession";
 import type { NewSessionReply } from "./bindings/NewSessionReply";
@@ -19,26 +18,27 @@ import type { ShowBranch } from "./bindings/ShowBranch";
 import { Composer, useDraftFiles } from "./composer";
 import { errorText } from "./load";
 import { MessageRail } from "./message-rail";
+import { useSessionEvents } from "./session-events";
 import { pausedNote } from "./status";
-import { providerReady, useShell, type ChatView, type ConfigPatch, type ToolPolicies } from "./shell-state";
+import {
+  providerReady,
+  useOpenChat,
+  useChatList,
+  useCatalogs,
+  usePage,
+  type ChatView,
+  type ConfigPatch,
+  type ToolPolicies,
+} from "./shell-state";
 import { firstRunSteps, type FirstRunStep } from "./first-run";
 import { PasskeyNotes } from "./passkey-notes";
 import { PhoneNudge } from "./phone-nudge";
 import type { SettingsTab } from "./settings-dialog";
 import { HARNESS_LABELS, harnessOf } from "./harnesses";
-import {
-  AgentMessage,
-  EntryView,
-  LiveReply,
-  type Approval,
-  type LiveCall,
-  type Rerun,
-  type ToolResult,
-} from "./entry-view";
-import { ReplyActions, UserMessage, type MessageActions, type Turn, type UserEntry } from "./message-actions";
+import type { Approval, Rerun } from "./entry-view";
+import type { MessageActions, UserEntry } from "./message-actions";
+import { Transcript } from "./transcript";
 
-/** How long after a refused events stream a new one opens, while the turn runs. */
-const RECONNECT_MS = 1000;
 /** A draft's defaults, kept stable so the published view only changes when something does. */
 const NONE: string[] = [];
 const NO_POLICIES: ToolPolicies = {};
@@ -48,11 +48,6 @@ function append(entries: ChatEntry[], incoming: ChatEntry[]): ChatEntry[] {
   const last = entries.at(-1)?.id ?? 0;
   const fresh = incoming.filter((entry) => entry.id > last);
   return fresh.length === 0 ? entries : [...entries, ...fresh];
-}
-
-/** An events stream event's data. Unchecked, as in `api`: T comes from bindings/. */
-function parsed<T>(event: MessageEvent<string>): T {
-  return JSON.parse(event.data) as T;
 }
 
 /** Every agent below session `id`: those it hired, and theirs. */
@@ -66,17 +61,6 @@ function below(sessions: Session[], id: number): Session[] {
  */
 const MEMORY = ["history", "notes", "wiki"];
 
-/** A turn is a user message and everything the Director did in answer to it. */
-function groupTurns(entries: ChatEntry[]): Turn[] {
-  const turns: Turn[] = [];
-  for (const entry of entries) {
-    const current = turns.at(-1);
-    if (entry.kind === "user" || current === undefined) turns.push([entry]);
-    else current.push(entry);
-  }
-  return turns;
-}
-
 /**
  * One chat: a session's transcript, or (`initial` null) a draft whose config lives here until
  * the first message creates the session. Publishes its config to the shell for the right
@@ -86,7 +70,9 @@ function groupTurns(entries: ChatEntry[]): Turn[] {
  */
 export function Conversation({ initial, inTeam }: { initial: SessionState | null; inTeam: boolean }) {
   const navigate = useNavigate();
-  const { setView, refreshSessions, defaults, models, sessions, teams, director } = useShell();
+  const { setView } = useOpenChat();
+  const { refreshSessions, sessions } = useChatList();
+  const { defaults, models, teams, director } = useCatalogs();
   const [session, setSession] = useState<Session | null>(initial?.session ?? null);
   const [entries, setEntries] = useState(initial?.entries ?? []);
   /** Whether the last whole load left older entries out (`SessionState.has_older`). */
@@ -105,14 +91,7 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  /** Why the events stream is down, while it is. */
-  const [streamError, setStreamError] = useState<string | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
-  /** The finished turn whose reply's actions are open in a sheet: its first entry's id. */
-  const [replySheet, setReplySheet] = useState<number | null>(null);
-  const [live, setLive] = useState<LiveCall | null>(null);
-  /** Counts the events streams opened again after one was refused, to open the next. */
-  const [reconnects, setReconnects] = useState(0);
   const lastId = useRef(0);
   const wasRunning = useRef(running);
   const end = useRef<HTMLDivElement>(null);
@@ -150,9 +129,6 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
     lastId.current = entries.at(-1)?.id ?? 0;
     end.current?.scrollIntoView({ block: "end" });
   }, [entries]);
-  useEffect(() => {
-    if (live !== null) end.current?.scrollIntoView({ block: "end" });
-  }, [live]);
   // When the scroll area changes height (the message box growing as you type, the window
   // resizing), the end of the transcript stays in view if it was. What happens inside the
   // transcript doesn't resize the area, so opening a tool call or thinking never scrolls.
@@ -175,76 +151,26 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
     return () => observer.disconnect();
   }, [hasTranscript]);
 
-  // While a turn runs, follow the session's events: a `state` whenever the session changes (its
-  // new entries, the queue, the title), and a `live` update as the call in flight streams. The
-  // daemon sends a stored reply's entry before the next call replaces its live copy. The stream
-  // ends with the turn, and EventSource reconnects by itself from the newest entry it was sent,
-  // as it does after a `renew`: the daemon ends every stream after a while, so a sign-out ends it.
-  useEffect(() => {
-    if (!running || sessionId === null) {
-      setStopping(false);
-      setLive(null);
-      return;
-    }
-    let cancelled = false;
-    let retry: ReturnType<typeof setTimeout> | undefined;
-    let current: LiveCall | null = null;
-    let renewing = false;
-    const source = new EventSource(`/api/sessions/${sessionId}/events?after=${lastId.current}`);
-    source.addEventListener("renew", () => {
-      renewing = true;
-    });
-    const apply = (state: SessionState) => {
+  // While a turn runs, follow the session's events.
+  const lastEntryId = entries.at(-1)?.id ?? 0;
+  const { live, streamError } = useSessionEvents({
+    sessionId,
+    running,
+    after: lastEntryId,
+    onState: (state) => {
       setEntries((entries) => append(entries, state.entries));
       setSession(state.session);
       setAwaitingReview(state.awaiting_review);
       setQueued(state.queued);
-      setStreamError(null);
-      if (!state.session.running) {
-        source.close();
-        setRunning(false);
-      }
-    };
-    source.addEventListener("state", (event: MessageEvent<string>) => apply(parsed<SessionState>(event)));
-    source.addEventListener("live", (event: MessageEvent<string>) => {
-      const update = parsed<LiveUpdate>(event);
-      const before = update.reset || current === null ? { thinking: "", text: "" } : current;
-      current = {
-        call: update.call,
-        thinking: before.thinking + update.thinking,
-        text: before.text + update.text,
-        entry: update.entry,
-        waiting: update.waiting,
-      };
-      setLive(current);
-      setStreamError(null);
-    });
-    source.onerror = () => {
-      if (source.readyState !== EventSource.CLOSED) {
-        if (!renewing) setStreamError("the connection dropped");
-        renewing = false;
-        return;
-      }
-      // Refused rather than dropped: signed out, the session gone, or a proxy whose daemon is
-      // down, none of which EventSource retries. A plain request says which (a 401 goes to sign
-      // in), and a new stream follows a second later while the turn still runs.
-      api<SessionState>(`/sessions/${sessionId}?after=${lastId.current}`).then(
-        (state) => {
-          if (!cancelled) apply(state);
-        },
-        (cause: unknown) => {
-          if (!cancelled) setStreamError(errorText(cause));
-        },
-      ).finally(() => {
-        if (!cancelled) retry = setTimeout(() => setReconnects((n) => n + 1), RECONNECT_MS);
-      });
-    };
-    return () => {
-      cancelled = true;
-      clearTimeout(retry);
-      source.close();
-    };
-  }, [running, sessionId, reconnects]);
+      if (!state.session.running) setRunning(false);
+    },
+  });
+  useEffect(() => {
+    if (live !== null) end.current?.scrollIntoView({ block: "end" });
+  }, [live]);
+  useEffect(() => {
+    if (!running || sessionId === null) setStopping(false);
+  }, [running, sessionId]);
 
   // The chat list shows when each session was last updated and whether it is running.
   useEffect(() => {
@@ -306,7 +232,13 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
         return;
       }
       setConfigError(null);
-      const update: SessionUpdate = { model: null, hidden_toolsets: null, tool_policies: null, provider: null, autopilot: on };
+      const update: SessionUpdate = {
+        model: null,
+        hidden_toolsets: null,
+        tool_policies: null,
+        provider: null,
+        autopilot: on,
+      };
       try {
         setSession(await api<Session>(`/sessions/${sessionId}`, json("PATCH", update)));
         refreshSessions();
@@ -347,9 +279,9 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
   // may still use it, else in its personal team (listed first).
   const usable = teams.status === "ready" ? teams.data : null;
   const newest = sessions.status === "ready" ? sessions.data[0]?.team_id : undefined;
-  const fallback = usable === null ? null : (usable.find((team) => team.id === newest) ?? usable[0] ?? null)?.id ?? null;
+  const fallback =
+    usable === null ? null : ((usable.find((team) => team.id === newest) ?? usable[0] ?? null)?.id ?? null);
   const teamId = session !== null ? session.team_id : (draft.teamId ?? fallback);
-  const lastEntryId = entries.at(-1)?.id ?? 0;
   const view = useMemo<ChatView>(
     () => ({
       session,
@@ -617,28 +549,6 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
     }
   }
 
-  const results = new Map<string, ToolResult>();
-  for (const entry of entries) {
-    if (entry.kind === "tool_result") results.set(entry.tool_call_id, entry);
-  }
-  const called = new Set<string>();
-  for (const entry of entries) {
-    if (entry.kind === "assistant") for (const call of entry.tool_calls) called.add(call.id);
-  }
-  const turns = groupTurns(entries);
-  // The streamed copy of a reply shows until the reply itself is among the entries.
-  const streaming =
-    running &&
-    live !== null &&
-    (live.thinking !== "" || live.text !== "") &&
-    !(live.entry !== null && lastEntryId >= live.entry)
-      ? live
-      : null;
-  // The newest thinking block stays open; the one before folds when a newer one starts streaming.
-  const openThinking =
-    streaming !== null && streaming.thinking !== ""
-      ? null
-      : (entries.findLast((entry) => entry.kind === "assistant" && entry.thinking !== null)?.id ?? null);
   const awaiting = running ? null : (session?.awaiting_approval ?? null);
   const approval: Approval | null =
     awaiting === null
@@ -706,58 +616,15 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
         <div ref={scroller} className="chat-scroll">
           <div className="chat-column transcript" role="log" aria-live="polite" aria-label="Conversation">
             {hasOlder && <p className="muted small">Older entries aren't shown: this chat has more than 500.</p>}
-            {turns.map((turn, index) => {
-              const answering = running && index === turns.length - 1;
-              const first = turn[0];
-              const id = first.id;
-              // Only a turn's first entry can be a user message (groupTurns starts a turn at each).
-              const reply = turn.filter((entry): entry is Exclude<ChatEntry, UserEntry> => entry.kind !== "user");
-              const streamed = answering ? streaming : null;
-              return (
-                // data-turn: the rail finds a user message's turn by the message's id.
-                <section key={id} className="turn" data-turn={id}>
-                  {first.kind === "user" &&
-                    (first.from === null ? (
-                      <UserMessage sessionId={session.id} entry={first} actions={actions} />
-                    ) : (
-                      <AgentMessage entry={first} from={first.from === sessionId ? null : first.from} />
-                    ))}
-                  {answering && live?.waiting === true && (
-                    <p className="muted" role="status">
-                      Waiting for a free slot
-                    </p>
-                  )}
-                  {/* Every model call of the turn in one column, its actions under the last. */}
-                  {(reply.length > 0 || streamed !== null) && (
-                    <div className="reply">
-                      <div className="reply-body">
-                        {reply.map((entry) => (
-                          <EntryView
-                            key={entry.id}
-                            entry={entry}
-                            results={results}
-                            called={called}
-                            thinkingOpen={entry.id === openThinking}
-                            running={answering}
-                            approval={approval}
-                            rerun={rerun}
-                            onHold={answering ? null : () => setReplySheet(id)}
-                          />
-                        ))}
-                        {streamed !== null && <LiveReply live={streamed} />}
-                      </div>
-                      {!answering && (
-                        <ReplyActions
-                          turn={turn}
-                          sheet={replySheet === id}
-                          onSheetClose={() => setReplySheet(null)}
-                        />
-                      )}
-                    </div>
-                  )}
-                </section>
-              );
-            })}
+            <Transcript
+              sessionId={session.id}
+              entries={entries}
+              running={running}
+              live={live}
+              approval={approval}
+              rerun={rerun}
+              actions={actions}
+            />
             {streamError && (
               <p role="alert" className="error">
                 Lost touch with directord, retrying: {streamError}
@@ -779,7 +646,9 @@ const FIRST_RUN: Record<FirstRunStep, { label: string; tab: SettingsTab }> = {
 
 /** Under an empty draft, while the account has no chats: what's left to set up, each opening its Settings tab. */
 function FirstRun() {
-  const { sessions, providers, machines, setSettings } = useShell();
+  const { sessions } = useChatList();
+  const { providers, machines } = useCatalogs();
+  const { setSettings } = usePage();
   if (sessions.status !== "ready" || providers.status !== "ready" || machines.status !== "ready") return null;
   const steps = firstRunSteps({
     chats: sessions.data.length,

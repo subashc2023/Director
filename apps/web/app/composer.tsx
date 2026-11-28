@@ -11,7 +11,7 @@ import { clockTime } from "./format";
 import { harnessOf } from "./harnesses";
 import { LockButton } from "./machine-lock";
 import { ModelMenu, NoKeyNote } from "./model-menu";
-import { providerReady, useShell, type ChatView } from "./shell-state";
+import { providerReady, useOpenChat, useCatalogs, type ChatView } from "./shell-state";
 import { ICON_SIZE } from "./icons";
 import { formatBytes } from "./storage";
 
@@ -61,10 +61,7 @@ export function useDraftFiles() {
     }
   }, []);
   const remove = useCallback((key: number) => setFiles((current) => current.filter((f) => f.key !== key)), []);
-  const drop = useCallback(
-    (keys: number[]) => setFiles((current) => current.filter((f) => !keys.includes(f.key))),
-    [],
-  );
+  const drop = useCallback((keys: number[]) => setFiles((current) => current.filter((f) => !keys.includes(f.key))), []);
   return { files, attach, remove, drop };
 }
 
@@ -142,7 +139,8 @@ export function Composer({
   jobs: Job[];
   onStopJob: (id: number) => void;
 }) {
-  const { bottomSlot, reloadMachines, providers, models } = useShell();
+  const { bottomSlot } = useOpenChat();
+  const { reloadMachines, providers, models } = useCatalogs();
   const picker = useRef<HTMLInputElement>(null);
   const [dropping, setDropping] = useState(false);
   // A refused send may be a machine that locked since the list was loaded: Unlock then shows.
@@ -384,12 +382,12 @@ function ConfigLine({
   stopLabel: string;
   agentsWorking: boolean;
 }) {
-  const { machines, reloadMachines } = useShell();
+  const { machines, reloadMachines } = useCatalogs();
   const machine =
     view.machineId === null || machines.status !== "ready"
       ? undefined
       : machines.data.machines.find((m) => m.id === view.machineId);
-  const locked = machine !== undefined && machine.online && machine.lock.state === "locked";
+  const locked = machine?.online === true && machine.lock.state === "locked";
   const stop = (
     <button type="button" className="send danger" onClick={onStop} disabled={stopping}>
       <Square size={ICON_SIZE.inline} aria-hidden="true" />

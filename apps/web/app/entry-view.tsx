@@ -10,7 +10,7 @@ import { reviewLabel } from "./labels";
 import { Markdown } from "./markdown-view";
 import { useHold, type UserEntry } from "./message-actions";
 import { ICON_SIZE, toolIcon } from "./icons";
-import { useShell } from "./shell-state";
+import { useCatalogs } from "./shell-state";
 import { argPairs, valueText } from "./tool-args";
 
 export type ToolResult = Extract<ChatEntry, { kind: "tool_result" }>;
@@ -236,7 +236,7 @@ function ToolRow({
   /** Null for a result whose call isn't in the page. */
   rerun: Rerun | null;
 }) {
-  const { tools } = useShell();
+  const { tools } = useCatalogs();
   const Icon = toolIcon(name, tools.status === "ready" ? tools.data : []);
   const asking = result === null && approval !== null && approval.callId === callId;
   const review = result?.review ?? (asking ? approval.review : null);
@@ -276,7 +276,15 @@ function ToolRow({
   const tone = result === null ? "" : result.is_error ? " error" : " ok";
   // A running call is `info` and a failed one red; one that worked is plain or green (the toolStyle preference).
   const outcome =
-    result !== null ? (result.is_error ? " failed" : " ok") : asking ? " asking" : approval === null && running ? " running" : "";
+    result !== null
+      ? result.is_error
+        ? " failed"
+        : " ok"
+      : asking
+        ? " asking"
+        : approval === null && running
+          ? " running"
+          : "";
   return (
     <div className={`call${outcome}${whole ? " whole" : ""}`}>
       <div className="call-line">

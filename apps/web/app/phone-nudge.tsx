@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { PasskeyInfo } from "./bindings/PasskeyInfo";
 import { useLoad } from "./load";
 import { deviceKind } from "./passkey-help";
-import { useShell } from "./shell-state";
+import { usePage } from "./shell-state";
 
 /** Where Not now is kept, on this computer. */
 const HIDDEN = "director.phoneNudge";
@@ -30,7 +30,7 @@ function hide() {
  * to the browser's phone sheet.
  */
 export function PhoneNudge() {
-  const { limited, setSettings } = useShell();
+  const { limited, setSettings } = usePage();
   const [passkeys] = useLoad<PasskeyInfo[]>("/me/passkeys");
   const [closed, setClosed] = useState(hidden);
   if (closed || limited || deviceKind(navigator.userAgent, navigator.maxTouchPoints) !== "computer") return null;

@@ -5,7 +5,14 @@ import type { NotificationsPatch } from "./bindings/NotificationsPatch";
 import type { PushDevice } from "./bindings/PushDevice";
 import { formatDateTime } from "./format";
 import { errorText, Loaded, useLoad } from "./load";
-import { currentSubscription, DEVICE_STATE_TEXT, deviceState, pushEnvironment, subscribe, unsubscribe } from "./notifications";
+import {
+  currentSubscription,
+  DEVICE_STATE_TEXT,
+  deviceState,
+  pushEnvironment,
+  subscribe,
+  unsubscribe,
+} from "./notifications";
 import { Switch } from "./switch";
 
 /** Settings → Notifications (`plans/notifications.md`): this device, the account's devices, and what sends one. */

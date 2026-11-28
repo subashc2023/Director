@@ -19,7 +19,7 @@ import type { EmailSignIn as EmailSignInInput } from "./bindings/EmailSignIn";
 import { Switch } from "./switch";
 import type { PasskeyCheck } from "./bindings/PasskeyCheck";
 import { aaguidOf, createPasskey, getPasskey, isAlreadyThere, madeOnPhone } from "./passkey";
-import { useShell } from "./shell-state";
+import { usePage } from "./shell-state";
 import { formatDateTime } from "./format";
 import { useSubmit, value } from "./form";
 
@@ -195,7 +195,7 @@ function PasswordForm() {
  * own; `null`: the server can't offer them.
  */
 function Passkeys({ domain }: { domain: string | null }) {
-  const { limited } = useShell();
+  const { limited } = usePage();
   const [passkeys, reload] = useLoad<PasskeyInfo[]>("/me/passkeys");
   const [added, setAdded] = useState<"first" | "more" | "phone" | "there" | null>(null);
   // Which button sent the form.
@@ -207,7 +207,7 @@ function Passkeys({ domain }: { domain: string | null }) {
     const password = value(form, "password");
     const start: AddPasskey = { password: password === "" ? null : password };
     const adding = await api<AddingPasskey>("/me/passkeys", json("POST", start));
-    let credential;
+    let credential: RegistrationResponseJSON;
     try {
       credential = await createPasskey(adding.options, { phone: toPhone });
     } catch (cause) {
@@ -336,7 +336,7 @@ function EmailSignIn() {
 
 /** On a limited login, why the security settings below refuse. */
 function LimitedNote() {
-  const { limited } = useShell();
+  const { limited } = usePage();
   if (!limited) return null;
   return <p className="muted small">Signed in without a passkey here: security settings are locked.</p>;
 }

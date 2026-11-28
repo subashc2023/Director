@@ -30,7 +30,7 @@ import { storageWarning } from "./storage";
 import { StatusDot } from "./status-dot";
 import { PromptList } from "./prompt-list";
 import { WikiList } from "./wiki-list";
-import { useShell } from "./shell-state";
+import { useChatList, useCatalogs } from "./shell-state";
 import { ICON_SIZE } from "./icons";
 
 /**
@@ -50,7 +50,11 @@ export function LeftToggle() {
       aria-controls="left-sidebar"
       onClick={() => (leftOpen ? setPrefs({ leftOpen: false }) : openLeft())}
     >
-      {leftOpen ? <PanelLeftClose size={ICON_SIZE.bar} aria-hidden="true" /> : <PanelLeftOpen size={ICON_SIZE.bar} aria-hidden="true" />}
+      {leftOpen ? (
+        <PanelLeftClose size={ICON_SIZE.bar} aria-hidden="true" />
+      ) : (
+        <PanelLeftOpen size={ICON_SIZE.bar} aria-hidden="true" />
+      )}
     </button>
   );
 }
@@ -65,7 +69,7 @@ export function LeftSidebar() {
   const { pathname } = useLocation();
   const onWiki = pathname.startsWith("/wiki");
   const onPrompt = pathname.startsWith("/prompt");
-  const { waiting } = useShell();
+  const { waiting } = useChatList();
   return (
     <>
       <nav className="strip" aria-label="Sections">
@@ -104,7 +108,8 @@ export function LeftSidebar() {
  * folded ones are in the prefs.
  */
 function ChatList() {
-  const { sessions, refreshSessions, machines, reloadMachines } = useShell();
+  const { sessions, refreshSessions } = useChatList();
+  const { machines, reloadMachines } = useCatalogs();
   const { pathname } = useLocation();
   const { collapsed } = usePrefs();
   const fold = (key: string) =>
@@ -128,26 +133,25 @@ function ChatList() {
         ))}
       </ul>
     );
-    shown =
-      all.every((s) => s.parent_id !== null) ? (
-        <p className="muted">No chats yet.</p>
-      ) : (
-        <>
-          {groups.starred.length > 0 && group("starred", "Starred", 0, list(groups.starred, true))}
-          {groups.director.length > 0 && group("director", "Director", 0, list(groups.director, false))}
-          {groups.machines.map((machine) =>
-            group(
-              machine.key,
-              machine.name,
-              0,
-              machine.projects.map((project) =>
-                group(project.key, project.label, 1, list(project.chats, false), project.path),
-              ),
+    shown = all.every((s) => s.parent_id !== null) ? (
+      <p className="muted">No chats yet.</p>
+    ) : (
+      <>
+        {groups.starred.length > 0 && group("starred", "Starred", 0, list(groups.starred, true))}
+        {groups.director.length > 0 && group("director", "Director", 0, list(groups.director, false))}
+        {groups.machines.map((machine) =>
+          group(
+            machine.key,
+            machine.name,
+            0,
+            machine.projects.map((project) =>
+              group(project.key, project.label, 1, list(project.chats, false), project.path),
             ),
-          )}
-          {groups.archived.length > 0 && group("archived", "Archived", 0, list(groups.archived, true))}
-        </>
-      );
+          ),
+        )}
+        {groups.archived.length > 0 && group("archived", "Archived", 0, list(groups.archived, true))}
+      </>
+    );
   }
   return (
     <>
@@ -196,7 +200,17 @@ function Group({
 }
 
 /** One chat you started: its dot sums up its tree, then its model; its menu is beside it. `open`: it, or an agent under it, is open. */
-function ChatRow({ chat: { session, dot }, all, flat, open }: { chat: Chat; all: Session[]; flat: boolean; open: boolean }) {
+function ChatRow({
+  chat: { session, dot },
+  all,
+  flat,
+  open,
+}: {
+  chat: Chat;
+  all: Session[];
+  flat: boolean;
+  open: boolean;
+}) {
   const project = flat ? projectName(session) : null;
   return (
     <li className="nav-row">
@@ -209,7 +223,7 @@ function ChatRow({ chat: { session, dot }, all, flat, open }: { chat: Chat; all:
             </span>
           )}
           {session.schedule_id !== null && (
-            <span className="nav-scheduled" title="Scheduled" aria-label="Scheduled">
+            <span className="nav-scheduled" title="Scheduled" role="img" aria-label="Scheduled">
               <CalendarClock size={ICON_SIZE.inline} aria-hidden="true" />
             </span>
           )}
@@ -287,7 +301,7 @@ export function UserCorner({
           </>
         )}
       </button>
-      <div id={MENU_ID} popover="auto" ref={menu} className="menu" aria-label="Account menu">
+      <div id={MENU_ID} popover="auto" ref={menu} className="menu" role="group" aria-label="Account menu">
         <button
           type="button"
           onClick={() => {

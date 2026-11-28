@@ -51,7 +51,11 @@ export interface ChatGroups {
 const byName = (a: string, b: string) => a.localeCompare(b, "en");
 /** Newest `updated_at` first (one fixed-width UTC format), the later-made chat first when equal. */
 const newestFirst = (a: Chat, b: Chat) =>
-  a.session.updated_at < b.session.updated_at ? 1 : a.session.updated_at > b.session.updated_at ? -1 : b.session.id - a.session.id;
+  a.session.updated_at < b.session.updated_at
+    ? 1
+    : a.session.updated_at > b.session.updated_at
+      ? -1
+      : b.session.id - a.session.id;
 
 /** `session` and the agents under it, however deep. */
 function treeOf(root: Session, children: ReadonlyMap<number, Session[]>): Session[] {
@@ -69,14 +73,26 @@ function treeOf(root: Session, children: ReadonlyMap<number, Session[]>): Sessio
  * ask you hold, or an agent paused for you), then a turn running, then an ask an agent holds, then
  * a pause, then a wait. Null when nothing in it is doing any of those.
  */
-function treeDot(members: readonly Session[], hirers: ReadonlySet<number>, titles: ReadonlyMap<number, string>): Dot | null {
+function treeDot(
+  members: readonly Session[],
+  hirers: ReadonlySet<number>,
+  titles: ReadonlyMap<number, string>,
+): Dot | null {
   let best: { rank: number; dot: Dot } | null = null;
   for (const member of members) {
     const shown = sessionDot(member, titles);
     const needs = waitsForYou(member, hirers);
     if (shown === null && !needs) continue;
     // `shown` words a member's own state, in the order working, ask, paused, waiting.
-    const rank = needs ? 0 : member.running ? 1 : member.awaiting_approval !== null ? 2 : member.paused !== null ? 3 : 4;
+    const rank = needs
+      ? 0
+      : member.running
+        ? 1
+        : member.awaiting_approval !== null
+          ? 2
+          : member.paused !== null
+            ? 3
+            : 4;
     const dot = needs ? NEEDS_YOU : shown;
     if (dot !== null && (best === null || rank < best.rank)) best = { rank, dot };
   }
@@ -100,10 +116,14 @@ export function teamRootOf(sessions: readonly Session[], id: number): Session | 
 }
 
 /** The account's sessions as the sidebar groups them; `machines` names `Session.machine_id`. */
-export function chatGroups(sessions: readonly Session[], machines: readonly Pick<Machine, "id" | "name">[]): ChatGroups {
+export function chatGroups(
+  sessions: readonly Session[],
+  machines: readonly Pick<Machine, "id" | "name">[],
+): ChatGroups {
   const children = new Map<number, Session[]>();
   for (const session of sessions) {
-    if (session.parent_id !== null) children.set(session.parent_id, [...(children.get(session.parent_id) ?? []), session]);
+    if (session.parent_id !== null)
+      children.set(session.parent_id, [...(children.get(session.parent_id) ?? []), session]);
   }
   const hirers = hirersOf(sessions);
   const archived = archivedIn(sessions);
@@ -111,10 +131,16 @@ export function chatGroups(sessions: readonly Session[], machines: readonly Pick
   // An archived agent was stopped: it adds nothing to its chat's dot.
   const chats = sessions
     .filter((session) => session.parent_id === null)
-    .map((session): Chat => ({
-      session,
-      dot: treeDot(treeOf(session, children).filter((member) => !archived.has(member.id)), hirers, titles),
-    }))
+    .map(
+      (session): Chat => ({
+        session,
+        dot: treeDot(
+          treeOf(session, children).filter((member) => !archived.has(member.id)),
+          hirers,
+          titles,
+        ),
+      }),
+    )
     .sort(newestFirst);
 
   const groups: ChatGroups = { starred: [], director: [], machines: [], archived: [] };
@@ -127,7 +153,10 @@ export function chatGroups(sessions: readonly Session[], machines: readonly Pick
     else if (path === undefined) groups.director.push(chat);
     else {
       const key = `machine:${session.machine_id ?? "this"}`;
-      const name = session.machine_id === null ? THIS_COMPUTER : (machines.find((m) => m.id === session.machine_id)?.name ?? `Machine ${session.machine_id}`);
+      const name =
+        session.machine_id === null
+          ? THIS_COMPUTER
+          : (machines.find((m) => m.id === session.machine_id)?.name ?? `Machine ${session.machine_id}`);
       const machine = placed.get(key) ?? { name, projects: new Map<string, Chat[]>() };
       machine.projects.set(path, [...(machine.projects.get(path) ?? []), chat]);
       placed.set(key, machine);

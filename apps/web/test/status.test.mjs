@@ -1,7 +1,7 @@
 // Tests for the status vocabulary (app/status.ts): each state maps to one dot, in order of
 // precedence, with the same words in the chat list and on the Agents page.
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import { boardDot, keyDot, machineDot, pausedNote, sessionDot } from "../app/status.ts";
 
 /** A session as the list streams it, with only what the dot reads; idle unless told otherwise. */
@@ -63,7 +63,10 @@ test("the pause note says the account's limit on turns, the usual one while it l
 });
 
 test("a chat with the Director paused on budget names its allowance; an agent says to raise it", () => {
-  assert.match(pausedNote("budget", { parent_id: null, budget: 2_000_000_000 }, null), /^Paused at its \$2\.00 allowance/);
+  assert.match(
+    pausedNote("budget", { parent_id: null, budget: 2_000_000_000 }, null),
+    /^Paused at its \$2\.00 allowance/,
+  );
   assert.match(pausedNote("budget", { parent_id: 4, budget: 2_000_000_000 }, null), /^Paused: its budget ran short/);
   assert.match(pausedNote("stopped", null, null), /^Paused: you stopped it/);
 });

@@ -6,7 +6,7 @@ import type { ServiceInfo } from "./bindings/ServiceInfo";
 import { confirmDialog } from "./dialogs";
 import { Loaded, useAction, useLoad } from "./load";
 import { OpenRouterPanel } from "./openrouter-panel";
-import { useShell } from "./shell-state";
+import { useOpenChat, useCatalogs } from "./shell-state";
 import { useSubmit, value } from "./form";
 import { keyDot } from "./status";
 import { StatusDot } from "./status-dot";
@@ -18,16 +18,15 @@ import { StatusDot } from "./status-dot";
  * never see its keys. What the keys paid for is under Usage.
  */
 export function ProviderSettings() {
-  const { teams, reloadOrgs, reloadProviders, view } = useShell();
+  const { view } = useOpenChat();
+  const { teams, reloadOrgs, reloadProviders } = useCatalogs();
   const managed = teams.status === "ready" ? teams.data.filter((team) => team.manages) : [];
   const [picked, setPicked] = useState<number | null>(null);
   // The open chat's team when it is one of them: the model menu sends you here for its keys.
   const chats = managed.find((team) => team.id === view?.teamId);
   const team = picked ?? chats?.id ?? managed[0]?.id ?? null;
   const [providers, reload] = useLoad<ProviderInfo[]>(team === null ? null : `/providers?team=${team}`);
-  const [services, reloadServices] = useLoad<ServiceInfo[]>(
-    team === null ? null : `/providers/services?team=${team}`,
-  );
+  const [services, reloadServices] = useLoad<ServiceInfo[]>(team === null ? null : `/providers/services?team=${team}`);
   // The open chat may run in this team: its model menu reads the shell's copy.
   const changed = () => {
     reload();

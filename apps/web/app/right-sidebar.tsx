@@ -12,7 +12,7 @@ import {
 import { useId } from "react";
 import { useLocation } from "react-router";
 import { openRight, setPrefs, usePrefs, type RightTab } from "./prefs";
-import { useShell, type ChatView } from "./shell-state";
+import { useOpenChat, type ChatView } from "./shell-state";
 import { ConfigTab } from "./config-tab";
 import { Switch } from "./switch";
 import { TasksTab } from "./tasks-tab";
@@ -43,7 +43,11 @@ export function RightCorner() {
         aria-controls="right-sidebar"
         onClick={() => (rightOpen ? setPrefs({ rightOpen: false }) : openRight(rightTab))}
       >
-        {rightOpen ? <PanelRightClose size={ICON_SIZE.bar} aria-hidden="true" /> : <PanelRightOpen size={ICON_SIZE.bar} aria-hidden="true" />}
+        {rightOpen ? (
+          <PanelRightClose size={ICON_SIZE.bar} aria-hidden="true" />
+        ) : (
+          <PanelRightOpen size={ICON_SIZE.bar} aria-hidden="true" />
+        )}
       </button>
     </>
   );
@@ -82,7 +86,7 @@ export function RightSidebar() {
 
 /** The open chat's view; none on the Agents page, whose schedule editor sets a draft for its pickers alone. */
 function useChatView(): ChatView | null {
-  const { view } = useShell();
+  const { view } = useOpenChat();
   const onAgents = useLocation().pathname.startsWith("/agents");
   return onAgents ? null : view;
 }
@@ -174,7 +178,7 @@ function ReachButton({ view }: { view: ChatView }) {
         {/* No crossed-out plane in the icon set: off, it is only dimmed. */}
         <Plane size={ICON_SIZE.inline} aria-hidden="true" data-off={view.autopilot ? undefined : ""} />
       </button>
-      <div id={id} popover="auto" className="menu reach-menu" aria-label="Memory, tools and autopilot">
+      <div id={id} popover="auto" className="menu reach-menu" role="group" aria-label="Memory, tools and autopilot">
         <ReachSwitches view={view} />
       </div>
     </>

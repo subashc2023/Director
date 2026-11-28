@@ -1,6 +1,6 @@
 // Tests for the team view's data work (app/team.ts).
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import {
   axisOf,
   BREAK_PX,
@@ -120,7 +120,10 @@ test("a review and a tool run end at their rows; a failed tool, or a call denied
   assert.equal(t.tone, "error");
   assert.equal(t.start, T0 + 12_000);
   const tones = (what) =>
-    only(timeline({ agents: agents.map((a) => member(a)), events: [review(2, 11, 800, "a", what)] }).segments, "review").map((s) => s.tone);
+    only(
+      timeline({ agents: agents.map((a) => member(a)), events: [review(2, 11, 800, "a", what)] }).segments,
+      "review",
+    ).map((s) => s.tone);
   assert.deepEqual(tones({ stage: "rule", verdict: "deny", screen_p: null }), ["error"]);
   assert.deepEqual(tones({ stage: "unreviewed", verdict: "ask_user", screen_p: null }), ["asked"]);
   assert.deepEqual(tones({ stage: "screen", verdict: "allow", screen_p: 0.1 }), ["review"]);
@@ -144,7 +147,10 @@ test("a gap of over two seconds before a tool is a wait, for a decision when the
   const quick = [call(2, 10, 1000, { tools: ["shell"] }), tool(2, 11.5, 100, "q")];
   assert.equal(only(timeline({ agents: agents.map((a) => member(a)), events: quick }).segments, "wait").length, 0);
   const plain = [call(2, 10, 1000, { tools: ["shell"] }), tool(2, 30, 100, "q")];
-  assert.equal(only(timeline({ agents: agents.map((a) => member(a)), events: plain }).segments, "wait")[0].lines[0], "Waiting");
+  assert.equal(
+    only(timeline({ agents: agents.map((a) => member(a)), events: plain }).segments, "wait")[0].lines[0],
+    "Waiting",
+  );
 });
 
 test("a running turn is a live segment that grows to the clock: a slot, a call, or the running tool", () => {
@@ -186,7 +192,10 @@ test("rows follow the board, and archived agents fold into one row with what is 
     ],
   );
   // An archived agent has no segments, but what it did still sets the axis.
-  const t = timeline({ agents: [director, manager, archivedWorker].map((a) => member(a)), events: [call(4, 10, 1000)] });
+  const t = timeline({
+    agents: [director, manager, archivedWorker].map((a) => member(a)),
+    events: [call(4, 10, 1000)],
+  });
   assert.equal(t.segments.length, 0);
   assert.equal(t.busy.length, 1);
 });
@@ -230,7 +239,14 @@ test("idle gaps over two minutes are cut to a narrow break; segments are at leas
   assert.equal(xAt(axis, T0), 0);
   assert.equal(xAt(axis, T0 + 10_000), axis.pieces[0].w);
   // A gap under two minutes stays on the scale.
-  const joined = axisOf([{ start: T0, end: T0 + 1000 }, { start: T0 + 100_000, end: T0 + 101_000 }], T0 + 101_000, 500);
+  const joined = axisOf(
+    [
+      { start: T0, end: T0 + 1000 },
+      { start: T0 + 100_000, end: T0 + 101_000 },
+    ],
+    T0 + 101_000,
+    500,
+  );
   assert.equal(joined.pieces.length, 1);
   // An instant gets two pixels.
   const instant = place(axis, T0 + 5000, T0 + 5000);
@@ -243,7 +259,14 @@ test("idle gaps over two minutes are cut to a narrow break; segments are at leas
 test("a tool and its review are one row, worded by who decided, with Jev's spend and the reviewer's apart", () => {
   const events = [
     message(2, 1, 1, "brief", "Do the thing"),
-    review(3, 10, 300, "a", { stage: "review", screen_p: 0.62, model: "gemini-3.8-flash", risk: "medium", cost: 900_000, screen_cost: 100_000 }),
+    review(3, 10, 300, "a", {
+      stage: "review",
+      screen_p: 0.62,
+      model: "gemini-3.8-flash",
+      risk: "medium",
+      cost: 900_000,
+      screen_cost: 100_000,
+    }),
     tool(3, 11, 200, "a", { spend: 2_000_000 }),
     review(3, 12, 5, "b", { stage: "rule", verdict: "deny", screen_p: null, cost: 0, screen_cost: null }),
     tool(3, 12, null, "b", { is_error: true }),
@@ -276,21 +299,39 @@ test("a tool and its review are one row, worded by who decided, with Jev's spend
 test("a review's spend splits as the daemon's totals do, whatever its stage", () => {
   const spend = (fields) => eventRows([review(3, 10, 300, "f", fields)], agents)[0].spend;
   // Jev passed it on and the reviewer was paid, but its reply couldn't be read.
-  assert.deepEqual(spend({ stage: "unreviewed", verdict: "ask_user", screen_p: 0.7, cost: 900_000, screen_cost: 100_000 }), [
-    { who: "Jev", nanos: 100_000 },
-    { who: "Reviewer", nanos: 800_000 },
-  ]);
+  assert.deepEqual(
+    spend({ stage: "unreviewed", verdict: "ask_user", screen_p: 0.7, cost: 900_000, screen_cost: 100_000 }),
+    [
+      { who: "Jev", nanos: 100_000 },
+      { who: "Reviewer", nanos: 800_000 },
+    ],
+  );
   // From before `screen_nanos`: Jev's alone when Jev decided it, else all the reviewer's.
   assert.deepEqual(spend({ stage: "screen", cost: 30, screen_cost: null }), [{ who: "Jev", nanos: 30 }]);
   assert.deepEqual(spend({ stage: "review", cost: 500, screen_cost: null }), [{ who: "Reviewer", nanos: 500 }]);
 });
 
 test("a review's words for each stage", () => {
-  const base = { kind: "review", tool: "shell", verdict: "allow", risk: null, screen_p: null, model: null, cost: 0, screen_cost: null };
+  const base = {
+    kind: "review",
+    tool: "shell",
+    verdict: "allow",
+    risk: null,
+    screen_p: null,
+    model: null,
+    cost: 0,
+    screen_cost: null,
+  };
   assert.equal(reviewWords({ ...base, stage: "rule", verdict: "deny" }, "you"), "Rules: denied");
   assert.equal(reviewWords({ ...base, stage: "screen", screen_p: 0.12 }, "you"), "Jev 0.12 · ran");
-  assert.equal(reviewWords({ ...base, stage: "screen", screen_p: 0.2, verdict: "ask_user" }, "the manager"), "Jev 0.20 · asked the manager");
-  assert.equal(reviewWords({ ...base, stage: "review", model: "m", risk: "low" }, "you"), "Reviewer m · low risk · allowed");
+  assert.equal(
+    reviewWords({ ...base, stage: "screen", screen_p: 0.2, verdict: "ask_user" }, "the manager"),
+    "Jev 0.20 · asked the manager",
+  );
+  assert.equal(
+    reviewWords({ ...base, stage: "review", model: "m", risk: "low" }, "you"),
+    "Reviewer m · low risk · allowed",
+  );
   assert.equal(reviewWords({ ...base, stage: "unreviewed", verdict: "ask_user" }, "you"), "Not reviewed · asked you");
   assert.equal(reviewWords({ ...base, stage: "allowance" }, "you"), "Run anyway · you allowed it");
 });
@@ -310,7 +351,10 @@ test("a chat you started asks you; the filters pick what failed, calls, tools, s
   assert.deepEqual(shown("calls"), ["call"]);
   assert.deepEqual(shown("tools"), ["tool", "tool"]);
   // What failed, with why: the tool's own name isn't said twice.
-  assert.deepEqual(rows.filter((r) => showsRow(r, "failed", null)).map((r) => [r.label, r.error, r.reason]), [["shell", true, "no such folder"]]);
+  assert.deepEqual(
+    rows.filter((r) => showsRow(r, "failed", null)).map((r) => [r.label, r.error, r.reason]),
+    [["shell", true, "no such folder"]],
+  );
   assert.equal(rows.find((r) => r.kind === "tool" && !r.error).reason, null);
   assert.deepEqual(shown("sentinel"), ["tool"]);
   assert.deepEqual(shown("messages"), ["message"]);
@@ -320,12 +364,22 @@ test("a chat you started asks you; the filters pick what failed, calls, tools, s
 test("a model is named as the chat list names it, with its id kept for the tooltip", () => {
   const [row] = eventRows([call(2, 7, 1000, { model: "anthropic/claude-sonnet-4.5" })], agents);
   assert.deepEqual([row.label, row.full], ["Sonnet 4.5", "anthropic/claude-sonnet-4.5"]);
-  const [segment] = timeline({ agents: agents.map((a) => member(a)), events: [call(2, 7, 1000, { model: "anthropic/claude-sonnet-4.5" })] }).segments;
+  const [segment] = timeline({
+    agents: agents.map((a) => member(a)),
+    events: [call(2, 7, 1000, { model: "anthropic/claude-sonnet-4.5" })],
+  }).segments;
   assert.equal(segment.lines[0], "Model call · Sonnet 4.5");
 });
 
 test("the totals line names models, Jev's screens, the reviews Jev passed on and paid tool work", () => {
-  const totals = { models: 40_000_000, screens: 12, screen_cost: 3_100_000, reviews: 1, review_cost: 12_000_000, tools: 0 };
+  const totals = {
+    models: 40_000_000,
+    screens: 12,
+    screen_cost: 3_100_000,
+    reviews: 1,
+    review_cost: 12_000_000,
+    tools: 0,
+  };
   assert.deepEqual(totalsLines(totals), ["Models 4¢", "Jev 12 screens · 0.31¢", "Reviewer 1 review · 1.2¢"]);
   assert.equal(totalsLines({ ...totals, tools: 5_000_000 }).at(-1), "Tool work 0.5¢");
 });
@@ -387,13 +441,25 @@ test("the stream appends events, and starts over on a fresh connection or a move
 
 test("a tool's arguments read as a line: named values, one value alone, cut text closed, other text as written", async () => {
   const { argsLine } = await import("../app/tool-args.ts");
-  assert.equal(argsLine('{"to":"worker","title":"Draft","tasks":[{"title":"a"}],"lines":3}'), "to: worker, title: Draft, tasks: title: a, lines: 3");
+  assert.equal(
+    argsLine('{"to":"worker","title":"Draft","tasks":[{"title":"a"}],"lines":3}'),
+    "to: worker, title: Draft, tasks: title: a, lines: 3",
+  );
   // A value that is a list or an object reads without JSON's punctuation; an empty one as JSON writes it.
-  assert.equal(argsLine('{"tasks":[{"title":"Fix anchors","status":"done"},{"title":"Rebuild","status":"done"}]}'), "title: Fix anchors, status: done; title: Rebuild, status: done");
-  assert.equal(argsLine('{"paths":["a.md","b.md"],"deep":false,"only":[],"with":{}}'), "paths: a.md, b.md, deep: false, only: [], with: {}");
+  assert.equal(
+    argsLine('{"tasks":[{"title":"Fix anchors","status":"done"},{"title":"Rebuild","status":"done"}]}'),
+    "title: Fix anchors, status: done; title: Rebuild, status: done",
+  );
+  assert.equal(
+    argsLine('{"paths":["a.md","b.md"],"deep":false,"only":[],"with":{}}'),
+    "paths: a.md, b.md, deep: false, only: [], with: {}",
+  );
   assert.equal(argsLine('{"command":"ls -la"}'), "ls -la");
   // The daemon cuts arguments at 500 characters: inside a string, and inside an array of objects.
-  assert.equal(argsLine('{"path":"notes/a.md","content":"# 0.2\\n\\nServ'), "path: notes/a.md, content: # 0.2\n\nServ…");
+  assert.equal(
+    argsLine('{"path":"notes/a.md","content":"# 0.2\\n\\nServ'),
+    "path: notes/a.md, content: # 0.2\n\nServ…",
+  );
   assert.equal(argsLine('{"n":2,"tasks":[{"title":"Draft the cha'), "n: 2, tasks: title: Draft the cha…");
   for (const text of ["ls", "", "[1,2]", '{"path":"a\\']) assert.equal(argsLine(text), text);
   // The Events tab and the timeline's tip both word a tool's arguments so.

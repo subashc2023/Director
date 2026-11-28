@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { api } from "./api";
 import type { Session } from "./bindings/Session";
+import { useEventSource } from "./event-source";
 import { errorText, LOADING, type Loadable } from "./load";
 
 /**
@@ -14,38 +15,21 @@ import { errorText, LOADING, type Loadable } from "./load";
  */
 export function useSessions(): [Loadable<Session[]>, () => void] {
   const [sessions, setSessions] = useState<Loadable<Session[]>>(LOADING);
-  const [reconnects, setReconnects] = useState(0);
   /** Bumped by each list the stream sends, so an older read can't replace it. */
   const sent = useRef(0);
-  useEffect(() => {
-    let cancelled = false;
-    let retry: ReturnType<typeof setTimeout> | undefined;
-    const source = new EventSource("/api/sessions/events");
-    source.addEventListener("sessions", (event: MessageEvent<string>) => {
-      sent.current += 1;
-      setSessions({ status: "ready", data: JSON.parse(event.data) as Session[] });
-    });
-    source.onerror = () => {
-      if (source.readyState !== EventSource.CLOSED) return;
-      api<Session[]>("/sessions")
-        .then(
-          (data) => {
-            if (!cancelled) setSessions({ status: "ready", data });
-          },
-          (cause: unknown) => {
-            if (!cancelled) setSessions({ status: "error", message: errorText(cause) });
-          },
-        )
-        .finally(() => {
-          if (!cancelled) retry = setTimeout(() => setReconnects((n) => n + 1), 1000);
-        });
-    };
-    return () => {
-      cancelled = true;
-      clearTimeout(retry);
-      source.close();
-    };
-  }, [reconnects]);
+  useEventSource("/api/sessions/events", {
+    events: {
+      sessions: (data) => {
+        sent.current += 1;
+        setSessions({ status: "ready", data: JSON.parse(data) as Session[] });
+      },
+    },
+    refused: {
+      read: () => api<Session[]>("/sessions"),
+      onRead: (data) => setSessions({ status: "ready", data }),
+      onFailed: (cause) => setSessions({ status: "error", message: errorText(cause) }),
+    },
+  });
   const refresh = useCallback(() => {
     const asked = sent.current;
     api<Session[]>("/sessions").then(

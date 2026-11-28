@@ -134,5 +134,7 @@ export function aaguidOf(credential: RegistrationResponseJSON): string | null {
  * keychain says it's the platform's.
  */
 export function madeOnPhone(credential: RegistrationResponseJSON): boolean {
-  return credential.authenticatorAttachment === "cross-platform" && (credential.response.transports ?? []).includes("hybrid");
+  return (
+    credential.authenticatorAttachment === "cross-platform" && (credential.response.transports ?? []).includes("hybrid")
+  );
 }

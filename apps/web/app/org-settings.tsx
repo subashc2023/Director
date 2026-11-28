@@ -14,7 +14,7 @@ import type { User } from "./bindings/User";
 import { CopyField } from "./copy";
 import { confirmDialog } from "./dialogs";
 import { Loaded, useAction, useLoad } from "./load";
-import { useShell } from "./shell-state";
+import { useCatalogs } from "./shell-state";
 import { formatDateTime } from "./format";
 
 const ROLE_LABEL: Record<Role, string> = { owner: "Owner", admin: "Admin", member: "Member" };
@@ -28,7 +28,7 @@ const NAME_MAX = 100;
  * role; the daemon checks every change again.
  */
 export function OrgSettings({ user }: { user: User }) {
-  const { orgs, reloadOrgs } = useShell();
+  const { orgs, reloadOrgs } = useCatalogs();
   if (orgs.status !== "ready") return <Loaded what="your organizations" state={orgs} retry={reloadOrgs} />;
   const shared = orgs.data.filter((org) => !org.personal);
   return (
@@ -91,7 +91,14 @@ function NameForm({
   return (
     <form className="stack" onSubmit={save}>
       <div className="row">
-        <input name="name" aria-label={label} placeholder={label} defaultValue={initial} maxLength={NAME_MAX} required />
+        <input
+          name="name"
+          aria-label={label}
+          placeholder={label}
+          defaultValue={initial}
+          maxLength={NAME_MAX}
+          required
+        />
         <button type="submit" disabled={action.pending}>
           {submit}
         </button>
@@ -153,13 +160,7 @@ function OrgSection({ org, me, onChange }: { org: Org; me: number; onChange: () 
           </thead>
           <tbody>
             {org.members.map((member) => (
-              <MemberRow
-                key={member.user_id}
-                org={org}
-                member={member}
-                me={me}
-                onChange={onChange}
-              />
+              <MemberRow key={member.user_id} org={org} member={member} me={me} onChange={onChange} />
             ))}
           </tbody>
         </table>
@@ -433,7 +434,8 @@ function Invites({ org }: { org: Org }) {
           <legend>Teams</legend>
           {org.teams.map((team) => (
             <label key={team.id}>
-              <input type="checkbox" name="team" value={team.id} defaultChecked={team.name === "Everyone"} /> {team.name}
+              <input type="checkbox" name="team" value={team.id} defaultChecked={team.name === "Everyone"} />{" "}
+              {team.name}
             </label>
           ))}
         </fieldset>

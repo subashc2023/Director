@@ -21,7 +21,11 @@ export interface Dot {
 }
 
 /** Why an agent paused, in the words its dot and the Agents page use. */
-export const PAUSED: Record<Paused, string> = { stopped: "Stopped", unattended: "Out of turns", budget: "Out of budget" };
+export const PAUSED: Record<Paused, string> = {
+  stopped: "Stopped",
+  unattended: "Out of turns",
+  budget: "Out of budget",
+};
 
 /** The turns on their own a chat has before it pauses, until the account's own limit has loaded. */
 const USUAL_TURNS = 100;

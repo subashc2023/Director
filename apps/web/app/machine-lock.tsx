@@ -42,13 +42,19 @@ export function LockButton({
   if (state === "off") return null;
   function act() {
     void run(() =>
-      state === "locked" ? unlockMachine(machine.id) : api<LockState>(`/machines/${machine.id}/lock`, { method: "POST" }),
+      state === "locked"
+        ? unlockMachine(machine.id)
+        : api<LockState>(`/machines/${machine.id}/lock`, { method: "POST" }),
     );
   }
   return (
     <>
       <button type="button" className={className} onClick={act} disabled={busy}>
-        {state === "locked" ? <LockOpen size={ICON_SIZE.inline} aria-hidden="true" /> : <Lock size={ICON_SIZE.inline} aria-hidden="true" />}
+        {state === "locked" ? (
+          <LockOpen size={ICON_SIZE.inline} aria-hidden="true" />
+        ) : (
+          <Lock size={ICON_SIZE.inline} aria-hidden="true" />
+        )}
         {state === "locked" ? (busy ? "Unlocking…" : "Unlock") : busy ? "Locking…" : "Lock now"}
       </button>
       {error !== null && (

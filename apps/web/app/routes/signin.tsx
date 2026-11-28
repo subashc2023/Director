@@ -58,7 +58,10 @@ function saveAttempt(attempt: PasskeyAttempt) {
 
 function savedAttempt(): PasskeyAttempt | null {
   try {
-    const saved = JSON.parse(sessionStorage.getItem(SAVED) ?? "null") as { attempt: PasskeyAttempt; saved: number } | null;
+    const saved = JSON.parse(sessionStorage.getItem(SAVED) ?? "null") as {
+      attempt: PasskeyAttempt;
+      saved: number;
+    } | null;
     if (saved !== null && Date.now() - saved.saved < SAVED_FOR_MS) return saved.attempt;
   } catch {
     // Unreadable: start over.
@@ -155,7 +158,7 @@ function PasskeyStep({
   async function signIn() {
     setBusy(true);
     setError(null);
-    let credential;
+    let credential: AuthenticationResponseJSON;
     try {
       credential = await getPasskey(attempt.options);
     } catch {
@@ -197,9 +200,7 @@ function PasskeyStep({
       <div className="card">
         <h1>Sign in to Director</h1>
         <p className="muted">Your password is right. Now your passkey.</p>
-        {attempt.providers.length > 0 && (
-          <p className="muted small">Your passkeys: {attempt.providers.join(", ")}</p>
-        )}
+        {attempt.providers.length > 0 && <p className="muted small">Your passkeys: {attempt.providers.join(", ")}</p>}
         {stuck && (
           <div role="status">
             <p>
@@ -273,7 +274,11 @@ function WaitingStep({ asked, next }: { asked: Asked; next: string }) {
               void navigate(next);
               return;
             }
-            setEnded(cause.status === 410 ? "Denied, or too late. If that wasn't you, someone has your password." : errorText(cause));
+            setEnded(
+              cause.status === 410
+                ? "Denied, or too late. If that wasn't you, someone has your password."
+                : errorText(cause),
+            );
             return;
           }
           // No answer: the phone slept, or the network dropped. Ask again shortly.
@@ -292,7 +297,9 @@ function WaitingStep({ asked, next }: { asked: Asked; next: string }) {
         <h1>Sign in to Director</h1>
         {ended === null ? (
           <>
-            <p className="muted">{asked.by === "email" ? "Open the email we sent, and pick" : "On a signed-in device, pick"}</p>
+            <p className="muted">
+              {asked.by === "email" ? "Open the email we sent, and pick" : "On a signed-in device, pick"}
+            </p>
             <p className="approval-number" aria-live="polite">
               {asked.number}
             </p>

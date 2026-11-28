@@ -9,7 +9,7 @@ import { timeAgo } from "./format";
 import { Loaded, useAction, useLoad } from "./load";
 import { formatUsd } from "./money";
 import { clock, daysLabel, timeUntil, utcToLocal } from "./schedule-time";
-import { useShell } from "./shell-state";
+import { useChatList } from "./shell-state";
 import { ScheduleEditor } from "./schedule-editor";
 import { Switch } from "./switch";
 
@@ -79,7 +79,7 @@ function LastRun({ schedule }: { schedule: Schedule }) {
 
 function ScheduleRow({ schedule, changed, edit }: { schedule: Schedule; changed: () => void; edit: () => void }) {
   const navigate = useNavigate();
-  const { refreshSessions } = useShell();
+  const { refreshSessions } = useChatList();
   const action = useAction(changed);
 
   async function toggle(enabled: boolean) {
@@ -100,7 +100,11 @@ function ScheduleRow({ schedule, changed, edit }: { schedule: Schedule; changed:
   }
 
   async function remove() {
-    const question = { message: `Delete the schedule “${schedule.name}”? Its past runs stay.`, action: "Delete", danger: true };
+    const question = {
+      message: `Delete the schedule “${schedule.name}”? Its past runs stay.`,
+      action: "Delete",
+      danger: true,
+    };
     if (!(await confirmDialog(question))) return;
     await action.run(() => api<void>(`/schedules/${schedule.id}`, { method: "DELETE" }));
   }

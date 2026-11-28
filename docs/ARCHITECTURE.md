@@ -1230,6 +1230,15 @@ When you're away, Director tells your phone or computer that work waits for you,
   reviewer's apart), a failed call with the first line of its result, filtered by kind, to what
   failed, or to the chosen agent. A page under 64 rem puts Tasks over
   Events; under 720 px one of Team, Chat, Tasks and Events shows at a time.
+- **Its streams and shared state.** Every server-sent stream (the chat list, a turn's events, a
+  tree's team, sign-ins to approve) opens through `useEventSource` (`event-source.ts`): the browser
+  reconnects by itself after a drop and after the daemon's `renew`, and a refused stream reads
+  once and opens again a second later, or stays closed where it has no read (the sign-in
+  stream). The shell's state is four contexts, read by `useOpenChat`, `useChatList`,
+  `useCatalogs` and `usePage` (`shell-state.tsx`), so a streamed entry renders again only what
+  reads the open chat. The tests are in `apps/web/test`, run by Vitest: the plain modules' as
+  `.test.mjs` in Node, components and hooks as `.test.tsx` in happy-dom with a fake EventSource
+  and fetch (`test/support`).
 
 ## Not built
 

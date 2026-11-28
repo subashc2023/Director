@@ -70,7 +70,13 @@ export default function ApprovePage({ loaderData }: Route.ComponentProps) {
                 <p className="muted small">Pick the number that screen shows.</p>
                 <div className="row">
                   {request.numbers.map((number) => (
-                    <button key={number} type="button" className="primary" disabled={busy} onClick={() => void answer(number)}>
+                    <button
+                      key={number}
+                      type="button"
+                      className="primary"
+                      disabled={busy}
+                      onClick={() => void answer(number)}
+                    >
                       {number}
                     </button>
                   ))}

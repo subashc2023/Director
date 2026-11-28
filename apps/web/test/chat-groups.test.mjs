@@ -1,6 +1,6 @@
 // Tests for the left sidebar's groups and a chat's tree dot (app/chat-groups.ts).
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import { chatGroups, rootOf, teamRootOf, THIS_COMPUTER } from "../app/chat-groups.ts";
 
 let next = 1;
@@ -83,7 +83,10 @@ test("two projects with one name show their parents, and keep the full path", ()
   // The same name on another machine isn't a clash.
   const far = manager("/srv/site", { machine_id: 3 });
   const groups = chatGroups([one, far], [{ id: 3, name: "far" }]);
-  assert.deepEqual(groups.machines.map((m) => m.projects.map((p) => p.label)), [["site"], ["site"]]);
+  assert.deepEqual(
+    groups.machines.map((m) => m.projects.map((p) => p.label)),
+    [["site"], ["site"]],
+  );
 });
 
 test("a hire is not listed; it counts in its chat's dot", () => {

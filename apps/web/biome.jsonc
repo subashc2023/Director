@@ -1,0 +1,46 @@
+{
+  "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+  "files": {
+    // app/bindings is written by `cargo test`.
+    "includes": ["app/**", "test/**", "scripts/**", "*.ts", "!app/bindings"]
+  },
+  // The style the code had by hand: two spaces, 120 columns, double quotes, trailing commas.
+  "formatter": { "enabled": true, "indentStyle": "space", "indentWidth": 2, "lineWidth": 120 },
+  "javascript": {
+    "formatter": {
+      "quoteStyle": "double",
+      "jsxQuoteStyle": "double",
+      "trailingCommas": "all",
+      "semicolons": "always",
+      "arrowParentheses": "always"
+    }
+  },
+  "assist": { "enabled": false },
+  "css": { "linter": { "enabled": false }, "formatter": { "enabled": false } },
+  "json": { "linter": { "enabled": false }, "formatter": { "enabled": false } },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended",
+      "a11y": {
+        // The first field of a sign-in page, and a box opened to edit a message, take focus on purpose.
+        "noAutofocus": "off",
+        // A resizer is a focusable separator and a menu's group isn't a form: <hr> and <fieldset> can't be either.
+        "useSemanticElements": "off"
+      },
+      "correctness": {
+        "useExhaustiveDependencies": {
+          "level": "error",
+          // An effect may list a value it doesn't read so that it runs again when the value changes,
+          // as React's own lint allows. A missing dependency is still an error.
+          "options": { "reportUnnecessaryDependencies": false }
+        }
+      },
+      "suspicious": {
+        // These lists are rebuilt whole from data without ids (markdown, table rows, problems), and
+        // their rows hold no state.
+        "noArrayIndexKey": "off"
+      }
+    }
+  }
+}

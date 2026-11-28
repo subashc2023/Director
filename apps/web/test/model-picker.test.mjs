@@ -1,6 +1,6 @@
 // Tests for what the model dropdown lists and what choosing from it sets (app/model-picker.ts).
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import {
   agentMachineName,
   chipName,
@@ -83,7 +83,15 @@ const tests = {
   },
 
   "the account's machines come first, then the team's shared ones, each once"() {
-    const own = (id, name) => ({ id, name, os: "linux", online: true, offers_models: true, shares: [], model_teams: [] });
+    const own = (id, name) => ({
+      id,
+      name,
+      os: "linux",
+      online: true,
+      offers_models: true,
+      shares: [],
+      model_teams: [],
+    });
     const shared = (id, name, owner, mine) => ({ id, name, owner, mine, online: true, offers_models: true });
     const listed = modelMachines(
       [own(1, "gufo"), own(2, "attic")],
@@ -102,7 +110,10 @@ const tests = {
   },
 
   "the account's own machine, shared with the team, isn't shown as someone else's"() {
-    const listed = modelMachines([], [{ id: 1, name: "gufo", owner: "Ana", mine: true, online: true, offers_models: true }]);
+    const listed = modelMachines(
+      [],
+      [{ id: 1, name: "gufo", owner: "Ana", mine: true, online: true, offers_models: true }],
+    );
     assert.deepEqual(listed, []);
   },
 
@@ -173,14 +184,25 @@ const tests = {
   },
 
   "more models lists what the rules show and what is pinned, sorted by name"() {
-    const listed = [model("zeta", [], null), model("alpha", [], null), model("hidden", [], null), model("kept", [], null)];
+    const listed = [
+      model("zeta", [], null),
+      model("alpha", [], null),
+      model("hidden", [], null),
+      model("kept", [], null),
+    ];
     const rows = moreRows("openai", listed, new Set(["zeta", "alpha"]), [pin("openai", "kept")], "");
     assert.deepEqual(ids(rows), ["alpha", "kept", "zeta"]);
     assert.ok(rows.every((row) => row.model !== null));
   },
 
   "a pinned id the provider no longer lists stays, so it can be unpinned"() {
-    const rows = moreRows("openai", [model("a", [], null)], new Set(["a"]), [pin("openai", "gone"), pin("anthropic", "x")], "");
+    const rows = moreRows(
+      "openai",
+      [model("a", [], null)],
+      new Set(["a"]),
+      [pin("openai", "gone"), pin("anthropic", "x")],
+      "",
+    );
     assert.deepEqual(
       rows.map((row) => [row.id, row.model === null]),
       [

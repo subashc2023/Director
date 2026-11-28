@@ -6,7 +6,7 @@ import { MACHINE_PROVIDER, machineLabel } from "./model-picker";
 import { formatUsd, formatPrice } from "./money";
 import { compactTokens } from "./format";
 import { ROLE_NAMES } from "./labels";
-import { useShell, type ChatView } from "./shell-state";
+import { useOpenChat, useChatList, useCatalogs, type ChatView } from "./shell-state";
 import { ContextSections } from "./context-tab";
 import { Loaded } from "./load";
 
@@ -16,7 +16,7 @@ import { Loaded } from "./load";
  * in the top bar.
  */
 export function ConfigTab({ view }: { view: ChatView }) {
-  const { models, reloadModels, providers, modelMachines } = useShell();
+  const { models, reloadModels, providers, modelMachines } = useCatalogs();
   const provider = providers.status === "ready" ? providers.data.find((p) => p.id === view.provider) : undefined;
   const onMachine = view.provider === MACHINE_PROVIDER;
   const machine =
@@ -58,7 +58,8 @@ export function ConfigTab({ view }: { view: ChatView }) {
  * no role: they all have the same one.
  */
 function AgentSection({ view }: { view: ChatView }) {
-  const { sessions, context } = useShell();
+  const { context } = useOpenChat();
+  const { sessions } = useChatList();
   const session = view.session;
   const [budget, setBudget] = useState<string | null>(null);
   if (session === null || session.role === null) return null;
@@ -126,9 +127,7 @@ function AgentSection({ view }: { view: ChatView }) {
             <dt>{director ? "Spent since your message / left" : "Spent / left"}</dt>
             <dd>
               {formatUsd(money.spent)} / {formatUsd(money.left)}
-              {money.capped_by !== null && (
-                <span className="muted small"> (capped by {money.capped_by.title})</span>
-              )}
+              {money.capped_by !== null && <span className="muted small"> (capped by {money.capped_by.title})</span>}
             </dd>
           </div>
         )}

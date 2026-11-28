@@ -2,7 +2,7 @@ import { Link, useSearchParams } from "react-router";
 import type { PromptView } from "./bindings/PromptView";
 import { Loaded, useLoad } from "./load";
 import { promptHref } from "./prompt-view";
-import { useShell } from "./shell-state";
+import { useCatalogs, usePage } from "./shell-state";
 
 /**
  * The Prompt tab's place from the URL (`?kind=<director|type>&team=<id>`): the kind defaults to
@@ -10,7 +10,7 @@ import { useShell } from "./shell-state";
  */
 export function usePromptPlace(): { kind: string; team: number | null } {
   const [params] = useSearchParams();
-  const { teams } = useShell();
+  const { teams } = useCatalogs();
   const asked = params.get("team");
   const first = teams.status === "ready" ? (teams.data[0]?.id ?? null) : null;
   return { kind: params.get("kind") ?? "director", team: asked === null ? first : Number(asked) };
@@ -19,7 +19,7 @@ export function usePromptPlace(): { kind: string; team: number | null } {
 /** The left sidebar on the Prompt tab: the Director, then the agent types the team can hire. */
 export function PromptList() {
   const { kind, team } = usePromptPlace();
-  const { wikiChanged } = useShell();
+  const { wikiChanged } = usePage();
   // Any kind's answer lists the team's types; the Director's always exists.
   const [view, reload] = useLoad<PromptView>(
     team === null ? null : `/prompt?kind=director&team=${team}`,

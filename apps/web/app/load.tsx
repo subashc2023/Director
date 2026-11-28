@@ -24,10 +24,7 @@ export function RouteError({ title, error }: { title: string; error: unknown }) 
 }
 
 /** A call made for the shell: in flight, answered, or failed with a message to show. */
-export type Loadable<T> =
-  | { status: "loading" }
-  | { status: "ready"; data: T }
-  | { status: "error"; message: string };
+export type Loadable<T> = { status: "loading" } | { status: "ready"; data: T } | { status: "error"; message: string };
 
 export const LOADING = { status: "loading" } as const;
 

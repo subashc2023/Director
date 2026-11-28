@@ -18,7 +18,7 @@ import { Loaded, useAction, useLoad } from "../load";
 import { modelAlias } from "../model-picker";
 import { formatUsd } from "../money";
 import { SchedulesSection } from "../schedules-section";
-import { useShell } from "../shell-state";
+import { useChatList, useCatalogs } from "../shell-state";
 import { WARN_FROM } from "../storage";
 import type { UsableTeam } from "../teams";
 import { wikiHref } from "../wiki-list";
@@ -35,7 +35,8 @@ const CARD_HIRES = 8;
 export const handle = { title: "Agents" };
 
 export default function Agents() {
-  const { sessions, teams } = useShell();
+  const { sessions } = useChatList();
+  const { teams } = useCatalogs();
   /** Bumped by each list the stream sends after the first, and by an answer: the page reads again. */
   const [tick, setTick] = useState(0);
   const reload = useCallback(() => setTick((n) => n + 1), []);
@@ -203,7 +204,7 @@ function AskCard({ ask, decided }: { ask: HeldAsk; decided: () => void }) {
  * it was last active. Its title opens its team (`routes/team.tsx`), with it chosen.
  */
 function AgentCard({ card, all, titles }: { card: Card; all: BoardAgent[]; titles: Map<number, string> }) {
-  const { sessions } = useShell();
+  const { sessions } = useChatList();
   const { agent, hires, project } = card;
   const chats = sessions.status === "ready" ? sessions.data : [];
   const chat = chats.find((session) => session.id === agent.id);
@@ -214,7 +215,11 @@ function AgentCard({ card, all, titles }: { card: Card; all: BoardAgent[]; title
   const who = agent.hired_by === null ? "yours" : `hired by ${titles.get(agent.hired_by) ?? `#${agent.hired_by}`}`;
   const held = all.filter((other) => other.state.kind === "asking" && other.state.held_by === agent.id);
   return (
-    <article className="agent-card" data-hue={project === null ? undefined : projectHue(project)} aria-label={agent.title}>
+    <article
+      className="agent-card"
+      data-hue={project === null ? undefined : projectHue(project)}
+      aria-label={agent.title}
+    >
       <div className="card-head">
         <span className="card-name">{name}</span>
         <span className="card-state small">
@@ -263,7 +268,8 @@ const fillClass = (used: number) => (used * 100 >= WARN_FROM ? "fill near" : "fi
 function BudgetLine({ agent }: { agent: BoardAgent }) {
   if (agent.spent === null) return null;
   const used = share(agent.spent, agent.budget);
-  const label = agent.budget === null ? formatUsd(agent.spent) : `${formatUsd(agent.spent)} of ${formatUsd(agent.budget)}`;
+  const label =
+    agent.budget === null ? formatUsd(agent.spent) : `${formatUsd(agent.spent)} of ${formatUsd(agent.budget)}`;
   return (
     <div className="card-meter small" title={agent.hired_by === null ? "Allowance per message" : "Budget"}>
       <span>{label}</span>
@@ -283,7 +289,9 @@ function ContextLine({ agent }: { agent: BoardAgent }) {
   const used = context === null ? null : share(context.tokens, context.window);
   return (
     <div className="card-meter small">
-      {context !== null && <span>context {used === null ? compactTokens(context.tokens) : `${Math.round(used * 100)}%`}</span>}
+      {context !== null && (
+        <span>context {used === null ? compactTokens(context.tokens) : `${Math.round(used * 100)}%`}</span>
+      )}
       {used !== null && (
         <span className="bar" aria-hidden="true">
           <span className={fillClass(used)} style={{ width: `${used * 100}%` }} />

@@ -16,7 +16,7 @@ import { ledgerTokens, timeAgo } from "./format";
 import { deleteQuestion, tree } from "./chat-menu";
 import { confirmDialog } from "./dialogs";
 import { formatUsd } from "./money";
-import { useShell } from "./shell-state";
+import { useChatList, useCatalogs, usePage } from "./shell-state";
 import { Loaded, useAction, useLoad } from "./load";
 import { Segmented } from "./segmented";
 import { formatBytes, percentFull, useText, WARN_FROM } from "./storage";
@@ -34,7 +34,7 @@ import { SpendCells } from "./usage";
  * totals match.
  */
 export function UsageSettings() {
-  const { teams, reloadOrgs } = useShell();
+  const { teams, reloadOrgs } = useCatalogs();
   const [ledger, reload] = useLoad<Ledger>("/ledger");
   const managed = teams.status === "ready" ? teams.data.filter((team) => team.manages) : [];
   return (
@@ -131,7 +131,8 @@ function UseLine({ label, use }: { label: string; use: Use }) {
 /** The chats holding the most, each with its hires: to open, or to delete for room. */
 function BiggestChats({ rows, onDeleted }: { rows: ChatSize[]; onDeleted: () => void }) {
   // A chat opens behind the dialog, so the dialog closes.
-  const { sessions, refreshSessions, setSettings } = useShell();
+  const { sessions, refreshSessions } = useChatList();
+  const { setSettings } = usePage();
   const navigate = useNavigate();
   const { pathname } = useLocation();
   const action = useAction(() => {
@@ -445,7 +446,7 @@ function Models({ rows }: { rows: ModelRow[] }) {
 
 function Demand({ rows }: { rows: DemandRow[] }) {
   // A chat opens behind the dialog, so the dialog closes.
-  const { setSettings } = useShell();
+  const { setSettings } = usePage();
   return (
     <div className="table-scroll">
       <table>

@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import type { Team } from "./bindings/Team";
+import { useEventSource } from "./event-source";
 import { errorText } from "./load";
 import { mergeTeam } from "./team.ts";
 
@@ -26,46 +27,36 @@ export interface TeamState {
 export function useTeam(session: number | null, window: TeamWindow): [TeamState | null, string | null] {
   const [state, setState] = useState<TeamState | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [reconnects, setReconnects] = useState(0);
+  /** The next team sent is the first of its connection, a whole answer. */
+  const fresh = useRef(true);
+  const url = session === null ? null : `/api/sessions/${session}/team/events?window=${window}`;
   useEffect(() => {
-    if (session === null) return;
-    let cancelled = false;
-    let retry: ReturnType<typeof setTimeout> | undefined;
-    let fresh = true;
-    const show = (team: Team, whole: boolean) => {
-      setError(null);
-      setState((shown) => ({ team: mergeTeam(shown?.team ?? null, team, whole), skew: Date.parse(team.now) - Date.now() }));
-    };
-    const source = new EventSource(`/api/sessions/${session}/team/events?window=${window}`);
-    source.onopen = () => {
-      fresh = true;
-    };
-    source.addEventListener("team", (event: MessageEvent<string>) => {
-      const whole = fresh;
-      fresh = false;
-      show(JSON.parse(event.data) as Team, whole);
-    });
-    source.onerror = () => {
-      if (source.readyState !== EventSource.CLOSED) return;
-      api<Team>(`/sessions/${session}/team?window=${window}`)
-        .then(
-          (team) => {
-            if (!cancelled) show(team, true);
-          },
-          (cause: unknown) => {
-            if (!cancelled) setError(errorText(cause));
-          },
-        )
-        .finally(() => {
-          if (!cancelled) retry = setTimeout(() => setReconnects((n) => n + 1), 1000);
-        });
-    };
-    return () => {
-      cancelled = true;
-      clearTimeout(retry);
-      source.close();
-    };
-  }, [session, window, reconnects]);
+    fresh.current = true;
+  }, [url]);
+  const show = (team: Team, whole: boolean) => {
+    setError(null);
+    setState((shown) => ({
+      team: mergeTeam(shown?.team ?? null, team, whole),
+      skew: Date.parse(team.now) - Date.now(),
+    }));
+  };
+  useEventSource(url, {
+    onOpen: () => {
+      fresh.current = true;
+    },
+    events: {
+      team: (data) => {
+        const whole = fresh.current;
+        fresh.current = false;
+        show(JSON.parse(data) as Team, whole);
+      },
+    },
+    refused: {
+      read: () => api<Team>(`/sessions/${session}/team?window=${window}`),
+      onRead: (team) => show(team, true),
+      onFailed: (cause) => setError(errorText(cause)),
+    },
+  });
   // Another tree's team is none, however briefly the page still holds it.
   return [state !== null && state.team.root === session ? state : null, error];
 }

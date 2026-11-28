@@ -1,7 +1,7 @@
 // Tests for how the account's model-visibility rules apply (app/model-visibility.ts), which
 // decides what the model picker lists and what the settings' Models tree shows as checked.
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import { isShown, pickable, setScope, tri } from "../app/model-visibility.ts";
 
 const rule = (provider, group, family, model, shown) => ({ provider, group, family, model, shown });
@@ -71,15 +71,16 @@ const tests = {
       rule("openai", null, "GPT 6", null, true),
     ]);
     // A provider: everything of that provider, nothing of another.
-    assert.deepEqual(
-      setScope(rules, { provider: "openai", group: null, family: null, model: null }, false),
-      [other, rule("openai", null, null, null, false)],
-    );
+    assert.deepEqual(setScope(rules, { provider: "openai", group: null, family: null, model: null }, false), [
+      other,
+      rule("openai", null, null, null, false),
+    ]);
     // A model replaces its own rule.
     const model = { provider: "openai", group: null, family: "GPT 6", model: "gpt-6-luna" };
-    assert.deepEqual(setScope(rules, model, false).filter((r) => r.model === "gpt-6-luna"), [
-      rule("openai", null, "GPT 6", "gpt-6-luna", false),
-    ]);
+    assert.deepEqual(
+      setScope(rules, model, false).filter((r) => r.model === "gpt-6-luna"),
+      [rule("openai", null, "GPT 6", "gpt-6-luna", false)],
+    );
     // The input is not changed.
     assert.equal(rules.length, 5);
   },

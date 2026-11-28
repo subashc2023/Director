@@ -7,7 +7,7 @@ import { confirmDialog } from "./dialogs";
 import { formatDateTime } from "./format";
 import { errorText, Loaded, useLoad } from "./load";
 import { Markdown } from "./markdown-view";
-import { useShell } from "./shell-state";
+import { usePage } from "./shell-state";
 
 /** What deleting a page is called, and what the user is asked first. */
 export interface PageRemoval {
@@ -41,7 +41,7 @@ export function PageEditor({
   const base = `/teams/${team}/wiki`;
   const query = `path=${encodeURIComponent(path)}`;
   const [page, reload] = useLoad<WikiPage>(`${base}/page?${query}`);
-  const { wikiSaved } = useShell();
+  const { wikiSaved } = usePage();
   const [draft, setDraft] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [history, setHistory] = useState(false);
@@ -128,7 +128,12 @@ export function PageEditor({
             void save(editing);
           }}
         >
-          <textarea aria-label={`${path}'s text`} rows={20} value={editing} onChange={(event) => setDraft(event.target.value)} />
+          <textarea
+            aria-label={`${path}'s text`}
+            rows={20}
+            value={editing}
+            onChange={(event) => setDraft(event.target.value)}
+          />
           <div className="row">
             <button type="submit">Save</button>
             {current !== null && (
@@ -152,12 +157,20 @@ function History({ url }: { url: string }) {
     <ol className="wiki-history" aria-label="History">
       {revisions.data.revisions.map((done) => (
         <li key={done.revision}>
-          <button type="button" className="link" onClick={() => setShown(shown === done.revision ? null : done.revision)}>
+          <button
+            type="button"
+            className="link"
+            onClick={() => setShown(shown === done.revision ? null : done.revision)}
+          >
             Revision {done.revision}
           </button>{" "}
           {done.text === null ? "deleted by" : "by"}{" "}
-          {done.agent === null ? (done.by ?? "someone gone") : <Link to={`/chat/${done.agent}`}>{done.by ?? `agent #${done.agent}`}</Link>},{" "}
-          {formatDateTime(done.created_at)}
+          {done.agent === null ? (
+            (done.by ?? "someone gone")
+          ) : (
+            <Link to={`/chat/${done.agent}`}>{done.by ?? `agent #${done.agent}`}</Link>
+          )}
+          , {formatDateTime(done.created_at)}
           {shown === done.revision && done.text !== null && <pre className="wiki-text">{done.text}</pre>}
         </li>
       ))}

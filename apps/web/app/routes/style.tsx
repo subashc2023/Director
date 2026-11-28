@@ -30,9 +30,12 @@ const SIZES = [
 export default function Style() {
   const prefs = usePrefs();
   const mode = shownMode(prefs.theme);
-  const palette = PALETTES.find((p) => p.mode === mode && p.id === (mode === "light" ? prefs.lightPalette : prefs.darkPalette));
+  const palette = PALETTES.find(
+    (p) => p.mode === mode && p.id === (mode === "light" ? prefs.lightPalette : prefs.darkPalette),
+  );
   const accent = ACCENTS.find((a) => a.id === prefs.accent);
-  const tokens: Record<string, string> = palette === undefined || accent === undefined ? {} : themeTokens(palette, accent, prefs.tinted);
+  const tokens: Record<string, string> =
+    palette === undefined || accent === undefined ? {} : themeTokens(palette, accent, prefs.tinted);
   return (
     <main className="style-page">
       <h1>Style</h1>
@@ -81,6 +84,7 @@ export default function Style() {
             </button>
           ))}
           <span className="tag">Tag</span>
+          {/* biome-ignore lint/a11y/noAmbiguousAnchorText: a sample of the link style */}
           <a href="#top">Link</a>
           <span className="error">Error</span>
         </div>
@@ -100,7 +104,9 @@ export default function Style() {
                   <span className="muted">what: </span>
                   {text}
                 </span>
-                <span className={`call-status${outcome === "ok" ? " ok" : outcome === "failed" ? " error" : ""}`}>{status}</span>
+                <span className={`call-status${outcome === "ok" ? " ok" : outcome === "failed" ? " error" : ""}`}>
+                  {status}
+                </span>
               </div>
               {(outcome === "ok" || outcome === "failed") && (
                 <div className="call-line call-reply">

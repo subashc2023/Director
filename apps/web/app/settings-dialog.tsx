@@ -85,6 +85,7 @@ export function SettingsDialog({
   }, [tab]);
 
   return (
+    // biome-ignore lint/a11y/useKeyWithClickEvents: Escape closes a dialog; a click here is on its backdrop
     <dialog
       ref={dialog}
       className="settings"
@@ -139,4 +140,3 @@ export function SettingsDialog({
     </dialog>
   );
 }
-

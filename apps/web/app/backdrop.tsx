@@ -103,7 +103,12 @@ interface Scene {
  * background; a shader the driver rejects is logged.
  */
 function drawGrid(canvas: HTMLCanvasElement): () => void {
-  const gl = canvas.getContext("webgl", { antialias: false, depth: false, stencil: false, powerPreference: "low-power" });
+  const gl = canvas.getContext("webgl", {
+    antialias: false,
+    depth: false,
+    stencil: false,
+    powerPreference: "low-power",
+  });
   if (gl === null) return () => {};
   let scene = setup(gl);
   let accent = readAccent();
@@ -195,6 +200,7 @@ function setup(gl: WebGLRenderingContext): Scene | null {
   }
   gl.linkProgram(program);
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return failed(gl.getProgramInfoLog(program));
+  // biome-ignore lint/correctness/useHookAtTopLevel: WebGL's useProgram, not a React hook
   gl.useProgram(program);
 
   gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());

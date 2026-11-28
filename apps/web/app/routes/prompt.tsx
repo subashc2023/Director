@@ -12,7 +12,7 @@ import { Loaded, useAction, useLoad } from "../load";
 import { PageEditor } from "../page-editor";
 import { usePromptPlace } from "../prompt-list";
 import { promptHref, sizeLine, sizeOf, writer } from "../prompt-view";
-import { useShell } from "../shell-state";
+import { useCatalogs } from "../shell-state";
 
 /** Longest About line (`MAX_ABOUT_CHARS` in the daemon). */
 const MAX_ABOUT_CHARS = 500;
@@ -26,7 +26,7 @@ const MAX_ABOUT_CHARS = 500;
 export const handle = { title: "Prompt" };
 
 export default function Prompt() {
-  const { teams } = useShell();
+  const { teams } = useCatalogs();
   const { kind, team } = usePromptPlace();
   const navigate = useNavigate();
   const usable = teams.status === "ready" ? teams.data : [];
@@ -75,7 +75,9 @@ function PromptPage({ kind, team }: { kind: string; team: number }) {
           </summary>
           <pre className="wiki-text">{fixed.text}</pre>
         </details>
-        {typeText !== undefined && <TypeCard team={view.data.team} piece={typeText} file={view.data.type_file} reload={reload} />}
+        {typeText !== undefined && (
+          <TypeCard team={view.data.team} piece={typeText} file={view.data.type_file} reload={reload} />
+        )}
       </section>
 
       <section aria-labelledby="prompt-yours">
@@ -114,7 +116,9 @@ function FilledIn({ pieces }: { pieces: PromptPiece[] }) {
       {pieces.map((piece) => (
         <li key={piece.label}>
           {piece.label}
-          {piece.cap !== null && <span className="muted small"> · up to {piece.cap.toLocaleString("en-US")} characters</span>}
+          {piece.cap !== null && (
+            <span className="muted small"> · up to {piece.cap.toLocaleString("en-US")} characters</span>
+          )}
         </li>
       ))}
     </ul>
@@ -126,7 +130,17 @@ function FilledIn({ pieces }: { pieces: PromptPiece[] }) {
  * back a built-in type of its name; or the built-in text, read-only, which Customize copies whole
  * (`file`, its frontmatter's tools and model included) to the team page that then overrides it.
  */
-function TypeCard({ team, piece, file, reload }: { team: number; piece: PromptPiece; file: string | null; reload: () => void }) {
+function TypeCard({
+  team,
+  piece,
+  file,
+  reload,
+}: {
+  team: number;
+  piece: PromptPiece;
+  file: string | null;
+  reload: () => void;
+}) {
   const customize = useAction(reload);
   return (
     <div className="prompt-card">
@@ -137,7 +151,10 @@ function TypeCard({ team, piece, file, reload }: { team: number; piece: PromptPi
         <PageEditor
           team={team}
           path={piece.page}
-          remove={{ label: "Reset", confirm: `Reset ${piece.label}? Its page goes; a built-in text comes back. History stays.` }}
+          remove={{
+            label: "Reset",
+            confirm: `Reset ${piece.label}? Its page goes; a built-in text comes back. History stays.`,
+          }}
           onSaved={reload}
           onRemoved={reload}
         />
@@ -180,7 +197,12 @@ function NoteCard({ team, piece, reload }: { team: number; piece: PromptPiece; r
       </h4>
       {piece.page !== null && (
         <>
-          <button type="button" aria-expanded={open} aria-label={`${open ? "Close" : "Open"} ${piece.label}`} onClick={() => setOpen(!open)}>
+          <button
+            type="button"
+            aria-expanded={open}
+            aria-label={`${open ? "Close" : "Open"} ${piece.label}`}
+            onClick={() => setOpen(!open)}
+          >
             {open ? "Close" : "Open"}
           </button>
           {open && <PageEditor team={team} path={piece.page} onSaved={reload} />}
@@ -243,7 +265,13 @@ function AboutRow({ machine, saved }: { machine: Machine; saved: () => void }) {
       >
         <label>
           <span className="small">{machine.name}</span>
-          <input aria-label={`About ${machine.name}`} placeholder="What it is for" maxLength={MAX_ABOUT_CHARS} value={value} onChange={(event) => setTyped(event.target.value)} />
+          <input
+            aria-label={`About ${machine.name}`}
+            placeholder="What it is for"
+            maxLength={MAX_ABOUT_CHARS}
+            value={value}
+            onChange={(event) => setTyped(event.target.value)}
+          />
         </label>
         {changed && (
           <button type="submit" disabled={action.pending}>

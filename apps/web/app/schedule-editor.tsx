@@ -11,7 +11,7 @@ import { ModelMenu } from "./model-menu";
 import { formatUsd } from "./money";
 import { dollarsText, MAX_NAME, MAX_TEXT, monthlyMost, parseDollars } from "./schedule-form";
 import { clock, localToUtc, parseClock, utcToLocal } from "./schedule-time";
-import { useShell, type ChatView, type ConfigPatch } from "./shell-state";
+import { useOpenChat, useCatalogs, type ChatView, type ConfigPatch } from "./shell-state";
 
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const WEEKDAYS = 0b0011111;
@@ -44,7 +44,8 @@ export function ScheduleEditor({
   done: () => void;
   saved: () => void;
 }) {
-  const { defaults, teams, director, setView } = useShell();
+  const { setView } = useOpenChat();
+  const { defaults, teams, director } = useCatalogs();
   const id = useId();
   const start = useMemo(() => {
     if (schedule === null) return { days: WEEKDAYS, minute: 9 * 60 };
@@ -128,7 +129,8 @@ export function ScheduleEditor({
     const trimmed = name.trim();
     if (trimmed === "" || trimmed.length > MAX_NAME) return setProblem(`Name it, in up to ${MAX_NAME} characters.`);
     if (text.trim() === "") return setProblem("Write the message.");
-    if (text.length > MAX_TEXT) return setProblem(`The message is over ${MAX_TEXT.toLocaleString("en-US")} characters.`);
+    if (text.length > MAX_TEXT)
+      return setProblem(`The message is over ${MAX_TEXT.toLocaleString("en-US")} characters.`);
     if (days === 0) return setProblem("Pick a day.");
     if (utc === null) return setProblem("Pick a time.");
     if (budgetText !== null && budget === null) return setProblem("Budget: an amount above $0.");
@@ -148,7 +150,14 @@ export function ScheduleEditor({
     };
     const ok = await action.run(() => {
       if (schedule === null) {
-        const body: NewSchedule = { name: trimmed, team_id: teamId, days: utc.days, minute: utc.minute, budget: budgetText === null ? null : budget, spec };
+        const body: NewSchedule = {
+          name: trimmed,
+          team_id: teamId,
+          days: utc.days,
+          minute: utc.minute,
+          budget: budgetText === null ? null : budget,
+          spec,
+        };
         return api<Schedule>("/schedules", json("POST", body));
       }
       const body: ScheduleUpdate = { name: trimmed, team_id: teamId, days: utc.days, minute: utc.minute, spec };
@@ -161,7 +170,11 @@ export function ScheduleEditor({
   const toggleDay = (bit: number) => setDays((current) => current ^ (1 << bit));
   const error = problem ?? action.error;
   return (
-    <form className="schedule-form stack wide" aria-label={schedule === null ? "New schedule" : "Edit schedule"} onSubmit={(event) => void submit(event)}>
+    <form
+      className="schedule-form stack wide"
+      aria-label={schedule === null ? "New schedule" : "Edit schedule"}
+      onSubmit={(event) => void submit(event)}
+    >
       <label>
         Name
         <input value={name} maxLength={MAX_NAME} onChange={(event) => setName(event.target.value)} />
@@ -189,10 +202,14 @@ export function ScheduleEditor({
       <div>
         <label htmlFor={`${id}-time`}>Time</label>
         <input id={`${id}-time`} type="time" value={time} required onChange={(event) => setTime(event.target.value)} />
-        {utc !== null && <p className="muted small">{time} your time ({clock(utc.minute)} UTC)</p>}
+        {utc !== null && (
+          <p className="muted small">
+            {time} your time ({clock(utc.minute)} UTC)
+          </p>
+        )}
         <p className="muted small">Runs move an hour when daylight saving changes.</p>
       </div>
-      <div className="config-chips" aria-label="Model, folders and team">
+      <div className="config-chips" role="group" aria-label="Model, folders and team">
         <FolderMenu view={view} />
         <ModelMenu view={view} />
       </div>
@@ -204,7 +221,9 @@ export function ScheduleEditor({
           value={budgetText ?? (allowance === null ? "" : dollarsText(allowance))}
           onChange={(event) => setBudgetText(event.target.value)}
         />
-        {budget !== null && days !== 0 && <p className="muted small">Up to {formatUsd(monthlyMost(budget, days))} a month</p>}
+        {budget !== null && days !== 0 && (
+          <p className="muted small">Up to {formatUsd(monthlyMost(budget, days))} a month</p>
+        )}
       </div>
       <label className="check">
         <input type="checkbox" checked={autopilot} onChange={(event) => setAutopilot(event.target.checked)} />

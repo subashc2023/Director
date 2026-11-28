@@ -142,8 +142,13 @@ export function UserMessage({
             >
               ‹
             </button>
-            <span aria-label={`Version ${position + 1} of ${entry.versions.length}`}>
-              {position + 1} / {entry.versions.length}
+            <span>
+              <span aria-hidden="true">
+                {position + 1} / {entry.versions.length}
+              </span>
+              <span className="visually-hidden">
+                Version {position + 1} of {entry.versions.length}
+              </span>
             </span>
             <button
               type="button"
@@ -234,7 +239,9 @@ export function ReplyActions({ turn, sheet, onSheetClose }: { turn: Turn; sheet:
         <ActionSheet label="Reply actions" text={all} onClose={onSheetClose}>
           <SheetCopy text={answer} onCopied={onSheetClose}>
             Copy{" "}
-            <span className="muted small">{answer === null ? "this reply has no answer text" : "the final answer"}</span>
+            <span className="muted small">
+              {answer === null ? "this reply has no answer text" : "the final answer"}
+            </span>
           </SheetCopy>
           <SheetCopy text={all} onCopied={onSheetClose}>
             Copy all <span className="muted small">with thinking</span>
@@ -313,6 +320,7 @@ function ActionSheet({
   }, []);
 
   return (
+    // biome-ignore lint/a11y/useKeyWithClickEvents: Escape closes a dialog; a click here is on its backdrop
     <dialog
       ref={dialog}
       className="sheet"
@@ -386,7 +394,7 @@ function CopyMenu({ answer, all }: { answer: string | null; all: string }) {
       <button type="button" ref={caret} popoverTarget={id} aria-label="Copy options">
         ▾
       </button>
-      <div id={id} popover="auto" ref={menu} className="menu anchored" aria-label="Copy options">
+      <div id={id} popover="auto" ref={menu} className="menu anchored" role="group" aria-label="Copy options">
         <button type="button" disabled={answer === null} onClick={() => answer !== null && choose(answer)}>
           Copy <span className="muted small">the final answer</span>
         </button>

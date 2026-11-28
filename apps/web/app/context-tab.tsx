@@ -8,13 +8,13 @@ import { ESTIMATE_NOTE } from "./estimate-info";
 import { compactionLabel, compactTokens, formatDateTime } from "./format";
 import { errorText } from "./load";
 import { formatCost } from "./money";
-import { useShell, type ChatView } from "./shell-state";
+import { useOpenChat, useCatalogs, type ChatView } from "./shell-state";
 import { HARNESS_LABELS, harnessOf } from "./harnesses";
 import { Loaded } from "./load";
 
 /** The context window the next call would use, and the session's model calls. */
 export function ContextSections({ view }: { view: ChatView }) {
-  const { context, reloadContext } = useShell();
+  const { context, reloadContext } = useOpenChat();
   if (view.session === null) {
     return (
       <>
@@ -77,7 +77,7 @@ function Raw({ sessionId }: { sessionId: number }) {
         </p>
       )}
       {request !== null && (
-        <pre className="raw-request" aria-label={`Body sent to ${request.provider}`}>
+        <pre className="raw-request" role="group" aria-label={`Body sent to ${request.provider}`}>
           {JSON.stringify(request.body, null, 2)}
         </pre>
       )}
@@ -102,15 +102,7 @@ function callTokens(count: number | null): string {
  * (`meterRows`) and a table, then where the conversation compacts and a button to do it now. A
  * row the context hasn't reached is drawn as a thin line.
  */
-function Window({
-  context,
-  running,
-  onCompact,
-}: {
-  context: SessionContext;
-  running: boolean;
-  onCompact: () => void;
-}) {
+function Window({ context, running, onCompact }: { context: SessionContext; running: boolean; onCompact: () => void }) {
   const usage = contextUsage(context);
   const rows: { key: string; label: string; tokens: number }[] = [
     { key: "system", label: "System prompt", tokens: context.system_prompt_tokens },
@@ -184,7 +176,7 @@ function share(tokens: number, length: number | null): string {
 /** The session's totals, then every model call, newest first. */
 function Calls({ context }: { context: SessionContext }) {
   const { calls, spend } = context;
-  const { providers } = useShell();
+  const { providers } = useCatalogs();
   const estimates = providers.status === "ready" ? providers.data.filter((p) => p.pricing === "estimated") : [];
   const isEstimated = (call: ModelCall) => call.cost !== null && estimates.some((p) => p.id === call.provider);
   if (spend.model_calls === 0) return null;

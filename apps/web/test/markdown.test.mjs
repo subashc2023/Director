@@ -1,7 +1,7 @@
 // Tests for what parseMarkdown makes of markdown (app/markdown.ts), above all of untrusted
 // markdown: every construct, unsafe links and raw HTML kept as text, and random input.
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import { parseMarkdown, safeUrl, sameBlock } from "../app/markdown.ts";
 
 const text = (value) => ({ kind: "text", text: value });
@@ -24,7 +24,7 @@ function walk(blocks) {
   const block = (node) => {
     assert.ok(BLOCK_KINDS.has(node.kind), `block kind ${node.kind}`);
     if (node.kind === "quote") node.children.forEach(block);
-    else if (node.kind === "list") node.items.forEach((entry) => entry.children.forEach(block));
+    else if (node.kind === "list") for (const entry of node.items) entry.children.forEach(block);
     else if (node.kind === "table") [node.header, ...node.rows].flat(2).forEach(inline);
     else if ("children" in node) node.children.forEach(inline);
   };
@@ -50,7 +50,7 @@ const SAMPLE = [
   "> over two lines",
   "",
   "```rust",
-  "fn main() { println!(\"<b>hi</b> & bye\"); }",
+  'fn main() { println!("<b>hi</b> & bye"); }',
   "```",
   "",
   "| Name | Count | Note |",
@@ -106,7 +106,7 @@ const tests = {
     assert.deepEqual(parseMarkdown("    indented"), [{ kind: "code", lang: null, text: "indented" }]);
   },
 
-  "quotes"() {
+  quotes() {
     assert.deepEqual(parseMarkdown("> q\n> r"), [
       { kind: "quote", children: [paragraph(text("q"), lineBreak, text("r"))] },
     ]);
@@ -154,7 +154,9 @@ const tests = {
     assert.deepEqual(parseMarkdown("[the guide](https://x.test/g)"), [
       paragraph(link("https://x.test/g", text("the guide"))),
     ]);
-    assert.deepEqual(parseMarkdown("[ref][1]\n\n[1]: https://x.test"), [paragraph(link("https://x.test/", text("ref")))]);
+    assert.deepEqual(parseMarkdown("[ref][1]\n\n[1]: https://x.test"), [
+      paragraph(link("https://x.test/", text("ref"))),
+    ]);
     assert.deepEqual(parseMarkdown("see https://x.test/a?b=1&c=2, www.x.test and a@b.test"), [
       paragraph(
         text("see "),
@@ -168,7 +170,9 @@ const tests = {
   },
 
   "a link with no label shows its URL; a link can't hold a link"() {
-    assert.deepEqual(parseMarkdown("[](https://x.test/a)"), [paragraph(link("https://x.test/a", text("https://x.test/a")))]);
+    assert.deepEqual(parseMarkdown("[](https://x.test/a)"), [
+      paragraph(link("https://x.test/a", text("https://x.test/a"))),
+    ]);
     assert.deepEqual(parseMarkdown("[![alt](https://x.test/p.png) more](https://x.test/out)"), [
       paragraph(link("https://x.test/out", text("alt more"))),
     ]);

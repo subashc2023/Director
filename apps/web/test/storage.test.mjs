@@ -1,6 +1,6 @@
 // Tests for storage's figures (app/storage.ts).
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import { formatBytes, percentFull, storageWarning, useText } from "../app/storage.ts";
 
 test("a size is in decimal units with one decimal, as the daemon writes it, never split from its unit", () => {

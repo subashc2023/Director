@@ -5,7 +5,7 @@ import type { SessionState } from "../bindings/SessionState";
 import { rootOf } from "../chat-groups";
 import { Conversation } from "../conversation";
 import { RouteError } from "../load";
-import { useShell } from "../shell-state";
+import { useChatList } from "../shell-state";
 import { PaneDivider, TimelineDivider } from "../team-dividers";
 import { Segmented } from "../segmented";
 import { TeamCards, TeamEvents, TeamTasks, TeamTimeline } from "../team-view";
@@ -37,7 +37,7 @@ const PANELS: readonly { id: Panel; label: string }[] = [
 export default function Team({ loaderData }: Route.ComponentProps) {
   const id = loaderData.session.id;
   const navigate = useNavigate();
-  const { sessions } = useShell();
+  const { sessions } = useChatList();
   const root = sessions.status === "ready" ? rootOf(sessions.data, id) : undefined;
   const [window, setWindow] = useState<TeamWindow>("run");
   const [panel, setPanel] = useState<Panel>("team");
@@ -64,7 +64,14 @@ export default function Team({ loaderData }: Route.ComponentProps) {
         )
       ) : (
         <>
-          <TeamTimeline state={state} error={error} chosen={id} onChoose={choose} window={window} onWindow={setWindow} />
+          <TeamTimeline
+            state={state}
+            error={error}
+            chosen={id}
+            onChoose={choose}
+            window={window}
+            onWindow={setWindow}
+          />
           <TimelineDivider />
         </>
       )}

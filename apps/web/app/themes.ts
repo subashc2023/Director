@@ -230,9 +230,11 @@ function oklab(hex: string): [number, number, number] {
 
 /** An OKLab colour as #rrggbb, held to what a screen can show. */
 function hexOf(l: number, a: number, b: number): string {
-  const [x, y, z] = [l + 0.3963377774 * a + 0.2158037573 * b, l - 0.1055613458 * a - 0.0638541728 * b, l - 0.0894841775 * a - 1.291485548 * b].map(
-    (root) => root ** 3,
-  ) as [number, number, number];
+  const [x, y, z] = [
+    l + 0.3963377774 * a + 0.2158037573 * b,
+    l - 0.1055613458 * a - 0.0638541728 * b,
+    l - 0.0894841775 * a - 1.291485548 * b,
+  ].map((root) => root ** 3) as [number, number, number];
   const linear = [
     4.0767416621 * x - 3.3077115913 * y + 0.2309699292 * z,
     -1.2684380046 * x + 2.6097574011 * y - 0.3413193965 * z,
@@ -242,7 +244,9 @@ function hexOf(l: number, a: number, b: number): string {
   for (const value of linear) {
     const v = Math.min(1, Math.max(0, value));
     const encoded = v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055;
-    out += Math.round(encoded * 255).toString(16).padStart(2, "0");
+    out += Math.round(encoded * 255)
+      .toString(16)
+      .padStart(2, "0");
   }
   return out;
 }
@@ -281,7 +285,8 @@ export function distance(a: string, b: string): number {
 function projectHues(mode: ThemeMode, taken: readonly string[]): string[] {
   const picked: string[] = [];
   for (const hue of HUES[mode]) {
-    if (picked.length < 4 && [...taken, ...picked].every((other) => distance(hue, other) >= HUE_DISTANCE)) picked.push(hue);
+    if (picked.length < 4 && [...taken, ...picked].every((other) => distance(hue, other) >= HUE_DISTANCE))
+      picked.push(hue);
   }
   for (const hue of HUES[mode]) {
     if (picked.length < 4 && !picked.includes(hue)) picked.push(hue);

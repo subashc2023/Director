@@ -1,5 +1,5 @@
 {
-  "include": ["app", "*.ts", ".react-router/types/**/*"],
+  "include": ["app", "test", "*.ts", ".react-router/types/**/*"],
   "compilerOptions": {
     "target": "ES2023",
     "lib": ["DOM", "DOM.Iterable", "ES2023"],

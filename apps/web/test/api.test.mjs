@@ -1,6 +1,6 @@
 // Tests for what a request that got no response says (app/api.ts).
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "vitest";
 import { noResponse } from "../app/api.ts";
 
 const origin = "https://director.example";

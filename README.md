@@ -217,8 +217,8 @@ Runs:
 - `cargo clippy --workspace --all-targets -- -D warnings`;
 - `cargo test --workspace`, which also regenerates `apps/web/app/bindings` and
   `crates/directord/schema.sql` (in CI, a stale `schema.sql` fails);
-- `pnpm --filter @director/web check`: the TypeScript typecheck, then the web app's `node --test`
-  files;
+- `pnpm --filter @director/web check`: Biome's lint, the TypeScript typecheck, then the web app's
+  tests (Vitest: the plain modules' in Node, components and hooks in happy-dom);
 - `pnpm --filter @director/web build`.
 
 While working, run only the part you changed:

@@ -62,9 +62,7 @@ export function Dialogs() {
   }, []);
   const first = queue[0];
   if (first === undefined) return null;
-  return (
-    <Shown key={first.id} asked={first} onClosed={() => setQueue((queue) => queue.filter((q) => q !== first))} />
-  );
+  return <Shown key={first.id} asked={first} onClosed={() => setQueue((queue) => queue.filter((q) => q !== first))} />;
 }
 
 /**
@@ -100,6 +98,7 @@ function Shown({ asked, onClosed }: { asked: Asked; onClosed: () => void }) {
 
   const typed = asked.kind === "text";
   return (
+    // biome-ignore lint/a11y/useKeyWithClickEvents: Escape closes a dialog; a click here is on its backdrop
     <dialog
       ref={dialog}
       className="ask"
