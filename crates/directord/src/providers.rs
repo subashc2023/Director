@@ -675,7 +675,17 @@ async fn remove(
 
 #[cfg(test)]
 mod tests {
+    use axum::http::{Method, StatusCode};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
     use super::*;
+    use crate::http::router;
+    use crate::http::test_support::{
+        EMAIL, HOST, api_only, json_of, send, send_with, sign_up_as, signed_in, signed_in_over,
+        test_state, test_state_with_env,
+    };
+    use crate::{openrouter, providers};
 
     #[test]
     fn keys_are_trimmed_and_checked_without_echoing_them() {
@@ -814,5 +824,349 @@ mod tests {
             missing_key_message("OPENROUTER_MANAGEMENT_KEY"),
             "No OpenRouter Management key: add one in Settings → Providers."
         );
+    }
+
+    // --- provider keys ---------------------------------------------------------------------
+
+    const API_KEY_SLOT: &str = "/api/providers/keys/OPENROUTER_API_KEY";
+
+    fn api_key_info(listing: &Value) -> &Value {
+        &listing[0]["keys"][0]
+    }
+
+    #[tokio::test]
+    async fn providers_list_each_key_with_its_source_and_never_the_key() {
+        let app = signed_in_over(
+            router(
+                test_state_with_env(&[("OPENROUTER_API_KEY", "sk-env-secret-1234")]),
+                None,
+            )
+            .unwrap(),
+        )
+        .await;
+        let (status, body) = send(&app, Method::GET, "/api/providers", HOST, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.contains("secret"), "{body}");
+        let listing = json_of(&body);
+        assert_eq!(listing[0]["id"], "openrouter");
+        assert_eq!(listing[0]["label"], "OpenRouter");
+        let api = api_key_info(&listing);
+        assert_eq!(api["name"], "OPENROUTER_API_KEY");
+        assert_eq!(api["source"], "environment");
+        assert_eq!(api["last4"], "1234");
+        assert_eq!(api["in_environment"], true);
+        let management = &listing[0]["keys"][1];
+        assert_eq!(management["name"], "OPENROUTER_MANAGEMENT_KEY");
+        assert_eq!(management["source"], "missing");
+        assert_eq!(management["last4"], Value::Null);
+        assert_eq!(management["in_environment"], false);
+        assert!(api["used_for"].as_str().unwrap().len() > 5);
+    }
+
+    #[tokio::test]
+    async fn saving_a_key_overrides_the_environment_and_removing_it_falls_back() {
+        let app = signed_in_over(
+            router(
+                test_state_with_env(&[("OPENROUTER_API_KEY", "sk-env-secret-1234")]),
+                None,
+            )
+            .unwrap(),
+        )
+        .await;
+        let key = "  sk-saved-secret-9876\n";
+        let (status, body) = send(
+            &app,
+            Method::PUT,
+            API_KEY_SLOT,
+            HOST,
+            Some(json!({ "key": key })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.contains("secret"), "{body}");
+        let saved = json_of(&body);
+        assert_eq!(saved["name"], "OPENROUTER_API_KEY");
+        assert_eq!(saved["source"], "saved");
+        assert_eq!(saved["last4"], "9876");
+        assert_eq!(saved["in_environment"], true);
+
+        let (_, body) = send(&app, Method::GET, "/api/providers", HOST, None).await;
+        assert!(!body.contains("secret"), "{body}");
+        assert_eq!(api_key_info(&json_of(&body))["source"], "saved");
+
+        let (status, body) = send(&app, Method::DELETE, API_KEY_SLOT, HOST, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.contains("secret"), "{body}");
+        let removed = json_of(&body);
+        assert_eq!(removed["source"], "environment");
+        assert_eq!(removed["last4"], "1234");
+        // Removing again is fine: nothing is saved, the environment still applies.
+        let (status, _) = send(&app, Method::DELETE, API_KEY_SLOT, HOST, None).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_services_key_is_listed_after_the_providers_saved_and_removed_as_theirs() {
+        let state = test_state_with_env(&[("TAVILY_API_KEY", "tvly-env-secret-1234")]);
+        let inference = Arc::clone(&state.inference);
+        let keys = inference.keys();
+        let app = signed_in_over(router(state, None).unwrap()).await;
+        let (status, body) = send(&app, Method::GET, "/api/providers/services", HOST, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let listing = json_of(&body);
+        assert_eq!(
+            (&listing[0]["id"], &listing[0]["label"]),
+            (&json!("tavily"), &json!("Tavily"))
+        );
+        let slot = &listing[0]["keys"][0];
+        assert_eq!(
+            (&slot["name"], &slot["source"]),
+            (&json!("TAVILY_API_KEY"), &json!("environment"))
+        );
+        let (_, body) = send(&app, Method::GET, "/api/providers", HOST, None).await;
+        assert!(!body.contains("TAVILY"), "not a model provider: {body}");
+
+        let path = "/api/providers/keys/TAVILY_API_KEY";
+        let saved = json!({ "key": "tvly-saved-secret-9876" });
+        let (status, body) = send(&app, Method::PUT, path, HOST, Some(saved)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.contains("secret"), "{body}");
+        assert_eq!(json_of(&body)["last4"], "9876");
+        assert_eq!(
+            keys.get(crate::teams::Team::FIRST, providers::TAVILY_KEY_VAR)
+                .unwrap()
+                .expose(),
+            "tvly-saved-secret-9876"
+        );
+        // Read back from the database as a restart would: its slot is known.
+        keys.reload().await.unwrap();
+        assert!(
+            keys.get(crate::teams::Team::FIRST, providers::TAVILY_KEY_VAR)
+                .is_some()
+        );
+        let (status, body) = send(&app, Method::DELETE, path, HOST, None).await;
+        assert_eq!(
+            (status, json_of(&body)["source"].clone()),
+            (StatusCode::OK, json!("environment"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_saved_key_is_stored_sealed_not_as_written() {
+        let state = test_state();
+        let db = state.db.clone();
+        let app = signed_in_over(router(state, None).unwrap()).await;
+        let (status, _) = send(
+            &app,
+            Method::PUT,
+            API_KEY_SLOT,
+            HOST,
+            Some(json!({ "key": "sk-saved-plain-text-9876" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let sealed: Vec<u8> = db
+            .call(|conn| conn.query_row("SELECT sealed FROM provider_keys", [], |row| row.get(0)))
+            .await
+            .unwrap();
+        assert!(
+            !sealed
+                .windows(b"plain-text".len())
+                .any(|window| window == b"plain-text")
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_key_requests_are_refused_cleanly_and_never_echo_the_key() {
+        let app = signed_in().await;
+        // Unknown slots are 404, for both methods.
+        for (method, body) in [
+            (Method::PUT, Some(json!({ "key": "sk-whatever-secret" }))),
+            (Method::DELETE, None),
+        ] {
+            let (status, reply) =
+                send(&app, method, "/api/providers/keys/NOPE_KEY", HOST, body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+            assert!(!reply.contains("secret"), "{reply}");
+        }
+        let too_long = "k".repeat(1_001);
+        for key in [
+            "",
+            "   ",
+            "has a space-secret",
+            "tab\tsecret",
+            "nul\u{0}secret",
+            too_long.as_str(),
+        ] {
+            let (status, reply) = send(
+                &app,
+                Method::PUT,
+                API_KEY_SLOT,
+                HOST,
+                Some(json!({ "key": key })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{key:?}");
+            assert!(json_of(&reply)["error"].is_string());
+            assert!(!reply.contains("secret"), "{reply}");
+        }
+        // A misspelled field is refused, not ignored.
+        let (status, _) = send(
+            &app,
+            Method::PUT,
+            API_KEY_SLOT,
+            HOST,
+            Some(json!({ "key": "sk-ok-12345678", "extra": 1 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        // Nothing was saved by any of it.
+        let (_, body) = send(&app, Method::GET, "/api/providers", HOST, None).await;
+        assert_eq!(api_key_info(&json_of(&body))["source"], "missing");
+    }
+
+    #[tokio::test]
+    async fn provider_routes_need_a_login() {
+        let app = api_only();
+        for (method, uri) in [
+            (Method::GET, "/api/providers"),
+            (Method::PUT, API_KEY_SLOT),
+            (Method::DELETE, API_KEY_SLOT),
+        ] {
+            let (status, _) = send(
+                &app,
+                method,
+                uri,
+                HOST,
+                Some(json!({ "key": "sk-x-12345678" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+    }
+
+    /// A machine's models are listed to its owner alone: free, each with the window the machine's
+    /// owner stated, and without ids a session couldn't store. Offline, or linked with no model
+    /// server, it is a 503.
+    #[tokio::test]
+    async fn a_machines_models_are_listed_free_with_its_window_to_its_owner_alone() {
+        use director_machine::folders::Roots;
+        use director_machine::models::ModelServer;
+        use director_machine::protocol::{Offered, Shared};
+
+        use crate::chat_completions::fake::{FakeEndpoint, Reply as Scripted};
+
+        let list = json!({ "data": [{ "id": "qwen3:8b" }, { "id": "not an id" }] });
+        let fake = FakeEndpoint::start(vec![Scripted::json(200, list)]).await;
+        let state = test_state();
+        let (db, machines) = (state.db.clone(), Arc::clone(&state.machines));
+        let app = router(state, None).unwrap();
+        let cookie = sign_up_as(&app, EMAIL).await;
+        let (mine, bare, theirs) = db
+            .call(|conn| {
+                let me: i64 =
+                    conn.query_row("SELECT id FROM users WHERE email = ?1", [EMAIL], |r| r.get(0))?;
+                conn.execute(
+                    "INSERT INTO users (id, email, name, password_hash) VALUES (99, 'b@x', 'B', 'x')",
+                    [],
+                )?;
+                let add = |user: i64, name: &str| {
+                    conn.query_row(
+                        "INSERT INTO machines (user_id, name, os, token_hash)
+                         VALUES (?1, ?2, 'linux', ?2) RETURNING id",
+                        rusqlite::params![user, name],
+                        |r| r.get::<_, i64>(0),
+                    )
+                };
+                Ok((add(me, "gufo")?, add(me, "Laptop")?, add(99, "Theirs")?))
+            })
+            .await
+            .unwrap();
+        let get = |id: i64| {
+            let (app, cookie) = (app.clone(), cookie.clone());
+            async move {
+                let uri = format!("/api/machines/{id}/models");
+                let (status, _, body) =
+                    send_with(&app, Method::GET, &uri, HOST, &[("cookie", &cookie)], None).await;
+                (status, json_of(&body))
+            }
+        };
+
+        let (status, body) = get(mine).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("gufo is offline"),
+            "{body}"
+        );
+        assert_eq!(get(theirs).await.0, StatusCode::NOT_FOUND);
+
+        let root = tempfile::tempdir().unwrap();
+        let shared = || Shared::new(dunce::canonicalize(root.path()).unwrap(), Roots::All);
+        let server = Arc::new(ModelServer::new(
+            fake.base.as_str().trim_end_matches('/').to_owned(),
+        ));
+        let offered = Offered {
+            window: Some(32_768),
+        };
+        let serving = [
+            tokio::spawn({
+                let (machines, shared) = (Arc::clone(&machines), shared());
+                async move {
+                    machines
+                        .serve_in_process(mine, shared, Some((server, offered)), None)
+                        .await;
+                }
+            }),
+            tokio::spawn({
+                let (machines, shared) = (Arc::clone(&machines), shared());
+                async move { machines.serve_in_process(bare, shared, None, None).await }
+            }),
+        ];
+        while !(machines.is_online(mine) && machines.is_online(bare)) {
+            tokio::task::yield_now().await;
+        }
+        // The list says which offer models.
+        let (_, _, listed) = send_with(
+            &app,
+            Method::GET,
+            "/api/machines",
+            HOST,
+            &[("cookie", &cookie)],
+            None,
+        )
+        .await;
+        let offering: Vec<(String, bool)> = json_of(&listed)["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                (
+                    m["name"].as_str().unwrap().to_owned(),
+                    m["offers_models"] == true,
+                )
+            })
+            .collect();
+        assert_eq!(
+            offering,
+            [("gufo".to_owned(), true), ("Laptop".to_owned(), false)]
+        );
+        let (status, body) = get(mine).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let models = body["models"].as_array().unwrap();
+        assert_eq!(models.len(), 1, "{body}");
+        assert_eq!(
+            (&models[0]["id"], &models[0]["context_length"]),
+            (&json!("qwen3:8b"), &json!(32_768))
+        );
+        assert!(models[0]["prices"].is_object(), "{body}");
+        let (status, body) = get(bare).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("offers no models"),
+            "{body}"
+        );
+        for task in serving {
+            task.abort();
+        }
     }
 }

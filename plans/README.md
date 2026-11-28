@@ -23,7 +23,7 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [append-only-requests](append-only-requests.md) | done | ARCHITECTURE: The chat (the system prompt is an entry), Providers and models (Claude's thinking) |
 | [autopilot](autopilot.md) | done; deployed as director-0.1.0-97df016dff | ARCHITECTURE: The sentinel (Autopilot) |
 | [chat-attachments](chat-attachments.md) | done; deployed as director-0.1.0-7386cdb7fd | ARCHITECTURE: The chat (Files), Providers and models (Files), Security and access (files attached to chats), The web app; README; hosting (backups) |
-| [chat-split](chat-split.md) | done; not deployed, and nothing requires one | ARCHITECTURE: The chat (the three areas); `chat.rs`'s first comment and its shape test |
+| [chat-split](chat-split.md) | done; deployed as director-0.1.0-f57a9146b1 | ARCHITECTURE: The chat (the three areas); `chat.rs`'s first comment and its shape test |
 | [cheap-compaction](cheap-compaction.md) | done; deployed as director-0.1.0-be1a138f13 | ARCHITECTURE: The chat (compaction) |
 | [ci-releases](ci-releases.md) | done; deployed as director-0.1.0-021b1c3950. Three checks wait: reusing machine builds, a Mac's download, release-linux.ps1 on the Windows PC | hosting (On a Linux server); machines (Getting the program) |
 | [cleanup](cleanup.md) | done; deployed 2026-11-19 as director-0.1.0-08b6b987b1 | Each doc as it lands; this run restructured ARCHITECTURE and split the README |
@@ -37,6 +37,7 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [hire-asks](hire-asks.md) | done; deployed as director-0.1.0-008e447889 | ARCHITECTURE: The chat (a manager's notes), Tools and approvals (deny) |
 | [hire-new-folder](hire-new-folder.md) | done | ARCHITECTURE: Agents (hiring); docs/machines.md (New folder) |
 | [host-load-and-tenancy](host-load-and-tenancy.md) | done | ARCHITECTURE: Turns (event streams), Security and access; docs/hosting.md (the load line) |
+| [http-tests](http-tests.md) | active: built on its branch, not merged; nothing requires a deploy | AGENTS.md (Tests); http.rs's test_support and the wildcard test |
 | [machine-downloads](machine-downloads.md) | done | docs/machines.md (Getting the program) |
 | [machine-self-update](machine-self-update.md) | done | ARCHITECTURE: Machines; docs/machines.md (Updating it) |
 | [machine-trust](machine-trust.md) | done | ARCHITECTURE: Machines, Security and access; docs/machines.md (The lock); README (Passkeys) |

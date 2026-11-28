@@ -1,7 +1,43 @@
 //! A machine's link: the WebSocket it opens to the daemon, what it says first, and the reports it
 //! sends over it.
 
-use super::*;
+use axum::extract::State;
+use axum::extract::ws::Message;
+use axum::extract::ws::WebSocket;
+use axum::extract::ws::WebSocketUpgrade;
+use axum::http::HeaderMap;
+use axum::http::StatusCode;
+use axum::http::header;
+use axum::response::Response;
+use director_machine::folders::SharedFolder;
+use director_machine::harness;
+use director_machine::harness::HarnessKind;
+use director_machine::harness::HarnessReport;
+use director_machine::lock::LockState;
+use director_machine::mcp_servers;
+use director_machine::protocol;
+use director_machine::protocol::Build;
+use director_machine::protocol::FromMachine;
+use director_machine::protocol::McpServer;
+use director_machine::protocol::Offered;
+use director_machine::protocol::Sent;
+use futures_util::stream::SplitSink;
+use futures_util::stream::SplitStream;
+use rusqlite::Connection;
+use rusqlite::params;
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::Machines;
+use super::NOW;
+use crate::auth;
+use crate::db::Db;
+use crate::http::ApiError;
+use crate::providers::NotReady;
+use crate::relay::Link;
+use futures_util::SinkExt;
+use futures_util::StreamExt;
+use rusqlite::OptionalExtension;
 
 /// Most bytes in one message from a machine. An answer is a tool's output (cut to 20,000
 /// characters), a folder listing, a chat's instruction files, or a file read whole as input,
@@ -443,10 +479,50 @@ impl Machines {
 
 #[cfg(test)]
 mod tests {
+    use axum::Router;
+    use axum::http::{Method, StatusCode};
+    use base64::Engine;
+    use serde_json::{Value, json};
+
     use director_machine::protocol::ModelCall;
 
     use super::*;
+    use crate::auth;
+    use crate::auth::UserId;
+    use crate::db::Db;
+    use crate::http::router;
+    use crate::http::test_support::{
+        EMAIL, HOST, add_passkey, json_of, send_with, sign_up_as, test_state,
+    };
+    use crate::machines::Machines;
+    use crate::machines::list;
+    use crate::machines::remove;
+    use crate::machines::routes;
+    use crate::relay::StreamError;
+    use crate::relay::Streamed;
     use crate::sessions::tests::insert_user;
+    use axum::Extension;
+    use axum::Json;
+    use axum::extract::Path as UrlPath;
+    use axum::extract::State;
+    use axum::http::header;
+    use director_machine::folders::Roots;
+    use director_machine::harness::HarnessReport;
+    use director_machine::jobs::Job;
+    use director_machine::lock::LockState;
+    use director_machine::protocol;
+    use director_machine::protocol::Answer;
+    use director_machine::protocol::FromMachine;
+    use director_machine::protocol::McpServer;
+    use director_machine::protocol::Offered;
+    use director_machine::protocol::Op;
+    use director_machine::protocol::Shared;
+    use futures_util::SinkExt;
+    use futures_util::StreamExt;
+    use rusqlite::params;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::mpsc;
 
     /// On a real socket, with a ping every 100 ms and silence ending a link after 400 ms: a link
     /// opens with what its machine offers, and carries a model call's reply, its body in binary
@@ -1085,5 +1161,367 @@ mod tests {
         }
         serving.abort();
         bare.abort();
+    }
+
+    #[tokio::test]
+    async fn a_machine_joins_once_and_links_with_its_token_alone() {
+        use director_machine::folders::SharedFolder;
+        use director_machine::lock::LockState;
+        use director_machine::protocol::{FromMachine, Op, Reply, ToMachine};
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
+
+        let state = test_state();
+        let db = state.db.clone();
+        // No cookie layer: the owner's requests carry the login, a machine's never do.
+        let app = router(state, None).unwrap();
+        // Served on a real socket too: a link is a WebSocket, which needs a connection to upgrade.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, app.clone()).into_future());
+        let cookie = sign_up_as(&app, EMAIL).await;
+        async fn as_owner(
+            app: &Router,
+            cookie: &str,
+            method: Method,
+            uri: &str,
+            body: Option<Value>,
+        ) -> (StatusCode, String) {
+            let (status, _, body) =
+                send_with(app, method, uri, HOST, &[("cookie", cookie)], body).await;
+            (status, body)
+        }
+        async fn as_machine(
+            app: &Router,
+            headers: &[(&str, &str)],
+            method: Method,
+            uri: &str,
+            body: Option<Value>,
+        ) -> (StatusCode, String) {
+            let (status, _, body) = send_with(app, method, uri, HOST, headers, body).await;
+            (status, body)
+        }
+        async fn new_code(app: &Router, cookie: &str) -> String {
+            let uri = "/api/machines/join-codes";
+            let (status, body) = as_owner(app, cookie, Method::POST, uri, None).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            json_of(&body)["code"].as_str().unwrap().to_owned()
+        }
+        async fn join(app: &Router, code: &str) -> (StatusCode, String) {
+            let input = json!({ "code": code, "name": " Laptop ", "os": "linux" });
+            as_machine(app, &[], Method::POST, "/api/machines/join", Some(input)).await
+        }
+        async fn listed(app: &Router, cookie: &str) -> Value {
+            let (status, body) = as_owner(app, cookie, Method::GET, "/api/machines", None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            json_of(&body)["machines"].clone()
+        }
+
+        // A join code works once, with no login, and gives the machine a token the server
+        // keeps only hashed.
+        let code = new_code(&app, &cookie).await;
+        let (status, body) = join(&app, &code).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let joined = json_of(&body);
+        let id = joined["machine_id"].as_i64().unwrap();
+        let token = joined["token"].as_str().unwrap().to_owned();
+        assert_eq!(
+            join(&app, &code).await.0,
+            StatusCode::UNAUTHORIZED,
+            "used up"
+        );
+        let stored: String = db
+            .call(|conn| conn.query_row("SELECT token_hash FROM machines", [], |r| r.get(0)))
+            .await
+            .unwrap();
+        assert_eq!(stored, auth::hash_token(&token));
+        // An expired code is refused too.
+        let late = new_code(&app, &cookie).await;
+        db.call(|conn| {
+            conn.execute(
+                "UPDATE machine_join_codes SET expires_at = '2000-01-01T00:00:00.000Z'",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            join(&app, &late).await.0,
+            StatusCode::UNAUTHORIZED,
+            "expired"
+        );
+
+        // A link takes the machine's token and nothing else, checked before any upgrade: not a
+        // login, not a wrong token.
+        let bearer = format!("Bearer {token}");
+        let wrong = format!("Bearer {}", "ab".repeat(32));
+        let machine = [("authorization", bearer.as_str())];
+        let open = |headers: Vec<(&'static str, String)>| async move {
+            let mut request = format!("ws://{addr}/api/machine/link")
+                .into_client_request()
+                .unwrap();
+            for (name, value) in headers {
+                request.headers_mut().insert(name, value.parse().unwrap());
+            }
+            tokio_tungstenite::connect_async(request).await
+        };
+        for headers in [
+            vec![],
+            vec![("authorization", wrong.clone())],
+            vec![("cookie", cookie.clone())],
+        ] {
+            match open(headers.clone()).await {
+                Err(tungstenite::Error::Http(response)) => {
+                    assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{headers:?}");
+                }
+                other => panic!("{headers:?}: {:?}", other.map(|(_, response)| response)),
+            }
+        }
+        // And its token opens nothing an owner's login does.
+        let (status, _) = as_machine(&app, &machine, Method::GET, "/api/machines", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // Its owner's passkeys, for its lock, take its token, and a login opens nothing there.
+        let passkeys = "/api/machine/passkeys";
+        let (status, body) = as_machine(&app, &machine, Method::GET, passkeys, None).await;
+        assert_eq!((status, json_of(&body)), (StatusCode::OK, json!([])));
+        let soft = add_passkey(&app, &cookie).await;
+        let (status, body) = as_machine(&app, &machine, Method::GET, passkeys, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let pins = json_of(&body);
+        assert_eq!(pins[0]["name"], "Soft");
+        let pinned: director_machine::lock::AccountPasskey =
+            serde_json::from_value(pins[0].clone()).unwrap();
+        assert_eq!(
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pinned.passkey.cred_id()),
+            soft.id()
+        );
+        // A passkey still waiting isn't pinned.
+        db.call(|conn| {
+            conn.execute(
+                "INSERT INTO passkeys (user_id, name, credential_id, passkey, waiting_since)
+                 VALUES (1, 'Waiting', x'09', '{}', '2026-01-01T00:00:00.000Z')",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        let (_, body) = as_machine(&app, &machine, Method::GET, passkeys, None).await;
+        assert_eq!(json_of(&body).as_array().unwrap().len(), 1, "{body}");
+        let (status, _) = as_owner(&app, &cookie, Method::GET, passkeys, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let wrong = [("authorization", wrong.as_str())];
+        let (status, _) = as_machine(&app, &wrong, Method::GET, passkeys, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Linked, it is online, and the folder menu's request reaches it and comes back with its
+        // answer.
+        let (mut link, _) = open(vec![("authorization", bearer.clone())]).await.unwrap();
+        // Online once it has said what it offers, as its first message.
+        let home = SharedFolder {
+            path: "/home/ann".to_owned(),
+            whole_drive: false,
+        };
+        let hello = serde_json::to_string(&FromMachine::Hello {
+            models: None,
+            shares: vec![
+                home.clone(),
+                SharedFolder {
+                    path: "/".to_owned(),
+                    whole_drive: true,
+                },
+            ],
+            lock: LockState::Off,
+            build: Some(director_machine::protocol::Build {
+                target: "linux-x86_64".to_owned(),
+                sha256: "ab".repeat(32),
+            }),
+        })
+        .unwrap();
+        assert_eq!(listed(&app, &cookie).await[0]["program"], json!(null));
+        link.send(tungstenite::Message::text(hello)).await.unwrap();
+        for _ in 0..500 {
+            if listed(&app, &cookie).await[0]["online"] == true {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // This server offers no builds, so there's nothing to compare its program with.
+        assert_eq!(listed(&app, &cookie).await[0]["program"], "no_build");
+        // Its owner sees what it shares, whole drives tagged, and what it shares after a change.
+        assert_eq!(
+            listed(&app, &cookie).await[0]["shares"],
+            json!([{ "path": "/home/ann", "whole_drive": false },
+                   { "path": "/", "whole_drive": true }])
+        );
+        let changed = serde_json::to_string(&FromMachine::Changed {
+            shares: vec![home],
+            lock: LockState::Off,
+        })
+        .unwrap();
+        link.send(tungstenite::Message::text(changed))
+            .await
+            .unwrap();
+        for _ in 0..500 {
+            if listed(&app, &cookie).await[0]["shares"]
+                .as_array()
+                .unwrap()
+                .len()
+                == 1
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            listed(&app, &cookie).await[0]["shares"],
+            json!([{ "path": "/home/ann", "whole_drive": false }])
+        );
+        let listing = tokio::spawn({
+            let (app, cookie) = (app.clone(), cookie.clone());
+            async move {
+                let uri = format!("/api/machines/{id}/folders?path=%2Fw");
+                as_owner(&app, &cookie, Method::GET, &uri, None).await
+            }
+        });
+        let request = loop {
+            match link.next().await.unwrap().unwrap() {
+                tungstenite::Message::Text(text) => match serde_json::from_str(&text).unwrap() {
+                    ToMachine::Request(request) => break request,
+                    other => panic!("{other:?}"),
+                },
+                tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_) => {}
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(
+            matches!(&request.op, Op::ListFolder { path: Some(p) } if p == "/w"),
+            "{request:?}"
+        );
+        let reply = |id: u64| {
+            let reply: Reply = serde_json::from_value(json!({ "id": id, "answer": "folders",
+                "value": { "Ok": { "path": "/w", "folders": ["src"], "truncated": false } } }))
+            .unwrap();
+            let json = serde_json::to_string(&FromMachine::Reply(reply)).unwrap();
+            tungstenite::Message::text(json)
+        };
+        // An answer to a request the machine wasn't sent is skipped, and the link stays open.
+        link.send(reply(request.id + 1)).await.unwrap();
+        link.send(reply(request.id)).await.unwrap();
+        let (status, body) = listing.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(json_of(&body)["folders"], json!(["src"]));
+
+        // Its owner sees it online and can rename it.
+        let uri = format!("/api/machines/{id}");
+        let rename = json!({ "name": "Work laptop" });
+        let (status, body) = as_owner(&app, &cookie, Method::PATCH, &uri, Some(rename)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let listed_now = listed(&app, &cookie).await;
+        assert_eq!(
+            (
+                &listed_now[0]["name"],
+                &listed_now[0]["os"],
+                &listed_now[0]["online"]
+            ),
+            (&json!("Work laptop"), &json!("linux"), &json!(true))
+        );
+        // And say what it's for, its name left as it is: trimmed, at most 500 characters.
+        let about = json!({ "about": "  Builds and GPU work.  " });
+        let (status, body) = as_owner(&app, &cookie, Method::PATCH, &uri, Some(about)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            (&json_of(&body)["name"], &json_of(&body)["about"]),
+            (&json!("Work laptop"), &json!("Builds and GPU work."))
+        );
+        let long = json!({ "about": "x".repeat(501) });
+        let (status, body) = as_owner(&app, &cookie, Method::PATCH, &uri, Some(long)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            listed(&app, &cookie).await[0]["about"],
+            "Builds and GPU work."
+        );
+
+        // Someone else's machine is a 404 on every route, the About included. They have a chat whose model runs on
+        // it, and one whose model runs on this one, as a teammate's can.
+        let (theirs, on_theirs, on_mine): (i64, i64, i64) = db
+            .call(move |conn| {
+                conn.execute(
+                    "INSERT INTO users (id, email, name, password_hash) VALUES (99, 'b@x', 'B', 'x')",
+                    [],
+                )?;
+                let home = crate::teams::ensure_personal(conn, UserId(99), false)?.id;
+                let theirs = conn.query_row(
+                    "INSERT INTO machines (user_id, name, os, token_hash) VALUES (99, 'Theirs', 'linux', 'h')
+                     RETURNING id",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let chat = |machine: i64| {
+                    conn.query_row(
+                        "INSERT INTO chat_sessions
+                             (title, model, provider, model_machine_id, user_id, team_id)
+                         VALUES ('c', 'qwen3:8b', 'machine', ?1, 99, ?2) RETURNING id",
+                        [machine, home],
+                        |r| r.get(0),
+                    )
+                };
+                Ok((theirs, chat(theirs)?, chat(id)?))
+            })
+            .await
+            .unwrap();
+        let model_machine = |chat: i64| {
+            let db = db.clone();
+            async move {
+                db.call(move |conn| {
+                    conn.query_row(
+                        "SELECT provider, model_machine_id FROM chat_sessions WHERE id = ?1",
+                        [chat],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
+                    )
+                })
+                .await
+                .unwrap()
+            }
+        };
+        for (method, uri) in [
+            (Method::GET, format!("/api/machines/{theirs}/folders")),
+            (Method::PATCH, format!("/api/machines/{theirs}")),
+            (Method::DELETE, format!("/api/machines/{theirs}")),
+        ] {
+            let body = json!({ "name": "Mine now" });
+            let (status, _) = as_owner(&app, &cookie, method.clone(), &uri, Some(body)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
+        }
+        let about = json!({ "about": "Mine now." });
+        let uri_theirs = format!("/api/machines/{theirs}");
+        let (status, _) = as_owner(&app, &cookie, Method::PATCH, &uri_theirs, Some(about)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            model_machine(on_theirs).await,
+            ("machine".to_owned(), Some(theirs)),
+            "a refused removal changes no chat"
+        );
+
+        // Removed, its link is closed and its token stops working at once. Every chat whose model
+        // ran on it, whoever's, keeps its provider and needs another model.
+        let (status, body) = as_owner(&app, &cookie, Method::DELETE, &uri, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert_eq!(model_machine(on_mine).await, ("machine".to_owned(), None));
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match link.next().await {
+                    Some(Ok(tungstenite::Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        });
+        closed.await.expect("the link is closed");
+        match open(vec![("authorization", bearer.clone())]).await {
+            Err(tungstenite::Error::Http(response)) => {
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            }
+            other => panic!("{:?}", other.map(|(_, response)| response)),
+        }
+        assert_eq!(listed(&app, &cookie).await, json!([]));
     }
 }

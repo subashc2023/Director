@@ -9,34 +9,23 @@
 //! `/api/machines/join` takes the join code, and `/api/machines/download/{target}` a login or the
 //! join code.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::body::Body;
-use axum::extract::rejection::PathRejection;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as UrlPath, Query, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::Response;
+use axum::extract::{Path as UrlPath, State};
+use axum::http::StatusCode;
 use axum::routing::{get, patch, post, put};
 use axum::{Extension, Json, Router};
-use director_machine::folders::{FolderListing, Roots, SharedFolder};
-use director_machine::harness::{self, HarnessKind, HarnessReport};
+use director_machine::folders::{Roots, SharedFolder};
+use director_machine::harness::HarnessReport;
 use director_machine::jobs::Job;
-use director_machine::lock::{AccountPasskey, LockState};
-use director_machine::mcp_servers;
-use director_machine::protocol::{
-    self, Answer, Build, FromMachine, Join, Joined, McpServer, Offered, Op, Running, Sent, Shared,
-};
-use futures_util::stream::{SplitSink, SplitStream};
-use futures_util::{SinkExt, StreamExt};
+use director_machine::lock::LockState;
+use director_machine::protocol::{self, Answer, Join, Joined, McpServer, Offered, Op, Shared};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
-use tower_http::services::ServeFile;
 use ts_rs::TS;
-use webauthn_rs::prelude::{PublicKeyCredential, RequestChallengeResponse};
 
 use crate::auth::{self, Caller, UserId};
 use crate::context::MachineFacts;
@@ -44,8 +33,7 @@ use crate::db::Db;
 use crate::http::ApiError;
 use crate::jobs;
 use crate::passkeys;
-use crate::providers::NotReady;
-use crate::relay::{Link, Relay, RelayError, StreamError, Streamed};
+use crate::relay::{Relay, RelayError, StreamError, Streamed};
 use crate::teams;
 
 mod folders;
@@ -57,16 +45,16 @@ mod testing;
 mod update;
 
 pub use folders::NewFolder;
-use folders::*;
-use link::*;
+use folders::{list_local_folder, list_machine_folder, make_local_folder, make_machine_folder};
 pub use link::{harness_ready, harnesses, mcp_servers};
-use lock::*;
-use sharing::*;
+use link::{link, read_harnesses, read_mcp};
+use lock::{account_passkeys, finish_unlock, lock_machine, start_unlock};
 pub use sharing::{ModelAccess, SharedMachine, clear_model_machine, model_access, shared_with};
+use sharing::{model_teams, share_models, team_machines, unshare_models};
 #[cfg(test)]
 pub use testing::{FakeCli, StandIn};
 pub use update::DownloadTarget;
-use update::*;
+use update::{Download, Program, download, machine_download, update_program};
 
 /// How often the daemon pings a machine's link: the traffic keeps it open through NATs and
 /// proxies, and the answers show the machine is still there.
@@ -841,7 +829,11 @@ fn no_such_machine() -> ApiError {
 
 #[cfg(test)]
 mod tests {
+    use axum::http::{Method, StatusCode};
+
     use super::*;
+    use crate::http::router;
+    use crate::http::test_support::{EMAIL, HOST, hosted_state, login_made, send_with, sign_up_as};
 
     #[test]
     fn an_unanswered_write_is_outcome_unknown_and_an_undelivered_call_not_run() {
@@ -859,5 +851,81 @@ mod tests {
         ] {
             assert!(says(err, writes).starts_with("not run: Laptop "));
         }
+    }
+
+    /// On a server with a public URL, adding a machine takes a passkey on the account.
+    #[tokio::test]
+    async fn a_public_servers_join_codes_need_a_passkey() {
+        let state = hosted_state();
+        let db = state.db.clone();
+        let app = router(state, None).unwrap();
+        let cookie = sign_up_as(&app, EMAIL).await;
+        let new_code = || {
+            let (app, cookie) = (app.clone(), cookie.clone());
+            async move {
+                let headers = [("cookie", cookie.as_str())];
+                let uri = "/api/machines/join-codes";
+                send_with(&app, Method::POST, uri, HOST, &headers, None).await
+            }
+        };
+        let (status, _, body) = new_code().await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("add a passkey first"), "{body}");
+        db.call(|conn| {
+            conn.execute(
+                "INSERT INTO passkeys (user_id, name, credential_id, passkey)
+                 VALUES (1, 'Phone', x'01', '{}')",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(new_code().await.0, StatusCode::CREATED);
+        // Nor from a login made by approval, without a passkey on its device.
+        let limited = login_made(&db, EMAIL, crate::auth::LoginHow::Email).await;
+        let headers = [("cookie", limited.as_str())];
+        let uri = "/api/machines/join-codes";
+        let (status, _, body) = send_with(&app, Method::POST, uri, HOST, &headers, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+
+    /// No file in the server takes a module's names whole (`use ...::*`) outside its tests
+    /// (`plans/http-tests.md`): each says what it uses.
+    #[test]
+    fn no_wildcard_imports_outside_test_modules() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut folders = vec![src.clone()];
+        let mut files = Vec::new();
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+        assert!(files.len() > 80, "found only {} files", files.len());
+        let wildcard =
+            regex::Regex::new(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?use\s[^;]*\*[^;]*;").unwrap();
+        let tests = regex::Regex::new(
+            r"(?m)^#\[cfg\(test\)\]\n(?:#\[[^\n]*\]\n)*(?:pub(?:\([^)]*\))? )?mod \w+ \{",
+        )
+        .unwrap();
+        let mut found = Vec::new();
+        for path in &files {
+            let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+            let code = tests.split(&text).next().unwrap();
+            for import in wildcard.find_iter(code) {
+                let file = path.strip_prefix(&src).unwrap().display();
+                found.push(format!("{file}: {}", import.as_str().trim()));
+            }
+        }
+        found.sort();
+        assert!(
+            found.is_empty(),
+            "wildcard imports outside tests: {found:#?}"
+        );
     }
 }

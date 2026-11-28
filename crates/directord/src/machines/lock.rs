@@ -1,6 +1,30 @@
 //! A machine's lock: its owner unlocks it with a passkey, or locks it again.
 
-use super::*;
+use axum::Extension;
+use axum::Json;
+use axum::extract::Path as UrlPath;
+use axum::extract::State;
+use axum::http::HeaderMap;
+use axum::http::StatusCode;
+use director_machine::lock::AccountPasskey;
+use director_machine::lock::LockState;
+use director_machine::protocol::Answer;
+use director_machine::protocol::Op;
+use serde::Deserialize;
+use serde::Serialize;
+use std::sync::Arc;
+use ts_rs::TS;
+use webauthn_rs::prelude::PublicKeyCredential;
+use webauthn_rs::prelude::RequestChallengeResponse;
+
+use super::FOLDER_TIMEOUT;
+use super::Machines;
+use super::OnMachine;
+use super::no_such_machine;
+use super::unavailable;
+use crate::auth::UserId;
+use crate::http::ApiError;
+use crate::relay::RelayError;
 
 /// `POST /api/machines/:id/unlock`'s answer: what the owner's passkey signs.
 #[derive(Debug, Serialize, TS)]
@@ -175,8 +199,19 @@ mod tests {
     use serde_json::Value;
     use tower::ServiceExt;
 
-    use super::*;
+    use crate::auth::UserId;
+    use crate::db::Db;
+    use crate::machines::Machines;
+    use crate::machines::routes;
     use crate::sessions::tests::insert_user;
+    use axum::Extension;
+    use axum::http::StatusCode;
+    use axum::http::header;
+    use director_machine::folders::Roots;
+    use director_machine::lock::LockState;
+    use director_machine::protocol::Shared;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     /// Unlock, its finish and Lock now go to the owner's machine, which checks the passkey
     /// itself; the list shows its lock; New folder on it while locked is a 423.

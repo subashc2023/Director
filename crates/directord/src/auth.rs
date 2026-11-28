@@ -1636,7 +1636,19 @@ fn parse_new_password(password: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use axum::http::{Method, StatusCode, header};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
     use super::*;
+    use crate::auth::{SignUpRule, UserId};
+    use crate::db::Db;
+    use crate::http::router;
+    use crate::http::test_support::{
+        EMAIL, HOST, PASSWORD, acme_with_invite, add_passkey, api_only, app_with_db, as_account,
+        cookie_pair, get_me, json_of, login_made, org_named, password_step, send, send_with,
+        sign_in_as, sign_up_as, sign_up_invited, signed_in, state_with, team_id, test_state,
+    };
 
     #[tokio::test]
     async fn hashes_verify_and_the_dummy_hash_is_a_valid_default_argon2id_hash() {
@@ -1838,5 +1850,1073 @@ mod tests {
             USER_AGENT_MAX_CHARS
         );
         assert_eq!(user_agent(&HeaderMap::new()), None);
+    }
+
+    #[tokio::test]
+    async fn the_first_account_adopts_the_conversation_from_before_accounts() {
+        let state = test_state();
+        state
+            .db
+            .call(|conn| {
+                conn.execute(
+                    "INSERT INTO chat_sessions (user_id, title, model)
+                     VALUES (NULL, 'Earlier conversation', 'test/model')",
+                    [],
+                )?;
+                // A key no team has claimed (migration 20 found no account). These bytes don't
+                // open, so once it is the first account's it shows as unreadable.
+                conn.execute(
+                    "INSERT INTO provider_keys (name, sealed) VALUES ('OPENAI_API_KEY', x'00')",
+                    [],
+                )
+            })
+            .await
+            .unwrap();
+        let app = router(state, None).unwrap();
+        let cookie = sign_up_as(&app, EMAIL).await;
+
+        let (_, _, body) = send_with(
+            &app,
+            Method::GET,
+            "/api/providers",
+            HOST,
+            &[("cookie", &cookie)],
+            None,
+        )
+        .await;
+        let openai = json_of(&body)
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|provider| provider["id"] == "openai")
+            .unwrap()["keys"][0]
+            .clone();
+        assert_eq!(
+            openai["source"], "unreadable",
+            "the key store read it again"
+        );
+
+        let (status, _, body) = send_with(
+            &app,
+            Method::GET,
+            "/api/sessions",
+            HOST,
+            &[("cookie", &cookie)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let sessions: Vec<Value> = serde_json::from_str(&body).unwrap();
+        let titles: Vec<&str> = sessions
+            .iter()
+            .map(|s| s["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(titles, ["Earlier conversation"]);
+    }
+
+    #[tokio::test]
+    async fn signup_creates_the_owner_once() {
+        let app = api_only();
+        let (_, _, body) = send_with(&app, Method::GET, "/api/auth", HOST, &[], None).await;
+        assert_eq!(
+            json_of(&body),
+            json!({ "needs_setup": true, "sign_up_open": true, "user": null, "server_owner": false,
+                    "passkeys": "localhost", "storage": null, "limited": false,
+                    "email_sign_in": null })
+        );
+
+        let (status, headers, body) = send_with(
+            &app,
+            Method::POST,
+            "/api/auth/signup",
+            HOST,
+            &[],
+            Some(json!({ "name": " Ada ", "email": "  Ada@Example.COM ", "password": PASSWORD })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let user = json_of(&body);
+        assert_eq!(
+            (user["name"].as_str(), user["email"].as_str()),
+            (Some("Ada"), Some(EMAIL))
+        );
+        assert!(user.get("password_hash").is_none() && user.get("password").is_none());
+        let cookie = cookie_pair(&headers);
+
+        let (_, _, body) = send_with(
+            &app,
+            Method::GET,
+            "/api/auth",
+            HOST,
+            &[("cookie", &cookie)],
+            None,
+        )
+        .await;
+        let state = json_of(&body);
+        assert_eq!(state["needs_setup"], false);
+        assert_eq!(state["user"]["email"], EMAIL);
+        // Without the cookie, the same call knows nobody.
+        let (_, _, body) = send_with(&app, Method::GET, "/api/auth", HOST, &[], None).await;
+        assert_eq!(
+            json_of(&body),
+            json!({ "needs_setup": false, "sign_up_open": false, "user": null, "server_owner": false,
+                    "passkeys": "localhost", "storage": null, "limited": false,
+                    "email_sign_in": null })
+        );
+
+        let (status, _, body) = send_with(
+            &app,
+            Method::POST,
+            "/api/auth/signup",
+            HOST,
+            &[],
+            Some(json!({ "name": "Eve", "email": "eve@example.com", "password": PASSWORD })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, _) = sign_in_as(&app, "eve@example.com", PASSWORD).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// Where sign-up is open, anyone makes an account without an invite. The first is still the
+    /// operator; each one after it has its personal org alone and isn't. An email is still one
+    /// account's.
+    #[tokio::test]
+    async fn open_sign_up_makes_accounts_that_are_not_the_operator() {
+        let app = router(state_with(&[], None, SignUpRule::Open), None).unwrap();
+        let ann = sign_up_as(&app, EMAIL).await;
+        let (_, _, body) = send_with(&app, Method::GET, "/api/auth", HOST, &[], None).await;
+        assert_eq!(
+            json_of(&body),
+            json!({ "needs_setup": false, "sign_up_open": true, "user": null, "server_owner": false,
+                    "passkeys": "localhost", "storage": null, "limited": false,
+                    "email_sign_in": null })
+        );
+        let bob = sign_up_as(&app, "bob@example.com").await;
+        let (status, _, body) = send_with(
+            &app,
+            Method::POST,
+            "/api/auth/signup",
+            HOST,
+            &[],
+            Some(json!({ "name": "Bob", "email": " Bob@Example.com", "password": PASSWORD })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(
+            json_of(&body)["error"]
+                .as_str()
+                .unwrap()
+                .ends_with("sign in instead"),
+            "{body}"
+        );
+
+        // This computer is the operator's: Ann's, not Bob's.
+        let (status, _) = as_account(&app, &ann, Method::GET, "/api/folders", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = as_account(&app, &bob, Method::GET, "/api/folders", None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"], crate::teams::NOT_THE_OPERATOR);
+        let (_, orgs) = as_account(&app, &bob, Method::GET, "/api/orgs", None).await;
+        let orgs = orgs.as_array().unwrap();
+        assert_eq!(orgs.len(), 1, "{orgs:?}");
+        assert_eq!(orgs[0]["personal"], true);
+        assert_eq!(orgs[0]["members"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn two_simultaneous_signups_make_one_owner() {
+        let app = api_only();
+        let signup = |email: &'static str| {
+            send_with(
+                &app,
+                Method::POST,
+                "/api/auth/signup",
+                HOST,
+                &[],
+                Some(json!({ "name": "N", "email": email, "password": PASSWORD })),
+            )
+        };
+        let (a, b) = tokio::join!(signup("a@example.com"), signup("b@example.com"));
+        let mut statuses = [a.0, b.0];
+        statuses.sort();
+        assert_eq!(statuses, [StatusCode::CREATED, StatusCode::CONFLICT]);
+    }
+
+    #[tokio::test]
+    async fn signup_rejects_invalid_fields() {
+        let app = api_only();
+        let good = json!({ "name": "Ada", "email": EMAIL, "password": PASSWORD });
+        for (field, value) in [
+            ("name", "  "),
+            ("email", "not-an-email"),
+            ("email", "a b@c"),
+            ("password", "too short"),
+        ] {
+            let mut input = good.clone();
+            input[field] = json!(value);
+            let (status, _, body) = send_with(
+                &app,
+                Method::POST,
+                "/api/auth/signup",
+                HOST,
+                &[],
+                Some(input),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{field}={value}: {body}");
+            assert!(json_of(&body)["error"].is_string());
+        }
+        // None of that created an account.
+        let (_, _, body) = send_with(&app, Method::GET, "/api/auth", HOST, &[], None).await;
+        assert_eq!(json_of(&body)["needs_setup"], true);
+    }
+
+    #[tokio::test]
+    async fn the_login_cookie_has_the_agreed_attributes_and_only_its_hash_is_stored() {
+        let (app, db) = app_with_db();
+        let (_, headers, _) = send_with(
+            &app,
+            Method::POST,
+            "/api/auth/signup",
+            HOST,
+            &[("user-agent", &"u".repeat(400))],
+            Some(json!({ "name": "Ada", "email": EMAIL, "password": PASSWORD })),
+        )
+        .await;
+        let set = headers[header::SET_COOKIE].to_str().unwrap();
+        let token = set
+            .strip_prefix("director_login=")
+            .and_then(|rest| {
+                rest.strip_suffix("; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000")
+            })
+            .unwrap_or_else(|| panic!("unexpected cookie: {set}"));
+        assert_eq!(token.len(), 64);
+        assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        let (hash, user_agent): (String, String) = db
+            .call(|conn| {
+                conn.query_row("SELECT token_hash, user_agent FROM logins", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+            })
+            .await
+            .unwrap();
+        assert_ne!(hash, token);
+        assert_eq!(hash, crate::auth::hash_token(token));
+        assert_eq!(user_agent.len(), 300);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_password_and_an_unknown_email_are_the_same_401() {
+        let app = api_only();
+        sign_up_as(&app, EMAIL).await;
+        let attempt = |email: &'static str, password: &'static str| {
+            let app = app.clone();
+            async move {
+                send_with(
+                    &app,
+                    Method::POST,
+                    "/api/auth/signin",
+                    HOST,
+                    &[],
+                    Some(json!({ "email": email, "password": password })),
+                )
+                .await
+            }
+        };
+        let (wrong_status, wrong_headers, wrong_body) = attempt(EMAIL, "not the password!!").await;
+        let (unknown_status, unknown_headers, unknown_body) =
+            attempt("nobody@example.com", PASSWORD).await;
+        assert_eq!(wrong_status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            json_of(&wrong_body),
+            json!({ "error": "wrong email or password" })
+        );
+        assert_eq!((wrong_status, wrong_body), (unknown_status, unknown_body));
+        assert!(!wrong_headers.contains_key(header::SET_COOKIE));
+        assert!(!unknown_headers.contains_key(header::SET_COOKIE));
+
+        let (status, cookie) = sign_in_as(&app, " ADA@example.com ", PASSWORD).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(cookie.starts_with("director_login="));
+    }
+
+    #[tokio::test]
+    async fn the_sixth_attempt_in_a_window_is_throttled_even_with_the_right_password() {
+        let app = api_only();
+        sign_up_as(&app, EMAIL).await;
+        for _ in 0..5 {
+            let (status, _) = sign_in_as(&app, EMAIL, "wrong password here").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let (status, cookie) = sign_in_as(&app, EMAIL, PASSWORD).await;
+        assert_eq!(
+            (status, cookie.as_str()),
+            (StatusCode::TOO_MANY_REQUESTS, "")
+        );
+        // The block is per email.
+        let (status, _) = sign_in_as(&app, "other@example.com", "wrong password here").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn an_expired_login_is_rejected() {
+        let (app, db) = app_with_db();
+        let cookie = sign_up_as(&app, EMAIL).await;
+        assert_eq!(get_me(&app, &cookie).await.0, StatusCode::OK);
+
+        db.call(|conn| {
+            conn.execute(
+                "UPDATE logins SET expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 second')",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(get_me(&app, &cookie).await.0, StatusCode::UNAUTHORIZED);
+        let (_, _, body) = send_with(
+            &app,
+            Method::GET,
+            "/api/auth",
+            HOST,
+            &[("cookie", &cookie)],
+            None,
+        )
+        .await;
+        assert_eq!(json_of(&body)["user"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn using_a_login_extends_it_at_most_once_an_hour() {
+        let (app, db) = app_with_db();
+        let cookie = sign_up_as(&app, EMAIL).await;
+        let expiry = || async {
+            db.call(|conn| {
+                conn.query_row("SELECT expires_at FROM logins", [], |r| {
+                    r.get::<_, String>(0)
+                })
+            })
+            .await
+            .unwrap()
+        };
+        // Seen two hours ago, one day from expiry.
+        db.call(|conn| {
+            conn.execute(
+                "UPDATE logins SET
+                   last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-2 hours'),
+                   expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+1 day')",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        let (status, headers, _) = get_me(&app, &cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        // Extended to about 30 days out, and the cookie's own lifetime renewed to match.
+        let extended = expiry().await;
+        let in_29_days: String = db
+            .call(|c| {
+                c.query_row(
+                    "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+29 days')",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        assert!(extended > in_29_days, "{extended} vs {in_29_days}");
+        assert!(
+            headers[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .contains("Max-Age=2592000")
+        );
+
+        // Used again right away: nothing written, no new cookie.
+        let (_, headers, _) = get_me(&app, &cookie).await;
+        assert_eq!(expiry().await, extended);
+        assert!(!headers.contains_key(header::SET_COOKIE));
+    }
+
+    #[tokio::test]
+    async fn changing_the_password_signs_out_every_other_login() {
+        let app = api_only();
+        let first = sign_up_as(&app, EMAIL).await;
+        let (_, second) = sign_in_as(&app, EMAIL, PASSWORD).await;
+        let as_user = |cookie: &str, method: Method, uri: &str, body: Option<Value>| {
+            let (app, cookie, uri) = (app.clone(), cookie.to_owned(), uri.to_owned());
+            async move { send_with(&app, method, &uri, HOST, &[("cookie", &cookie)], body).await }
+        };
+        let new_password = "an entirely new passphrase";
+
+        // A wrong current password, or a short new one, changes nothing.
+        for body in [
+            json!({ "current_password": "wrong wrong wrong", "new_password": new_password }),
+            json!({ "current_password": PASSWORD, "new_password": "short" }),
+        ] {
+            let (status, _, _) =
+                as_user(&first, Method::POST, "/api/me/password", Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(
+            as_user(&second, Method::GET, "/api/me", None).await.0,
+            StatusCode::OK
+        );
+
+        let (status, _, _) = as_user(
+            &first,
+            Method::POST,
+            "/api/me/password",
+            Some(json!({ "current_password": PASSWORD, "new_password": new_password })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            as_user(&first, Method::GET, "/api/me", None).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            as_user(&second, Method::GET, "/api/me", None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            sign_in_as(&app, EMAIL, PASSWORD).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            sign_in_as(&app, EMAIL, new_password).await.0,
+            StatusCode::OK
+        );
+    }
+
+    /// Only the server's owner sees the accounts and makes reset links, never for their own. A
+    /// link sets the password once, before it expires, ends the account's other logins and signs
+    /// this browser in, and a newer link replaces it. (Ten public requests: all this computer gets
+    /// at once, `public_limit`.)
+    #[tokio::test]
+    async fn a_reset_link_from_the_servers_owner_sets_a_password_once() {
+        let state = state_with(&[], None, SignUpRule::Open);
+        let db = state.db.clone();
+        let app = router(state, None).unwrap();
+        let owner = sign_up_as(&app, EMAIL).await;
+        let bob = sign_up_as(&app, "bob@example.com").await;
+        let call = |cookie: &str, method: Method, uri: &str| {
+            let (app, cookie, uri) = (app.clone(), cookie.to_owned(), uri.to_owned());
+            async move { send_with(&app, method, &uri, HOST, &[("cookie", &cookie)], None).await }
+        };
+        let reset = |token: &str, password: &str| {
+            let body = json!({ "token": token, "password": password });
+            let app = app.clone();
+            async move { send_with(&app, Method::POST, "/api/auth/reset", HOST, &[], Some(body)).await }
+        };
+
+        let (status, _, body) = call(&owner, Method::GET, "/api/accounts").await;
+        assert_eq!(status, StatusCode::OK);
+        let emails: Vec<Value> = json_of(&body)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|account| account["email"].clone())
+            .collect();
+        assert_eq!(emails, [json!(EMAIL), json!("bob@example.com")]);
+        // Each with what its chats hold.
+        assert_eq!(json_of(&body)[1]["chat_bytes"], 0);
+        let (_, _, body) = call(&owner, Method::GET, "/api/auth").await;
+        assert_eq!(json_of(&body)["server_owner"], true);
+        assert_eq!(
+            json_of(&body)["storage"],
+            json!({ "bytes": 0, "limit": null }),
+            "the owner has no limit"
+        );
+        let (_, _, body) = call(&bob, Method::GET, "/api/auth").await;
+        assert_eq!(json_of(&body)["server_owner"], false);
+        assert_eq!(
+            json_of(&body)["storage"],
+            json!({ "bytes": 0, "limit": crate::storage::Limits::DEFAULT.chats })
+        );
+        let (_, _, body) = send_with(&app, Method::GET, "/api/auth", HOST, &[], None).await;
+        assert_eq!(json_of(&body)["storage"], Value::Null, "signed out");
+        let (status, _, body) = call(&bob, Method::GET, "/api/me/storage").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (
+                &json_of(&body)["biggest"],
+                &json_of(&body)["wikis"][0]["personal"]
+            ),
+            (&json!([]), &json!(true))
+        );
+        for (cookie, uri, refused) in [
+            (&bob, "/api/accounts", StatusCode::FORBIDDEN),
+            (&bob, "/api/accounts/1/reset-link", StatusCode::FORBIDDEN),
+            (
+                &owner,
+                "/api/accounts/1/reset-link",
+                StatusCode::BAD_REQUEST,
+            ),
+            (&owner, "/api/accounts/99/reset-link", StatusCode::NOT_FOUND),
+        ] {
+            let method = if uri.ends_with("reset-link") {
+                Method::POST
+            } else {
+                Method::GET
+            };
+            assert_eq!(call(cookie, method, uri).await.0, refused, "{uri}");
+        }
+
+        let link = || async {
+            let (status, _, body) = call(&owner, Method::POST, "/api/accounts/2/reset-link").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            json_of(&body)["token"].as_str().unwrap().to_owned()
+        };
+        let replaced = link().await;
+        let token = link().await;
+        let new_password = "a passphrase from the reset";
+        // Bob's passkey, lost with his password, goes with the reset.
+        db.call(|conn| {
+            conn.execute(
+                "INSERT INTO passkeys (user_id, name, credential_id, passkey)
+                 VALUES (2, 'Lost', x'02', '{}')",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            reset(&replaced, new_password).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(reset(&token, "short").await.0, StatusCode::BAD_REQUEST);
+        let (status, headers, body) = reset(&token, new_password).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(json_of(&body)["email"], "bob@example.com");
+        let passkeys: i64 = db
+            .call(|conn| {
+                conn.query_row(
+                    "SELECT count(*) FROM passkeys WHERE user_id = 2",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(passkeys, 0);
+        assert_eq!(get_me(&app, &cookie_pair(&headers)).await.0, StatusCode::OK);
+        assert_eq!(get_me(&app, &bob).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            reset(&token, "yet another passphrase").await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            sign_in_as(&app, "bob@example.com", PASSWORD).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            sign_in_as(&app, "bob@example.com", new_password).await.0,
+            StatusCode::OK
+        );
+
+        let expired = link().await;
+        db.call(|conn| {
+            conn.execute(
+                "UPDATE password_resets SET expires_at = '2000-01-01T00:00:00.000Z'",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            reset(&expired, "yet another passphrase").await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            reset("not a token", "yet another passphrase").await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    /// A login made by approval may do everything but change security settings
+    /// (`plans/sign-in-anywhere.md`, The rules); it may sign itself out.
+    #[tokio::test]
+    async fn a_limited_login_may_do_all_but_change_security_settings() {
+        use crate::auth::LoginHow;
+
+        let (app, db) = app_with_db();
+        let full = sign_up_as(&app, EMAIL).await;
+        add_passkey(&app, &full).await;
+        let limited = login_made(&db, EMAIL, LoginHow::Email).await;
+        let call = |cookie: &str, method: Method, uri: &str, body: Option<Value>| {
+            let (app, cookie, uri) = (app.clone(), cookie.to_owned(), uri.to_owned());
+            async move { send_with(&app, method, &uri, HOST, &[("cookie", &cookie)], body).await }
+        };
+        for (cookie, limited_too) in [(&limited, true), (&full, false)] {
+            let (_, _, body) = call(cookie, Method::GET, "/api/auth", None).await;
+            assert_eq!(json_of(&body)["limited"], limited_too);
+        }
+        let (_, _, body) = call(&full, Method::GET, "/api/me/logins", None).await;
+        let logins = json_of(&body);
+        assert_eq!(
+            (&logins[0]["method"], &logins[0]["limited"]),
+            (&json!("email"), &json!(true))
+        );
+        assert_eq!(
+            (&logins[1]["method"], &logins[1]["limited"]),
+            (&json!("password"), &json!(false))
+        );
+        let (limited_id, full_id) = (&logins[0]["id"], &logins[1]["id"]);
+        let (_, _, body) = call(&full, Method::GET, "/api/me/passkeys", None).await;
+        let passkey = &json_of(&body)[0]["id"];
+
+        let password = json!({ "password": PASSWORD });
+        let refused = [
+            (
+                Method::POST,
+                "/api/me/password".to_owned(),
+                Some(
+                    json!({ "current_password": PASSWORD, "new_password": "a new long passphrase" }),
+                ),
+            ),
+            (
+                Method::DELETE,
+                format!("/api/me/passkeys/{passkey}"),
+                Some(password.clone()),
+            ),
+            (Method::DELETE, format!("/api/me/logins/{full_id}"), None),
+            (Method::DELETE, "/api/me".to_owned(), Some(password)),
+            (Method::POST, "/api/accounts/2/reset-link".to_owned(), None),
+            (
+                Method::POST,
+                "/api/orgs/1/invites".to_owned(),
+                Some(json!({ "role": "member", "team_ids": [] })),
+            ),
+            (Method::DELETE, "/api/orgs/1".to_owned(), None),
+            (
+                Method::PATCH,
+                "/api/orgs/1/members/1".to_owned(),
+                Some(json!({ "role": "member" })),
+            ),
+            (Method::DELETE, "/api/orgs/1/members/1".to_owned(), None),
+            (Method::DELETE, "/api/teams/1".to_owned(), None),
+            (Method::PUT, "/api/teams/1/members/2".to_owned(), None),
+            (Method::DELETE, "/api/teams/1/members/1".to_owned(), None),
+        ];
+        for (method, uri, body) in refused {
+            let (status, _, said) = call(&limited, method.clone(), &uri, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {said}");
+            assert!(said.contains("passkey on this device"), "{said}");
+        }
+        // Everything else, like renaming itself, and signing itself out.
+        let rename = json!({ "name": "Ada L" });
+        let (status, _, body) = call(&limited, Method::PATCH, "/api/me", Some(rename)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let own = format!("/api/me/logins/{limited_id}");
+        assert_eq!(
+            call(&limited, Method::DELETE, &own, None).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(get_me(&app, &limited).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(get_me(&app, &full).await.0, StatusCode::OK);
+    }
+
+    /// Using a login made by approval never moves its end, a day after it was made, and its
+    /// cookie lasts no longer.
+    #[tokio::test]
+    async fn a_limited_login_ends_a_day_after_it_was_made() {
+        let (app, db) = app_with_db();
+        sign_up_as(&app, EMAIL).await;
+        let limited = login_made(&db, EMAIL, crate::auth::LoginHow::Device).await;
+        let ends = |db: Db| async move {
+            db.call(|conn| {
+                conn.query_row(
+                    "SELECT expires_at, ends_at FROM logins WHERE method = 'device'",
+                    [],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+            })
+            .await
+        };
+        let (expires, ends_at) = ends(db.clone()).await.unwrap();
+        assert_eq!(expires, ends_at);
+        // Last used two hours ago, so this use extends it, as far as its end.
+        db.call(|conn| {
+            conn.execute(
+                "UPDATE logins SET last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-2 hours')",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        let (status, headers, _) = send_with(
+            &app,
+            Method::GET,
+            "/api/auth",
+            HOST,
+            &[("cookie", &limited)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let set = headers[header::SET_COOKIE].to_str().unwrap();
+        let max_age: u32 = set
+            .split(';')
+            .find_map(|part| part.trim().strip_prefix("Max-Age="))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((86_000..=86_400).contains(&max_age), "{set}");
+        assert_eq!(ends(db).await.unwrap(), (expires, ends_at));
+    }
+
+    /// A password change ends the sign-ins begun with the old one: the attempts and the requests
+    /// waiting for approval.
+    #[tokio::test]
+    async fn changing_the_password_ends_sign_ins_in_progress() {
+        let app = api_only();
+        let full = sign_up_as(&app, EMAIL).await;
+        add_passkey(&app, &full).await;
+        let (begun, _) = password_step(&app).await;
+        let (step, _) = password_step(&app).await;
+        let input = json!({ "attempt": step["attempt"], "by": "device" });
+        let uri = "/api/auth/signin/approval";
+        let (status, _, body) = send_with(&app, Method::POST, uri, HOST, &[], Some(input)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let waiting = json_of(&body)["request"].clone();
+        let headers = [("cookie", full.as_str())];
+        let change =
+            json!({ "current_password": PASSWORD, "new_password": "a new long passphrase" });
+        let uri = "/api/me/password";
+        let (status, _, _) = send_with(&app, Method::POST, uri, HOST, &headers, Some(change)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let input = json!({ "request": waiting });
+        let uri = "/api/auth/signin/approval/wait";
+        let (status, _, _) = send_with(&app, Method::POST, uri, HOST, &[], Some(input)).await;
+        assert_eq!(status, StatusCode::GONE);
+        let input = json!({ "attempt": begun["attempt"], "by": "device" });
+        let uri = "/api/auth/signin/approval";
+        let (status, _, _) = send_with(&app, Method::POST, uri, HOST, &[], Some(input)).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "the attempt from before is gone"
+        );
+    }
+
+    #[tokio::test]
+    async fn logins_can_be_listed_revoked_and_signed_out() {
+        let (app, db) = app_with_db();
+        let first = sign_up_as(&app, EMAIL).await;
+        let (_, second) = sign_in_as(&app, EMAIL, PASSWORD).await;
+        let call = |cookie: &str, method: Method, uri: &str| {
+            let (app, cookie, uri) = (app.clone(), cookie.to_owned(), uri.to_owned());
+            async move { send_with(&app, method, &uri, HOST, &[("cookie", &cookie)], None).await }
+        };
+
+        let (_, _, body) = call(&first, Method::GET, "/api/me/logins").await;
+        let logins = json_of(&body);
+        let logins = logins.as_array().unwrap();
+        // Newest first; `current` marks the one this request used.
+        assert_eq!(logins.len(), 2);
+        assert_eq!(
+            (logins[0]["current"].clone(), logins[1]["current"].clone()),
+            (json!(false), json!(true))
+        );
+        let (newest, oldest) = (
+            logins[0]["id"].as_i64().unwrap(),
+            logins[1]["id"].as_i64().unwrap(),
+        );
+        assert!(newest > oldest);
+
+        // Another account's login is a 404, not a deletion.
+        let other_login: i64 = db
+            .call(|conn| {
+                conn.execute(
+                    "INSERT INTO users (id, email, name, password_hash) VALUES (2, 'e@x', 'E', 'x')",
+                    [],
+                )?;
+                conn.query_row(
+                    "INSERT INTO logins (user_id, token_hash, expires_at)
+                     VALUES (2, 'h', '9999-01-01T00:00:00.000Z') RETURNING id",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        let (status, _, _) = call(
+            &first,
+            Method::DELETE,
+            &format!("/api/me/logins/{other_login}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) = call(&first, Method::DELETE, "/api/me/logins/99999").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Revoking the other device leaves this one signed in and its cookie alone.
+        let (status, headers, _) =
+            call(&first, Method::DELETE, &format!("/api/me/logins/{newest}")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(!headers.contains_key(header::SET_COOKIE));
+        assert_eq!(
+            call(&second, Method::GET, "/api/me").await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(call(&first, Method::GET, "/api/me").await.0, StatusCode::OK);
+
+        // Revoking the current one signs out and clears the cookie.
+        let (status, headers, _) =
+            call(&first, Method::DELETE, &format!("/api/me/logins/{oldest}")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(
+            headers[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .contains("Max-Age=0")
+        );
+        assert_eq!(
+            call(&first, Method::GET, "/api/me").await.0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Sign out deletes this login and clears the cookie.
+        let (_, third) = sign_in_as(&app, EMAIL, PASSWORD).await;
+        let (status, headers, _) = call(&third, Method::POST, "/api/auth/signout").await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(
+            headers[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .starts_with("director_login=;")
+        );
+        assert_eq!(
+            call(&third, Method::GET, "/api/me").await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn the_profile_name_can_be_changed() {
+        let app = signed_in().await;
+        let (status, body) = send(
+            &app,
+            Method::PATCH,
+            "/api/me",
+            HOST,
+            Some(json!({ "name": " Ada L. " })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(json_of(&body)["name"], "Ada L.");
+        let (_, body) = send(&app, Method::GET, "/api/me", HOST, None).await;
+        assert_eq!(json_of(&body)["name"], "Ada L.");
+        let (status, _) = send(
+            &app,
+            Method::PATCH,
+            "/api/me",
+            HOST,
+            Some(json!({ "name": " " })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// Deleting an account needs its password, and is refused for the server's owner, while a chat
+    /// of the account runs a turn, and while it is an org's only owner with others in it. Then its
+    /// chats, machines and saved keys are gone, and the key store forgets them; an org it alone was
+    /// in goes, and another account's chat left in one of its teams moves home; an org it shared
+    /// stays.
+    #[tokio::test]
+    async fn deleting_an_account_takes_what_was_its_alone() {
+        let state = test_state();
+        let (db, inference) = (state.db.clone(), Arc::clone(&state.inference));
+        let keys = inference.keys();
+        let app = router(state, None).unwrap();
+        let ada = sign_up_as(&app, EMAIL).await;
+        let (acme, [acme_everyone, _], token) = acme_with_invite(&app, &ada, "member").await;
+        let (_, user, bob) = sign_up_invited(&app, "bob@example.com", &token).await;
+        let bob_id = UserId(user["id"].as_i64().unwrap());
+        let team = |id| crate::teams::Team {
+            id,
+            deployment_keys: false,
+            manages: false,
+        };
+        let new_org = |name: &'static str| {
+            let (app, bob) = (app.clone(), bob.clone());
+            async move {
+                let (status, org) = as_account(
+                    &app,
+                    &bob,
+                    Method::POST,
+                    "/api/orgs",
+                    Some(json!({ "name": name })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "{org}");
+                let id = org["id"].as_i64().unwrap();
+                let (_, orgs) = as_account(&app, &bob, Method::GET, "/api/orgs", None).await;
+                (id, team_id(org_named(&orgs, name), "Everyone"))
+            }
+        };
+        // Bobco is Bob's alone; Shared he owns, and Ada is in it.
+        let (bobco, bobco_everyone) = new_org("Bobco").await;
+        let (shared, shared_everyone) = new_org("Shared").await;
+        let (status, invite) = as_account(
+            &app,
+            &bob,
+            Method::POST,
+            &format!("/api/orgs/{shared}/invites"),
+            Some(json!({ "role": "member", "team_ids": [shared_everyone] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{invite}");
+        let accept = json!({ "token": invite["token"] });
+        let (status, _) = as_account(
+            &app,
+            &ada,
+            Method::POST,
+            "/api/invites/accept",
+            Some(accept),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Bob's chats at home and in Acme, his machine and a saved key; and a chat of Ada's left
+        // in Bobco's team, whose model runs on Bob's machine.
+        let bob_home = db
+            .call(move |conn| crate::teams::personal(conn, bob_id))
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        let (bobs_chat, adas_chat) = db
+            .call(move |conn| {
+                let chat = |user, team_id| {
+                    crate::sessions::create(
+                        conn,
+                        crate::sessions::Owner {
+                            user,
+                            team: team(team_id),
+                        },
+                        "a chat",
+                        "test/model",
+                        &Default::default(),
+                        "openrouter",
+                        Default::default(),
+                    )
+                    .map(|session| session.id)
+                };
+                let bobs = chat(bob_id, bob_home)?;
+                chat(bob_id, acme_everyone)?;
+                let adas = chat(UserId(1), bobco_everyone)?;
+                conn.execute(
+                    "INSERT INTO machines (user_id, name, os, token_hash) VALUES (?1, 'M', 'linux', 'h')",
+                    [bob_id.0],
+                )?;
+                conn.execute(
+                    "UPDATE chat_sessions SET provider = 'machine', model_machine_id = ?2
+                     WHERE id = ?1",
+                    [adas, conn.last_insert_rowid()],
+                )?;
+                Ok((bobs, adas))
+            })
+            .await
+            .unwrap();
+        keys.save(team(bob_home), "OPENAI_API_KEY", "sk-bob-key-1234")
+            .await
+            .unwrap();
+        let delete = |cookie: &str, password: &str| {
+            let (app, cookie) = (app.clone(), cookie.to_owned());
+            let body = json!({ "password": password });
+            async move { as_account(&app, &cookie, Method::DELETE, "/api/me", Some(body)).await }
+        };
+
+        assert_eq!(delete(&ada, PASSWORD).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            delete(&bob, "not the password at all").await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let marking = db.clone();
+        let mark = move |turn: Option<&'static str>| {
+            let db = marking.clone();
+            async move {
+                db.call(move |conn| {
+                    conn.execute(
+                        "UPDATE chat_sessions SET turn = ?2 WHERE id = ?1",
+                        rusqlite::params![bobs_chat, turn],
+                    )
+                })
+                .await
+                .unwrap();
+            }
+        };
+        mark(Some("messages")).await;
+        let (status, refused) = delete(&bob, PASSWORD).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            refused["error"].as_str().unwrap().contains("running"),
+            "{refused}"
+        );
+        mark(None).await;
+        let (status, refused) = delete(&bob, PASSWORD).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            refused["error"].as_str().unwrap().contains("Shared"),
+            "{refused}"
+        );
+        let (status, _) = as_account(
+            &app,
+            &bob,
+            Method::PATCH,
+            &format!("/api/orgs/{shared}/members/1"),
+            Some(json!({ "role": "owner" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (status, headers, _) = send_with(
+            &app,
+            Method::DELETE,
+            "/api/me",
+            HOST,
+            &[("cookie", &bob)],
+            Some(json!({ "password": PASSWORD })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(
+            headers[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .contains("Max-Age=0")
+        );
+        assert_eq!(get_me(&app, &bob).await.0, StatusCode::UNAUTHORIZED);
+        assert!(keys.get(team(bob_home), "OPENAI_API_KEY").is_none());
+        let (left, orgs, adas_now, ada_home) = db
+            .call(move |conn| {
+                let count = |sql: &str| conn.query_row(sql, [bob_id.0], |r| r.get::<_, i64>(0));
+                let left = [
+                    count("SELECT count(*) FROM users WHERE id = ?1")?,
+                    count("SELECT count(*) FROM chat_sessions WHERE user_id = ?1")?,
+                    count("SELECT count(*) FROM machines WHERE user_id = ?1")?,
+                    count("SELECT count(*) FROM org_members WHERE user_id = ?1")?,
+                ];
+                let orgs: Vec<i64> = conn
+                    .prepare("SELECT id FROM orgs WHERE personal_of IS NULL ORDER BY id")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                let adas_now: (i64, String, Option<i64>) = conn.query_row(
+                    "SELECT team_id, provider, model_machine_id FROM chat_sessions WHERE id = ?1",
+                    [adas_chat],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                let ada_home = crate::teams::personal(conn, UserId(1))?.unwrap().id;
+                Ok((left, orgs, adas_now, ada_home))
+            })
+            .await
+            .unwrap();
+        assert_eq!(left, [0, 0, 0, 0]);
+        assert_eq!(orgs, [acme, shared], "Bobco ({bobco}) is gone");
+        // Her chat is at home, and needs another model.
+        assert_eq!(adas_now, (ada_home, "machine".to_owned(), None));
     }
 }

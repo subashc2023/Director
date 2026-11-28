@@ -1007,7 +1007,16 @@ impl Follow {
 
 #[cfg(test)]
 mod tests {
+    use axum::Router;
+    use axum::http::{Method, StatusCode, header};
+    use serde_json::{Value, json};
+    use std::time::Duration;
+
     use super::*;
+    use crate::http::test_support::{
+        EMAIL, HOST, add_passkey, app_with_db, app_with_mail, cookie_pair, get_me, json_of,
+        passkey_step, password_step, send_with, sign_up_as,
+    };
 
     #[test]
     fn a_request_shows_one_of_three_different_numbers_at_any_place() {
@@ -1198,5 +1207,356 @@ mod tests {
         assert_eq!(requests.approve_here(&id, now), None, "once");
         let short = Duration::from_millis(10);
         assert_eq!(requests.wait(&secret, short).await, Waited::Gone);
+    }
+
+    /// A sign-in that can't reach its passkey asks instead; a full login picks its number, taps
+    /// its passkey, and the waiting browser gets a limited login, once. The wrong number ends a
+    /// request; a limited login may neither see nor approve one.
+    #[tokio::test]
+    async fn a_full_login_approves_a_sign_in_that_shows_its_number() {
+        let (app, db) = app_with_db();
+        let full = sign_up_as(&app, EMAIL).await;
+        let mut trusted = add_passkey(&app, &full).await;
+        let call = |cookie: &str, method: Method, uri: &str, body: Option<Value>| {
+            let (app, cookie, uri) = (app.clone(), cookie.to_owned(), uri.to_owned());
+            async move { send_with(&app, method, &uri, HOST, &[("cookie", &cookie)], body).await }
+        };
+        let ask = |attempt: Value| {
+            let app = app.clone();
+            async move {
+                let input = json!({ "attempt": attempt, "by": "device" });
+                let uri = "/api/auth/signin/approval";
+                let (status, _, body) =
+                    send_with(&app, Method::POST, uri, HOST, &[], Some(input)).await;
+                (status, json_of(&body))
+            }
+        };
+        let wait = |request: Value| {
+            let app = app.clone();
+            async move {
+                let input = json!({ "request": request });
+                let uri = "/api/auth/signin/approval/wait";
+                send_with(&app, Method::POST, uri, HOST, &[], Some(input)).await
+            }
+        };
+        let tap = || {
+            let call = &call;
+            let full = full.clone();
+            async move {
+                json_of(
+                    &call(&full, Method::POST, "/api/me/passkey-check", None)
+                        .await
+                        .2,
+                )
+            }
+        };
+
+        let (step, _) = password_step(&app).await;
+        assert_eq!(step["approve"], true, "{step}");
+        let (status, asked) = ask(step["attempt"].clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "{asked}");
+        // It used up the attempt.
+        let answer = trusted.sign(&step["options"]);
+        assert_eq!(
+            passkey_step(&app, &step["attempt"], answer).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        // Waiting, it says so, and works without a login.
+        let waiting = tokio::spawn(wait(asked["request"].clone()));
+
+        let (_, _, body) = call(&full, Method::GET, "/api/me/signin-requests", None).await;
+        let listed = json_of(&body);
+        // Approvers name it by an id of its own, not the secret that collects the login.
+        assert_ne!(listed[0]["id"], asked["request"]);
+        assert!(
+            listed[0]["numbers"]
+                .as_array()
+                .unwrap()
+                .contains(&asked["number"])
+        );
+        let uri = format!(
+            "/api/me/signin-requests/{}/approve",
+            listed[0]["id"].as_str().unwrap()
+        );
+        let tapped = tap().await;
+        let approve = json!({
+            "number": asked["number"],
+            "check": tapped["check"],
+            "credential": trusted.sign(&tapped["options"]),
+        });
+        let (status, _, body) = call(&full, Method::POST, &uri, Some(approve)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let (status, headers, body) = tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let set = headers[header::SET_COOKIE].to_str().unwrap();
+        assert!(set.contains("Max-Age=86400"), "{set}");
+        let approved = cookie_pair(&headers);
+        let (_, _, body) = call(&approved, Method::GET, "/api/auth", None).await;
+        assert_eq!(json_of(&body)["limited"], true);
+        assert_eq!(
+            wait(asked["request"].clone()).await.0,
+            StatusCode::GONE,
+            "collected once"
+        );
+
+        // A limited login neither sees requests nor approves them.
+        let (status, _, _) = call(&approved, Method::GET, "/api/me/signin-requests", None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            call(&approved, Method::GET, "/api/me/events", None).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        // The wrong number ends it, and the waiting browser hears so.
+        let (step, _) = password_step(&app).await;
+        let (_, asked) = ask(step["attempt"].clone()).await;
+        let wrong = (10..=99).find(|n| json!(n) != asked["number"]).unwrap();
+        let tapped = tap().await;
+        let approve = json!({
+            "number": wrong,
+            "check": tapped["check"],
+            "credential": trusted.sign(&tapped["options"]),
+        });
+        let (_, _, body) = call(&full, Method::GET, "/api/me/signin-requests", None).await;
+        let uri = format!(
+            "/api/me/signin-requests/{}/approve",
+            json_of(&body)[0]["id"].as_str().unwrap()
+        );
+        let (status, _, _) = call(&full, Method::POST, &uri, Some(approve)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(wait(asked["request"].clone()).await.0, StatusCode::GONE);
+
+        // With no full login used lately, nobody may approve, and the attempt still works.
+        db.call(|conn| {
+            conn.execute(
+                "UPDATE logins SET last_seen_at = '2000-01-01T00:00:00.000Z' WHERE method <> 'device'",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        let (step, _) = password_step(&app).await;
+        assert_eq!(step["approve"], false);
+        assert_eq!(ask(step["attempt"].clone()).await.0, StatusCode::CONFLICT);
+        let answer = trusted.sign(&step["options"]);
+        assert_eq!(
+            passkey_step(&app, &step["attempt"], answer).await.0,
+            StatusCode::OK
+        );
+    }
+
+    /// `/api/me/events` sends the requests waiting at once and when they change, and ends when
+    /// its login is signed out.
+    #[tokio::test]
+    async fn the_events_stream_tells_a_full_login_of_requests() {
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let (app, db) = app_with_db();
+        let full = sign_up_as(&app, EMAIL).await;
+        let mut trusted = add_passkey(&app, &full).await;
+        let request = axum::http::Request::builder()
+            .uri("/api/me/events")
+            .header("host", HOST)
+            .header("cookie", &full)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let mut buffer = String::new();
+        // The next event's data, or `None` once the stream ends; 10 s at most.
+        let mut next = async move || -> Option<Value> {
+            loop {
+                if let Some(end) = buffer.find("\n\n") {
+                    let block: String = buffer.drain(..end + 2).collect();
+                    if let Some(data) = block.lines().find_map(|line| line.strip_prefix("data: ")) {
+                        assert!(block.contains("event: signin_requests"), "{block}");
+                        return Some(serde_json::from_str(data).unwrap());
+                    }
+                    continue;
+                }
+                let frame = tokio::time::timeout(Duration::from_secs(10), body.frame())
+                    .await
+                    .expect("an event, or the end, within 10 s")?
+                    .unwrap();
+                if let Ok(data) = frame.into_data() {
+                    buffer.push_str(std::str::from_utf8(&data).unwrap());
+                }
+            }
+        };
+        assert_eq!(next().await, Some(json!([])));
+        let (step, _) = password_step(&app).await;
+        let input = json!({ "attempt": step["attempt"], "by": "device" });
+        let uri = "/api/auth/signin/approval";
+        let (status, _, body) = send_with(&app, Method::POST, uri, HOST, &[], Some(input)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let sent = next().await.unwrap();
+        assert_eq!(sent.as_array().unwrap().len(), 1, "{sent}");
+        assert!(
+            sent[0]["numbers"]
+                .as_array()
+                .unwrap()
+                .contains(&json_of(&body)["number"])
+        );
+        // Signed out, it ends at its next wake: another login of the account, made with the
+        // passkey, asks again.
+        let (step, _) = password_step(&app).await;
+        let answer = trusted.sign(&step["options"]);
+        assert_eq!(
+            passkey_step(&app, &step["attempt"], answer).await.0,
+            StatusCode::OK
+        );
+        db.call(|conn| conn.execute("DELETE FROM logins WHERE method = 'password'", []))
+            .await
+            .unwrap();
+        let (step, _) = password_step(&app).await;
+        let input = json!({ "attempt": step["attempt"], "by": "device" });
+        let (status, _, body) = send_with(&app, Method::POST, uri, HOST, &[], Some(input)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(next().await, None);
+    }
+
+    /// Asks for an email's approval with a fresh attempt: the answer, the waiting browser's
+    /// cookie, and the link's token from the email sent.
+    async fn ask_by_email(
+        app: &Router,
+        stub: &lettre::transport::stub::AsyncStubTransport,
+    ) -> (Value, String, String) {
+        let (step, _) = password_step(app).await;
+        assert_eq!(step["email"], true, "{step}");
+        let input = json!({ "attempt": step["attempt"], "by": "email" });
+        let uri = "/api/auth/signin/approval";
+        let (status, headers, body) =
+            send_with(app, Method::POST, uri, HOST, &[], Some(input)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let set = headers[header::SET_COOKIE].to_str().unwrap();
+        assert!(
+            set.starts_with("director_wait=") && set.contains("Path=/;"),
+            "{set}"
+        );
+        let (_, raw) = stub.messages().await.pop().unwrap();
+        // Quoted-printable breaks long lines with `=` at their ends.
+        let raw = raw.replace("=\r\n", "");
+        let at = raw.find("/approve#").unwrap() + "/approve#".len();
+        let token = raw[at..at + 64].to_owned();
+        (json_of(&body), cookie_pair(&headers), token)
+    }
+
+    /// An email's link, opened elsewhere, approves with the number the asking screen shows, once;
+    /// the wrong number ends the request.
+    #[tokio::test]
+    async fn an_emailed_link_approves_with_the_number_once() {
+        let (app, _, stub) = app_with_mail();
+        let full = sign_up_as(&app, EMAIL).await;
+        add_passkey(&app, &full).await;
+        let (asked, _, token) = ask_by_email(&app, &stub).await;
+        let sent_to = stub.messages().await[0].0.to()[0].to_string();
+        assert_eq!(sent_to, EMAIL);
+        let post = |uri: &'static str, body: Value| {
+            let app = app.clone();
+            async move { send_with(&app, Method::POST, uri, HOST, &[], Some(body)).await }
+        };
+        let (status, _, body) = post("/api/auth/approve/look", json!({ "token": token })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let shown = json_of(&body);
+        assert_eq!(shown["same_browser"], false);
+        assert!(
+            shown["numbers"]
+                .as_array()
+                .unwrap()
+                .contains(&asked["number"])
+        );
+        let wrong = (10..=99).find(|n| json!(n) != asked["number"]).unwrap();
+        let (status, _, _) = post(
+            "/api/auth/approve",
+            json!({ "token": token, "number": wrong }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let wait = |request: Value| {
+            let app = app.clone();
+            async move {
+                let input = json!({ "request": request });
+                let uri = "/api/auth/signin/approval/wait";
+                send_with(&app, Method::POST, uri, HOST, &[], Some(input)).await
+            }
+        };
+        assert_eq!(wait(asked["request"].clone()).await.0, StatusCode::GONE);
+
+        let (asked, _, token) = ask_by_email(&app, &stub).await;
+        let (status, _, _) = post("/api/auth/approve", json!({ "token": token })).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "elsewhere, the number is needed"
+        );
+        let approve = json!({ "token": token, "number": asked["number"] });
+        let (status, _, body) = post("/api/auth/approve", approve.clone()).await;
+        assert_eq!(
+            (status, json_of(&body)["signed_in"].clone()),
+            (StatusCode::OK, json!(false))
+        );
+        let (status, headers, body) = wait(asked["request"].clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let approved = cookie_pair(&headers);
+        let headers = [("cookie", full.as_str())];
+        let (_, _, body) =
+            send_with(&app, Method::GET, "/api/me/logins", HOST, &headers, None).await;
+        assert_eq!(json_of(&body)[0]["method"], "email");
+        assert_eq!(get_me(&app, &approved).await.0, StatusCode::OK);
+        let used = post("/api/auth/approve", approve).await.0;
+        assert_eq!(used, StatusCode::NOT_FOUND, "a link works once");
+    }
+
+    /// Opened in the browser that asked, the link signs it in with no number; and an account
+    /// that turns email off isn't offered it.
+    #[tokio::test]
+    async fn an_emailed_link_in_the_asking_browser_signs_it_in() {
+        let (app, _, stub) = app_with_mail();
+        let full = sign_up_as(&app, EMAIL).await;
+        add_passkey(&app, &full).await;
+        let (asked, waiting, token) = ask_by_email(&app, &stub).await;
+        let here = [("cookie", waiting.as_str())];
+        let uri = "/api/auth/approve/look";
+        let look = json!({ "token": token });
+        let (_, _, body) = send_with(&app, Method::POST, uri, HOST, &here, Some(look)).await;
+        assert_eq!(json_of(&body)["same_browser"], true, "{body}");
+        let approve = json!({ "token": token });
+        let (status, headers, body) = send_with(
+            &app,
+            Method::POST,
+            "/api/auth/approve",
+            HOST,
+            &here,
+            Some(approve),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(json_of(&body)["signed_in"], true);
+        assert_eq!(get_me(&app, &cookie_pair(&headers)).await.0, StatusCode::OK);
+        // Its waiting tab finds it done.
+        let input = json!({ "request": asked["request"] });
+        let uri = "/api/auth/signin/approval/wait";
+        let (status, _, _) = send_with(&app, Method::POST, uri, HOST, &[], Some(input)).await;
+        assert_eq!(status, StatusCode::GONE);
+
+        // Turned off, from a full login alone.
+        let off = json!({ "on": false });
+        let mine = [("cookie", full.as_str())];
+        let uri = "/api/me/email-sign-in";
+        let (status, _, _) = send_with(&app, Method::PUT, uri, HOST, &mine, Some(off)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, _, body) = send_with(&app, Method::GET, "/api/auth", HOST, &mine, None).await;
+        assert_eq!(json_of(&body)["email_sign_in"], false);
+        let (step, _) = password_step(&app).await;
+        assert_eq!(step["email"], false);
+        let input = json!({ "attempt": step["attempt"], "by": "email" });
+        let uri = "/api/auth/signin/approval";
+        let (status, _, _) = send_with(&app, Method::POST, uri, HOST, &[], Some(input)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }

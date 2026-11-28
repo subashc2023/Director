@@ -1,6 +1,24 @@
 //! Sharing a machine's models with a team, and who may run a model on a machine.
 
-use super::*;
+use axum::Extension;
+use axum::Json;
+use axum::extract::Path as UrlPath;
+use axum::extract::State;
+use axum::http::StatusCode;
+use rusqlite::Connection;
+use rusqlite::params;
+use serde::Serialize;
+use std::sync::Arc;
+use ts_rs::TS;
+
+use super::Machines;
+use super::OnMachine;
+use super::find;
+use super::no_such_machine;
+use crate::auth::UserId;
+use crate::http::ApiError;
+use crate::teams;
+use rusqlite::OptionalExtension;
 
 /// `GET /api/teams/:id/machines`: a machine whose models the team's chats may run on because its
 /// owner shares them with the team. Never its folders, lock, OS or model server.
@@ -265,8 +283,20 @@ impl Machines {
 
 #[cfg(test)]
 mod tests {
+    use axum::http::{Method, StatusCode};
+    use serde_json::json;
+    use std::sync::Arc;
+
     use super::*;
+    use crate::db::Db;
+    use crate::http::router;
+    use crate::http::test_support::{
+        EMAIL, acme_with_invite, as_account, sign_up_as, sign_up_invited, team_id, test_state,
+    };
+    use crate::machines::OnMachine;
     use crate::sessions::tests::insert_user;
+    use crate::teams;
+    use rusqlite::params;
 
     /// Who may run a model on a machine: its owner in any team, and others only in a team its
     /// owner shares it with, while the owner may still use that team.
@@ -364,5 +394,222 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// A machine's owner shares its models with a team of an org; its owner or the team's
+    /// managers stop sharing, and nobody else does either.
+    #[tokio::test]
+    async fn a_machines_owner_shares_its_models_and_the_owner_or_the_teams_managers_stop() {
+        let state = test_state();
+        let db = state.db.clone();
+        let app = router(state, None).unwrap();
+        let ada = sign_up_as(&app, EMAIL).await;
+        let (_, [everyone, backend], token) = acme_with_invite(&app, &ada, "member").await;
+        let (_, user, bob) = sign_up_invited(&app, "bob@example.com", &token).await;
+        let bob_id = user["id"].as_i64().unwrap();
+        let (_, orgs) = as_account(&app, &ada, Method::GET, "/api/orgs", None).await;
+        let ada_home = team_id(&orgs[0], "Personal");
+        let (gufo, bobs) = db
+            .call(move |conn| {
+                let add = |user: i64, name: &str| {
+                    conn.query_row(
+                        "INSERT INTO machines (user_id, name, os, token_hash)
+                         VALUES (?1, ?2, 'linux', ?2) RETURNING id",
+                        rusqlite::params![user, name],
+                        |r| r.get::<_, i64>(0),
+                    )
+                };
+                Ok((add(1, "gufo")?, add(bob_id, "box")?))
+            })
+            .await
+            .unwrap();
+        let share = |cookie: &str, method: Method, machine: i64, team: i64| {
+            let (app, cookie) = (app.clone(), cookie.to_owned());
+            let uri = format!("/api/machines/{machine}/model-teams/{team}");
+            async move { as_account(&app, &cookie, method, &uri, None).await.0 }
+        };
+        let model_teams = |cookie: &str| {
+            let (app, cookie) = (app.clone(), cookie.to_owned());
+            async move {
+                let (_, list) = as_account(&app, &cookie, Method::GET, "/api/machines", None).await;
+                list["machines"][0]["model_teams"].clone()
+            }
+        };
+
+        // Only its owner shares it, with a team of an org they may use.
+        assert_eq!(
+            share(&bob, Method::PUT, gufo, everyone).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            share(&ada, Method::PUT, gufo, 9_999).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            share(&ada, Method::PUT, gufo, ada_home).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            share(&bob, Method::PUT, bobs, ada_home).await,
+            StatusCode::NOT_FOUND
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                share(&ada, Method::PUT, gufo, everyone).await,
+                StatusCode::NO_CONTENT
+            );
+        }
+        assert_eq!(model_teams(&ada).await, json!([everyone]));
+
+        // A member of the team who doesn't manage it can't stop it; a stranger to both sees
+        // neither.
+        assert_eq!(
+            share(&bob, Method::DELETE, gufo, everyone).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            share(&bob, Method::DELETE, gufo, ada_home).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(model_teams(&ada).await, json!([everyone]));
+        // The team's manager stops a member's share, and the owner their own.
+        assert_eq!(
+            share(&bob, Method::PUT, bobs, backend).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(model_teams(&bob).await, json!([backend]));
+        assert_eq!(
+            share(&ada, Method::DELETE, bobs, backend).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(model_teams(&bob).await, json!([]));
+        for _ in 0..2 {
+            assert_eq!(
+                share(&ada, Method::DELETE, gufo, everyone).await,
+                StatusCode::NO_CONTENT
+            );
+        }
+        assert_eq!(model_teams(&ada).await, json!([]));
+    }
+
+    /// A team's members see the machines shared with it, by name and owner and nothing else of
+    /// them, and list a shared machine's models for that team alone, while it is shared.
+    #[tokio::test]
+    async fn a_teams_members_see_the_machines_shared_with_it_and_their_models_there() {
+        use director_machine::folders::Roots;
+        use director_machine::models::ModelServer;
+        use director_machine::protocol::{Offered, Shared};
+
+        use crate::chat_completions::fake::{FakeEndpoint, Reply as Scripted};
+
+        let list = || Scripted::json(200, json!({ "data": [{ "id": "qwen3:8b" }] }));
+        let fake = FakeEndpoint::start(vec![list(), list()]).await;
+        let state = test_state();
+        let (db, machines) = (state.db.clone(), Arc::clone(&state.machines));
+        let app = router(state, None).unwrap();
+        let ada = sign_up_as(&app, EMAIL).await;
+        let (_, [everyone, backend], token) = acme_with_invite(&app, &ada, "member").await;
+        let (_, _, bob) = sign_up_invited(&app, "bob@example.com", &token).await;
+        let (_, orgs) = as_account(&app, &ada, Method::GET, "/api/orgs", None).await;
+        let ada_home = team_id(&orgs[0], "Personal");
+        let gufo: i64 = db
+            .call(|conn| {
+                conn.query_row(
+                    "INSERT INTO machines (user_id, name, os, token_hash)
+                     VALUES (1, 'gufo', 'linux', 'gufo') RETURNING id",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let shared = Shared::new(dunce::canonicalize(root.path()).unwrap(), Roots::All);
+        let server = Arc::new(ModelServer::new(
+            fake.base.as_str().trim_end_matches('/').to_owned(),
+        ));
+        let offered = Offered {
+            window: Some(32_768),
+        };
+        let serving = tokio::spawn({
+            let machines = Arc::clone(&machines);
+            async move {
+                machines
+                    .serve_in_process(gufo, shared, Some((server, offered)), None)
+                    .await;
+            }
+        });
+        while !machines.is_online(gufo) {
+            tokio::task::yield_now().await;
+        }
+        let get = |cookie: &str, uri: String| {
+            let (app, cookie) = (app.clone(), cookie.to_owned());
+            async move { as_account(&app, &cookie, Method::GET, &uri, None).await }
+        };
+        let team_machines = |team: i64| format!("/api/teams/{team}/machines");
+        let models = |team: Option<i64>| match team {
+            Some(team) => format!("/api/machines/{gufo}/models?team={team}"),
+            None => format!("/api/machines/{gufo}/models"),
+        };
+
+        // Not shared yet: Bob sees no machine, nor its models.
+        assert_eq!(
+            get(&bob, team_machines(everyone)).await,
+            (StatusCode::OK, json!([]))
+        );
+        assert_eq!(
+            get(&bob, models(Some(everyone))).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let share = format!("/api/machines/{gufo}/model-teams/{everyone}");
+        let (status, _) = as_account(&app, &ada, Method::PUT, &share, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        // Shared with Everyone: its name, its owner, and whether it serves; nothing else of it.
+        let shared_one = |mine: bool| {
+            json!([{ "id": gufo, "name": "gufo", "owner": "Ada", "mine": mine,
+                     "online": true, "offers_models": true }])
+        };
+        assert_eq!(
+            get(&bob, team_machines(everyone)).await,
+            (StatusCode::OK, shared_one(false))
+        );
+        assert_eq!(
+            get(&ada, team_machines(everyone)).await,
+            (StatusCode::OK, shared_one(true))
+        );
+        assert_eq!(
+            get(&bob, team_machines(backend)).await,
+            (StatusCode::OK, json!([]))
+        );
+        assert_eq!(
+            get(&bob, team_machines(ada_home)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        // Its models, for Everyone alone: not for Bob's personal team, nor Backend.
+        let (status, body) = get(&bob, models(Some(everyone))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["models"][0]["id"], "qwen3:8b");
+        assert_eq!(get(&bob, models(None)).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            get(&bob, models(Some(backend))).await.0,
+            StatusCode::NOT_FOUND
+        );
+        // Its owner's own, in any team.
+        let (status, body) = get(&ada, models(None)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // Unshared, it's gone from Everyone's list and its models with it.
+        let (status, _) = as_account(&app, &ada, Method::DELETE, &share, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            get(&bob, team_machines(everyone)).await,
+            (StatusCode::OK, json!([]))
+        );
+        assert_eq!(
+            get(&bob, models(Some(everyone))).await.0,
+            StatusCode::NOT_FOUND
+        );
+        serving.abort();
     }
 }
