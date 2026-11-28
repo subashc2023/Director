@@ -525,12 +525,14 @@ mod tests {
         );
 
         notifier.sweep(Instant::now()).await.unwrap();
-        let sent: Vec<(String, String, String)> = opened(&got, &key)
+        let mut sent: Vec<(String, String, String)> = opened(&got, &key)
             .into_iter()
             .map(|(urgency, topic, message)| {
                 (urgency, topic, message["body"].as_str().unwrap().to_owned())
             })
             .collect();
+        // The pushes go at once, so they arrive in any order.
+        sent.sort_by(|a, b| a.1.cmp(&b.1));
         assert_eq!(
             sent,
             [
