@@ -345,7 +345,18 @@ impl Machines {
 
 #[cfg(test)]
 mod tests {
+    use axum::http::{Method, StatusCode, header};
+    use serde_json::{Value, json};
+
     use super::*;
+    use crate::auth;
+    use crate::auth::SignUpRule;
+    use crate::db::Db;
+    use crate::http::test_support::{
+        EMAIL, HOST, PUBLIC_HOST, PUBLIC_URL, json_of, post_unreadable, send, send_with,
+        sign_up_as, signed_in_over, state_offering,
+    };
+    use crate::http::{PublicUrl, router};
     use crate::sessions::tests::insert_user;
 
     /// A machine's program, by its hello's build, against the builds offered.
@@ -531,6 +542,432 @@ mod tests {
             until(Some(program)).await;
             socket.close(None).await.unwrap();
             until(None).await;
+        }
+    }
+
+    /// A folder holding every `director-machine` build, as a release's `downloads/` does.
+    fn all_builds() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let linux = dir.path().join("director-machine-linux-x86_64");
+        std::fs::write(linux, "linux build").unwrap();
+        let windows = dir.path().join("director-machine-windows-x86_64.exe");
+        std::fs::write(windows, "windows build").unwrap();
+        let mac = dir.path().join("director-machine-macos-aarch64");
+        std::fs::write(mac, "mac build").unwrap();
+        dir
+    }
+
+    /// A release's `director-machine` builds are listed, and download as files to save for a
+    /// login. Only what the folder holds is offered. (Sign-up and each download count toward the
+    /// public limit, 10 a minute, and every request here is this computer's: stay under it.)
+    #[tokio::test]
+    async fn machine_builds_are_listed_and_download_for_a_login() {
+        let builds = all_builds();
+        let state = state_offering(&[], None, SignUpRule::Closed, Some(builds.path()));
+        let app = router(state, None).unwrap();
+        let cookie = sign_up_as(&app, EMAIL).await;
+        let login = [("cookie", cookie.as_str())];
+
+        // Listed in order; each downloads under the name the join command runs.
+        let (status, _, body) =
+            send_with(&app, Method::GET, "/api/machines", HOST, &login, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let offered = json!(["linux-x86_64", "windows-x86_64", "macos-aarch64"]);
+        assert_eq!(json_of(&body)["downloads"], offered);
+        for (target, bytes, name) in [
+            ("linux-x86_64", "linux build", "director-machine"),
+            ("windows-x86_64", "windows build", "director-machine.exe"),
+            ("macos-aarch64", "mac build", "director-machine"),
+        ] {
+            let uri = format!("/api/machines/download/{target}");
+            let (status, headers, body) =
+                send_with(&app, Method::GET, &uri, HOST, &login, None).await;
+            assert_eq!((status, body.as_str()), (StatusCode::OK, bytes), "{target}");
+            assert_eq!(headers[header::CONTENT_TYPE], "application/octet-stream");
+            let disposition = format!("attachment; filename=\"{name}\"");
+            assert_eq!(headers[header::CONTENT_DISPOSITION], disposition.as_str());
+        }
+        let uri = "/api/machines/download/linux-x86_64";
+        let (status, headers, body) = send_with(&app, Method::HEAD, uri, HOST, &login, None).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, ""), "HEAD");
+        assert_eq!(headers[header::CONTENT_LENGTH], "11");
+
+        // Nothing else, whatever the name.
+        for uri in [
+            "/api/machines/download/macos-arm64",
+            "/api/machines/download/director-machine-linux-x86_64",
+            "/api/machines/download/..%2F..%2Fdirector-machine-linux-x86_64",
+        ] {
+            let (status, _, body) = send_with(&app, Method::GET, uri, HOST, &login, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+        }
+
+        // A folder with only the Linux build offers it alone; without the folder, none.
+        let linux_only = tempfile::tempdir().unwrap();
+        let linux = linux_only.path().join("director-machine-linux-x86_64");
+        std::fs::write(linux, "linux build").unwrap();
+        for (downloads, offered) in [
+            (Some(linux_only.path()), json!(["linux-x86_64"])),
+            (None, json!([])),
+        ] {
+            let state = state_offering(&[], None, SignUpRule::Closed, downloads);
+            let app = signed_in_over(router(state, None).unwrap()).await;
+            let (_, body) = send(&app, Method::GET, "/api/machines", HOST, None).await;
+            assert_eq!(json_of(&body)["downloads"], offered, "{downloads:?}");
+            for target in ["windows-x86_64", "macos-aarch64"] {
+                let uri = format!("/api/machines/download/{target}");
+                let (status, _) = send(&app, Method::GET, &uri, HOST, None).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{downloads:?} {target}");
+            }
+        }
+    }
+
+    /// Without a login, a build downloads only for a join code that's neither used nor expired,
+    /// which the download doesn't use up: a computer with no browser fetches the program with the
+    /// code it then joins with. (Under the public limit, as above.)
+    #[tokio::test]
+    async fn machine_builds_download_without_a_login_for_a_live_join_code() {
+        let builds = all_builds();
+        let state = state_offering(&[], None, SignUpRule::Closed, Some(builds.path()));
+        let db = state.db.clone();
+        let app = router(state, None).unwrap();
+        let cookie = sign_up_as(&app, EMAIL).await;
+        let login = [("cookie", cookie.as_str())];
+
+        // A missing, wrong or malformed code gets nothing, not even whether a build is offered.
+        let uri = "/api/machines/download/windows-x86_64";
+        let wrong = format!("Bearer {}", "ab".repeat(32));
+        for (uri, headers) in [
+            (uri, vec![]),
+            ("/api/machines/download/macos-arm64", vec![]),
+            (uri, vec![("authorization", wrong.as_str())]),
+            (uri, vec![("authorization", "Bearer x")]),
+        ] {
+            let (status, _, _) = send_with(&app, Method::GET, uri, HOST, &headers, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri} {headers:?}");
+        }
+
+        // A live code downloads, and still joins after; the join uses it up.
+        let new_code = || async {
+            let uri = "/api/machines/join-codes";
+            let (status, _, body) = send_with(&app, Method::POST, uri, HOST, &login, None).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            format!("Bearer {}", json_of(&body)["code"].as_str().unwrap())
+        };
+        let bearer = new_code().await;
+        let with_code = [("authorization", bearer.as_str())];
+        let (status, _, body) = send_with(&app, Method::GET, uri, HOST, &with_code, None).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "windows build"));
+        let code = bearer.strip_prefix("Bearer ").unwrap();
+        let join = json!({ "code": code, "name": "Laptop", "os": "windows" });
+        let (status, _, body) = send_with(
+            &app,
+            Method::POST,
+            "/api/machines/join",
+            HOST,
+            &[],
+            Some(join),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let (status, _, _) = send_with(&app, Method::GET, uri, HOST, &with_code, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "used up");
+        // An expired one gets nothing.
+        let late = new_code().await;
+        db.call(|conn| {
+            conn.execute(
+                "UPDATE machine_join_codes SET expires_at = '2000-01-01T00:00:00.000Z'",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        let with_late = [("authorization", late.as_str())];
+        let (status, _, _) = send_with(&app, Method::GET, uri, HOST, &with_late, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "expired");
+    }
+
+    /// A machine fetches its update with its token alone, on its own route: a login or a join
+    /// code doesn't open that route, and the public limit doesn't count it, so machines behind
+    /// one address don't run into sign-ins' limit.
+    #[tokio::test]
+    async fn a_machine_downloads_its_update_with_its_token_alone() {
+        let builds = all_builds();
+        let token = "cd".repeat(32);
+        let add_machine = |db: Db| {
+            let token_hash = auth::hash_token(&token);
+            async move {
+                db.call(move |conn| {
+                    let user = crate::sessions::tests::insert_user(conn, "bob@example.com");
+                    conn.execute(
+                        "INSERT INTO machines (user_id, name, os, token_hash)
+                         VALUES (?1, 'Laptop', 'linux', ?2)",
+                        rusqlite::params![user.0, token_hash],
+                    )
+                })
+                .await
+                .unwrap();
+            }
+        };
+        let bearer = format!("Bearer {token}");
+        let machine = [("authorization", bearer.as_str())];
+
+        // On a server without a public URL: the token gets each build, and nothing else does.
+        let state = state_offering(&[], None, SignUpRule::Closed, Some(builds.path()));
+        let db = state.db.clone();
+        let app = router(state, None).unwrap();
+        // First: with sign-up closed, only the first account may sign up.
+        let cookie = sign_up_as(&app, EMAIL).await;
+        add_machine(db).await;
+        for (target, bytes) in [
+            ("linux-x86_64", "linux build"),
+            ("windows-x86_64", "windows build"),
+            ("macos-aarch64", "mac build"),
+        ] {
+            let uri = format!("/api/machine/download/{target}");
+            let (status, _, body) = send_with(&app, Method::GET, &uri, HOST, &machine, None).await;
+            assert_eq!((status, body.as_str()), (StatusCode::OK, bytes), "{target}");
+        }
+        let uri = "/api/machine/download/linux-x86_64";
+        let wrong = format!("Bearer {}", "ab".repeat(32));
+        let code = {
+            let login = [("cookie", cookie.as_str())];
+            let codes = "/api/machines/join-codes";
+            let (_, _, body) = send_with(&app, Method::POST, codes, HOST, &login, None).await;
+            format!("Bearer {}", json_of(&body)["code"].as_str().unwrap())
+        };
+        for headers in [
+            vec![],
+            vec![("authorization", wrong.as_str())],
+            vec![("cookie", cookie.as_str())],
+            vec![("authorization", code.as_str())],
+        ] {
+            let (status, _, _) = send_with(&app, Method::GET, uri, HOST, &headers, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{headers:?}");
+        }
+        for uri in [
+            "/api/machine/download/linux-aarch64",
+            "/api/machine/download/..%2Fdirector-machine-linux-x86_64",
+        ] {
+            let (status, _, _) = send_with(&app, Method::GET, uri, HOST, &machine, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        }
+
+        // Behind the proxy, one address downloads past the public limit, and its sign-ins
+        // aren't held up by it.
+        let hosted = Some(PublicUrl::parse(PUBLIC_URL).unwrap());
+        let state = state_offering(&[], hosted, SignUpRule::Closed, Some(builds.path()));
+        add_machine(state.db.clone()).await;
+        let app = router(state, None).unwrap();
+        let from = [
+            ("authorization", bearer.as_str()),
+            ("x-forwarded-for", "203.0.113.7"),
+        ];
+        for _ in 0..crate::public_limit::PER_MINUTE + 2 {
+            let (status, _, _) = send_with(&app, Method::GET, uri, PUBLIC_HOST, &from, None).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let (status, _) =
+            post_unreadable(&app, PUBLIC_HOST, "203.0.113.7", "/api/auth/signin").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// An owner's Update reaches their machine as `Op::Update` naming the build this server offers
+    /// for it, and the page hears how it went: 202 once it's in place, 409 saying what it would
+    /// stop, 423 locked, 400 refused or with nothing to update to; 404 for someone else's
+    /// machine, 503 while it's offline.
+    #[tokio::test]
+    async fn an_owner_updates_their_machine_to_the_build_offered() {
+        use director_machine::lock::LockState;
+        use director_machine::protocol::{
+            Answer, Build, FromMachine, Op, Reply, Running, ToMachine,
+        };
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
+
+        let builds = all_builds();
+        let linux = director_machine::update::sha256_of_file(
+            &builds.path().join("director-machine-linux-x86_64"),
+        )
+        .unwrap();
+        let state = state_offering(&[], None, SignUpRule::Closed, Some(builds.path()));
+        let db = state.db.clone();
+        let app = router(state, None).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, app.clone()).into_future());
+        let cookie = sign_up_as(&app, EMAIL).await;
+        let token = "cd".repeat(32);
+        let token_hash = auth::hash_token(&token);
+        let (id, others) = db
+            .call(move |conn| {
+                let id = conn.query_row(
+                    "INSERT INTO machines (user_id, name, os, token_hash)
+                     SELECT id, 'Laptop', 'linux', ?1 FROM users RETURNING id",
+                    [token_hash],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                let bob = crate::sessions::tests::insert_user(conn, "bob@example.com");
+                let others = conn.query_row(
+                    "INSERT INTO machines (user_id, name, os, token_hash)
+                     VALUES (?1, 'Desktop', 'linux', ?2) RETURNING id",
+                    rusqlite::params![bob.0, auth::hash_token(&"ef".repeat(32))],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                Ok((id, others))
+            })
+            .await
+            .unwrap();
+        let update = |machine: i64, force: bool| {
+            let app = app.clone();
+            let cookie = cookie.clone();
+            async move {
+                let uri = format!("/api/machines/{machine}/update");
+                let login = [("cookie", cookie.as_str())];
+                let body = Some(json!({ "force": force }));
+                let (status, _, body) =
+                    send_with(&app, Method::POST, &uri, HOST, &login, body).await;
+                (status, body)
+            }
+        };
+        let open = |build: Option<Build>| {
+            let token = token.clone();
+            async move {
+                let mut request = format!("ws://{addr}/api/machine/link")
+                    .into_client_request()
+                    .unwrap();
+                let bearer = format!("Bearer {token}").parse().unwrap();
+                request.headers_mut().insert("authorization", bearer);
+                let (mut link, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+                let hello = FromMachine::Hello {
+                    models: None,
+                    shares: vec![],
+                    lock: LockState::Off,
+                    build,
+                };
+                let hello = serde_json::to_string(&hello).unwrap();
+                link.send(tungstenite::Message::text(hello)).await.unwrap();
+                link
+            }
+        };
+        // Until the owner's list shows the machine's program as `wanted` (`null`: offline).
+        let until_program = |wanted: Value| {
+            let app = app.clone();
+            let cookie = cookie.clone();
+            async move {
+                let login = [("cookie", cookie.as_str())];
+                for _ in 0..500 {
+                    let (_, _, body) =
+                        send_with(&app, Method::GET, "/api/machines", HOST, &login, None).await;
+                    if json_of(&body)["machines"][0]["program"] == wanted {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                panic!("never {wanted}");
+            }
+        };
+
+        // Someone else's machine isn't there; one of the owner's that's offline can't be asked.
+        assert_eq!(update(others, false).await.0, StatusCode::NOT_FOUND);
+        let (status, body) = update(id, false).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+
+        // Linked with another build, each Update names the one this server offers for Linux.
+        let differs = Build {
+            target: "linux-x86_64".to_owned(),
+            sha256: "ab".repeat(32),
+        };
+        let mut link = open(Some(differs)).await;
+        until_program(json!("differs")).await;
+        let busy = Answer::Busy(Running {
+            jobs: 1,
+            terminals: 2,
+            ..Running::default()
+        });
+        for (force, answer, status, said) in [
+            (
+                false,
+                busy,
+                StatusCode::CONFLICT,
+                "Laptop would stop 1 background job, 2 terminals",
+            ),
+            (
+                true,
+                Answer::NeedsUnlock,
+                StatusCode::LOCKED,
+                "Laptop is locked",
+            ),
+            (
+                true,
+                Answer::Refused("the shell is off".to_owned()),
+                StatusCode::BAD_REQUEST,
+                "Laptop said: the shell is off",
+            ),
+            (true, Answer::Updated, StatusCode::ACCEPTED, ""),
+        ] {
+            let asked = tokio::spawn(update(id, force));
+            let request = loop {
+                match link.next().await.unwrap().unwrap() {
+                    tungstenite::Message::Text(text) => {
+                        match serde_json::from_str(&text).unwrap() {
+                            ToMachine::Request(request) => break request,
+                            other => panic!("{other:?}"),
+                        }
+                    }
+                    tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_) => {}
+                    other => panic!("{other:?}"),
+                }
+            };
+            match &request.op {
+                Op::Update {
+                    sha256,
+                    force: sent,
+                } => {
+                    assert_eq!((sha256, *sent), (&linux, force));
+                }
+                other => panic!("{other:?}"),
+            }
+            let reply = FromMachine::Reply(Reply {
+                id: request.id,
+                answer,
+            });
+            let reply = serde_json::to_string(&reply).unwrap();
+            link.send(tungstenite::Message::text(reply)).await.unwrap();
+            let (got, body) = asked.await.unwrap();
+            assert_eq!(got, status, "{body}");
+            assert!(body.contains(said), "{body}");
+        }
+        link.close(None).await.unwrap();
+        until_program(json!(null)).await;
+
+        // Nothing is asked of a machine that runs this build already, or can't update itself.
+        for (build, program, said) in [
+            (
+                Some(Build {
+                    target: "linux-x86_64".to_owned(),
+                    sha256: linux.clone(),
+                }),
+                "same",
+                "runs this server's build already",
+            ),
+            (None, "unknown", "update it by hand once"),
+            (
+                Some(Build {
+                    target: "linux-aarch64".to_owned(),
+                    sha256: linux.clone(),
+                }),
+                "no_build",
+                "offers no build",
+            ),
+        ] {
+            let mut link = open(build).await;
+            until_program(json!(program)).await;
+            let (status, body) = update(id, true).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(body.contains(said), "{body}");
+            link.close(None).await.unwrap();
+            until_program(json!(null)).await;
         }
     }
 }

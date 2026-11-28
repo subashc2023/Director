@@ -841,7 +841,11 @@ fn no_such_machine() -> ApiError {
 
 #[cfg(test)]
 mod tests {
+    use axum::http::{Method, StatusCode};
+
     use super::*;
+    use crate::http::router;
+    use crate::http::test_support::{EMAIL, HOST, hosted_state, login_made, send_with, sign_up_as};
 
     #[test]
     fn an_unanswered_write_is_outcome_unknown_and_an_undelivered_call_not_run() {
@@ -859,5 +863,41 @@ mod tests {
         ] {
             assert!(says(err, writes).starts_with("not run: Laptop "));
         }
+    }
+
+    /// On a server with a public URL, adding a machine takes a passkey on the account.
+    #[tokio::test]
+    async fn a_public_servers_join_codes_need_a_passkey() {
+        let state = hosted_state();
+        let db = state.db.clone();
+        let app = router(state, None).unwrap();
+        let cookie = sign_up_as(&app, EMAIL).await;
+        let new_code = || {
+            let (app, cookie) = (app.clone(), cookie.clone());
+            async move {
+                let headers = [("cookie", cookie.as_str())];
+                let uri = "/api/machines/join-codes";
+                send_with(&app, Method::POST, uri, HOST, &headers, None).await
+            }
+        };
+        let (status, _, body) = new_code().await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("add a passkey first"), "{body}");
+        db.call(|conn| {
+            conn.execute(
+                "INSERT INTO passkeys (user_id, name, credential_id, passkey)
+                 VALUES (1, 'Phone', x'01', '{}')",
+                [],
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(new_code().await.0, StatusCode::CREATED);
+        // Nor from a login made by approval, without a passkey on its device.
+        let limited = login_made(&db, EMAIL, crate::auth::LoginHow::Email).await;
+        let headers = [("cookie", limited.as_str())];
+        let uri = "/api/machines/join-codes";
+        let (status, _, body) = send_with(&app, Method::POST, uri, HOST, &headers, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     }
 }
