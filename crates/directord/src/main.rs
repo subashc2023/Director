@@ -8,6 +8,7 @@ mod approval;
 mod arena;
 mod auth;
 mod budget;
+mod capped;
 mod chat;
 mod chat_completions;
 mod chat_store;
