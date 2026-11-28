@@ -316,7 +316,7 @@ export function policyOf(policies: ToolPolicies, tool: string): Policy {
 /** What an MCP tool's name and its server's toolset id start with (tools.rs `MCP_PREFIX`). */
 export const MCP_PREFIX = "mcp__";
 
-interface ShellState {
+export interface ShellState {
   view: ChatView | null;
   /** Called by the chat page when it mounts (with its view), changes it, and unmounts (null). */
   setView: (view: ChatView | null) => void;
@@ -383,7 +383,8 @@ interface ShellState {
   limited: boolean;
 }
 
-const ShellContext = createContext<ShellState | null>(null);
+/** Exported for the tests, which give a shell of their own; the app uses `ShellProvider`. */
+export const ShellContext = createContext<ShellState | null>(null);
 
 export function useShell(): ShellState {
   const shell = useContext(ShellContext);

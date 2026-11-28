@@ -1,0 +1,115 @@
+import { act, render, screen } from "@testing-library/react";
+import { beforeEach, expect, test, vi } from "vitest";
+import type { LiveUpdate } from "../app/bindings/LiveUpdate";
+import type { SessionState } from "../app/bindings/SessionState";
+import { Conversation } from "../app/conversation";
+import { FakeEventSource, fakeEventSource, latest } from "./support/event-source";
+import { ok, stubFetch } from "./support/fetch";
+import { InShell, reply, session, sessionState, shellState, stubLayout, userEntry } from "./support/shell";
+import { fakeTimers } from "./support/time";
+
+const running = session({ running: true });
+const asked = sessionState(running, [userEntry(1, "Hi")]);
+
+function live(text: string, more: Partial<LiveUpdate> = {}): LiveUpdate {
+  return { call: 1, reset: false, thinking: "", text, entry: null, waiting: false, ...more };
+}
+
+function show(initial: SessionState | null, shell = shellState()) {
+  return render(
+    <InShell value={shell}>
+      <Conversation initial={initial} inTeam={false} />
+    </InShell>,
+  );
+}
+
+const transcript = () => screen.getByRole("log", { name: "Conversation" });
+
+beforeEach(() => {
+  fakeEventSource();
+  stubLayout();
+  stubFetch(() => ok([]));
+});
+
+test("a running chat follows its events from the newest entry, and a state adds entries", () => {
+  show(asked);
+  expect(latest().url).toBe("/api/sessions/7/events?after=1");
+  latest().send("state", sessionState(running, [userEntry(1, "Hi"), reply(2, "Hello there")]));
+  expect(transcript().textContent).toContain("Hello there");
+});
+
+test("live events stream the reply, and a reset starts it over", () => {
+  show(asked);
+  latest().send("live", live("Hel"));
+  latest().send("live", live("lo"));
+  expect(transcript().textContent).toContain("Hello");
+  latest().send("live", live("Bye", { reset: true }));
+  expect(transcript().textContent).toContain("Bye");
+  expect(transcript().textContent).not.toContain("Hello");
+});
+
+test("the streamed copy goes once its stored reply is among the entries", () => {
+  show(asked);
+  latest().send("live", live("Streamed", { entry: 2 }));
+  expect(transcript().textContent).toContain("Streamed");
+  latest().send("state", sessionState(running, [userEntry(1, "Hi"), reply(2, "Stored")]));
+  expect(transcript().textContent).toContain("Stored");
+  expect(transcript().textContent).not.toContain("Streamed");
+});
+
+test("a state that isn't running closes the stream and refreshes the chat list", () => {
+  const refreshSessions = vi.fn();
+  show(asked, shellState({ refreshSessions }));
+  const source = latest();
+  source.send("state", sessionState(session({ running: false }), [userEntry(1, "Hi"), reply(2, "Done")]));
+  expect(source.closed).toBe(true);
+  expect(FakeEventSource.instances).toHaveLength(1);
+  expect(refreshSessions).toHaveBeenCalledOnce();
+});
+
+test("a drop says the connection was lost until the next event; a renew's drop says nothing", () => {
+  show(asked);
+  const source = latest();
+  source.drop();
+  expect(screen.getByRole("alert").textContent).toBe(
+    "Lost touch with directord, retrying: the connection dropped",
+  );
+  source.open();
+  source.send("live", live("Back"));
+  expect(screen.queryByRole("alert")).toBeNull();
+
+  source.send("renew");
+  source.drop();
+  expect(screen.queryByRole("alert")).toBeNull();
+  // The renew counts once: the next drop is a drop.
+  source.drop();
+  expect(screen.queryByRole("alert")).not.toBeNull();
+});
+
+test("a refusal reads the session, and a new stream opens a second later from the newest entry", async () => {
+  fakeTimers();
+  const { paths } = stubFetch(() => ok(sessionState(running, [userEntry(1, "Hi"), reply(2, "Read")])));
+  show(asked);
+  await latest().refuse();
+  expect(paths()).toContain("/sessions/7?after=1");
+  expect(transcript().textContent).toContain("Read");
+  act(() => vi.advanceTimersByTime(999));
+  expect(FakeEventSource.instances).toHaveLength(1);
+  act(() => vi.advanceTimersByTime(1));
+  expect(FakeEventSource.instances).toHaveLength(2);
+  expect(latest().url).toBe("/api/sessions/7/events?after=2");
+});
+
+test("an idle chat and a draft open no stream", () => {
+  const { unmount } = show(sessionState(session(), [userEntry(1, "Hi"), reply(2, "Hello")]));
+  expect(FakeEventSource.instances).toHaveLength(0);
+  unmount();
+  show(null);
+  expect(FakeEventSource.instances).toHaveLength(0);
+});
+
+test("unmounting closes the stream", () => {
+  const { unmount } = show(asked);
+  unmount();
+  expect(latest().closed).toBe(true);
+});
