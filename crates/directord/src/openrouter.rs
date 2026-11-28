@@ -21,7 +21,8 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::chat_completions::{CappedBody, Effort};
+use crate::capped::{self, Over};
+use crate::chat_completions::Effort;
 use crate::http::ApiError;
 use crate::keys::Keys;
 use crate::money::{PeriodSpend, UsdNanos};
@@ -409,12 +410,15 @@ async fn read_capped(
     mut response: reqwest::Response,
     max: usize,
 ) -> Result<Vec<u8>, OpenRouterError> {
-    let too_large = |_| OpenRouterError::BadResponse(format!("body is larger than {max} bytes"));
-    let mut body = CappedBody::new(response.content_length(), max).map_err(too_large)?;
-    while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
-        body.push(&chunk).map_err(too_large)?;
+    match capped::read_capped(&mut response, max, Over::Refuse)
+        .await
+        .map_err(transport_error)?
+    {
+        (body, false) => Ok(body),
+        (_, true) => Err(OpenRouterError::BadResponse(format!(
+            "body is larger than {max} bytes"
+        ))),
     }
-    Ok(body.into_bytes())
 }
 
 /// OpenRouter's own error text, for diagnosis: `error.message` when the body has one, else the

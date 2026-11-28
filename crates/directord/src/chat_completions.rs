@@ -25,6 +25,7 @@ use serde_json::{Map, Value, json};
 use ts_rs::TS;
 
 use crate::anthropic;
+use crate::capped::{self, Over};
 use crate::files::{self, Attached, Part};
 use crate::money::UsdNanos;
 use crate::providers::{self, Dialect};
@@ -960,46 +961,11 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
 
 /// Reads the body, failing once it exceeds `MAX_BODY_BYTES`.
 async fn read_capped(incoming: &mut impl Incoming) -> Result<Vec<u8>, ChatError> {
-    let too_big = |_| ChatError::BadResponse(format!("body over {MAX_BODY_BYTES} bytes"));
-    let mut body = CappedBody::new(incoming.content_length(), MAX_BODY_BYTES).map_err(too_big)?;
-    while let Some(chunk) = incoming.chunk().await? {
-        body.push(&chunk).map_err(too_big)?;
-    }
-    Ok(body.into_bytes())
-}
-
-/// A body past its cap. Each reader words that in its own error type.
-pub(crate) struct TooLarge;
-
-/// A response body read in pieces, up to `max` bytes: the size rule the three modules that read a
-/// response (`openrouter`, `arena` and this one) share. A length announced over the cap is
-/// refused before any of the body is read.
-pub(crate) struct CappedBody {
-    bytes: Vec<u8>,
-    max: usize,
-}
-
-impl CappedBody {
-    pub(crate) fn new(content_length: Option<u64>, max: usize) -> Result<Self, TooLarge> {
-        if content_length.is_some_and(|len| len > max as u64) {
-            return Err(TooLarge);
-        }
-        Ok(Self {
-            bytes: Vec::new(),
-            max,
-        })
-    }
-
-    pub(crate) fn push(&mut self, chunk: &[u8]) -> Result<(), TooLarge> {
-        if self.bytes.len() + chunk.len() > self.max {
-            return Err(TooLarge);
-        }
-        self.bytes.extend_from_slice(chunk);
-        Ok(())
-    }
-
-    pub(crate) fn into_bytes(self) -> Vec<u8> {
-        self.bytes
+    match capped::read_capped(incoming, MAX_BODY_BYTES, Over::Refuse).await? {
+        (body, false) => Ok(body),
+        (_, true) => Err(ChatError::BadResponse(format!(
+            "body over {MAX_BODY_BYTES} bytes"
+        ))),
     }
 }
 

@@ -19,7 +19,7 @@ use parquet::schema::types::Type;
 use regex::Regex;
 use reqwest::{Client, Url, redirect};
 
-use crate::chat_completions::CappedBody;
+use crate::capped::{self, Over};
 
 /// The dataset's files: `{DATASET_URL}/{board}/latest-00000-of-00001.parquet`.
 pub const DATASET_URL: &str =
@@ -602,12 +602,15 @@ fn transport_error(err: reqwest::Error) -> ArenaError {
 
 /// The whole body, or `Unavailable` once it passes `max` bytes.
 async fn read_capped(mut response: reqwest::Response, max: usize) -> Result<Bytes, ArenaError> {
-    let too_large = |_| ArenaError::Unavailable(format!("the file is larger than {max} bytes"));
-    let mut body = CappedBody::new(response.content_length(), max).map_err(too_large)?;
-    while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
-        body.push(&chunk).map_err(too_large)?;
+    match capped::read_capped(&mut response, max, Over::Refuse)
+        .await
+        .map_err(transport_error)?
+    {
+        (body, false) => Ok(Bytes::from(body)),
+        (_, true) => Err(ArenaError::Unavailable(format!(
+            "the file is larger than {max} bytes"
+        ))),
     }
-    Ok(Bytes::from(body.into_bytes()))
 }
 
 /// `file` as `board`'s rows, reading only the columns this module uses, each checked by name and

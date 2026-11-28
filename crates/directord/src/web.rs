@@ -22,6 +22,7 @@ use reqwest::{Client, Response, Url, header, redirect};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::capped::{self, Over};
 use crate::secret::Secret;
 
 /// Most redirects a fetch follows.
@@ -403,16 +404,7 @@ fn kind(media: &str) -> Option<bool> {
 
 /// The body of `response`, up to `MAX_PAGE_BYTES`, and whether there was more.
 async fn read_capped(response: &mut Response) -> Result<(Vec<u8>, bool), reqwest::Error> {
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        let room = MAX_PAGE_BYTES - body.len();
-        if chunk.len() > room {
-            body.extend_from_slice(&chunk[..room]);
-            return Ok((body, true));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok((body, false))
+    capped::read_capped(response, MAX_PAGE_BYTES, Over::Truncate).await
 }
 
 /// A failed request as the model is told it: the guard's refusal, if that is what stopped it.
