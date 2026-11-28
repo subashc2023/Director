@@ -37,7 +37,7 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [hire-asks](hire-asks.md) | done; deployed as director-0.1.0-008e447889 | ARCHITECTURE: The chat (a manager's notes), Tools and approvals (deny) |
 | [hire-new-folder](hire-new-folder.md) | done | ARCHITECTURE: Agents (hiring); docs/machines.md (New folder) |
 | [host-load-and-tenancy](host-load-and-tenancy.md) | done | ARCHITECTURE: Turns (event streams), Security and access; docs/hosting.md (the load line) |
-| [http-tests](http-tests.md) | active: approved, being built | none yet |
+| [http-tests](http-tests.md) | done; not deployed, and nothing requires one | AGENTS.md (Tests); http.rs's test_support and the wildcard test |
 | [machine-downloads](machine-downloads.md) | done | docs/machines.md (Getting the program) |
 | [machine-self-update](machine-self-update.md) | done | ARCHITECTURE: Machines; docs/machines.md (Updating it) |
 | [machine-trust](machine-trust.md) | done | ARCHITECTURE: Machines, Security and access; docs/machines.md (The lock); README (Passkeys) |

@@ -115,3 +115,8 @@ Every test passes at every commit.
 - 2026-11-27: drafted on branch `http-tests`, from `main` at `f57a914`. Measured: the test map (a
   read of every test and the routes it calls) and the 735 errors (wildcards removed in a scratch
   copy, `cargo check -p directord --tests`).
+- 2026-11-28: built in 8 commits, one per step; `machines/`'s imports (step 7) are one commit of about 215
+  added lines. The server tests were 1,100 before and are 1,101 after (the added
+  `no_wildcard_imports_outside_test_modules`, in `machines.rs`). All 75 tests moved out of `http.rs`'s
+  `mod tests` (or kept there) with identical text, once each, by a script that compares every test
+  function by name. `http.rs` is now 1,744 lines. `cargo test -p directord` passed at every commit.
