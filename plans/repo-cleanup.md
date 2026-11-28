@@ -264,7 +264,7 @@ One plan each, after CI exists, so each refactor is checked on all three platfor
   (chat.rs:190) on the one connection. The load line's wait counts show when that matters.
 - **One `read_capped`** for the 4 copies (arena.rs:604, chat_completions.rs:962,
   openrouter.rs:408, web.rs:405).
-- **The web app:**
+- **The web app,** in plans/web-structure.md:
   - Biome for lint and format in `pnpm check`.
   - Component tests (vitest and Testing Library), starting with the event stream.
   - `Conversation` (one 684-line function, conversation.tsx:104) split into a `useSessionEvents`

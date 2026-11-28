@@ -1,6 +1,7 @@
 # The web app: a linter, component tests, then smaller pieces
 
-Status: approved 2026-11-28 with every pick as written; the reformat (step 13) waits for step 1's count.
+Status: approved 2026-11-28 with every pick as written; done 2026-11-28: merged in pull request
+#27 as `b43cea6` and deployed as director-0.1.0-b43cea652e.
 
 This is the web app's line in `plans/repo-cleanup.md`'s Next plans. CI exists now, so each refactor
 here is checked on every pull request. Five items are left; the sixth, app.css split by area, is
@@ -314,3 +315,5 @@ Each step is one commit of about 200 lines, not counting the lockfile or moves, 
   +843 −323, in a commit with nothing else, listed in `.git-blame-ignore-revs`. The next commit
   turns the formatter on in `biome.jsonc` and has the web check run `biome ci`, so unformatted
   code now fails it.
+- 2026-11-28: merged in pull request #27 (`b43cea6`) once its CI and then `main`'s passed, and
+  deployed as director-0.1.0-b43cea652e.
