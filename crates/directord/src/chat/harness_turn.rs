@@ -19,8 +19,7 @@ use serde_json::json;
 use tokio::sync::watch;
 
 use super::live::{Live, NEXT_CALL};
-use super::tool_calls::notice;
-use super::turn::TurnStats;
+use super::turn::{TurnStats, notice};
 use super::turns::{Start, StopReason, stop_asked};
 use crate::agent_types::HiredAs;
 use crate::chat::{Chat, NO_HARNESS_MACHINE, NOT_IN_TEAM};

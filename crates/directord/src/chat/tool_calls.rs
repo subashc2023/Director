@@ -10,6 +10,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::error::SessionError;
+use super::turn::notice;
 use super::turns::{StopReason, stop_asked};
 use crate::agents;
 use crate::budget;
@@ -1040,12 +1041,6 @@ pub(super) fn on_harness(provider: &str, what: &str) -> Result<(), SessionError>
         ))),
         None => Ok(()),
     }
-}
-
-pub(super) async fn notice(db: &Db, session: i64, text: impl Into<String>) -> rusqlite::Result<()> {
-    let text = text.into();
-    db.call(move |conn| chat_store::insert_notice(conn, session, &text))
-        .await
 }
 
 #[cfg(test)]

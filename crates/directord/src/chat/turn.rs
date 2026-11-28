@@ -9,7 +9,7 @@ use super::harness_turn;
 use super::live::Live;
 use super::prompt::offered_tools;
 use super::slots::Slot;
-use super::tool_calls::{answer_pending, notice};
+use super::tool_calls::answer_pending;
 use super::turn_call::{
     Called, Compacted, Turn, call_options, callable, cut_reply, head_tokens, hours_or_minutes,
     read_request, request_messages, window_of,
@@ -20,6 +20,7 @@ use crate::chat::{Chat, NOT_IN_TEAM};
 use crate::chat_completions::{Call, ChatError, Delta, FinishReason, ToolSpec};
 use crate::chat_store;
 use crate::compaction;
+use crate::db::Db;
 use crate::money::UsdNanos;
 use crate::providers;
 use crate::sessions;
@@ -609,6 +610,12 @@ async fn begin_turn(
         }
     }
     Ok(true)
+}
+
+pub(super) async fn notice(db: &Db, session: i64, text: impl Into<String>) -> rusqlite::Result<()> {
+    let text = text.into();
+    db.call(move |conn| chat_store::insert_notice(conn, session, &text))
+        .await
 }
 
 #[cfg(test)]
