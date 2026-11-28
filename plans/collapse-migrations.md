@@ -81,7 +81,7 @@ order and all.
 2. **Where the baseline lives.**
    - **`crates/directord/src/db/baseline.sql`, read with `include_str!`** (my pick). The texts must
      stay byte for byte; a `.sql` file keeps them as they are, editors show it as SQL, and db.rs
-     drops to about 1,000 lines.
+     drops to about 1,600 lines.
    - Inline in db.rs as a string. One file, but 900 lines of SQL in a Rust string.
 3. **The snapshot's path.**
    - **`crates/directord/schema.sql`** (my pick): beside the crate that owns the schema, outside
@@ -110,14 +110,13 @@ order and all.
 
 Upgrade-only, removed with the migrations (16): `migration_4_picks_the_default_model_…`, 5, 6, 7, 8,
 9, 20 (`…_leaves_keys_and_projects_unclaimed_…`), 22, 28, 35, 36, 42, 44, 46, 50, 54; with the
-helpers `version_3_database`, `version_19_database`, `rows`, `schema_of` and `row_counts`.
+helpers `version_3_database`, `version_19_database`, `schema_of` and `row_counts`.
 
 Mixed (21): `migration_4_moves_…`, 10, 11, 12, 13, 14, 15, 17, 19, 20 (`…_gives_each_account_a_team_…`),
 24, 27, 29, 30, 31, 32, 41, 51, 52, 57 and 58, 60. Their upgrade assertions go; their checks of the
 current schema (a CHECK's range, a trigger moving the head, a cascade, a unique key) move to tests
-on a new database, named for the rule, not the migration. Checks the current schema no longer
-holds (migration 29's one foreman per account, which 41 lifted; 31's "a plain chat can't pause",
-since 41 made plain chats Directors) go with the upgrade.
+on a new database, named for the rule, not the migration. A check the current schema no longer
+holds (migration 29's one foreman per account, which 41 lifted) goes with the upgrade.
 
 Kept as they are, renamed where the name cites a migration: the wait counters, the reopen test,
 34 (a share per machine and team), 43, 59, 61, the index-per-reference test, and the newer-build
@@ -163,7 +162,7 @@ One commit each, about 200 lines, not counting the deleted migrations and the ge
   Reverting these commits needs nothing done to any database.
 - **Deploy.** Nothing requires one. On the next deploy the server's database is at 67 and nothing
   runs.
-- **What you'll see:** nothing in the app. In the repo: db.rs about 3,300 lines shorter,
+- **What you'll see:** nothing in the app. In the repo: db.rs about 2,800 lines shorter,
   `src/db/baseline.sql`, and `schema.sql`, which shows every later schema change as a diff.
 
 ## Open questions
@@ -176,3 +175,25 @@ elsewhere, a local failure on a stale one, or ARCHITECTURE's numbers rewritten.
 - 2026-11-28: drafted on branch `collapse-migrations`, from `main` at `1e1084d`. Measured: the test
   triage (a read of each of db.rs's 46 tests), every `INSERT` and `UPDATE` in the migrations, and
   the server's schema as dumped read-only.
+- 2026-11-28, built on branch `collapse-migrations` (not pushed), one commit per step:
+  - **Step 2, the proof:** `schema_sql_makes_the_schema_the_migrations_make` passed. `schema.sql`
+    replayed on an empty database gave every `sqlite_master` row the 67 migrations make, SQLite's
+    own included, in the same rowid order: 34 tables, 48 indexes, 24 triggers. Every table was
+    empty after the migrations, with one exception: `sqlite_sequence` held `teams = 0`, left by
+    migration 20's `INSERT INTO teams … SELECT` copying no rows. A missing counter means the same
+    (the next team is 1 either way), so the baseline doesn't make it.
+  - **Against the server:** `schema.sql`, and later `db/baseline.sql`, run by `sqlite3` on an empty
+    file and dumped with the same query as the server's dump, matched it byte for byte (`cmp`),
+    `user_version` line included.
+  - **Step 3:** the 21 mixed tests became 20 (model visibility and pins share one), each named for
+    its rule. Migration 31's "a chat with no role never pauses" still holds and stays.
+  - **Step 4:** `schema.sql` came out unchanged after the baseline replaced the migrations. db.rs
+    went from 4,359 lines to 1,595; its tests from 46 to 33: the 16 upgrade-only tests and the
+    proof test went, and three came: a database at 67 keeps its rows, its `user_version` and its
+    schema cookie (`PRAGMA schema_version`, which any schema change moves); one at 1, 30 or 66 is
+    refused, naming director-0.1.0-7ef1364a16, and left as it was; a made-up migration 68 runs once
+    on a new database and once on one at 67. A negative `user_version` is refused with them.
+  - **Step 5:** AGENTS.md, ARCHITECTURE (principle 2, Not built), hosting (Schema versions) and
+    README's checks list.
+  - **`pnpm check`** passed with the docs in: 1,111 server tests (1,124 before the branch), the machine
+    program's, 157 web tests and the web build, with no change to the bindings or `schema.sql`.

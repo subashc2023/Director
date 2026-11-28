@@ -215,7 +215,8 @@ Runs:
 
 - `cargo fmt --all --check`;
 - `cargo clippy --workspace --all-targets -- -D warnings`;
-- `cargo test --workspace`, which also regenerates `apps/web/app/bindings`;
+- `cargo test --workspace`, which also regenerates `apps/web/app/bindings` and
+  `crates/directord/schema.sql` (in CI, a stale `schema.sql` fails);
 - `pnpm --filter @director/web check`: the TypeScript typecheck, then the web app's `node --test`
   files;
 - `pnpm --filter @director/web build`.
