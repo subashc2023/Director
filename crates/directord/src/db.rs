@@ -1991,58 +1991,14 @@ mod tests {
     }
 
     #[test]
-    fn migration_4_moves_version_3_entries_into_one_unowned_session() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("director.db");
-        version_3_database(
-            &path,
-            &[
-                "INSERT INTO chat_entries (id, kind, text, created_at)
-                 VALUES (3, 'user', 'first', '2026-11-01T10:00:00.000Z')",
-                "INSERT INTO chat_entries (id, kind, model, tool_calls, cost_nanos, prompt_tokens, completion_tokens, created_at)
-                 VALUES (4, 'assistant', 'vendor/older', '[]', 7, 10, 2, '2026-11-01T10:00:01.000Z')",
-                "INSERT INTO chat_entries (id, kind, text, created_at)
-                 VALUES (9, 'notice', 'boo', '2026-11-02T08:00:00.000Z')",
-                "INSERT INTO chat_entries (id, kind, model, tool_calls, text, created_at)
-                 VALUES (12, 'assistant', 'vendor/newest', '[]', 'hi', '2026-11-03T09:30:00.000Z')",
-            ],
-        );
-
-        let db = Db::open(&path).unwrap();
-
-        assert_eq!(
-            query::<String>(
-                &db,
-                "SELECT title || '|' || model || '|' || ifnull(user_id, 'none') || '|'
-                        || created_at || '|' || updated_at || '|' || hidden_toolsets
-                 FROM chat_sessions"
-            ),
-            [
-                "Earlier conversation|vendor/newest|none|2026-11-01T10:00:00.000Z|2026-11-03T09:30:00.000Z|[]"
-            ]
-        );
-        // Every entry, with its id and content, is in that one session.
-        assert_eq!(
-            query::<String>(
-                &db,
-                "SELECT id || ':' || kind || ':' || session_id || ':' || ifnull(text, '') || ':'
-                        || ifnull(cost_nanos, '') FROM chat_entries ORDER BY id"
-            ),
-            [
-                "3:user:1:first:",
-                "4:assistant:1::7",
-                "9:notice:1:boo:",
-                "12:assistant:1:hi:"
-            ]
-        );
-        assert_eq!(
-            query::<i64>(&db, "SELECT user_version FROM pragma_user_version"),
-            [SCHEMA_VERSION]
-        );
-        assert!(query::<String>(&db, "SELECT \"table\" FROM pragma_foreign_key_check").is_empty());
-
-        // The new table enforces the session link, and deleting a session deletes its entries.
+    fn an_entry_needs_its_session_and_goes_with_it() {
+        let db = Db::open_in_memory().unwrap();
         let conn = db.conn.lock().unwrap();
+        conn.execute_batch(
+            "INSERT INTO chat_sessions (id, title, model) VALUES (1, 't', 'a/b');
+             INSERT INTO chat_entries (session_id, kind, text) VALUES (1, 'user', 't');",
+        )
+        .unwrap();
         assert!(
             conn.execute(
                 "INSERT INTO chat_entries (session_id, kind, text) VALUES (99, 'user', 't')",
@@ -2302,95 +2258,37 @@ mod tests {
     }
 
     #[test]
-    fn migration_10_makes_each_session_one_branch_and_keeps_its_thinking() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("director.db");
-        let conn = Connection::open(&path).unwrap();
-        for sql in &MIGRATIONS[..9] {
-            conn.execute_batch(sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 9).unwrap();
+    fn a_new_entry_becomes_its_sessions_head() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
         conn.execute_batch(
-            r#"INSERT INTO chat_sessions (title, model) VALUES ('a', 'x/y'), ('b', 'x/y'),
-                                                               ('empty', 'x/y');
-             INSERT INTO chat_entries (session_id, kind, text) VALUES (1, 'user', 'a1');
-             INSERT INTO chat_entries (session_id, kind, text) VALUES (2, 'user', 'b1');
-             INSERT INTO chat_entries (session_id, kind, model, tool_calls, reasoning_details,
-                                       provider)
-                 VALUES (1, 'assistant', 'x/y', '[]',
-                         '[{"type":"reasoning.text","text":"first"},
-                           {"type":"reasoning.encrypted","data":"secret"},
-                           {"type":"reasoning.summary","summary":"second"}]', 'openrouter');
-             INSERT INTO chat_entries (session_id, kind, model, tool_calls, reasoning_details,
-                                       provider)
-                 VALUES (2, 'assistant', 'x/y', '[]',
-                         '[{"type":"reasoning.encrypted","data":"only"}]', 'openrouter');
-             INSERT INTO chat_entries (session_id, kind, text) VALUES (1, 'notice', 'n');"#,
+            "INSERT INTO chat_sessions (id, title, model) VALUES (1, 'a', 'x/y'), (2, 'b', 'x/y');
+             INSERT INTO chat_entries (id, session_id, kind, text) VALUES (1, 2, 'user', 'b1');",
         )
         .unwrap();
-        drop(conn);
-
-        let db = Db::open(&path).unwrap();
-
-        // Entries 1, 3, 5 are session a's; 2 and 4 are b's.
-        assert_eq!(
-            query::<String>(
-                &db,
-                "SELECT id || '<' || COALESCE(parent_id, '-') FROM chat_entries ORDER BY id"
-            ),
-            ["1<-", "2<-", "3<1", "4<2", "5<3"]
-        );
-        assert_eq!(
-            query::<String>(
-                &db,
-                "SELECT title || ':' || COALESCE(head_id, '-') FROM chat_sessions ORDER BY id"
-            ),
-            ["a:5", "b:4", "empty:-"]
-        );
-        assert_eq!(
-            query::<String>(
-                &db,
-                "SELECT COALESCE(thinking, 'null') FROM chat_entries WHERE kind = 'assistant'
-                 ORDER BY id"
-            ),
-            ["first\n\nsecond", "null"]
-        );
-        // A new entry becomes its session's head.
-        db.conn
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO chat_entries (session_id, kind, text, parent_id)
-                 VALUES (2, 'user', 'b2', 4)",
-                [],
-            )
-            .unwrap();
-        assert_eq!(
-            query::<i64>(&db, "SELECT head_id FROM chat_sessions WHERE id = 2"),
-            [6]
-        );
+        assert_eq!(rows::<String>(&conn, HEADS), ["1:-", "2:1"]);
+        conn.execute(
+            "INSERT INTO chat_entries (id, session_id, kind, text, parent_id)
+             VALUES (2, 2, 'user', 'b2', 1)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(rows::<String>(&conn, HEADS), ["1:-", "2:2"]);
     }
 
     #[test]
-    fn migration_11_gives_earlier_sessions_the_models_default_thinking_level() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("director.db");
-        let conn = Connection::open(&path).unwrap();
-        for sql in &MIGRATIONS[..10] {
-            conn.execute_batch(sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 10).unwrap();
-        conn.execute_batch("INSERT INTO chat_sessions (title, model) VALUES ('t', 'a/b');")
-            .unwrap();
-        drop(conn);
-
-        let db = Db::open(&path).unwrap();
-
-        assert_eq!(
-            query::<String>(&db, "SELECT COALESCE(effort, 'null') FROM chat_sessions"),
-            ["null"]
-        );
+    fn effort_is_a_known_level_or_none() {
+        let db = Db::open_in_memory().unwrap();
         let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO chat_sessions (title, model) VALUES ('t', 'a/b')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            rows::<Option<String>>(&conn, "SELECT effort FROM chat_sessions"),
+            [None]
+        );
         conn.execute("UPDATE chat_sessions SET effort = 'xhigh'", [])
             .unwrap();
         assert!(
@@ -2400,28 +2298,18 @@ mod tests {
     }
 
     #[test]
-    fn migration_12_gives_earlier_sessions_the_default_reply_limit() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("director.db");
-        let conn = Connection::open(&path).unwrap();
-        for sql in &MIGRATIONS[..11] {
-            conn.execute_batch(sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 11).unwrap();
-        conn.execute_batch("INSERT INTO chat_sessions (title, model) VALUES ('t', 'a/b');")
-            .unwrap();
-        drop(conn);
-
-        let db = Db::open(&path).unwrap();
-
-        assert_eq!(
-            query::<String>(
-                &db,
-                "SELECT COALESCE(max_output_tokens, 'null') FROM chat_sessions"
-            ),
-            ["null"]
-        );
+    fn a_reply_limit_is_none_or_a_count_that_fits_32_bits() {
+        let db = Db::open_in_memory().unwrap();
         let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO chat_sessions (title, model) VALUES ('t', 'a/b')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            rows::<Option<i64>>(&conn, "SELECT max_output_tokens FROM chat_sessions"),
+            [None]
+        );
         let set =
             |tokens: i64| conn.execute("UPDATE chat_sessions SET max_output_tokens = ?1", [tokens]);
         assert!(set(64_000).is_ok());
@@ -2430,62 +2318,41 @@ mod tests {
     }
 
     #[test]
-    fn migration_13_adds_per_account_model_visibility_that_follows_the_account() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("director.db");
-        let conn = Connection::open(&path).unwrap();
-        for sql in &MIGRATIONS[..12] {
-            conn.execute_batch(sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 12).unwrap();
-        conn.execute_batch(
-            "INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');",
-        )
-        .unwrap();
-        drop(conn);
-
-        let db = Db::open(&path).unwrap();
-
-        assert_eq!(
-            query::<i64>(&db, "SELECT user_version FROM pragma_user_version"),
-            [SCHEMA_VERSION]
-        );
-        assert!(query::<i64>(&db, "SELECT user_id FROM model_visibility").is_empty());
+    fn model_visibility_and_pins_are_one_list_per_account_and_go_with_it() {
+        let db = Db::open_in_memory().unwrap();
         let conn = db.conn.lock().unwrap();
-        let save = |user: i64, rules: &str| {
+        for (table, column) in [("model_visibility", "rules"), ("model_pins", "pins")] {
             conn.execute(
-                "INSERT INTO model_visibility (user_id, rules) VALUES (?1, ?2)",
-                rusqlite::params![user, rules],
+                "INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x')",
+                [],
             )
-        };
-        assert!(save(1, "[]").is_ok());
-        // One row per account, a list and not anything else, and only for an account.
-        assert!(save(1, "[]").is_err());
-        assert!(
-            conn.execute("UPDATE model_visibility SET rules = '{}'", [])
-                .is_err()
-        );
-        assert!(
-            conn.execute("UPDATE model_visibility SET rules = 'nope'", [])
-                .is_err()
-        );
-        assert!(save(2, "[]").is_err());
-        conn.execute("DELETE FROM users", []).unwrap();
-        let left: i64 = conn
-            .query_row("SELECT count(*) FROM model_visibility", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(left, 0);
+            let save = |user: i64, list: &str| {
+                conn.execute(
+                    &format!("INSERT INTO {table} (user_id, {column}) VALUES (?1, ?2)"),
+                    rusqlite::params![user, list],
+                )
+            };
+            assert!(save(1, "[]").is_ok());
+            // One row per account, a list and not anything else, and only for an account.
+            assert!(save(1, "[]").is_err());
+            for bad in ["{}", "nope"] {
+                let update = format!("UPDATE {table} SET {column} = '{bad}'");
+                assert!(conn.execute(&update, []).is_err(), "{table} {bad}");
+            }
+            assert!(save(2, "[]").is_err());
+            conn.execute("DELETE FROM users", []).unwrap();
+            let left: i64 = conn
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(left, 0, "{table}");
+        }
     }
 
     #[test]
-    fn migration_14_adds_tool_durations() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("director.db");
-        let conn = Connection::open(&path).unwrap();
-        for sql in &MIGRATIONS[..13] {
-            conn.execute_batch(sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 13).unwrap();
+    fn only_a_tool_result_has_a_duration_within_range() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
         conn.execute_batch(
             "INSERT INTO chat_sessions (id, title, model) VALUES (1, 't', 'a/b');
              INSERT INTO chat_entries (session_id, kind, text) VALUES (1, 'user', 'hi');
@@ -2493,18 +2360,10 @@ mod tests {
                  VALUES (1, 'tool_result', '15', 'c', 'calculate', 0);",
         )
         .unwrap();
-        drop(conn);
-
-        let db = Db::open(&path).unwrap();
-
         assert_eq!(
-            query::<String>(
-                &db,
-                "SELECT COALESCE(duration_ms, 'null') FROM chat_entries ORDER BY id"
-            ),
-            ["null", "null"]
+            rows::<Option<i64>>(&conn, "SELECT duration_ms FROM chat_entries ORDER BY id"),
+            [None, None]
         );
-        let conn = db.conn.lock().unwrap();
         let set = |kind: &str, ms: i64| {
             conn.execute(
                 "UPDATE chat_entries SET duration_ms = ?2 WHERE kind = ?1",
@@ -2520,100 +2379,21 @@ mod tests {
     }
 
     #[test]
-    fn migration_15_adds_per_account_model_pins_that_follow_the_account() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("director.db");
-        let conn = Connection::open(&path).unwrap();
-        for sql in &MIGRATIONS[..14] {
-            conn.execute_batch(sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 14).unwrap();
-        conn.execute_batch(
-            "INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');",
+    fn a_chats_folders_are_a_json_array_and_start_empty() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO chat_sessions (id, title, model) VALUES (1, 't', 'a/b')",
+            [],
         )
         .unwrap();
-        drop(conn);
-
-        let db = Db::open(&path).unwrap();
-
         assert_eq!(
-            query::<i64>(&db, "SELECT user_version FROM pragma_user_version"),
-            [SCHEMA_VERSION]
+            rows::<String>(&conn, "SELECT folders FROM chat_sessions"),
+            ["[]"]
         );
-        assert!(query::<i64>(&db, "SELECT user_id FROM model_pins").is_empty());
-        let conn = db.conn.lock().unwrap();
-        let save = |user: i64, pins: &str| {
-            conn.execute(
-                "INSERT INTO model_pins (user_id, pins) VALUES (?1, ?2)",
-                rusqlite::params![user, pins],
-            )
-        };
-        assert!(save(1, "[]").is_ok());
-        // One row per account, a list and not anything else, and only for an account.
-        assert!(save(1, "[]").is_err());
-        assert!(
-            conn.execute("UPDATE model_pins SET pins = '{}'", [])
-                .is_err()
-        );
-        assert!(
-            conn.execute("UPDATE model_pins SET pins = 'nope'", [])
-                .is_err()
-        );
-        assert!(save(2, "[]").is_err());
-        conn.execute("DELETE FROM users", []).unwrap();
-        let left: i64 = conn
-            .query_row("SELECT count(*) FROM model_pins", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(left, 0);
-    }
-
-    /// Migration 16 (workspaces) runs here too, on the way to 17, which removes what it added:
-    /// a workspace's rules can no longer be seen on the latest schema.
-    #[test]
-    fn migration_17_gives_each_session_its_workspaces_folders_and_drops_workspaces() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("director.db");
-        let conn = Connection::open(&path).unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        for sql in &MIGRATIONS[..16] {
-            conn.execute_batch(sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 16).unwrap();
-        conn.execute_batch(
-            r#"INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');
-               INSERT INTO workspaces (id, user_id, name, dirs) VALUES
-                   (1, 1, 'W', '[{"path":"/a","writable":true},{"path":"/b","writable":false}]'),
-                   (2, 1, 'Unused', '[{"path":"/c","writable":true}]');
-               INSERT INTO chat_sessions (id, user_id, title, model, workspace_id) VALUES
-                   (1, 1, 'in W', 'a/b', 1),
-                   (2, 1, 'in none', 'a/b', NULL);"#,
-        )
-        .unwrap();
-        drop(conn);
-
-        let db = Db::open(&path).unwrap();
-
-        assert_eq!(
-            query::<i64>(&db, "SELECT user_version FROM pragma_user_version"),
-            [SCHEMA_VERSION]
-        );
-        assert_eq!(
-            query::<String>(&db, "SELECT folders FROM chat_sessions ORDER BY id"),
-            [r#"["/a","/b"]"#, "[]"]
-        );
-        assert!(
-            query::<String>(
-                &db,
-                "SELECT name FROM sqlite_master WHERE name LIKE '%workspace%'
-                 UNION ALL SELECT name FROM pragma_table_info('chat_sessions')
-                 WHERE name = 'workspace_id'"
-            )
-            .is_empty()
-        );
-        let conn = db.conn.lock().unwrap();
         let set = |folders: &str| {
             conn.execute(
-                "UPDATE chat_sessions SET folders = ?1 WHERE id = 2",
+                "UPDATE chat_sessions SET folders = ?1 WHERE id = 1",
                 [folders],
             )
         };
@@ -2621,46 +2401,21 @@ mod tests {
         assert!(set(r#"["/d"]"#).is_ok());
         assert!(set("{}").is_err());
         assert!(set("nope").is_err());
-        // A new session starts with none. (In its account's team, which migration 20 requires.)
-        conn.execute(
-            "INSERT INTO chat_sessions (id, user_id, team_id, title, model)
-             VALUES (3, 1, (SELECT id FROM teams), 't', 'a/b')",
-            [],
-        )
-        .unwrap();
-        let folders: String = conn
-            .query_row("SELECT folders FROM chat_sessions WHERE id = 3", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        assert_eq!(folders, "[]");
     }
 
     #[test]
-    fn migration_19_puts_earlier_sessions_on_this_computer_and_keeps_used_machines() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("director.db");
-        let conn = Connection::open(&path).unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        for sql in &MIGRATIONS[..18] {
-            conn.execute_batch(sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 18).unwrap();
+    fn a_machine_a_chat_is_on_cant_be_deleted_and_its_id_is_not_reused() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
         conn.execute_batch(
-            r#"INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');
-               INSERT INTO chat_sessions (id, user_id, title, model, folders) VALUES
-                   (1, 1, 'with folders', 'a/b', '["/a"]');"#,
+            "INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');
+             INSERT INTO chat_sessions (id, title, model) VALUES (1, 'with folders', 'a/b');",
         )
         .unwrap();
-        drop(conn);
-
-        let db = Db::open(&path).unwrap();
-
         assert_eq!(
-            query::<Option<i64>>(&db, "SELECT machine_id FROM chat_sessions"),
+            rows::<Option<i64>>(&conn, "SELECT machine_id FROM chat_sessions"),
             [None]
         );
-        let conn = db.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO machines (id, user_id, name, os, token_hash) VALUES (1, 1, 'L', 'linux', 'h')",
             [],
@@ -2689,15 +2444,9 @@ mod tests {
     }
 
     #[test]
-    fn migration_27_runs_earlier_chats_on_no_machine_and_ties_a_model_machine_to_its_provider() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("director.db");
-        let conn = Connection::open(&path).unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        for sql in &MIGRATIONS[..26] {
-            conn.execute_batch(sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 26).unwrap();
+    fn a_model_machine_needs_provider_machine_and_cant_be_deleted_under_a_chat() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
         conn.execute_batch(
             "INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');
              INSERT INTO chat_sessions (id, title, model) VALUES (1, 'earlier', 'a/b');
@@ -2705,15 +2454,10 @@ mod tests {
                  VALUES (1, 1, 'gufo', 'linux', 'h');",
         )
         .unwrap();
-        drop(conn);
-
-        let db = Db::open(&path).unwrap();
-
         assert_eq!(
-            query::<Option<i64>>(&db, "SELECT model_machine_id FROM chat_sessions"),
+            rows::<Option<i64>>(&conn, "SELECT model_machine_id FROM chat_sessions"),
             [None]
         );
-        let conn = db.conn.lock().unwrap();
         // Only a chat on provider `machine` names one.
         let on_gufo = "UPDATE chat_sessions SET model_machine_id = 1";
         assert!(conn.execute(on_gufo, []).is_err());
@@ -2903,29 +2647,18 @@ mod tests {
     }
 
     #[test]
-    fn migration_29_keeps_chats_plain_and_holds_agents_to_a_role_a_budget_and_one_foreman() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("director.db");
-        let conn = Connection::open(&path).unwrap();
-        for sql in &MIGRATIONS[..28] {
-            conn.execute_batch(sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 28).unwrap();
+    fn an_agent_has_a_role_and_a_budget_together_and_never_reserves_less_than_none() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
         conn.execute_batch(
-            "INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');
-             INSERT INTO users (id, email, name, password_hash) VALUES (2, 'b@x', 'B', 'x');
-             INSERT INTO orgs (id, name, personal_of, operator) VALUES (1, 'Personal', 1, 1);
-             INSERT INTO orgs (id, name, personal_of) VALUES (2, 'Personal', 2);
+            "INSERT INTO users (id, email, name, password_hash) VALUES
+                 (1, 'a@x', 'A', 'x'), (2, 'b@x', 'B', 'x');
+             INSERT INTO orgs (id, name, personal_of) VALUES (1, 'Personal', 1), (2, 'Personal', 2);
              INSERT INTO teams (id, org_id, name) VALUES (1, 1, 'Personal'), (2, 2, 'Personal');
              INSERT INTO chat_sessions (user_id, team_id, title, model) VALUES (1, 1, 'Old', 'a/b');",
         )
         .unwrap();
-        // Through migration 30, which hired agents need; migration 41 makes every chat nobody
-        // hired a foreman, as many per account as it likes.
-        for sql in &MIGRATIONS[28..30] {
-            conn.execute_batch(sql).unwrap();
-        }
-
+        // A chat with no role has no budget and nothing reserved.
         assert_eq!(
             conn.query_row(
                 "SELECT title || '|' || COALESCE(role, '-') || '|' || COALESCE(budget_nanos, '-')
@@ -2955,10 +2688,8 @@ mod tests {
             assert!(insert(1, role, budget).is_err(), "{role} {budget}");
         }
         insert(1, "'foreman'", "1").unwrap();
-        // A second foreman for the same account, but another account may have its own.
-        assert!(insert(1, "'foreman'", "2").is_err());
         insert(2, "'foreman'", "2").unwrap();
-        // Managers and workers, hired by the foreman (migration 30).
+        // Managers and workers, hired by the foreman.
         for role in ["manager", "worker"] {
             conn.execute(
                 &format!(
@@ -2978,42 +2709,20 @@ mod tests {
     }
 
     #[test]
-    fn migration_30_ties_each_hired_agent_to_its_parent_in_its_account_and_marks_senders() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("director.db");
-        let conn = Connection::open(&path).unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        for sql in &MIGRATIONS[..29] {
-            conn.execute_batch(sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 29).unwrap();
+    fn a_hired_agent_has_a_parent_in_its_account_and_goes_with_it() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
         conn.execute_batch(
-            "INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');
-             INSERT INTO users (id, email, name, password_hash) VALUES (2, 'b@x', 'B', 'x');
-             INSERT INTO orgs (id, name, personal_of, operator) VALUES (1, 'Personal', 1, 1);
-             INSERT INTO orgs (id, name, personal_of) VALUES (2, 'Personal', 2);
+            "INSERT INTO users (id, email, name, password_hash) VALUES
+                 (1, 'a@x', 'A', 'x'), (2, 'b@x', 'B', 'x');
+             INSERT INTO orgs (id, name, personal_of) VALUES (1, 'Personal', 1), (2, 'Personal', 2);
              INSERT INTO teams (id, org_id, name) VALUES (1, 1, 'Personal'), (2, 2, 'Personal');
-             INSERT INTO chat_sessions (id, user_id, team_id, title, model) VALUES (1, 1, 1, 'Old', 'a/b');
+             INSERT INTO chat_sessions (id, user_id, team_id, title, model)
+                 VALUES (1, 1, 1, 'Old', 'a/b');
              INSERT INTO chat_sessions (id, user_id, team_id, title, model, role, budget_nanos)
-                 VALUES (2, 1, 1, 'Foreman', 'a/b', 'foreman', 10);
-             INSERT INTO chat_entries (session_id, kind, text) VALUES (1, 'user', 'hi');
-             INSERT INTO chat_queue (session_id, text) VALUES (1, 'later');",
+                 VALUES (2, 1, 1, 'Foreman', 'a/b', 'foreman', 10);",
         )
         .unwrap();
-        drop(conn);
-
-        let db = Db::open(&path).unwrap();
-
-        assert_eq!(
-            query::<Option<i64>>(
-                &db,
-                "SELECT parent_id FROM chat_sessions UNION ALL
-                 SELECT from_session_id FROM chat_entries UNION ALL
-                 SELECT from_session_id FROM chat_queue"
-            ),
-            [None, None, None, None]
-        );
-        let conn = db.conn.lock().unwrap();
         let hire = |id: i64, user: i64, role: &str, parent: &str| {
             conn.execute(
                 &format!(
@@ -3046,69 +2755,51 @@ mod tests {
             [],
         )
         .unwrap();
-        // A sender that goes leaves its messages; a parent that goes takes its tree.
+        // A parent that goes takes its tree.
         conn.execute("DELETE FROM chat_sessions WHERE id = 2", [])
             .unwrap();
-        let left: Vec<i64> = conn
-            .prepare("SELECT id FROM chat_sessions ORDER BY id")
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert_eq!(left, [1]);
+        assert_eq!(
+            rows::<i64>(&conn, "SELECT id FROM chat_sessions ORDER BY id"),
+            [1]
+        );
     }
 
     #[test]
-    fn migration_31_pauses_only_agents_for_one_of_three_reasons() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("director.db");
-        let conn = Connection::open(&path).unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        for sql in &MIGRATIONS[..30] {
-            conn.execute_batch(sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 30).unwrap();
+    fn an_agent_pauses_for_one_of_three_reasons_and_never_runs_a_negative_count_unattended() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
         conn.execute_batch(
-            "INSERT INTO chat_sessions (id, title, model) VALUES (1, 'Old', 'a/b');
-             INSERT INTO chat_sessions (id, title, model, role, budget_nanos)
-                 VALUES (2, 'Foreman', 'a/b', 'foreman', 10);",
+            "INSERT INTO chat_sessions (id, title, model, role, budget_nanos)
+                 VALUES (1, 'Foreman', 'a/b', 'foreman', 10);
+             INSERT INTO chat_sessions (id, title, model) VALUES (2, 'Plain', 'a/b');",
         )
         .unwrap();
-        // Migration 31 alone: migration 41 makes the plain chat an agent.
-        conn.execute_batch(MIGRATIONS[30]).unwrap();
-
-        // Nothing is paused, and nothing has run unattended.
-        let rows: Vec<String> = conn
-            .prepare("SELECT ifnull(paused, 'none') || '|' || unattended_turns FROM chat_sessions")
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert_eq!(rows, ["none|0", "none|0"]);
+        // A new agent is not paused, and has run nothing unattended.
+        assert_eq!(
+            rows::<String>(
+                &conn,
+                "SELECT ifnull(paused, 'none') || '|' || unattended_turns FROM chat_sessions
+                 WHERE id = 1"
+            ),
+            ["none|0"]
+        );
         let set = |sql: &str| conn.execute(sql, []);
         for paused in ["stopped", "unattended", "budget"] {
             set(&format!(
-                "UPDATE chat_sessions SET paused = '{paused}' WHERE id = 2"
+                "UPDATE chat_sessions SET paused = '{paused}' WHERE id = 1"
             ))
             .unwrap();
         }
-        assert!(set("UPDATE chat_sessions SET paused = 'tired' WHERE id = 2").is_err());
-        assert!(set("UPDATE chat_sessions SET paused = 'stopped' WHERE id = 1").is_err());
-        assert!(set("UPDATE chat_sessions SET unattended_turns = -1 WHERE id = 2").is_err());
+        assert!(set("UPDATE chat_sessions SET paused = 'tired' WHERE id = 1").is_err());
+        // A chat with no role is no agent, so it never pauses.
+        assert!(set("UPDATE chat_sessions SET paused = 'stopped' WHERE id = 2").is_err());
+        assert!(set("UPDATE chat_sessions SET unattended_turns = -1 WHERE id = 1").is_err());
     }
 
     #[test]
-    fn migration_32_gives_earlier_machine_calls_their_chats_model_machine() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("director.db");
-        let conn = Connection::open(&path).unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        for sql in &MIGRATIONS[..31] {
-            conn.execute_batch(sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 31).unwrap();
+    fn a_call_names_a_machine_only_for_provider_machine_and_outlives_it() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
         conn.execute_batch(
             "INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');
              INSERT INTO machines (id, user_id, name, os, token_hash)
@@ -3116,25 +2807,13 @@ mod tests {
              INSERT INTO chat_sessions (id, title, model, provider, model_machine_id)
                  VALUES (1, 'on gufo', 'qwen3:8b', 'machine', 1),
                         (2, 'elsewhere', 'a/b', 'openrouter', NULL);
-             INSERT INTO chat_entries (session_id, kind, text, model, tool_calls, provider) VALUES
-                 (1, 'user', 'hi', NULL, NULL, NULL),
-                 (1, 'assistant', NULL, 'qwen3:8b', '[]', 'machine'),
-                 (2, 'assistant', NULL, 'a/b', '[]', 'openrouter');",
+             INSERT INTO chat_entries
+                     (session_id, kind, text, model, tool_calls, provider, model_machine_id) VALUES
+                 (1, 'user', 'hi', NULL, NULL, NULL, NULL),
+                 (1, 'assistant', NULL, 'qwen3:8b', '[]', 'machine', 1),
+                 (2, 'assistant', NULL, 'a/b', '[]', 'openrouter', NULL);",
         )
         .unwrap();
-        drop(conn);
-
-        let db = Db::open(&path).unwrap();
-
-        assert_eq!(
-            query::<String>(
-                &db,
-                "SELECT kind || '|' || ifnull(model_machine_id, 'none') FROM chat_entries
-                 ORDER BY id"
-            ),
-            ["user|none", "assistant|1", "assistant|none"]
-        );
-        let conn = db.conn.lock().unwrap();
         // Only a call to provider `machine` names one.
         assert!(
             conn.execute(
@@ -3148,14 +2827,13 @@ mod tests {
             .unwrap();
         conn.execute("DELETE FROM machines WHERE id = 1", [])
             .unwrap();
-        let left: Vec<Option<i64>> = conn
-            .prepare("SELECT model_machine_id FROM chat_entries WHERE provider = 'machine'")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert_eq!(left, [None]);
+        assert_eq!(
+            rows::<Option<i64>>(
+                &conn,
+                "SELECT model_machine_id FROM chat_entries WHERE provider = 'machine'"
+            ),
+            [None]
+        );
     }
 
     #[test]
@@ -3234,73 +2912,23 @@ mod tests {
     }
 
     #[test]
-    fn migration_20_gives_each_account_a_team_and_the_first_one_the_keys_and_projects() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("director.db");
-        version_19_database(
-            &path,
+    fn a_team_owns_its_keys_and_projects_and_an_accounts_chat_needs_one() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        conn.execute_batch(
             "INSERT INTO users (id, email, name, password_hash) VALUES
                  (1, 'a@x', 'A', 'x'), (2, 'b@x', 'B', 'x');
-             INSERT INTO chat_sessions (id, user_id, title, model) VALUES
-                 (1, 1, 'ann', 'a/b'), (2, 2, 'bob', 'a/b'), (3, NULL, 'before accounts', 'a/b');
-             INSERT INTO projects (name) VALUES ('alpha'), ('beta');
-             INSERT INTO provider_keys (name, sealed) VALUES ('OPENROUTER_API_KEY', x'0102');",
-        );
-
-        let db = Db::open(&path).unwrap();
-
-        assert_eq!(
-            query::<i64>(&db, "SELECT user_version FROM pragma_user_version"),
-            [SCHEMA_VERSION]
-        );
-        // Each account owns its personal org and is in its one team; the first is the operator.
-        assert_eq!(
-            query::<String>(
-                &db,
-                "SELECT o.name || '|' || o.personal_of || '|' || o.operator || '|' || m.role
-                        || '|' || t.name || '|' || tm.user_id
-                 FROM orgs o
-                 JOIN org_members m ON m.org_id = o.id
-                 JOIN teams t ON t.org_id = o.id
-                 JOIN team_members tm ON tm.team_id = t.id
-                 ORDER BY o.id"
-            ),
-            [
-                "Personal|1|1|owner|Personal|1",
-                "Personal|2|0|owner|Personal|2"
-            ]
-        );
-        let team_of = |user: i64| -> i64 {
-            query(
-                &db,
-                &format!(
-                    "SELECT t.id FROM teams t JOIN orgs o ON o.id = t.org_id
-                     WHERE o.personal_of = {user}"
-                ),
-            )[0]
-        };
-        let (first, second) = (team_of(1), team_of(2));
-        // Each chat is in its account's team; the one nobody owns waits for the first sign-up.
-        assert_eq!(
-            query::<Option<i64>>(&db, "SELECT team_id FROM chat_sessions ORDER BY id"),
-            [Some(first), Some(second), None]
-        );
-        // Keys and projects were the only account's: they go to the first account's team, and
-        // the key keeps its sealed bytes.
-        assert_eq!(
-            query::<i64>(&db, "SELECT team_id FROM projects ORDER BY id"),
-            [first, first]
-        );
-        assert_eq!(
-            query::<String>(
-                &db,
-                "SELECT team_id || '|' || name || '|' || hex(sealed) FROM provider_keys"
-            ),
-            [format!("{first}|OPENROUTER_API_KEY|0102")]
-        );
-        assert!(query::<String>(&db, "SELECT \"table\" FROM pragma_foreign_key_check").is_empty());
-
-        let conn = db.conn.lock().unwrap();
+             INSERT INTO orgs (id, name, personal_of, operator) VALUES
+                 (1, 'Personal', 1, 1), (2, 'Personal', 2, 0);
+             INSERT INTO teams (id, org_id, name) VALUES (1, 1, 'Personal'), (2, 2, 'Personal');
+             INSERT INTO chat_sessions (id, user_id, team_id, title, model) VALUES
+                 (1, 1, 1, 'ann', 'a/b'), (2, 2, 2, 'bob', 'a/b');
+             INSERT INTO projects (name, team_id) VALUES ('alpha', 1), ('beta', 1);
+             INSERT INTO provider_keys (team_id, name, sealed)
+                 VALUES (1, 'OPENROUTER_API_KEY', x'0102');",
+        )
+        .unwrap();
+        let (first, second) = (1_i64, 2_i64);
         // One key per team and slot, and another team may have its own.
         let save = |team: i64| {
             conn.execute(
@@ -3383,77 +3011,26 @@ mod tests {
         );
     }
 
-    /// Every `chat_entries` column as of version 23, one JSON array per row, in id order; and
-    /// each session's head.
-    const ENTRY_ROWS: &str = "SELECT json_array(id, session_id, kind, text, tool_calls,
-            reasoning_details, tool_call_id, tool_name, is_error, model, cost_nanos,
-            prompt_tokens, completion_tokens, created_at, cached_tokens, cache_write_tokens,
-            provider, parent_id, thinking, duration_ms, team_id, review_id)
-        FROM chat_entries ORDER BY id";
+    /// Each session's head.
     const HEADS: &str = "SELECT id || ':' || ifnull(head_id, '-') FROM chat_sessions ORDER BY id";
 
     #[test]
-    fn migration_24_rebuilds_the_transcript_table_keeping_every_row_and_head() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("director.db");
-        let conn = Connection::open(&path).unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        for sql in &MIGRATIONS[..23] {
-            conn.execute_batch(sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 23).unwrap();
-        // Every kind, every column set somewhere, two branches in session 1 with the older one
-        // on screen, and a session 3 with no entries.
+    fn the_transcript_table_takes_only_well_formed_entries_and_its_head_follows() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        // Two sessions with entries, and a session 3 with none.
         conn.execute_batch(
-            r#"INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');
-            INSERT INTO orgs (id, name, personal_of, operator) VALUES (1, 'Personal', 1, 1);
-            INSERT INTO teams (id, org_id, name) VALUES (1, 1, 'Personal');
-            INSERT INTO chat_sessions (id, user_id, team_id, title, model) VALUES
-                (1, 1, 1, 'one', 'a/b'), (2, 1, 1, 'two', 'a/b'), (3, 1, 1, 'three', 'a/b');
-            INSERT INTO tool_reviews (id, session_id, call_id, tool_name, arguments, team_id,
-                                      stage, verdict, reason, ms)
-                VALUES (1, 1, 'c1', 'shell', '{}', 1, 'rule', 'allow', 'fine', 3);
+            r#"INSERT INTO chat_sessions (id, title, model) VALUES
+                (1, 'one', 'a/b'), (2, 'two', 'a/b'), (3, 'three', 'a/b');
             INSERT INTO chat_entries (id, session_id, kind, text) VALUES (1, 1, 'user', 'q');
-            INSERT INTO chat_entries (id, session_id, kind, tool_calls, reasoning_details, model,
-                    cost_nanos, prompt_tokens, completion_tokens, cached_tokens,
-                    cache_write_tokens, provider, parent_id, thinking, team_id)
-                VALUES (2, 1, 'assistant', '[{"id":"c1"}]', '[]', 'a/b', 5, 10, 2, 4, 1,
-                        'openrouter', 1, 'hmm', 1);
-            INSERT INTO chat_entries (id, session_id, kind, text, tool_call_id, tool_name,
-                    is_error, duration_ms, parent_id, review_id)
-                VALUES (3, 1, 'tool_result', 'ok', 'c1', 'shell', 0, 12, 2, 1);
-            INSERT INTO chat_entries (id, session_id, kind, text, parent_id)
-                VALUES (4, 1, 'notice', 'n', 3);
-            INSERT INTO chat_entries (id, session_id, kind, text) VALUES (5, 1, 'user', 'q, again');
-            INSERT INTO chat_entries (id, session_id, kind, text) VALUES (6, 2, 'user', 'other');
-            UPDATE chat_sessions SET head_id = 4 WHERE id = 1;"#,
+            INSERT INTO chat_entries (id, session_id, kind, text) VALUES (3, 1, 'user', 'q, again');
+            INSERT INTO chat_entries (id, session_id, kind, text) VALUES (6, 2, 'user', 'other');"#,
         )
         .unwrap();
-        let rows = |conn: &Connection, sql: &str| -> Vec<String> {
-            conn.prepare(sql)
-                .unwrap()
-                .query_map([], |r| r.get(0))
-                .unwrap()
-                .collect::<Result<_, _>>()
-                .unwrap()
-        };
-        let (entries, heads) = (rows(&conn, ENTRY_ROWS), rows(&conn, HEADS));
-        assert_eq!(entries.len(), 6);
-        assert_eq!(heads, ["1:4", "2:6", "3:-"]);
-        drop(conn);
-
-        let db = Db::open(&path).unwrap();
-
+        assert_eq!(rows::<String>(&conn, HEADS), ["1:3", "2:6", "3:-"]);
         assert_eq!(
-            query::<i64>(&db, "SELECT user_version FROM pragma_user_version"),
-            [SCHEMA_VERSION]
-        );
-        assert_eq!(query::<String>(&db, ENTRY_ROWS), entries);
-        assert_eq!(query::<String>(&db, HEADS), heads);
-        assert!(query::<String>(&db, "SELECT \"table\" FROM pragma_foreign_key_check").is_empty());
-        assert_eq!(
-            query::<String>(
-                &db,
+            rows::<String>(
+                &conn,
                 "SELECT name FROM sqlite_master WHERE tbl_name = 'chat_entries' AND type <> 'table'
                  ORDER BY name"
             ),
@@ -3471,14 +3048,13 @@ mod tests {
                 "chat_entries_stored_update"
             ]
         );
-        // The rename pointed the table's references to itself at its new name.
-        let sql = query::<String>(
-            &db,
+        // The table's references to itself name it, not a table it was rebuilt from.
+        let sql = rows::<String>(
+            &conn,
             "SELECT sql FROM sqlite_master WHERE name = 'chat_entries'",
         );
         assert!(!sql[0].contains("chat_entries_new"), "{}", sql[0]);
 
-        let conn = db.conn.lock().unwrap();
         let insert = |sql: &str| conn.execute(sql, []);
         let good = [
             "INSERT INTO chat_entries (session_id, kind, text, context_json)
@@ -3486,8 +3062,8 @@ mod tests {
             "INSERT INTO chat_entries (session_id, kind, text, context_json, parent_id)
                  VALUES (2, 'context', 'Date: ...', '{}', 6)",
             "INSERT INTO chat_entries (session_id, kind, text, model, first_kept_id,
-                                       tokens_before, cost_nanos, prompt_tokens, team_id)
-                 VALUES (1, 'compaction', 'Summary', 'a/b', 3, 120000, 9, 50000, 1)",
+                                       tokens_before, cost_nanos, prompt_tokens)
+                 VALUES (1, 'compaction', 'Summary', 'a/b', 3, 120000, 9, 50000)",
         ];
         for sql in good {
             insert(sql).unwrap_or_else(|err| panic!("{sql}: {err}"));
@@ -3511,14 +3087,14 @@ mod tests {
             "INSERT INTO chat_entries (session_id, kind, text, model, first_kept_id,
                                        tokens_before, tool_calls)
                  VALUES (1, 'compaction', 'S', 'a/b', 3, 1, '[]')",
-            // The new columns belong to their kinds only.
+            // The columns belong to their kinds only.
             "INSERT INTO chat_entries (session_id, kind, text, context_json)
                  VALUES (1, 'notice', 'n', '{}')",
             "INSERT INTO chat_entries (session_id, kind, text, tokens_before)
                  VALUES (1, 'user', 'q', 5)",
             "INSERT INTO chat_entries (session_id, kind, text, first_kept_id)
                  VALUES (1, 'user', 'q', 1)",
-            // References still hold: to an entry that exists, and to itself under its new name.
+            // References hold: to an entry that exists.
             "INSERT INTO chat_entries (session_id, kind, text, model, first_kept_id,
                                        tokens_before)
                  VALUES (1, 'compaction', 'S', 'a/b', 999, 1)",
@@ -3528,75 +3104,36 @@ mod tests {
         for sql in bad {
             assert!(insert(sql).is_err(), "accepted: {sql}");
         }
-        // Each new entry still became its session's head.
-        drop(conn);
-        assert_eq!(query::<String>(&db, HEADS), ["1:9", "2:8", "3:-"]);
+        // Each new entry became its session's head.
+        assert_eq!(rows::<String>(&conn, HEADS), ["1:9", "2:8", "3:-"]);
     }
 
     #[test]
-    fn migration_41_makes_every_chat_nobody_hired_a_directors_with_the_default_allowance() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("director.db");
-        let conn = Connection::open(&path).unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        for sql in &MIGRATIONS[..40] {
-            conn.execute_batch(sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 40).unwrap();
-        // Ann has a Director; Bob only a plain chat.
+    fn an_account_has_many_directors_and_one_checked_row_of_settings_that_goes_with_it() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
         conn.execute_batch(
-            r#"INSERT INTO users (id, email, name, password_hash)
-                 VALUES (1, 'a@x', 'Ann', 'x'), (2, 'b@x', 'Bob', 'x');
+            "INSERT INTO users (id, email, name, password_hash) VALUES
+                 (1, 'a@x', 'A', 'x'), (2, 'b@x', 'B', 'x');
              INSERT INTO orgs (id, name, personal_of) VALUES (1, 'Personal', 1), (2, 'Personal', 2);
              INSERT INTO teams (id, org_id, name) VALUES (1, 1, 'Personal'), (2, 2, 'Personal');
-             INSERT INTO chat_sessions (id, user_id, team_id, title, model, tool_policies)
-                 VALUES (1, 1, 1, 'Plain', 'a/b', '{"shell_run":"allow"}');
-             INSERT INTO chat_sessions
-                     (id, user_id, team_id, title, model, role, budget_nanos, paused,
-                      hidden_toolsets, tool_policies)
-                 VALUES (2, 1, 1, 'Director', 'a/b', 'foreman', 20000000000, 'budget',
-                         '["files"]', '{"files_write":"ask"}');
-             INSERT INTO chat_sessions
-                     (id, user_id, team_id, title, model, role, budget_nanos, parent_id)
-                 VALUES (3, 1, 1, 'Worker', 'a/b', 'worker', 300000000, 2);
-             INSERT INTO chat_sessions (id, user_id, team_id, title, model)
-                 VALUES (4, 2, 2, 'Bob', 'a/b');"#,
+             INSERT INTO chat_sessions (id, user_id, team_id, title, model, role, budget_nanos)
+                 VALUES (1, 1, 1, 'Director', 'a/b', 'foreman', 1);
+             INSERT INTO director_settings (user_id) VALUES (1);",
         )
         .unwrap();
-        drop(conn);
-
-        let db = Db::open(&path).unwrap();
-
-        // A pause stays: the user's next message lifts it, as before.
+        // A new row has the default allowance and no hidden tools or policies.
         assert_eq!(
-            query::<String>(
-                &db,
-                "SELECT role || '|' || budget_nanos || '|' || ifnull(paused, '-')
-                 FROM chat_sessions ORDER BY id"
-            ),
-            [
-                format!("foreman|{}|-", crate::director::DEFAULT_ALLOWANCE_NANOS),
-                format!(
-                    "foreman|{}|budget",
-                    crate::director::DEFAULT_ALLOWANCE_NANOS
-                ),
-                "worker|300000000|-".to_owned(),
-                format!("foreman|{}|-", crate::director::DEFAULT_ALLOWANCE_NANOS),
-            ]
-        );
-        // The Director's tool settings are its old chat's; without one, there's no row.
-        assert_eq!(
-            query::<String>(
-                &db,
+            rows::<String>(
+                &conn,
                 "SELECT user_id || '|' || allowance_nanos || '|' || hidden_toolsets || '|'
                         || tool_policies FROM director_settings"
             ),
             [format!(
-                r#"1|{}|["files"]|{{"files_write":"ask"}}"#,
+                "1|{}|[]|{{}}",
                 crate::director::DEFAULT_ALLOWANCE_NANOS
             )]
         );
-        let conn = db.conn.lock().unwrap();
         let insert = |sql: &str| conn.execute(sql, []);
         // An account may start as many as it likes.
         insert(
@@ -3616,7 +3153,6 @@ mod tests {
             assert!(insert(bad).is_err(), "accepted: {bad}");
         }
         // An account's settings go with it.
-        insert("DELETE FROM chat_sessions WHERE user_id = 2").unwrap();
         insert("DELETE FROM users WHERE id = 2").unwrap();
         assert_eq!(
             conn.query_row(
@@ -3849,25 +3385,17 @@ mod tests {
     }
 
     #[test]
-    fn migration_51_gives_every_account_the_default_context_limits_and_checks_their_ranges() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("director.db");
-        let conn = Connection::open(&path).unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        for sql in &MIGRATIONS[..50] {
-            conn.execute_batch(sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 50).unwrap();
-        conn.execute_batch(
-            "INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');
-             INSERT INTO director_settings (user_id, unattended_turns) VALUES (1, 20);
-             INSERT INTO chat_sessions (id, title, model) VALUES (1, 'Chat', 'a/b');
-             INSERT INTO chat_entries (id, session_id, kind, text) VALUES (1, 1, 'user', 'hi');",
-        )
+    fn context_limits_start_at_their_defaults_and_hold_their_ranges() {
+        let db = Db::open_in_memory().unwrap();
+        db.call_now(|conn| {
+            conn.execute_batch(
+                "INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');
+                 INSERT INTO director_settings (user_id) VALUES (1);
+                 INSERT INTO chat_sessions (id, title, model) VALUES (1, 'Chat', 'a/b');
+                 INSERT INTO chat_entries (id, session_id, kind, text) VALUES (1, 1, 'user', 'hi');",
+            )
+        })
         .unwrap();
-        drop(conn);
-
-        let db = Db::open(&path).unwrap();
         assert_eq!(
             query::<String>(
                 &db,
@@ -3875,7 +3403,7 @@ mod tests {
                         || context_warn_percent || ' ' || context_warn_every_percent || ' '
                         || context_compact_percent FROM director_settings"
             ),
-            ["20 300000 50 10 75"]
+            ["100 300000 50 10 75"]
         );
         // Each range's edges hold and the values just outside them don't, and only a tool
         // result carries a level.
@@ -3905,29 +3433,18 @@ mod tests {
     }
 
     #[test]
-    fn migration_52_compacts_every_account_from_the_cache_until_it_picks_the_fast_tier() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("director.db");
-        let conn = Connection::open(&path).unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        for sql in &MIGRATIONS[..51] {
-            conn.execute_batch(sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 51).unwrap();
-        conn.execute_batch(
-            "INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');
-             INSERT INTO director_settings (user_id, context_warn_percent) VALUES (1, 60);",
-        )
+    fn compaction_is_fast_or_cached_and_starts_cached() {
+        let db = Db::open_in_memory().unwrap();
+        db.call_now(|conn| {
+            conn.execute_batch(
+                "INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');
+                 INSERT INTO director_settings (user_id) VALUES (1);",
+            )
+        })
         .unwrap();
-        drop(conn);
-
-        let db = Db::open(&path).unwrap();
         assert_eq!(
-            query::<String>(
-                &db,
-                "SELECT context_warn_percent || ' ' || compaction FROM director_settings"
-            ),
-            ["60 cached"]
+            query::<String>(&db, "SELECT compaction FROM director_settings"),
+            ["cached"]
         );
         let set = |to: &str| {
             db.call_now(|conn| {
@@ -4007,77 +3524,21 @@ mod tests {
         .unwrap();
     }
 
-    /// What `sqlite_master` holds for `table` (itself, its indexes and its triggers), each as
-    /// "type name: sql" without whitespace or double quotes, so a rebuild compares with what it
-    /// replaced whatever its layout.
-    fn schema_of(conn: &Connection, table: &str) -> Vec<String> {
-        conn.prepare(
-            "SELECT type || ' ' || name, sql FROM sqlite_master
-             WHERE tbl_name = ?1 AND sql IS NOT NULL ORDER BY type, name",
-        )
-        .unwrap()
-        .query_map([table], |row| {
-            let sql: String = row.get(1)?;
-            let sql: String = sql
-                .chars()
-                .filter(|c| !c.is_whitespace() && *c != '"')
-                .collect();
-            Ok(format!("{}: {sql}", row.get::<_, String>(0)?))
-        })
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap()
-    }
-
-    /// Every table's row count, by name.
-    fn row_counts(conn: &Connection) -> Vec<(String, i64)> {
-        let tables: Vec<String> = conn
-            .prepare(
-                "SELECT name FROM sqlite_master
-                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
-            )
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        tables
-            .into_iter()
-            .map(|table| {
-                let count = conn
-                    .query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |row| {
-                        row.get(0)
-                    })
-                    .unwrap();
-                (table, count)
-            })
-            .collect()
-    }
-
-    /// Migration 57 rebuilds `chat_sessions` with the new role rule and nothing else changed: every
-    /// row of every table stays, the references hold (and still cascade), and the columns,
-    /// indexes and triggers are as they were, the one CHECK aside. Migration 58 then makes a chat
-    /// with the Director that has folders its project's manager.
+    /// A manager is at the top or hired, the Director only at the top, a worker only hired; deleting
+    /// a chat takes what refers to it, and its account's count.
     #[test]
-    fn migrations_57_and_58_make_a_chat_with_folders_a_manager_and_keep_everything_else() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("director.db");
-        let conn = Connection::open(&path).unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        for sql in &MIGRATIONS[..56] {
-            conn.execute_batch(sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 56).unwrap();
+    fn a_chats_role_follows_the_hiring_rule_and_its_delete_takes_what_refers_to_it() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
         conn.execute_batch(
             r#"INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');
                INSERT INTO orgs (id, name, personal_of) VALUES (1, 'P', 1);
                INSERT INTO teams (id, org_id, name) VALUES (1, 1, 'P');
                INSERT INTO chat_sessions (id, user_id, team_id, title, model, role, budget_nanos,
                                           parent_id, folders, starred_at)
-                   VALUES (1, 1, 1, 'Project', 'a/b', 'foreman', 1, NULL, '["/w"]', 'x'),
+                   VALUES (1, 1, 1, 'Project', 'a/b', 'manager', 1, NULL, '["/w"]', 'x'),
                           (2, 1, 1, 'Hire', 'a/b', 'worker', 1, 1, '[]', NULL),
-                          (3, 1, 1, 'Talk', 'a/b', 'foreman', 1, NULL, '[]', NULL),
-                          (4, NULL, NULL, 'Earlier', 'a/b', NULL, NULL, NULL, '[]', NULL);
+                          (3, 1, 1, 'Talk', 'a/b', 'foreman', 1, NULL, '[]', NULL);
                INSERT INTO chat_entries (id, session_id, kind, text)
                    VALUES (1, 1, 'user', 'Fix it'), (2, 2, 'user', 'Brief');
                INSERT INTO chat_entries (id, session_id, kind, text, from_session_id)
@@ -4087,7 +3548,6 @@ mod tests {
                    VALUES (2, 'x', 'Check', 'x');"#,
         )
         .unwrap();
-        let (before, counts) = (schema_of(&conn, "chat_sessions"), row_counts(&conn));
         let bytes = |conn: &Connection| -> (i64, i64) {
             conn.query_row(
                 "SELECT chat_bytes, (SELECT SUM(stored_bytes) FROM chat_sessions WHERE user_id = 1)
@@ -4099,121 +3559,45 @@ mod tests {
         };
         let stored = bytes(&conn);
         assert!(stored.0 > 0 && stored.0 == stored.1, "{stored:?}");
-        drop(conn);
+        assert!(rows::<String>(&conn, "SELECT \"table\" FROM pragma_foreign_key_check").is_empty());
+        assert_eq!(rows::<String>(&conn, "PRAGMA integrity_check"), ["ok"]);
 
-        let db = Db::open(&path).unwrap();
-        db.call_now(|conn| {
-            // Later migrations add tables (62: files); every table that was there keeps its rows.
-            let kept: Vec<(String, i64)> = row_counts(conn)
-                .into_iter()
-                .filter(|(table, _)| counts.iter().any(|(had, _)| had == table))
-                .collect();
-            assert_eq!(kept, counts);
-            assert_eq!(bytes(conn), stored);
-            let broken: Vec<String> = conn
-                .prepare("PRAGMA foreign_key_check")?
-                .query_map([], |row| row.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            assert!(broken.is_empty(), "{broken:?}");
-            let integrity: String =
-                conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
-            assert_eq!(integrity, "ok");
-            let on: bool = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
-            assert!(on, "foreign keys are on again");
+        let insert = |id: i64, role: &str, parent: Option<i64>| {
+            conn.execute(
+                "INSERT INTO chat_sessions (id, user_id, team_id, title, model, role,
+                                            budget_nanos, parent_id)
+                 VALUES (?1, 1, 1, 't', 'a/b', ?2, 1, ?3)",
+                rusqlite::params![id, role, parent],
+            )
+        };
+        assert!(insert(10, "manager", None).is_ok());
+        assert!(insert(11, "manager", Some(10)).is_ok());
+        assert!(insert(12, "foreman", Some(10)).is_err());
+        assert!(insert(13, "worker", None).is_err());
+        assert!(insert(14, "worker", Some(10)).is_ok());
 
-            let strip = |sql: &str| -> String { sql.split_whitespace().collect() };
-            let rule = strip("CHECK ((parent_id IS NULL) = (role IS NULL OR role = 'foreman'))");
-            let new_rule = strip(
-                "CHECK (CASE role WHEN 'manager' THEN 1 WHEN 'worker' THEN parent_id IS NOT NULL
-                        ELSE parent_id IS NULL END)",
-            );
-            // Migration 60, which runs after, lifts the archived rule (its own test is below), and
-            // migrations 61, 66 and 67 add the `tasks`, `notified` and `schedule_id` columns to
-            // the end of the table's SQL; 67 adds an index too.
-            let archived =
-                strip("archived_at TEXT CHECK (archived_at IS NULL OR parent_id IS NULL),");
-            let end = "parent_idISNULL)))STRICT";
-            let tasks = "parent_idISNULL)),tasksTEXTCHECK(tasksISNULLOR(json_valid(tasks)\
-                         ANDjson_type(tasks)='array')),notifiedTEXT,\
-                         schedule_idINTEGERREFERENCESschedules(id)ONDELETESETNULL)STRICT";
-            let mut expected: Vec<String> = before
-                .iter()
-                .map(|entry| {
-                    entry
-                        .replace(&rule, &new_rule)
-                        .replace(&archived, "archived_atTEXT,")
-                        .replace(end, tasks)
-                })
-                .collect();
-            expected.push(
-                "index chat_sessions_by_schedule: CREATEINDEXchat_sessions_by_scheduleON\
-                 chat_sessions(schedule_id)WHEREschedule_idISNOTNULL"
-                    .to_owned(),
-            );
-            expected.sort();
-            assert_ne!(expected, before, "the old rule was found");
-            assert_eq!(schema_of(conn, "chat_sessions"), expected);
-            let roles: Vec<(i64, Option<String>)> = conn
-                .prepare("SELECT id, role FROM chat_sessions ORDER BY id")?
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
-            let role = |role: &str| Some(role.to_owned());
-            assert_eq!(
-                roles,
-                [
-                    (1, role("manager")),
-                    (2, role("worker")),
-                    (3, role("foreman")),
-                    (4, None)
-                ]
-            );
-
-            // The rule: a manager at the top or hired; the Director only at the top; a worker
-            // only hired.
-            let insert = |id: i64, role: &str, parent: Option<i64>| {
-                conn.execute(
-                    "INSERT INTO chat_sessions (id, user_id, team_id, title, model, role,
-                                                budget_nanos, parent_id)
-                     VALUES (?1, 1, 1, 't', 'a/b', ?2, 1, ?3)",
-                    rusqlite::params![id, role, parent],
-                )
-            };
-            assert!(insert(10, "manager", None).is_ok());
-            assert!(insert(11, "manager", Some(10)).is_ok());
-            assert!(insert(12, "foreman", Some(10)).is_err());
-            assert!(insert(13, "worker", None).is_err());
-            assert!(insert(14, "worker", Some(10)).is_ok());
-
-            // Deleting a chat still takes what refers to it, and its account's count.
-            conn.execute("DELETE FROM chat_sessions WHERE id = 1", [])?;
-            let left: i64 = conn.query_row(
+        // Deleting a chat still takes what refers to it, and its account's count.
+        conn.execute("DELETE FROM chat_sessions WHERE id = 1", [])
+            .unwrap();
+        let left: i64 = conn
+            .query_row(
                 "SELECT (SELECT COUNT(*) FROM chat_entries) + (SELECT COUNT(*) FROM chat_queue)
                         + (SELECT COUNT(*) FROM chat_timers)
                         + (SELECT COUNT(*) FROM chat_sessions WHERE id IN (1, 2))",
                 [],
                 |row| row.get(0),
-            )?;
-            assert_eq!(left, 0);
-            let (counted, held) = bytes(conn);
-            assert_eq!(counted, held);
-            Ok(())
-        })
-        .unwrap();
+            )
+            .unwrap();
+        assert_eq!(left, 0);
+        let (counted, held) = bytes(&conn);
+        assert_eq!(counted, held);
     }
 
-    /// Migration 60 rebuilds `chat_sessions` so a hire may be archived, as 57 rebuilt it: every row
-    /// of every table stays, the references hold (and still cascade), and the columns, indexes and
-    /// triggers are as they were, the one CHECK aside. A hire still can't be starred or on Autopilot.
+    /// A hire may be archived; it may not be starred, nor on Autopilot.
     #[test]
-    fn migration_60_lets_a_hire_be_archived_and_keeps_everything_else() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("director.db");
-        let mut conn = Connection::open(&path).unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        for sql in &MIGRATIONS[..59] {
-            conn.execute_batch(sql).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 59).unwrap();
+    fn a_hire_may_be_archived_but_not_starred_nor_on_autopilot() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
         conn.execute_batch(
             r#"INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'x');
                INSERT INTO orgs (id, name, personal_of) VALUES (1, 'P', 1);
@@ -4230,7 +3614,6 @@ mod tests {
                    VALUES (2, 'x', 'Check', 'x');"#,
         )
         .unwrap();
-        let (before, counts) = (schema_of(&conn, "chat_sessions"), row_counts(&conn));
         let bytes = |conn: &Connection| -> (i64, i64) {
             conn.query_row(
                 "SELECT chat_bytes, (SELECT SUM(stored_bytes) FROM chat_sessions WHERE user_id = 1)
@@ -4242,56 +3625,6 @@ mod tests {
         };
         let stored = bytes(&conn);
         assert!(stored.0 > 0 && stored.0 == stored.1, "{stored:?}");
-        // As `migrate` runs it: foreign keys off, and checked before the commit.
-        conn.pragma_update(None, "foreign_keys", false).unwrap();
-        let tx = conn.transaction().unwrap();
-        tx.execute_batch(MIGRATIONS[59]).unwrap();
-        tx.pragma_update(None, "user_version", 60).unwrap();
-        let broken: Vec<String> = tx
-            .prepare("PRAGMA foreign_key_check")
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert!(broken.is_empty(), "{broken:?}");
-        tx.commit().unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-
-        assert_eq!(row_counts(&conn), counts);
-        assert_eq!(bytes(&conn), stored);
-        let integrity: String = conn
-            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(integrity, "ok");
-        let strip = |sql: &str| -> String { sql.split_whitespace().collect() };
-        let rule = strip("archived_at TEXT CHECK (archived_at IS NULL OR parent_id IS NULL),");
-        let expected: Vec<String> = before
-            .iter()
-            .map(|entry| entry.replace(&rule, "archived_atTEXT,"))
-            .collect();
-        assert_ne!(expected, before, "the old rule was found");
-        assert_eq!(schema_of(&conn, "chat_sessions"), expected);
-        // The rows kept their marks, the starred and archived chat's included.
-        let marks: Vec<(i64, Option<String>, Option<String>, i64)> = conn
-            .prepare("SELECT id, starred_at, archived_at, autopilot FROM chat_sessions ORDER BY id")
-            .unwrap()
-            .query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert_eq!(
-            marks,
-            [
-                (1, Some("x".into()), Some("y".into()), 1),
-                (2, None, None, 0),
-                (3, None, None, 0)
-            ]
-        );
-
-        // A hire may be archived; it may not be starred, nor on Autopilot.
         let set = |column: &str, to: &str| {
             conn.execute(
                 &format!("UPDATE chat_sessions SET {column} = {to} WHERE id = 2"),
