@@ -927,17 +927,30 @@ mod tests {
         assert_eq!(watched.streams_open(), 2);
         assert_eq!(watched.turns_now(), (1, 0));
 
+        let mut asked = std::time::Instant::now();
         stop.send(()).unwrap();
         // A kept-open connection is answered while the turns stop, and ended by the first answer
-        // after the stop work.
+        // after the stop work. A client that asks more than `SETTLE` after the stop work (a slow
+        // runner does that to this loop) meets the server closing the idle connection, or its
+        // listener gone: a reset or a refusal, which also ends the connection. Only a request
+        // sent that late may fail: one sent less than half of `SETTLE` after the previous one
+        // (or the stop), before the stop work could have ended, must be answered.
         let health = format!("{base}/api/health");
         let ended = async {
             loop {
-                let answer = client
-                    .get(&health)
-                    .send()
-                    .await
-                    .expect("answered until an answer ends the connection");
+                let before = asked;
+                asked = std::time::Instant::now();
+                let answer = match client.get(&health).send().await {
+                    Ok(answer) => answer,
+                    Err(err) => {
+                        let late = asked.duration_since(before) >= SETTLE / 2;
+                        assert!(
+                            late,
+                            "answered until an answer ends the connection: {err:?}"
+                        );
+                        break;
+                    }
+                };
                 assert_eq!(answer.status(), 200);
                 if answer
                     .headers()
