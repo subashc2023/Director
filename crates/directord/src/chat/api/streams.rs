@@ -7,9 +7,9 @@ use axum::response::sse::Event;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::error::SessionError;
 use crate::auth::UserId;
 use crate::chat::engine::live::{Live, LiveSent};
+use crate::chat::error::SessionError;
 use crate::chat::{Chat, EVENTS_CHECK, EVENTS_ENDED_WAIT, LIVE_BATCH, SESSIONS_CHECK};
 use crate::chat_store::ChatEntry;
 
@@ -246,7 +246,7 @@ mod tests {
 
     use super::*;
     use crate::chat::EVENTS_LIFETIME;
-    use crate::chat::messages::SendReply;
+    use crate::chat::api::messages::SendReply;
     use crate::chat::test_support::{
         EventStream, SEARCH, SESSION, SentEvent, app, app_as, calls_reply, gated, harness,
         text_reply,

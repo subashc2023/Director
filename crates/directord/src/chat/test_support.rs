@@ -12,10 +12,10 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 use tower::ServiceExt;
 
-use super::messages::{Decision, SendReply};
-use super::routes;
 use crate::auth::UserId;
 use crate::budget::AgentBudget;
+use crate::chat::api::messages::{Decision, SendReply};
+use crate::chat::api::routes::routes;
 use crate::chat::engine::turns::TurnState;
 use crate::chat::{Chat, DEFAULT_MAX_TURNS, TURN_LIMITS, TurnLimits};
 use crate::chat_completions::fake::{FakeEndpoint, Reply};

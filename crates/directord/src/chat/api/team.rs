@@ -14,10 +14,10 @@ use serde_json::Value;
 use tokio::sync::watch;
 use ts_rs::TS;
 
-use super::error::SessionError;
 use super::streams::OpenStream;
 use crate::agents;
 use crate::auth::UserId;
+use crate::chat::error::SessionError;
 use crate::chat::{Chat, EVENTS_CHECK, SESSIONS_CHECK};
 use crate::money::{UsdNanos, money_from_nanos};
 use crate::sentinel::{Risk, Stage, Verdict};

@@ -764,8 +764,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{fit_prompt, instructions, unseen};
+    use crate::chat::api::messages::Decision;
     use crate::chat::error::SessionError;
-    use crate::chat::messages::Decision;
     use crate::chat::test_support::{
         Harness, SESSION, assert_valid, brief_by_hand, harness, harness_with_storage, kinds,
         notice_text, review_reply, screen_reply,

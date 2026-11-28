@@ -5,7 +5,7 @@
 //! This area uses `calls` at three points: a reply's tool calls go to `answer_pending`
 //! (`turn.rs`), stopping a chat stops its background commands (`cancel_jobs`, `turns.rs`), and
 //! shortening long results runs its calls side by side (`fanout::run_calls`, `turn_call.rs`). It
-//! uses nothing of `api`.
+//! uses nothing of `api`. A test in `chat.rs` holds that, and the imports from `calls`.
 
 pub(super) mod finished;
 pub(super) mod folders;

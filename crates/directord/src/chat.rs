@@ -25,6 +25,12 @@
 //! waits for a slot (`Slots`). That bounds what many open tabs can spend, one team can't take
 //! every slot, and agents can't take the user's last. Ownership is checked here, once per
 //! request: a session that is someone else's is `NotFound`, the same as a missing one.
+//!
+//! The code is in three areas, each a folder (plans/chat-split.md): `engine` is how a turn runs,
+//! `calls` is what a tool call does, and `api` is what a request does. `Chat`, the limits below,
+//! `SessionError` (`error.rs`) and the tests' helpers (`test_support.rs`) are shared. A file
+//! imports what it uses by name, and an area offers the others only what it marks
+//! `pub(in crate::chat)`.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -44,24 +50,18 @@ use crate::sessions::{self, Session};
 use crate::storage;
 use crate::web::Web;
 
+mod api;
 mod calls;
 mod engine;
 mod error;
-mod export;
-mod messages;
-mod prompt_view;
-mod routes;
-mod settings;
-mod streams;
-mod team;
 #[cfg(test)]
 mod test_support;
+pub use self::api::routes::routes;
 use self::engine::finished;
 pub use self::engine::finished::Finished;
 use self::engine::slots::Slots;
 use self::engine::turns::{TurnState, Turns};
 use self::error::SessionError;
-pub use self::routes::routes;
 
 /// How far one turn may go before it stops and says so, and how long it waits to retry a failed
 /// model call. A new message starts a new turn with fresh limits, as does a resumed one.
@@ -318,5 +318,69 @@ mod tests {
         }
         // Three waits: one before each retry.
         assert_eq!(MODEL_ATTEMPTS, 4);
+    }
+
+    /// The module's own shape (plans/chat-split.md). Every file names what it imports: no
+    /// wildcard outside a `mod tests`. `engine` and `calls` name nothing of `api`, and `engine`
+    /// names `calls` only where `engine.rs` says it does. A method of `Chat` needs no import, so
+    /// this can't see `cancel_jobs` or `Chat::update`: the areas' docs name those two.
+    #[test]
+    fn chat_files_name_their_imports_and_the_areas_point_one_way() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![src.join("chat.rs")];
+        let mut folders = vec![src.join("chat")];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+        assert!(files.len() > 25, "found only {} chat files", files.len());
+        let imports = regex::Regex::new(r"(?m)^\s*(?:pub(?:\([^)]*\))? )?use\s[^;]*;").unwrap();
+        let names_api = regex::Regex::new(r"\b(?:chat|super)::api\b").unwrap();
+        let mut engine_names_calls = Vec::new();
+        for path in &files {
+            let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+            // A file's tests may take the file's own names whole (`use super::*`), and they
+            // drive the engine and the tool calls through the API.
+            let code = text.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let area = path
+                .parent()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap();
+            for import in imports.find_iter(code) {
+                let import = import.as_str().trim();
+                assert!(
+                    !import.contains('*'),
+                    "{area}/{name} has a wildcard: {import}"
+                );
+            }
+            let lines = code.lines().map(str::trim);
+            for line in lines.filter(|line| !line.starts_with("//")) {
+                if matches!(area, "engine" | "calls") {
+                    assert!(!names_api.is_match(line), "{area}/{name} names api: {line}");
+                }
+                if area == "engine" && line.contains("chat::calls") {
+                    engine_names_calls.push(format!("{name}: {line}"));
+                }
+            }
+        }
+        engine_names_calls.sort();
+        assert_eq!(
+            engine_names_calls,
+            [
+                "turn.rs: use crate::chat::calls::tool_calls::answer_pending;",
+                "turn_call.rs: use crate::chat::calls::fanout;",
+            ],
+            "the engine names calls somewhere new: say so in engine.rs"
+        );
     }
 }

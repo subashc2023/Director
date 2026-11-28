@@ -7,12 +7,12 @@ use director_machine::Outcome;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use super::error::{SessionError, check_text, no_such_message};
 use crate::auth::UserId;
 use crate::chat::calls::tool_calls::{denied, on_harness};
 use crate::chat::engine::turn::Allowed;
 use crate::chat::engine::turn_call::callable;
 use crate::chat::engine::turns::Start;
+use crate::chat::error::{SessionError, check_text, no_such_message};
 use crate::chat::{Chat, DENIED_BY_USER};
 use crate::chat_store::{self, ChatEntry, TurnKind};
 use crate::compaction;

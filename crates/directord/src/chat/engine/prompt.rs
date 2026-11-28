@@ -363,7 +363,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::chat::messages::Decision;
+    use crate::chat::api::messages::Decision;
     use crate::chat::test_support::{
         Harness, SEARCH, SESSION, app, brief_by_hand, call, calls_reply, give_folder, harness,
         hire, kinds, make_foreman, patch_tools, priced_harness, read_prices_from_the_fake, results,

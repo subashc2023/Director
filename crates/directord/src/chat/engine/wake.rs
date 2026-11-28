@@ -239,7 +239,7 @@ mod tests {
 
     use super::*;
     use crate::budget;
-    use crate::chat::messages::Decision;
+    use crate::chat::api::messages::Decision;
     use crate::chat::test_support::{
         Harness, SEARCH, SESSION, app, app_as, asks_go_to_the_user, brief_by_hand, call,
         calls_reply, delta, gated, harness, hire, kinds, make_foreman, message_at, notice_text,

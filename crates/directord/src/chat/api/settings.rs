@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use director_machine::lock::LockState;
 
-use super::error::{SessionError, check_text};
 use crate::auth::UserId;
 use crate::chat::engine::prompt::{offered, searches};
 use crate::chat::engine::turns::Start;
+use crate::chat::error::{SessionError, check_text};
 use crate::chat::{
     Chat, HIRE_KEEPS_ITS_TITLE, HIRES_GO_WITH, NEEDS_MODEL_MACHINE, NO_HARNESS_MACHINE, NOT_IN_TEAM,
 };
@@ -647,7 +647,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::chat::messages::SendReply;
+    use crate::chat::api::messages::SendReply;
     use crate::chat::test_support::{
         SEARCH, SESSION, app, app_as, brief_by_hand, call, calls_reply, delta, gated, harness,
         hire, kinds, make_foreman, messages_uri, notice_text, paused_of, priced_harness, prices_of,

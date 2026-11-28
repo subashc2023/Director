@@ -13,7 +13,6 @@ use axum::{Extension, Json, Router};
 use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 
-use super::error::SessionError;
 use super::export::NextRequest;
 use super::messages::{
     CompactRequest, Decision, NewChatMessage, Outgoing, RunAnyway, SendReply, ShowBranch,
@@ -22,6 +21,7 @@ use super::streams::{OpenStream, SessionsFollow};
 use super::team::{TeamStreamQuery, get_team};
 use crate::agents;
 use crate::auth::UserId;
+use crate::chat::error::SessionError;
 use crate::chat::{Chat, EVENTS_KEEPALIVE, EVENTS_LIFETIME};
 use crate::chat_store::ChatEntry;
 use crate::files;
