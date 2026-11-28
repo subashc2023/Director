@@ -533,12 +533,16 @@ pub struct Due {
     pub team: i64,
     pub name: String,
     pub budget: UsdNanos,
-    pub spec: Spec,
+    /// The saved request, or why it no longer reads (a later build changed a field's values):
+    /// that run fails, and no other.
+    pub spec: Result<Spec, String>,
     /// When it was due, as stored and as seconds since 1970.
     pub due_at: String,
     pub due: i64,
     /// Whole minutes between `due` and now: the server was down when it was due.
     pub late_minutes: i64,
+    /// The next run `take_due` set in its place; `None` for Run now.
+    pub taken_next: Option<String>,
 }
 
 fn due_from_row(row: &rusqlite::Row) -> rusqlite::Result<Due> {
@@ -550,10 +554,11 @@ fn due_from_row(row: &rusqlite::Row) -> rusqlite::Result<Due> {
         name: row.get("name")?,
         budget: money_from_nanos(row.get("budget_nanos")?)?,
         spec: serde_json::from_str(&spec)
-            .map_err(|err| crate::db::column_error(5, rusqlite::types::Type::Text, err))?,
+            .map_err(|err| format!("its saved request no longer reads: {err}")),
         due_at: row.get("next_run_at")?,
         due: row.get("due")?,
         late_minutes: row.get("late")?,
+        taken_next: None,
     })
 }
 
@@ -576,14 +581,17 @@ pub fn take_due(conn: &Connection) -> rusqlite::Result<Vec<Due>> {
         })?
         .collect::<rusqlite::Result<_>>()?;
     let now = now(conn)?;
-    for (run, days, minute) in &due {
-        conn.execute(
+    let mut taken = Vec::with_capacity(due.len());
+    for (mut run, days, minute) in due {
+        run.taken_next = Some(conn.query_row(
             "UPDATE schedules SET next_run_at = strftime('%Y-%m-%dT%H:%M:%fZ', ?2, 'unixepoch')
-             WHERE id = ?1",
-            params![run.id, next_run(*days, *minute, now)],
-        )?;
+             WHERE id = ?1 RETURNING next_run_at",
+            params![run.id, next_run(days, minute, now)],
+            |row| row.get(0),
+        )?);
+        taken.push(run);
     }
-    Ok(due.into_iter().map(|(run, _, _)| run).collect())
+    Ok(taken)
 }
 
 /// Schedule `id` of `user`, as Run now starts it: due now.
@@ -600,11 +608,11 @@ pub fn due_now(conn: &Connection, user: UserId, id: i64) -> rusqlite::Result<Opt
 }
 
 /// Puts schedule `id`'s next run back to `due_at`, for a run the server's shutdown refused: it
-/// starts at the next start, late. Unless the schedule changed meanwhile.
-pub fn put_back(conn: &Connection, id: i64, due_at: &str) -> rusqlite::Result<()> {
+/// starts at the next start, late. Unless it changed since `take_due` set it to `taken`.
+pub fn put_back(conn: &Connection, id: i64, due_at: &str, taken: &str) -> rusqlite::Result<()> {
     conn.execute(
-        "UPDATE schedules SET next_run_at = ?2 WHERE id = ?1 AND enabled AND next_run_at > ?2",
-        params![id, due_at],
+        "UPDATE schedules SET next_run_at = ?2 WHERE id = ?1 AND next_run_at = ?3",
+        params![id, due_at, taken],
     )?;
     Ok(())
 }
@@ -682,7 +690,7 @@ pub fn untold_failures(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<
 /// Keeps that schedule `id`'s failure at `at` was told.
 pub fn told(conn: &Connection, id: i64, at: &str) -> rusqlite::Result<()> {
     conn.execute(
-        "UPDATE schedules SET notified = ?2 WHERE id = ?1",
+        "UPDATE schedules SET notified = ?2 WHERE id = ?1 AND last_run_at = ?2",
         params![id, at],
     )?;
     Ok(())
@@ -902,8 +910,31 @@ mod tests {
             let next = next_due_in(conn)?.unwrap();
             assert!(next > 0.0 && next <= 86_400.0, "{next}");
             // A run the shutdown refused goes back, and is due again.
-            put_back(conn, id, &due[0].due_at)?;
-            assert_eq!(take_due(conn)?.len(), 1);
+            let taken = due[0].taken_next.clone().unwrap();
+            let mut edited = fields(team);
+            edited.minute = 3 * 60;
+            update(conn, ann, id, &edited)?;
+            put_back(conn, id, &due[0].due_at, &taken)?;
+            assert!(take_due(conn)?.is_empty(), "an edit since stays");
+            update(conn, ann, id, &fields(team))?;
+            let due = take_due(conn);
+            assert!(due?.is_empty());
+            conn.execute(
+                "UPDATE schedules SET next_run_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 minutes')",
+                [],
+            )?;
+            let due = take_due(conn)?;
+            put_back(conn, id, &due[0].due_at, due[0].taken_next.as_deref().unwrap())?;
+            assert_eq!(take_due(conn)?.len(), 1, "back, and due again");
+            // A saved request that no longer reads fails its own run, not the others'.
+            conn.execute(
+                "UPDATE schedules SET spec = json_set(spec, '$.effort', 'unheard-of'),
+                     next_run_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 minutes')",
+                [],
+            )?;
+            let due = take_due(conn)?;
+            assert!(due[0].spec.as_ref().unwrap_err().contains("no longer reads"));
+            update(conn, ann, id, &fields(team))?;
 
             assert!(!record(conn, id, Outcome::Failed, Some("no key"))?);
             assert!(!record(conn, id, Outcome::Failed, Some("no key"))?);

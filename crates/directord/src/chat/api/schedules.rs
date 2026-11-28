@@ -95,7 +95,11 @@ impl Chat {
     /// Starts the runs due now and records how each went; how long until the next is due, at
     /// most `TIMER_CHECK`.
     async fn start_due(self: &Arc<Self>) -> rusqlite::Result<Duration> {
-        if !self.closing() {
+        // A due run stays due for the next start; until `closed`, look again only now and then.
+        if self.closing() {
+            return Ok(TIMER_CHECK);
+        }
+        {
             let due = self
                 .db
                 .call(|conn| {
@@ -105,28 +109,11 @@ impl Chat {
                     Ok(due)
                 })
                 .await?;
+            // Each run on its own: the others were taken too, so one's error mustn't drop them.
             for run in due {
-                let (id, due_at) = (run.id, run.due_at.clone());
-                let (outcome, reason) = match self.start_run(run).await? {
-                    Ok(_) => (Outcome::Started, None),
-                    Err(Refused::Starting) => (Outcome::Skipped, Some(STARTING.to_owned())),
-                    Err(Refused::StillGoing) => (Outcome::Skipped, Some(STILL_GOING.to_owned())),
-                    Err(Refused::ShuttingDown) => {
-                        self.db
-                            .call(move |conn| schedules::put_back(conn, id, &due_at))
-                            .await?;
-                        continue;
-                    }
-                    Err(Refused::Failed(err)) => (Outcome::Failed, Some(told(err)?)),
-                };
-                let off = self
-                    .db
-                    .call(move |conn| schedules::record(conn, id, outcome, reason.as_deref()))
-                    .await?;
-                if outcome == Outcome::Failed {
-                    tracing::info!(schedule = id, switched_off = off, "a scheduled run failed");
-                    // The notifications sweep looks again soon after.
-                    self.list_changed();
+                let id = run.id;
+                if let Err(err) = self.start_due_run(run).await {
+                    tracing::error!(schedule = id, error = %err, "couldn't start a scheduled run");
                 }
             }
         }
@@ -134,6 +121,35 @@ impl Chat {
         Ok(next.map_or(TIMER_CHECK, |seconds| {
             Duration::from_secs_f64(seconds.clamp(0.0, TIMER_CHECK.as_secs_f64()))
         }))
+    }
+
+    /// Starts due `run` and records how it went.
+    async fn start_due_run(self: &Arc<Self>, run: Due) -> rusqlite::Result<()> {
+        let (id, due_at, taken) = (run.id, run.due_at.clone(), run.taken_next.clone());
+        let (outcome, reason) = match self.start_run(run).await? {
+            Ok(_) => (Outcome::Started, None),
+            Err(Refused::Starting) => (Outcome::Skipped, Some(STARTING.to_owned())),
+            Err(Refused::StillGoing) => (Outcome::Skipped, Some(STILL_GOING.to_owned())),
+            Err(Refused::ShuttingDown) => {
+                if let Some(taken) = taken {
+                    self.db
+                        .call(move |conn| schedules::put_back(conn, id, &due_at, &taken))
+                        .await?;
+                }
+                return Ok(());
+            }
+            Err(Refused::Failed(err)) => (Outcome::Failed, Some(told(err)?)),
+        };
+        let off = self
+            .db
+            .call(move |conn| schedules::record(conn, id, outcome, reason.as_deref()))
+            .await?;
+        if outcome == Outcome::Failed {
+            tracing::info!(schedule = id, switched_off = off, "a scheduled run failed");
+            // The notifications sweep looks again soon after.
+            self.list_changed();
+        }
+        Ok(())
     }
 
     /// Starts `run`'s chat, unless another run of its schedule is starting or its last run still
@@ -168,17 +184,21 @@ impl Chat {
         if self.closing() {
             return Ok(Err(Refused::ShuttingDown));
         }
+        let spec = match run.spec {
+            Ok(spec) => spec,
+            Err(why) => return Ok(Err(Refused::Failed(SessionError::Invalid(why)))),
+        };
         let text = format!(
             "{}\n\n{}",
             schedules::run_line(&run.name, run.due, run.late_minutes),
-            run.spec.text
+            spec.text
         );
         let scheduled = Scheduled {
             schedule: run.id,
             budget: run.budget,
             title: schedules::run_title(&run.name, run.due),
         };
-        let input = run.spec.into_new_session(run.team, text);
+        let input = spec.into_new_session(run.team, text);
         Ok(
             match self.create_as(run.user, input, Some(scheduled)).await {
                 Ok(reply) => Ok(reply),
@@ -657,6 +677,43 @@ mod tests {
                 .await
                 .unwrap();
         assert!(failures[0].switched_off);
+    }
+
+    /// Stop leaves an ask unanswered and hires' reports queued; the run is over all the same.
+    #[tokio::test]
+    async fn a_run_that_waits_on_an_ask_blocks_the_next_until_its_stopped() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            text_reply("Asked."),
+            text_reply("Next."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        let full = app(&h, false);
+        let (_, schedule) = call(&full, Method::POST, "/schedules", Some(wiki_lint())).await;
+        let run = format!("/schedules/{}/run", schedule["id"]);
+        let (_, reply) = call(&full, Method::POST, &run, None).await;
+        let chat = reply["session"]["id"].as_i64().unwrap();
+        h.chat.wait_for_turn(chat).await;
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET awaiting_call_id = 'call' WHERE id = ?1",
+                [chat],
+            )?;
+            crate::chat_store::queue_from(conn, chat, chat, "a hire's report")
+        })
+        .await
+        .unwrap();
+        let (status, _) = call(&full, Method::POST, &run, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "the ask waits");
+        let stop = format!("/sessions/{chat}/stop");
+        let (status, _) = call(&full, Method::POST, &stop, Some(json!({}))).await;
+        assert!(status.is_success(), "{status}");
+        let (status, reply) = call(&full, Method::POST, &run, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        h.chat
+            .wait_for_turn(reply["session"]["id"].as_i64().unwrap())
+            .await;
     }
 
     #[tokio::test]

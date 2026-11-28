@@ -290,3 +290,16 @@ Each step is one or two commits of about 200 lines, with its tests.
     chat left behind; the push itself wasn't seen (no device locally; the sweep's test covers it);
   - a restart over a run due 30 minutes before started it once, "30 min late".
   The Schedules section and the editor were checked in the built-in browser (Chromium), not Safari.
+- 2026-11-28: a read-only review of the server diff found five defects, each now fixed with a test
+  where it can have one:
+  - **Stop didn't end a run.** Stop and Archive leave an ask unanswered and hires' reports queued,
+    which `still_going` counted, so every later run would have been skipped. A run stopped or
+    archived is now over once its own turn ends.
+  - **A busy loop while shutting down:** the loop now waits its usual minute once the server is
+    closing.
+  - **One run's database error dropped the others** already taken: each run is started and
+    recorded on its own.
+  - **`told` could mark a newer failure,** and **`put_back` could undo an edit made meanwhile:** both
+    now match the exact value they expect.
+  - Also from it: a saved request that a later build can't read fails its own run, not every
+    schedule's.
