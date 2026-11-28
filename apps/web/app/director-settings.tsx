@@ -3,7 +3,7 @@ import { Link } from "react-router";
 import type { AsksGoTo } from "./bindings/AsksGoTo";
 import type { Compactor } from "./bindings/Compactor";
 import type { ModelTiers } from "./bindings/ModelTiers";
-import { useShell } from "./shell-state";
+import { useCatalogs, usePage } from "./shell-state";
 import { Loaded, useLoad } from "./load";
 import { promptHref } from "./prompt-view";
 
@@ -88,7 +88,8 @@ function NumberSetting({
  * any chat's Config → Tools.
  */
 export function DirectorSettings() {
-  const { director, setSettings } = useShell();
+  const { director } = useCatalogs();
+  const { setSettings } = usePage();
   /** The dollars being typed; null while the field shows the saved allowance. */
   const [typed, setTyped] = useState<string | null>(null);
   /** The turns being typed; null while the field shows the saved number. */

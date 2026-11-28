@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router";
 import type { WikiPages } from "./bindings/WikiPages";
-import { useShell } from "./shell-state";
+import { useCatalogs, usePage } from "./shell-state";
 import { Loaded, useLoad } from "./load";
 
 /** The wiki of `team`, with `page` open (`null`: none). */
@@ -15,7 +15,7 @@ export function wikiHref(team: number, page: string | null): string {
  */
 export function useWikiPlace(): { team: number | null; page: string | null } {
   const [params] = useSearchParams();
-  const { teams } = useShell();
+  const { teams } = useCatalogs();
   const asked = params.get("team");
   const first = teams.status === "ready" ? (teams.data[0]?.id ?? null) : null;
   return { team: asked === null ? first : Number(asked), page: params.get("page") };
@@ -27,7 +27,7 @@ export function useWikiPlace(): { team: number | null; page: string | null } {
  */
 export function WikiList() {
   const { team, page: open } = useWikiPlace();
-  const { wikiChanged } = useShell();
+  const { wikiChanged } = usePage();
   const [list, reloadList] = useLoad<WikiPages>(team === null ? null : `/teams/${team}/wiki`, `${open ?? ""}:${wikiChanged}`);
   const [filter, setFilter] = useState("");
   const [path, setPath] = useState("");

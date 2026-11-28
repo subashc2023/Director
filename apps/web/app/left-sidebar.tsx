@@ -30,7 +30,7 @@ import { storageWarning } from "./storage";
 import { StatusDot } from "./status-dot";
 import { PromptList } from "./prompt-list";
 import { WikiList } from "./wiki-list";
-import { useShell } from "./shell-state";
+import { useChatList, useCatalogs } from "./shell-state";
 import { ICON_SIZE } from "./icons";
 
 /**
@@ -65,7 +65,7 @@ export function LeftSidebar() {
   const { pathname } = useLocation();
   const onWiki = pathname.startsWith("/wiki");
   const onPrompt = pathname.startsWith("/prompt");
-  const { waiting } = useShell();
+  const { waiting } = useChatList();
   return (
     <>
       <nav className="strip" aria-label="Sections">
@@ -104,7 +104,8 @@ export function LeftSidebar() {
  * folded ones are in the prefs.
  */
 function ChatList() {
-  const { sessions, refreshSessions, machines, reloadMachines } = useShell();
+  const { sessions, refreshSessions } = useChatList();
+  const { machines, reloadMachines } = useCatalogs();
   const { pathname } = useLocation();
   const { collapsed } = usePrefs();
   const fold = (key: string) =>

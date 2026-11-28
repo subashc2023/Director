@@ -7,7 +7,7 @@ import type { SessionUpdate } from "./bindings/SessionUpdate";
 import { confirmDialog, textDialog } from "./dialogs";
 import { ICON_SIZE } from "./icons";
 import { errorText } from "./load";
-import { useShell } from "./shell-state";
+import { useChatList } from "./shell-state";
 
 /** How long a title can be: `TITLE_MAX_CHARS` in sessions.rs. */
 const TITLE_MAX = 80;
@@ -40,7 +40,7 @@ export function deleteQuestion(chat: Session, all: Session[]): string {
  * for a chat you started, whose hires go with it. Rename asks for the title, Delete asks first.
  */
 export function ChatMenu({ chat, all }: { chat: Session; all: Session[] }) {
-  const { refreshSessions } = useShell();
+  const { refreshSessions } = useChatList();
   const navigate = useNavigate();
   const { pathname } = useLocation();
   const id = useId();

@@ -14,7 +14,7 @@ import type { User } from "./bindings/User";
 import { CopyField } from "./copy";
 import { confirmDialog } from "./dialogs";
 import { Loaded, useAction, useLoad } from "./load";
-import { useShell } from "./shell-state";
+import { useCatalogs } from "./shell-state";
 import { formatDateTime } from "./format";
 
 const ROLE_LABEL: Record<Role, string> = { owner: "Owner", admin: "Admin", member: "Member" };
@@ -28,7 +28,7 @@ const NAME_MAX = 100;
  * role; the daemon checks every change again.
  */
 export function OrgSettings({ user }: { user: User }) {
-  const { orgs, reloadOrgs } = useShell();
+  const { orgs, reloadOrgs } = useCatalogs();
   if (orgs.status !== "ready") return <Loaded what="your organizations" state={orgs} retry={reloadOrgs} />;
   const shared = orgs.data.filter((org) => !org.personal);
   return (

@@ -11,7 +11,7 @@ import { Loaded, useLoad, useSaved, type SavedSpec } from "./load";
 import { MACHINE_PROVIDER, modelSource, sameChoice, tierChoices } from "./model-picker";
 import { isShown, setScope, tri, type Scope, type Tri } from "./model-visibility";
 import { formatPrice } from "./money";
-import { providerReady, useShell } from "./shell-state";
+import { providerReady, useCatalogs, usePage } from "./shell-state";
 
 /**
  * The Models tab: which models the model picker lists, as a tree of checkboxes per provider
@@ -19,7 +19,8 @@ import { providerReady, useShell } from "./shell-state";
  * below it and unticking hides it; the rules are the account's, saved on each change.
  */
 export function ModelSettings() {
-  const { providers, reloadProviders, setSettings, visibility } = useShell();
+  const { providers, reloadProviders, visibility } = useCatalogs();
+  const { setSettings } = usePage();
   if (providers.status !== "ready") {
     return <Loaded what="the providers" state={providers} retry={reloadProviders} />;
   }
@@ -72,7 +73,7 @@ const SAVED_TIERS: SavedSpec<ModelTiers, ModelTiers> = {
  * pinned model or a machine's; one left unset is the hirer's own model. Saved whole on each change.
  */
 function TierSettings() {
-  const { pins, providers, modelMachines, modelLists } = useShell();
+  const { pins, providers, modelMachines, modelLists } = useCatalogs();
   const { value: loaded, save: saveTiers, error, reload } = useSaved(SAVED_TIERS);
   const id = useId();
   const { wantAll } = modelLists;

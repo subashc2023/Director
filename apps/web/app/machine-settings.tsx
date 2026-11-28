@@ -13,7 +13,7 @@ import { downloadPath, guessTarget, joinLines, TARGET_LABELS } from "./machine-d
 import { LockButton, timeLeft } from "./machine-lock";
 import { HARNESS_LABELS } from "./harnesses";
 import { errorText, Loaded, useAction } from "./load";
-import { useShell } from "./shell-state";
+import { useCatalogs } from "./shell-state";
 import { formatDateTime } from "./format";
 import { machineDot } from "./status";
 import { StatusDot } from "./status-dot";
@@ -76,7 +76,7 @@ async function updateProgram(machine: Machine): Promise<boolean> {
  * folders, and every chat whose model ran on it, a teammate's too, needs another.
  */
 export function MachineSettings() {
-  const { machines, reloadMachines } = useShell();
+  const { machines, reloadMachines } = useCatalogs();
   // The machine being updated now, by id: one at a time, from its row or Update all.
   const [updating, setUpdating] = useState<number | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
@@ -339,7 +339,7 @@ function MachineRow({
  * may use. Shown while the machine offers models, or is shared with one of those teams already.
  */
 function ModelTeams({ machine, onChange }: { machine: Machine; onChange: () => void }) {
-  const { teams } = useShell();
+  const { teams } = useCatalogs();
   const action = useAction(onChange);
   const choices = teams.status === "ready" ? teams.data.filter((team) => !team.personal) : [];
   const shared = choices.some((team) => machine.model_teams.includes(team.id));

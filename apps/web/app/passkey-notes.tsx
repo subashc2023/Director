@@ -7,7 +7,7 @@ import type { PasskeyInfo } from "./bindings/PasskeyInfo";
 import { useLoad } from "./load";
 import { aaguidOf, createPasskey, isAlreadyThere, madeOnPhone } from "./passkey";
 import { deviceKind } from "./passkey-help";
-import { useShell } from "./shell-state";
+import { usePage } from "./shell-state";
 
 /**
  * Under an empty draft, what a sign-in without a passkey here leaves to do
@@ -16,7 +16,7 @@ import { useShell } from "./shell-state";
  * waits, and Review opens Settings → Account, where Keep and Remove are.
  */
 export function PasskeyNotes() {
-  const { limited, setSettings } = useShell();
+  const { limited, setSettings } = usePage();
   const [passkeys, reload] = useLoad<PasskeyInfo[]>("/me/passkeys");
   const [busy, setBusy] = useState(false);
   const [said, setSaid] = useState<string | null>(null);

@@ -11,7 +11,7 @@ import { ICON_SIZE, toolIcon } from "./icons";
 import { modelAlias } from "./model-picker";
 import { formatCost, formatUsd } from "./money";
 import { archivedIds, projectHue } from "./projects";
-import { useShell } from "./shell-state";
+import { useChatList, useCatalogs } from "./shell-state";
 import { Segmented } from "./segmented";
 import { boardDot } from "./status";
 import { StatusDot } from "./status-dot";
@@ -329,7 +329,7 @@ const Chart = memo(function Chart({
  * its agent, and has the chat menu (Archive, and Star and Delete on a chat you started).
  */
 export function TeamCards({ state, chosen }: { state: TeamState; chosen: number }) {
-  const { sessions } = useShell();
+  const { sessions } = useChatList();
   const chats = sessions.status === "ready" ? sessions.data : [];
   const agents = agentsOf(state.team.agents);
   const archived = archivedIds(agents);
@@ -541,7 +541,7 @@ const EventItem = memo(function EventItem({
   const agent = agents.find((candidate) => candidate.id === row.session);
   const spend = row.spend.map((part) => (part.who === "Model" ? formatCost(part.nanos) : `${part.who} ${formatCost(part.nanos)}`));
   const meta = [...(row.ms === null ? [] : [`${row.about ? "about " : ""}${formatDuration(row.ms)}`]), ...spend];
-  const { tools } = useShell();
+  const { tools } = useCatalogs();
   const Icon = row.kind === "tool" ? toolIcon(row.label, tools.status === "ready" ? tools.data : []) : KIND_ICONS[row.kind];
   return (
     <li className="event" data-kind={row.kind} data-error={row.error ? "" : undefined}>

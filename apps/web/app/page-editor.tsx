@@ -7,7 +7,7 @@ import { confirmDialog } from "./dialogs";
 import { formatDateTime } from "./format";
 import { errorText, Loaded, useLoad } from "./load";
 import { Markdown } from "./markdown-view";
-import { useShell } from "./shell-state";
+import { usePage } from "./shell-state";
 
 /** What deleting a page is called, and what the user is asked first. */
 export interface PageRemoval {
@@ -41,7 +41,7 @@ export function PageEditor({
   const base = `/teams/${team}/wiki`;
   const query = `path=${encodeURIComponent(path)}`;
   const [page, reload] = useLoad<WikiPage>(`${base}/page?${query}`);
-  const { wikiSaved } = useShell();
+  const { wikiSaved } = usePage();
   const [draft, setDraft] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [history, setHistory] = useState(false);
