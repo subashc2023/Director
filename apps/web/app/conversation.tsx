@@ -20,7 +20,7 @@ import { errorText } from "./load";
 import { MessageRail } from "./message-rail";
 import { useSessionEvents } from "./session-events";
 import { pausedNote } from "./status";
-import { providerReady, useShell, type ChatView, type ConfigPatch, type ToolPolicies } from "./shell-state";
+import { providerReady, useOpenChat, useChatList, useCatalogs, usePage, type ChatView, type ConfigPatch, type ToolPolicies } from "./shell-state";
 import { firstRunSteps, type FirstRunStep } from "./first-run";
 import { PasskeyNotes } from "./passkey-notes";
 import { PhoneNudge } from "./phone-nudge";
@@ -61,7 +61,9 @@ const MEMORY = ["history", "notes", "wiki"];
  */
 export function Conversation({ initial, inTeam }: { initial: SessionState | null; inTeam: boolean }) {
   const navigate = useNavigate();
-  const { setView, refreshSessions, defaults, models, sessions, teams, director } = useShell();
+  const { setView } = useOpenChat();
+  const { refreshSessions, sessions } = useChatList();
+  const { defaults, models, teams, director } = useCatalogs();
   const [session, setSession] = useState<Session | null>(initial?.session ?? null);
   const [entries, setEntries] = useState(initial?.entries ?? []);
   /** Whether the last whole load left older entries out (`SessionState.has_older`). */
@@ -628,7 +630,9 @@ const FIRST_RUN: Record<FirstRunStep, { label: string; tab: SettingsTab }> = {
 
 /** Under an empty draft, while the account has no chats: what's left to set up, each opening its Settings tab. */
 function FirstRun() {
-  const { sessions, providers, machines, setSettings } = useShell();
+  const { sessions } = useChatList();
+  const { providers, machines } = useCatalogs();
+  const { setSettings } = usePage();
   if (sessions.status !== "ready" || providers.status !== "ready" || machines.status !== "ready") return null;
   const steps = firstRunSteps({
     chats: sessions.data.length,

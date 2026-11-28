@@ -2,7 +2,14 @@ import { act, render, renderHook } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
 import type { Org } from "../app/bindings/Org";
 import type { User } from "../app/bindings/User";
-import { type ChatView, ShellProvider, useChatList, useOpenChat, useShell } from "../app/shell-state";
+import {
+  type ChatView,
+  ShellProvider,
+  useCatalogs,
+  useChatList,
+  useOpenChat,
+  usePage,
+} from "../app/shell-state";
 import { fakeEventSource } from "./support/event-source";
 import { ok, stubFetch } from "./support/fetch";
 import { session } from "./support/shell";
@@ -28,9 +35,11 @@ function answer(path: string) {
 /** A chat view with only what the shell reads from it. */
 const view = (fields: Partial<ChatView>) => ({ session: null, teamId: null, running: false, lastEntryId: 0, ...fields }) as ChatView;
 
-let shell: ReturnType<typeof useShell>;
+let shell: { setView: ReturnType<typeof useOpenChat>["setView"]; refreshSessions: () => void };
 function Probe() {
-  shell = useShell();
+  const { setView } = useOpenChat();
+  const { refreshSessions } = useChatList();
+  shell = { setView, refreshSessions };
   return null;
 }
 
@@ -79,9 +88,12 @@ test("refreshSessions reads the chat list", async () => {
   expect(paths()).toContain("/sessions");
 });
 
-test("useShell outside the provider throws", () => {
+test("each of the shell's hooks throws outside the provider", () => {
   vi.spyOn(console, "error").mockImplementation(() => {});
-  expect(() => renderHook(() => useShell())).toThrow("useShell outside <ShellProvider>");
+  expect(() => renderHook(() => useOpenChat())).toThrow("useOpenChat outside <ShellProvider>");
+  expect(() => renderHook(() => useChatList())).toThrow("useChatList outside <ShellProvider>");
+  expect(() => renderHook(() => useCatalogs())).toThrow("useCatalogs outside <ShellProvider>");
+  expect(() => renderHook(() => usePage())).toThrow("usePage outside <ShellProvider>");
 });
 
 const renders = { list: 0, chat: 0 };

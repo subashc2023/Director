@@ -20,7 +20,7 @@ import { SettingsDialog } from "../settings-dialog";
 import { formatDateTime, timeAgo } from "../format";
 import { projectName } from "../labels";
 import { usePresence } from "../presence";
-import { useShell, ShellProvider } from "../shell-state";
+import { useOpenChat, useChatList, usePage, ShellProvider } from "../shell-state";
 import { SignInRequests } from "../signin-requests";
 import { remPx, startDrag } from "../split";
 import type { Route } from "./+types/shell";
@@ -141,7 +141,9 @@ function Grid({
   storage,
 }: Pick<Route.ComponentProps["loaderData"], "user" | "serverOwner" | "passkeys" | "storage">) {
   const { leftOpen, rightOpen } = usePrefs();
-  const { view, sessions, setBottomSlot, settings, setSettings, waiting } = useShell();
+  const { view, setBottomSlot } = useOpenChat();
+  const { sessions, waiting } = useChatList();
+  const { settings, setSettings } = usePage();
   // The team page (`routes/team.tsx`) links to the chosen agent's chat; a chat links to its team
   // while its tree has a hire.
   const { pathname } = useLocation();

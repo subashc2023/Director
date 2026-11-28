@@ -396,6 +396,7 @@ export interface Page {
   limited: boolean;
 }
 
+/** All four, as a test gives them. */
 export type ShellState = OpenChat & ChatList & Catalogs & Page;
 
 // Exported for the tests, which give a shell of their own; the app uses `ShellProvider`. Four, so
@@ -425,18 +426,6 @@ export function useCatalogs(): Catalogs {
 
 export function usePage(): Page {
   return need(useContext(PageContext), "usePage");
-}
-
-/** All four at once, re-rendering on a change to any; the narrow hooks above re-render less. */
-export function useShell(): ShellState {
-  const openChat = useContext(OpenChatContext);
-  const chatList = useContext(ChatListContext);
-  const catalogs = useContext(CatalogsContext);
-  const page = useContext(PageContext);
-  if (openChat === null || chatList === null || catalogs === null || page === null) {
-    throw new Error("useShell outside <ShellProvider>");
-  }
-  return { ...openChat, ...chatList, ...catalogs, ...page };
 }
 
 /** What the signed-in shell shares: the chat list, the catalogs, and the open chat's state. */

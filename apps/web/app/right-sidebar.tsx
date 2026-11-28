@@ -12,7 +12,7 @@ import {
 import { useId } from "react";
 import { useLocation } from "react-router";
 import { openRight, setPrefs, usePrefs, type RightTab } from "./prefs";
-import { useShell, type ChatView } from "./shell-state";
+import { useOpenChat, type ChatView } from "./shell-state";
 import { ConfigTab } from "./config-tab";
 import { Switch } from "./switch";
 import { TasksTab } from "./tasks-tab";
@@ -82,7 +82,7 @@ export function RightSidebar() {
 
 /** The open chat's view; none on the Agents page, whose schedule editor sets a draft for its pickers alone. */
 function useChatView(): ChatView | null {
-  const { view } = useShell();
+  const { view } = useOpenChat();
   const onAgents = useLocation().pathname.startsWith("/agents");
   return onAgents ? null : view;
 }

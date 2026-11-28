@@ -2,7 +2,7 @@ import { Eye, PenLine } from "lucide-react";
 import { Fragment } from "react";
 import type { Policy } from "./bindings/Policy";
 import type { ToolsetInfo } from "./bindings/ToolsetInfo";
-import { MCP_PREFIX, policyOf, useShell, type ChatView } from "./shell-state";
+import { MCP_PREFIX, policyOf, useCatalogs, type ChatView } from "./shell-state";
 import { Loaded, type Loadable } from "./load";
 import { Segmented } from "./segmented";
 import { Switch } from "./switch";
@@ -16,7 +16,7 @@ const POLICIES: { id: Policy; label: string }[] = [
 
 /** The chat's toolsets: the built-in ones, then its machine's MCP servers as last reported. */
 export function useToolsets(view: ChatView): Loadable<ToolsetInfo[]> {
-  const { tools, machines } = useShell();
+  const { tools, machines } = useCatalogs();
   if (tools.status !== "ready") return tools;
   const machine =
     machines.status === "ready" ? machines.data.machines.find((m) => m.id === view.machineId) : undefined;
@@ -70,7 +70,7 @@ export function setAllToolsets(view: ChatView, toolsets: readonly ToolsetInfo[],
  * memory chat's memory toolsets stay off. Showing or hiding them all is the corner's Tools switch.
  */
 export function ToolsTab({ view }: { view: ChatView }) {
-  const { reloadTools } = useShell();
+  const { reloadTools } = useCatalogs();
   const loaded = useToolsets(view);
   if (loaded.status !== "ready") return <Loaded what="the tools" state={loaded} retry={reloadTools} />;
   const toolsets = loaded.data;

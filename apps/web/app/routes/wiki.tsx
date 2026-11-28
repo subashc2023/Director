@@ -1,7 +1,7 @@
 import { useNavigate } from "react-router";
 import { PageEditor } from "../page-editor";
 import { openLeft, usePrefs } from "../prefs";
-import { useShell } from "../shell-state";
+import { useCatalogs } from "../shell-state";
 import { useWikiPlace, wikiHref } from "../wiki-list";
 
 /**
@@ -13,7 +13,7 @@ import { useWikiPlace, wikiHref } from "../wiki-list";
 export const handle = { title: "Wiki" };
 
 export default function Wiki() {
-  const { teams } = useShell();
+  const { teams } = useCatalogs();
   const { leftOpen } = usePrefs();
   const navigate = useNavigate();
   const { team, page } = useWikiPlace();
@@ -59,7 +59,7 @@ export default function Wiki() {
  */
 function PageView({ team, path }: { team: number; path: string }) {
   const navigate = useNavigate();
-  const { teams } = useShell();
+  const { teams } = useCatalogs();
   const manages = teams.status === "ready" && teams.data.some((usable) => usable.id === team && usable.manages);
   return (
     <article className="wiki-page">

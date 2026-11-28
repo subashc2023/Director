@@ -25,7 +25,7 @@ import {
 import { cuttable } from "./format";
 import { HARNESS_LABELS, harnessOf } from "./harnesses";
 import { pickable } from "./model-visibility";
-import { providerReady, useShell, type ChatView } from "./shell-state";
+import { providerReady, useCatalogs, usePage, type ChatView } from "./shell-state";
 import { ICON_SIZE } from "./icons";
 
 /**
@@ -45,7 +45,8 @@ type Side = "thinking" | "more";
  * who adds them.
  */
 export function NoKeyNote({ view, className, onAdd }: { view: ChatView; className: string; onAdd?: () => void }) {
-  const { teams, setSettings } = useShell();
+  const { teams } = useCatalogs();
+  const { setSettings } = usePage();
   const manages = (teams.status === "ready" ? teams.data : []).find((t) => t.id === view.teamId)?.manages ?? true;
   return manages ? (
     <p className={className}>
@@ -89,7 +90,7 @@ export function ModelMenu({ view }: { view: ChatView }) {
  * reported. It stays on its CLI and its machine.
  */
 function HarnessMenu({ view, kind }: { view: ChatView; kind: HarnessKind }) {
-  const { models, machines } = useShell();
+  const { models, machines } = useCatalogs();
   const listed = models.status === "ready" ? models.data.models : [];
   const current = listed.find((model) => model.id === view.model);
   const machine =
@@ -131,7 +132,7 @@ function HarnessMenu({ view, kind }: { view: ChatView; kind: HarnessKind }) {
 }
 
 function ProviderMenu({ view }: { view: ChatView }) {
-  const { providers, modelLists, pins, visibility, teams, modelMachines, reloadModelMachines } = useShell();
+  const { providers, modelLists, pins, visibility, teams, modelMachines, reloadModelMachines } = useCatalogs();
   const teamChoices = teams.status === "ready" ? teams.data : [];
   // A chat whose team its account may no longer use shows it, so it can move.
   const teamGone = view.teamId !== null && teams.status === "ready" && !teamChoices.some((t) => t.id === view.teamId);

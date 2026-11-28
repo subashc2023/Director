@@ -11,7 +11,7 @@ import { clockTime } from "./format";
 import { harnessOf } from "./harnesses";
 import { LockButton } from "./machine-lock";
 import { ModelMenu, NoKeyNote } from "./model-menu";
-import { providerReady, useShell, type ChatView } from "./shell-state";
+import { providerReady, useOpenChat, useCatalogs, type ChatView } from "./shell-state";
 import { ICON_SIZE } from "./icons";
 import { formatBytes } from "./storage";
 
@@ -142,7 +142,8 @@ export function Composer({
   jobs: Job[];
   onStopJob: (id: number) => void;
 }) {
-  const { bottomSlot, reloadMachines, providers, models } = useShell();
+  const { bottomSlot } = useOpenChat();
+  const { reloadMachines, providers, models } = useCatalogs();
   const picker = useRef<HTMLInputElement>(null);
   const [dropping, setDropping] = useState(false);
   // A refused send may be a machine that locked since the list was loaded: Unlock then shows.
@@ -384,7 +385,7 @@ function ConfigLine({
   stopLabel: string;
   agentsWorking: boolean;
 }) {
-  const { machines, reloadMachines } = useShell();
+  const { machines, reloadMachines } = useCatalogs();
   const machine =
     view.machineId === null || machines.status !== "ready"
       ? undefined

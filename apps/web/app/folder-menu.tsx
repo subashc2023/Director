@@ -19,7 +19,7 @@ import {
 import { cuttable } from "./format";
 import { errorText } from "./load";
 import { LockButton } from "./machine-lock";
-import { useShell, type ChatView } from "./shell-state";
+import { useChatList, useCatalogs, usePage, type ChatView } from "./shell-state";
 import { ICON_SIZE } from "./icons";
 
 /** One folder's subfolders, as the menu holds them. */
@@ -40,7 +40,9 @@ type Listed = { status: "loading" } | { status: "ready"; data: FolderListing } |
  * folder is listed, New folder makes one in it (`POST` to the same route) and adds it.
  */
 export function FolderMenu({ view }: { view: ChatView }) {
-  const { sessions, machines, reloadMachines, setSettings } = useShell();
+  const { sessions } = useChatList();
+  const { machines, reloadMachines } = useCatalogs();
+  const { setSettings } = usePage();
   const id = useId();
   const button = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);

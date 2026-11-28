@@ -12,7 +12,7 @@ import { Loaded, useAction, useLoad } from "../load";
 import { PageEditor } from "../page-editor";
 import { usePromptPlace } from "../prompt-list";
 import { promptHref, sizeLine, sizeOf, writer } from "../prompt-view";
-import { useShell } from "../shell-state";
+import { useCatalogs } from "../shell-state";
 
 /** Longest About line (`MAX_ABOUT_CHARS` in the daemon). */
 const MAX_ABOUT_CHARS = 500;
@@ -26,7 +26,7 @@ const MAX_ABOUT_CHARS = 500;
 export const handle = { title: "Prompt" };
 
 export default function Prompt() {
-  const { teams } = useShell();
+  const { teams } = useCatalogs();
   const { kind, team } = usePromptPlace();
   const navigate = useNavigate();
   const usable = teams.status === "ready" ? teams.data : [];

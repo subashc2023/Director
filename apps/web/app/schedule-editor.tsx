@@ -11,7 +11,7 @@ import { ModelMenu } from "./model-menu";
 import { formatUsd } from "./money";
 import { dollarsText, MAX_NAME, MAX_TEXT, monthlyMost, parseDollars } from "./schedule-form";
 import { clock, localToUtc, parseClock, utcToLocal } from "./schedule-time";
-import { useShell, type ChatView, type ConfigPatch } from "./shell-state";
+import { useOpenChat, useCatalogs, type ChatView, type ConfigPatch } from "./shell-state";
 
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const WEEKDAYS = 0b0011111;
@@ -44,7 +44,8 @@ export function ScheduleEditor({
   done: () => void;
   saved: () => void;
 }) {
-  const { defaults, teams, director, setView } = useShell();
+  const { setView } = useOpenChat();
+  const { defaults, teams, director } = useCatalogs();
   const id = useId();
   const start = useMemo(() => {
     if (schedule === null) return { days: WEEKDAYS, minute: 9 * 60 };

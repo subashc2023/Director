@@ -1,5 +1,5 @@
 import { rootOf } from "./chat-groups";
-import { useShell, type ChatView } from "./shell-state";
+import { useChatList, type ChatView } from "./shell-state";
 import { useTeam } from "./team-stream";
 import { TaskTree } from "./team-view";
 
@@ -8,7 +8,7 @@ import { TaskTree } from "./team-view";
  * hire's own list, from its tree's team stream.
  */
 export function TasksTab({ view }: { view: ChatView }) {
-  const { sessions } = useShell();
+  const { sessions } = useChatList();
   const id = view.session?.id ?? null;
   const root = id === null || sessions.status !== "ready" ? undefined : rootOf(sessions.data, id);
   const [state, error] = useTeam(root?.id ?? null, "run");

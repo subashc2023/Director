@@ -8,13 +8,13 @@ import { ESTIMATE_NOTE } from "./estimate-info";
 import { compactionLabel, compactTokens, formatDateTime } from "./format";
 import { errorText } from "./load";
 import { formatCost } from "./money";
-import { useShell, type ChatView } from "./shell-state";
+import { useOpenChat, useCatalogs, type ChatView } from "./shell-state";
 import { HARNESS_LABELS, harnessOf } from "./harnesses";
 import { Loaded } from "./load";
 
 /** The context window the next call would use, and the session's model calls. */
 export function ContextSections({ view }: { view: ChatView }) {
-  const { context, reloadContext } = useShell();
+  const { context, reloadContext } = useOpenChat();
   if (view.session === null) {
     return (
       <>
@@ -184,7 +184,7 @@ function share(tokens: number, length: number | null): string {
 /** The session's totals, then every model call, newest first. */
 function Calls({ context }: { context: SessionContext }) {
   const { calls, spend } = context;
-  const { providers } = useShell();
+  const { providers } = useCatalogs();
   const estimates = providers.status === "ready" ? providers.data.filter((p) => p.pricing === "estimated") : [];
   const isEstimated = (call: ModelCall) => call.cost !== null && estimates.some((p) => p.id === call.provider);
   if (spend.model_calls === 0) return null;

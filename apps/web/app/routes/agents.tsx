@@ -18,7 +18,7 @@ import { Loaded, useAction, useLoad } from "../load";
 import { modelAlias } from "../model-picker";
 import { formatUsd } from "../money";
 import { SchedulesSection } from "../schedules-section";
-import { useShell } from "../shell-state";
+import { useChatList, useCatalogs } from "../shell-state";
 import { WARN_FROM } from "../storage";
 import type { UsableTeam } from "../teams";
 import { wikiHref } from "../wiki-list";
@@ -35,7 +35,8 @@ const CARD_HIRES = 8;
 export const handle = { title: "Agents" };
 
 export default function Agents() {
-  const { sessions, teams } = useShell();
+  const { sessions } = useChatList();
+  const { teams } = useCatalogs();
   /** Bumped by each list the stream sends after the first, and by an answer: the page reads again. */
   const [tick, setTick] = useState(0);
   const reload = useCallback(() => setTick((n) => n + 1), []);
@@ -203,7 +204,7 @@ function AskCard({ ask, decided }: { ask: HeldAsk; decided: () => void }) {
  * it was last active. Its title opens its team (`routes/team.tsx`), with it chosen.
  */
 function AgentCard({ card, all, titles }: { card: Card; all: BoardAgent[]; titles: Map<number, string> }) {
-  const { sessions } = useShell();
+  const { sessions } = useChatList();
   const { agent, hires, project } = card;
   const chats = sessions.status === "ready" ? sessions.data : [];
   const chat = chats.find((session) => session.id === agent.id);
