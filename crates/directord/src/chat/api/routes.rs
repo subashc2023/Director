@@ -1,9 +1,38 @@
 //! The HTTP handlers of the chat API.
 
-use axum::extract::DefaultBodyLimit;
-use axum::handler::Handler as _;
+use std::convert::Infallible;
+use std::sync::Arc;
 
-use super::*;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::handler::Handler as _;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Extension, Json, Router};
+use futures_util::{StreamExt, stream};
+use serde::Deserialize;
+
+use super::export::NextRequest;
+use super::messages::{
+    CompactRequest, Decision, NewChatMessage, Outgoing, RunAnyway, SendReply, ShowBranch,
+};
+use super::streams::{OpenStream, SessionsFollow};
+use super::team::{TeamStreamQuery, get_team};
+use crate::agents;
+use crate::auth::UserId;
+use crate::chat::error::SessionError;
+use crate::chat::{Chat, EVENTS_KEEPALIVE, EVENTS_LIFETIME};
+use crate::chat_store::ChatEntry;
+use crate::files;
+use crate::http::ApiError;
+use crate::providers;
+use crate::sessions::{
+    NewSession, NewSessionReply, Session, SessionContext, SessionDefaults, SessionState,
+    SessionUpdate,
+};
+use crate::storage;
+use crate::tools::{self, ToolsetInfo};
 
 /// Most bytes the two routes that take a message's files accept; every other route keeps axum's
 /// 2 MB.
@@ -448,7 +477,7 @@ async fn list_tools() -> Json<Vec<ToolsetInfo>> {
 mod tests {
     use axum::body::Body;
     use axum::http::{Method, Request, header};
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use tower::ServiceExt;
 
     use super::*;

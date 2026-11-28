@@ -1,7 +1,36 @@
 //! Answering the tool calls of a reply: `answer_pending` and `run_tool`, which gates a call and runs
 //! it on the daemon or on a machine.
 
-use super::*;
+use std::sync::Arc;
+use std::time::Duration;
+
+use director_machine::protocol::{Answer, Op};
+use director_machine::{Outcome, terminal};
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+use crate::agents;
+use crate::budget;
+use crate::chat::engine::turn::notice;
+use crate::chat::engine::turns::{StopReason, stop_asked};
+use crate::chat::error::SessionError;
+use crate::chat::{Chat, MAX_TOOL_CALLS_PER_REPLY, NOT_IN_TEAM};
+use crate::chat_completions::ToolCall;
+use crate::chat_store;
+use crate::compaction;
+use crate::db::Db;
+use crate::machines;
+use crate::money::UsdNanos;
+use crate::notes;
+use crate::providers;
+use crate::sentinel::{self, DENIALS_IN_A_ROW, Stage, Verdict};
+use crate::sessions::{self, Role};
+use crate::tasks;
+use crate::teams;
+use crate::timers;
+use crate::tools::{self, Policy, Tool};
+use crate::web;
+use crate::wiki;
 
 /// Answers the newest reply's tool calls that have no result yet, in order, each by the rules in
 /// `run_tool`. `approved` is the call just allowed; `note`, what its result ends with (who
@@ -11,7 +40,7 @@ use super::*;
 /// the calls after it stay unanswered), the sentinel has denied `DENIALS_IN_A_ROW` calls in a
 /// row, counted in `denials` across the turn's replies, or the machine is locked (in both, the
 /// calls after it are not run, and a notice says why).
-pub(super) async fn answer_pending(
+pub(in crate::chat) async fn answer_pending(
     chat: &Arc<Chat>,
     session: i64,
     stop: &watch::Receiver<Option<StopReason>>,
@@ -944,7 +973,7 @@ pub(super) fn denial(reviewed: &sentinel::Reviewed) -> String {
 /// The result a hire's call gets when `by` denies its ask (`Chat::decide`, `agents_decide`), with
 /// `note`: the hire's turn goes on from it, as from the sentinel's denial, since whoever denied it
 /// isn't in its chat to say what next.
-pub(super) fn denied(by: &str, note: Option<&str>) -> String {
+pub(in crate::chat) fn denied(by: &str, note: Option<&str>) -> String {
     let said = note.map_or(String::new(), |note| {
         format!(": {}", note.trim().trim_end_matches('.'))
     });
@@ -1004,7 +1033,7 @@ where
 
 /// `Invalid` for `what` in a chat on a harness, whose CLI keeps its own history on its machine:
 /// there's no request here to show, and nothing here to compact, edit or branch.
-pub(super) fn on_harness(provider: &str, what: &str) -> Result<(), SessionError> {
+pub(in crate::chat) fn on_harness(provider: &str, what: &str) -> Result<(), SessionError> {
     match providers::find(provider).filter(|_| providers::harness_of(provider).is_some()) {
         Some(provider) => Err(SessionError::Invalid(format!(
             "{} keeps its own history on its machine: {what} doesn't apply",
@@ -1014,28 +1043,32 @@ pub(super) fn on_harness(provider: &str, what: &str) -> Result<(), SessionError>
     }
 }
 
-pub(super) async fn notice(db: &Db, session: i64, text: impl Into<String>) -> rusqlite::Result<()> {
-    let text = text.into();
-    db.call(move |conn| chat_store::insert_notice(conn, session, &text))
-        .await
-}
-
 #[cfg(test)]
 mod tests {
-    use axum::http::Method;
-    use serde_json::Value;
+    use std::collections::HashMap;
+
+    use axum::http::{Method, StatusCode};
+    use director_machine::protocol::Op;
+    use serde_json::{Value, json};
 
     use super::*;
+    use crate::chat::DEFAULT_MAX_TURNS;
+    use crate::chat::api::messages::Decision;
     use crate::chat::test_support::{
         Harness, SEARCH, SESSION, app, assert_valid, awaiting, call, calls_reply, decide_call,
         flagged, gated, give_folder, harness, hire, kinds, make_foreman, notice_text, on_machine,
         patch_tools, read_prices_from_the_fake, results, retrying_after, review_reply, running,
         screen_reply, team_of, text_reply, timed, vendor_model_prices,
     };
+    use crate::chat_completions::CallOptions;
     use crate::chat_completions::fake::Reply;
+    use crate::chat_store::ChatEntry;
+    use crate::inference::Inference;
+    use crate::keys::Keys;
     use crate::openrouter::{INFERENCE_KEY_VAR, OpenRouter};
     use crate::pricing::PriceBook;
     use crate::sessions::tests::{insert_user, owner};
+    use crate::web::Web;
 
     #[tokio::test]
     async fn a_tool_call_runs_stores_its_result_and_the_model_answers() {

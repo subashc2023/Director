@@ -1,6 +1,15 @@
 //! The turn slots: how many turns run at once, per team and across the server.
 
-use super::*;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use futures_util::FutureExt;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+
+use super::live::Live;
+use super::turns::{StopReason, stopped};
+use crate::chat::{MAX_AGENT_TURNS, MAX_TEAM_TURNS};
+use crate::poison::exit_on_poison;
 
 /// Turn slots: at most `MAX_TEAM_TURNS` turns of one team run at once, at most `MAX_AGENT_TURNS`
 /// of them agents', and at most the server's limit across all teams. An agent's turn takes one of
@@ -9,7 +18,7 @@ use super::*;
 /// it never stands in the queue ahead of the user's own. Tokio's semaphores are fair, so turns
 /// start in the order they asked, and one team's backlog never takes the slots another team asks
 /// for after it.
-pub(super) struct Slots {
+pub(in crate::chat) struct Slots {
     pub(super) server: Arc<Semaphore>,
     /// One per team that has run a turn since startup, kept until the process ends: a few dozen
     /// bytes each.
@@ -30,7 +39,7 @@ pub(super) struct Slot {
 }
 
 impl Slots {
-    pub(super) fn new(server: usize) -> Self {
+    pub(in crate::chat) fn new(server: usize) -> Self {
         Slots {
             server: Arc::new(Semaphore::new(server)),
             teams: Mutex::default(),
@@ -100,14 +109,19 @@ impl Slots {
 
 #[cfg(test)]
 mod tests {
-    use axum::http::Method;
+    use std::time::Duration;
 
-    use super::*;
+    use axum::http::{Method, StatusCode};
+    use serde_json::json;
+
     use crate::chat::test_support::{
         EventStream, SESSION, app, brief_by_hand, call, fill, gated, harness, harness_with, hire,
         kinds, make_foreman, messages_uri, notice_text, read_prices_from_the_fake, retrying_after,
         text_reply, texts, until, vendor_model_prices, waiting,
     };
+    use crate::chat_completions::CallOptions;
+    use crate::sessions;
+    use crate::teams;
 
     #[tokio::test]
     async fn a_teams_fifth_turn_waits_for_a_slot_says_so_and_starts_when_one_ends() {

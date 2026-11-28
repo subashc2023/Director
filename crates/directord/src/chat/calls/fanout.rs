@@ -1,11 +1,33 @@
 //! `llm_map`'s run (`fanout`): its model, its items, its hold on the budget, its calls
 //! `fanout::IN_FLIGHT` at a time, its output file, and what it spent.
 
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
+use std::sync::Arc;
 
-use super::*;
+use director_machine::Outcome;
+use director_machine::protocol::{Answer, Op};
+use serde_json::json;
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+
+use super::tool_calls::{CallStep, skip};
+use crate::auth::UserId;
+use crate::budget;
+use crate::chat::engine::turn_call::callable;
+use crate::chat::engine::turns::StopReason;
+use crate::chat::{Chat, NOT_IN_TEAM};
+use crate::chat_completions::{Call, CallOptions, ChatError, Delta, Message, ToolCall};
+use crate::chat_store;
+use crate::compaction;
 use crate::fanout::{self, Items, MapCall, Outcome as Item, Pick};
+use crate::inference::{Ended, Inference, Route};
+use crate::machines;
+use crate::money::UsdNanos;
+use crate::providers::Base;
+use crate::sessions;
+use crate::teams::{self, Team};
+use crate::tiers::{self, Tier};
+use crate::tools::Policy;
 
 /// How one item's call went.
 enum Called {
@@ -15,14 +37,14 @@ enum Called {
 }
 
 /// What a map's calls came to: each item's outcome, in order, and what they reported.
-pub(super) struct Ran {
-    pub(super) outcomes: Vec<Item>,
+pub(in crate::chat) struct Ran {
+    pub(in crate::chat) outcomes: Vec<Item>,
     /// Calls that got an answer or were cut: what is paid for.
-    pub(super) calls: u32,
-    pub(super) unpriced: u32,
-    pub(super) cost: UsdNanos,
-    pub(super) prompt_tokens: u64,
-    pub(super) completion_tokens: u64,
+    pub(in crate::chat) calls: u32,
+    pub(in crate::chat) unpriced: u32,
+    pub(in crate::chat) cost: UsdNanos,
+    pub(in crate::chat) prompt_tokens: u64,
+    pub(in crate::chat) completion_tokens: u64,
 }
 
 impl Chat {
@@ -372,7 +394,7 @@ impl Chat {
 /// prompt, `fanout::IN_FLIGHT` at a time, until they are all answered or `stop` comes: then the
 /// calls in flight are cut, and those not started don't start. With `json`, each reply must be
 /// JSON (`fanout::outcome`). Also a compaction's summaries of long tool results.
-pub(super) async fn run_calls(
+pub(in crate::chat) async fn run_calls(
     inference: Arc<Inference>,
     (route, model, options): (Route, String, CallOptions),
     (prompt, items, json): (Arc<str>, Vec<String>, bool),
@@ -456,9 +478,10 @@ async fn stopped_or_never(stop: &mut watch::Receiver<Option<StopReason>>) {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::Value;
+    use std::time::Duration;
 
-    use super::super::*;
+    use serde_json::{Value, json};
+
     use crate::chat::test_support::{
         Harness, SESSION, calls_reply, gated, harness, make_foreman, read_prices_from_the_fake,
         results, text_reply, vendor_model_prices,

@@ -1,6 +1,24 @@
 //! The views of a chat: its state, the next request's body, the context estimate and the exports.
 
-use super::*;
+use std::sync::Arc;
+
+use serde::Serialize;
+use serde_json::Value;
+use ts_rs::TS;
+
+use crate::agents;
+use crate::auth::UserId;
+use crate::chat::calls::tool_calls::on_harness;
+use crate::chat::engine::prompt::{request_head, tool_chars};
+use crate::chat::engine::turn_call::{
+    call_options, callable, read_request, request_messages, with_files,
+};
+use crate::chat::error::SessionError;
+use crate::chat::{Chat, EXPORT_FORMAT};
+use crate::chat_completions::{Call, ChatError};
+use crate::chat_store::{self, ChatEntry};
+use crate::sentinel;
+use crate::sessions::{self, Session, SessionContext, SessionState};
 
 /// The body the session's next model call would send (`GET /api/sessions/:id/request`).
 #[derive(Debug, Serialize, TS)]
@@ -350,9 +368,9 @@ impl Chat {
 #[cfg(test)]
 mod tests {
     use axum::body::Body;
-    use axum::http::{Method, Request, header};
+    use axum::http::{Method, Request, StatusCode, header};
     use http_body_util::BodyExt;
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use tower::ServiceExt;
 
     use super::*;
@@ -360,6 +378,7 @@ mod tests {
         SEARCH, SESSION, app, call, calls_reply, gated, harness, text_reply, text_reply_with_tokens,
     };
     use crate::chat_completions::fake::Reply;
+    use crate::compaction;
 
     #[tokio::test]
     async fn the_next_request_view_is_the_body_the_call_sends() {

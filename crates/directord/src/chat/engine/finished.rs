@@ -5,10 +5,13 @@
 use rusqlite::{Connection, OptionalExtension as _};
 use tokio::sync::broadcast;
 
-use super::*;
+use crate::auth::UserId;
+use crate::chat::Chat;
+use crate::chat_store;
+use crate::sessions;
 
 /// How many finished chats wait for a slow listener before the oldest are dropped.
-pub(super) const FINISHED_BACKLOG: usize = 64;
+pub(in crate::chat) const FINISHED_BACKLOG: usize = 64;
 
 /// A chat the user started whose work is done.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,8 +114,9 @@ fn idle_tree(conn: &Connection, id: i64) -> rusqlite::Result<Option<(Finished, V
 mod tests {
     use std::time::Duration;
 
-    use super::super::test_support::*;
     use super::*;
+    use crate::chat::engine::turns::{Start, TurnState};
+    use crate::chat::test_support::{Harness, SESSION, harness, text_reply};
 
     /// Session `id`, a worker of `parent`'s.
     async fn hire(h: &Harness, id: i64, parent: i64) {

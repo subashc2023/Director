@@ -2,7 +2,7 @@
 //! and the agent that hired it watch. One list per chat (`chat_sessions.tasks`, a JSON array),
 //! which `tasks_update` replaces whole, as Claude Code's TodoWrite does; its history is the tool
 //! calls in the transcript. It is Director's own bookkeeping, so the tool is a daemon tool with the
-//! default policy, never sent to the sentinel or asked about (`chat::tool_calls::gate`).
+//! default policy, never sent to the sentinel or asked about (`chat::calls::tool_calls::gate`).
 //!
 //! The list isn't counted in the account's stored bytes (`storage`): at most `MAX_TASKS` tasks of
 //! `MAX_TITLE_CHARS` and `MAX_NOTE_CHARS` characters is about 12 KB a chat.

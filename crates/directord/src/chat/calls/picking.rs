@@ -1,16 +1,24 @@
 //! The `models` toolset's call (`models_pick`): which of the models a chat may use are the best
-//! value for a kind of job. A child of `chat`, as `hiring` is; the scores are `arena`'s and the
+//! value for a kind of job. Inside `chat`, as `hiring` is; the scores are `arena`'s and the
 //! frontier is `picking`'s.
 
+use director_machine::Outcome;
 use director_machine::harness::{HarnessKind, HarnessReport};
+use serde_json::json;
 
-use super::*;
-use crate::arena::TaskScores;
-use crate::inference::list_failure;
+use crate::agents;
+use crate::arena::{self, TaskScores};
+use crate::chat::{Chat, NOT_IN_TEAM};
+use crate::inference::{Route, list_failure};
+use crate::machines::{self, OnMachine};
 use crate::openrouter::{Price, TokenPrices};
 use crate::picking::{self, Candidate, Cost, Mark};
 use crate::pricing;
-use crate::providers::{Dialect, Pricing, Wire};
+use crate::providers::{self, Base, Dialect, Pricing, Wire};
+use crate::sessions;
+use crate::teams::Team;
+use crate::tiers::{self, Tier};
+use crate::tools;
 use crate::visibility;
 
 /// What a pick says of its Claude Code and Codex rows.
@@ -403,9 +411,11 @@ fn cost(prices: Option<&TokenPrices>) -> Cost {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::Value;
+    use std::sync::Arc;
 
-    use super::super::*;
+    use serde_json::{Value, json};
+
+    use crate::arena::{self, Arena};
     use crate::chat::test_support::{
         Harness, calls_reply, priced_harness, results, text_reply, vendor_model_prices,
     };

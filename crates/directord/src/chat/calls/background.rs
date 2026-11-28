@@ -1,12 +1,25 @@
 //! Background commands in a chat (`plans/wake-timers.md`): `shell_start` and `shell_stop`,
-//! Stop's cancels, and the wakes their ends bring (`run_woken`). A child of `chat`, so it shares
-//! the turn engine's private state; the rows and reports are in `crate::jobs`.
+//! Stop's cancels, and the wakes their ends bring (`run_woken`). Inside `chat`, so it has
+//! `Chat`'s state and what the turn engine offers; the rows and reports are in `crate::jobs`.
 
+use std::sync::Arc;
+
+use director_machine::Outcome;
 use director_machine::jobs::StartCall;
+use director_machine::protocol::{Answer, Op};
+use tokio::time::Instant;
 
-use super::*;
+use super::tool_calls::{CallStep, store_result};
+use crate::agents;
+use crate::auth::UserId;
+use crate::chat::Chat;
+use crate::chat::error::SessionError;
+use crate::chat_completions::ToolCall;
+use crate::chat_store;
 use crate::jobs;
+use crate::machines;
 use crate::relay::RelayError;
+use crate::sessions;
 
 /// What a machine said to a cancel it understood.
 enum Cancelled {
@@ -228,7 +241,7 @@ impl Chat {
 
     /// Asks each job's machine to stop it, without waiting: Stop's cancels, and a job whose start
     /// went unanswered. Each one's end comes in its machine's next report.
-    pub(super) fn cancel_jobs(&self, jobs: Vec<(i64, Option<i64>)>) {
+    pub(in crate::chat) fn cancel_jobs(&self, jobs: Vec<(i64, Option<i64>)>) {
         for (job, machine) in jobs {
             let machines = Arc::clone(&self.env.machines);
             tokio::spawn(async move {
@@ -271,15 +284,20 @@ impl Chat {
 
 #[cfg(test)]
 mod tests {
-    use axum::http::Method;
-    use serde_json::Value;
+    use std::sync::Arc;
+    use std::time::Duration;
 
-    use super::super::*;
+    use axum::http::{Method, StatusCode};
+    use director_machine::protocol::{Answer, Op};
+    use serde_json::{Value, json};
+    use tokio::time::Instant;
+
     use crate::chat::test_support::{
         Harness, SESSION, app, app_as, brief_by_hand, call, calls_reply, give_folder, harness,
         hire, kinds, make_foreman, message_at, on_machine, queued_of, read_prices_from_the_fake,
         results, screen_reply, text_reply, unattended_of, until, vendor_model_prices,
     };
+    use crate::machines;
     use crate::sessions::tests::insert_user;
 
     /// The command of a `shell_start` call these tests make: PowerShell's on Windows.

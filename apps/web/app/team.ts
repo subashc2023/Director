@@ -535,8 +535,9 @@ const MESSAGES = { yours: "You", wake: "Timer", brief: "Brief", report: "Report"
 
 /**
  * What Jev's and the reviewer's calls cost for `review`, split as the daemon's totals split it
- * (`totals` in chat/team.rs): Jev's part is `screen_cost`, or all of a review from before it that
- * Jev decided; the rest is the reviewer's, whatever the stage (a reply it couldn't read is paid).
+ * (`totals` in chat/api/team.rs): Jev's part is `screen_cost`, or all of a review from before it
+ * that Jev decided; the rest is the reviewer's, whatever the stage (a reply it couldn't read is
+ * paid).
  */
 function sentinelSpend(review: Review): Spend[] {
   const jev = review.screen_cost ?? (review.stage === "screen" ? review.cost : 0);

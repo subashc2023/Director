@@ -1,6 +1,23 @@
 //! What a chat's model is told and offered: its context, the tools offered, the frozen prompt.
 
-use super::*;
+use director_machine::protocol::McpServer;
+
+use crate::agent_types::{self, HiredAs};
+use crate::agents;
+use crate::auth::UserId;
+use crate::chat::Chat;
+use crate::chat_completions::{ToolSpec, tools_json};
+use crate::chat_store;
+use crate::context::{self, ChatContext, ContextSnapshot};
+use crate::keys::Keys;
+use crate::machines::{self, OnMachine};
+use crate::notes;
+use crate::providers;
+use crate::sessions::{self, Role};
+use crate::tasks;
+use crate::teams::{self, Team};
+use crate::tools::{self, Policy, ToolSettings};
+use crate::wiki::{self, Library};
 
 /// Who a chat is: its role, the agent that hired it, and its type as it was at the hire.
 type Who = (Option<Role>, Option<i64>, Option<HiredAs>);
@@ -8,7 +25,7 @@ type Who = (Option<Role>, Option<i64>, Option<HiredAs>);
 /// The chat's context as its settings give it: who it is, where its tools run, its folders, the
 /// tools it is offered, and for an agent that hires, the types it can hire. The date is filled
 /// in when it is stored (`chat_store::refresh_context`).
-pub(super) fn chat_context(
+pub(in crate::chat) fn chat_context(
     (role, hired_by, hired_as): Who,
     machine: Option<&OnMachine>,
     folders: &[String],
@@ -85,7 +102,7 @@ pub(super) fn offered_tools(settings: &sessions::Settings, keys: &Keys) -> Vec<T
 }
 
 /// Whether `team` has a key to search the web with (`web_search`).
-pub(super) fn searches(keys: &Keys, team: Option<Team>) -> bool {
+pub(in crate::chat) fn searches(keys: &Keys, team: Option<Team>) -> bool {
     team.is_some_and(|team| keys.get(team, providers::TAVILY_KEY_VAR).is_some())
 }
 
@@ -95,7 +112,7 @@ pub(super) fn searches(keys: &Keys, team: Option<Team>) -> bool {
 /// and whose team can or can't search (`searches`): the built-in tools, then the MCP servers'
 /// (`tools::mcp_specs`), less those its toolsets hide or its policies deny. A denied call is
 /// refused (`tool_calls::gate`), so a model offered the tool would believe it has one it hasn't.
-pub(super) fn offered(
+pub(in crate::chat) fn offered(
     settings: &ToolSettings,
     (has_folders, role): (bool, Option<Role>),
     machine: Option<&OnMachine>,
@@ -116,7 +133,7 @@ pub(super) fn offered(
 /// The system prompt, in its parts, and tools the branch's next call sends: what its newest
 /// system entry froze (`chat_store::frozen`), and for what that lacks, the ones it would get now.
 /// A branch from before system entries or frozen tools gets its own with its next message.
-pub(super) fn request_head(
+pub(in crate::chat) fn request_head(
     conn: &rusqlite::Connection,
     settings: &sessions::Settings,
     frozen: Option<chat_store::Frozen>,
@@ -140,7 +157,7 @@ pub(super) fn request_head(
 }
 
 /// Characters of the `tools` array a request with `tools` carries; none is sent without tools.
-pub(super) fn tool_chars(tools: &[ToolSpec]) -> usize {
+pub(in crate::chat) fn tool_chars(tools: &[ToolSpec]) -> usize {
     if tools.is_empty() {
         return 0;
     }
@@ -159,7 +176,7 @@ impl Chat {
     /// built-in ones; and for a manager, its notes (`read_manager_notes`). When the folders can't
     /// be read, the second value says why, and the branch keeps the files, notes, skills and types
     /// it had (`chat_store::refresh_context`).
-    pub(super) async fn read_context(
+    pub(in crate::chat) async fn read_context(
         &self,
         (who, team, user): (Who, Option<i64>, Option<UserId>),
         machine: Option<&OnMachine>,
@@ -247,7 +264,7 @@ impl Chat {
     /// The types an agent with `settings` can hire, read from its folders and its team's wiki now
     /// (the newest version of each), and why its folders' couldn't be read, if they couldn't:
     /// then only the team's and the built-in ones.
-    pub(super) async fn hirable(
+    pub(in crate::chat) async fn hirable(
         &self,
         settings: &sessions::Settings,
     ) -> rusqlite::Result<(Vec<agent_types::AgentType>, Option<String>)> {
@@ -277,7 +294,7 @@ impl Chat {
     }
 
     /// `read_context` for session `id` as its settings are now.
-    pub(super) async fn session_context(
+    pub(in crate::chat) async fn session_context(
         &self,
         id: i64,
     ) -> rusqlite::Result<(ChatContext, Option<String>)> {
@@ -314,7 +331,7 @@ impl Chat {
     /// whole only at a checkpoint (`chat_store::is_checkpoint`), so a long conversation's prompt
     /// stays as it was and no message waits on its machine to read the folders. Between
     /// checkpoints, only as its settings give it: the branch's newest entry gives the rest.
-    pub(super) async fn message_context(
+    pub(in crate::chat) async fn message_context(
         &self,
         id: i64,
     ) -> rusqlite::Result<(ChatContext, chat_store::Read)> {
@@ -342,14 +359,17 @@ impl Chat {
 
 #[cfg(test)]
 mod tests {
-    use axum::http::Method;
+    use axum::http::{Method, StatusCode};
+    use serde_json::json;
 
     use super::*;
+    use crate::chat::api::messages::Decision;
     use crate::chat::test_support::{
         Harness, SEARCH, SESSION, app, brief_by_hand, call, calls_reply, give_folder, harness,
         hire, kinds, make_foreman, patch_tools, priced_harness, read_prices_from_the_fake, results,
         second_team, set_director_tools, team_of, text_reply, vendor_model_prices,
     };
+    use crate::chat_store::ChatEntry;
 
     #[tokio::test]
     async fn a_hidden_toolset_is_not_offered_not_listed_and_not_run_if_called_anyway() {

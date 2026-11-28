@@ -25,106 +25,43 @@
 //! waits for a slot (`Slots`). That bounds what many open tabs can spend, one team can't take
 //! every slot, and agents can't take the user's last. Ownership is checked here, once per
 //! request: a session that is someone else's is `NotFound`, the same as a missing one.
+//!
+//! The code is in three areas, each a folder (plans/chat-split.md): `engine` is how a turn runs,
+//! `calls` is what a tool call does, and `api` is what a request does. `Chat`, the limits below,
+//! `SessionError` (`error.rs`) and the tests' helpers (`test_support.rs`) are shared. A file
+//! imports what it uses by name, and an area offers the others only what it marks
+//! `pub(in crate::chat)`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::convert::Infallible;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
-use axum::{Extension, Json, Router};
-use director_machine::Outcome;
-use director_machine::context::LoadedContext;
-use director_machine::lock::LockState;
-use director_machine::protocol::{Answer, McpServer, Op};
-use futures_util::{FutureExt, StreamExt, stream};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, watch};
-use tokio::task::JoinHandle;
-use tokio::time::Instant;
-use ts_rs::TS;
+use tokio::sync::{Notify, broadcast, watch};
 
-use crate::agent_types::{self, HiredAs};
-use crate::agents;
 use crate::arena::{self, Arena};
 use crate::auth::UserId;
-use crate::budget;
-use crate::chat_completions::{
-    Call, CallOptions, ChatError, Completion, Delta, FinishReason, Message, ToolCall, ToolSpec,
-    tools_json,
-};
-use crate::chat_store::{self, ChatEntry, NewCompaction, TurnKind};
-use crate::compaction;
-use crate::context::{self, ChatContext, ContextSnapshot};
 use crate::db::Db;
-use crate::director;
-use crate::files::{self, FileStore};
-use crate::http::{ApiError, ApiErrorBody};
-use crate::inference::{Ended, Inference, Route};
-use crate::keys::Keys;
-use crate::machines::{self, Machines, ModelAccess, OnMachine};
-use crate::money::UsdNanos;
-use crate::notes;
-use crate::pins;
+use crate::files::FileStore;
+use crate::inference::Inference;
+use crate::machines::Machines;
 use crate::poison::exit_on_poison;
-use crate::providers::{self, Base, NotReady, ProviderDef};
-use crate::sentinel::{self, DENIALS_IN_A_ROW, Sentinel, Stage, Verdict};
-use crate::sessions::{
-    self, AgentRef, NewSession, NewSessionReply, Paused, QueuedMessage, Role, Session,
-    SessionContext, SessionDefaults, SessionState, SessionUpdate,
-};
+use crate::sentinel::Sentinel;
+use crate::sessions::{self, Session};
 use crate::storage;
-use crate::tasks;
-use crate::teams::{self, Team};
-use crate::tiers::{self, Tier};
-use crate::timers;
-use crate::tools::{self, Delegation, Hire, NewAgent, Policy, Tool, ToolSettings, ToolsetInfo};
-use crate::web::{self, Web};
-use crate::wiki::{self, Library};
-use director_machine::terminal;
+use crate::web::Web;
 
-mod background;
+mod api;
+mod calls;
+mod engine;
 mod error;
-mod export;
-mod fanout;
-mod finished;
-mod harness_turn;
-mod hiring;
-mod live;
-mod messages;
-mod picking;
-mod prompt;
-mod prompt_view;
-mod routes;
-mod settings;
-mod slots;
-mod team;
 #[cfg(test)]
 mod test_support;
-mod tool_calls;
-mod turn;
-mod turn_call;
-mod turns;
-mod wake;
-use self::error::*;
-use self::export::*;
-pub use self::finished::Finished;
-use self::live::*;
-use self::messages::*;
-use self::prompt::*;
-pub use self::routes::routes;
-use self::slots::*;
-use self::team::*;
-use self::tool_calls::*;
-use self::turn::*;
-use self::turn_call::*;
-use self::turns::*;
+pub use self::api::routes::routes;
+use self::engine::finished;
+pub use self::engine::finished::Finished;
+use self::engine::slots::Slots;
+use self::engine::turns::{TurnState, Turns};
+use self::error::SessionError;
 
 /// How far one turn may go before it stops and says so, and how long it waits to retry a failed
 /// model call. A new message starts a new turn with fresh limits, as does a resumed one.
@@ -381,5 +318,106 @@ mod tests {
         }
         // Three waits: one before each retry.
         assert_eq!(MODEL_ATTEMPTS, 4);
+    }
+
+    /// The full paths a `use` names: `a::{b, c::d}` is `a::b` and `a::c::d`.
+    fn paths(tree: &str, prefix: &str, out: &mut Vec<String>) {
+        let Some(open) = tree.find('{') else {
+            if !tree.is_empty() {
+                out.push(format!("{prefix}{tree}"));
+            }
+            return;
+        };
+        let prefix = format!("{prefix}{}", &tree[..open]);
+        let inner = &tree[open + 1..tree.rfind('}').unwrap()];
+        let (mut depth, mut from) = (0, 0);
+        for (at, c) in inner.char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    paths(&inner[from..at], &prefix, out);
+                    from = at + 1;
+                }
+                _ => {}
+            }
+        }
+        paths(&inner[from..], &prefix, out);
+    }
+
+    /// The module's own shape (plans/chat-split.md). Every file names what it imports: no
+    /// wildcard outside a `mod tests`. `engine` and `calls` name nothing of `api`, and `engine`
+    /// names `calls` only where `engine.rs` says it does. A method of `Chat` needs no import, so
+    /// this can't see `cancel_jobs` or `Chat::update`: the areas' docs name those two.
+    #[test]
+    fn chat_files_name_their_imports_and_the_areas_point_one_way() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![src.join("chat.rs")];
+        let mut folders = vec![src.join("chat")];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+        assert!(files.len() > 25, "found only {} chat files", files.len());
+        // An import, wherever it starts: `use`, then a path. "use the folder;" in a string isn't.
+        let import =
+            regex::Regex::new(r"\buse\s+([A-Za-z_]\w*(?:::[^;]*|\s+as\s+\w+)?)\s*;").unwrap();
+        let names_api = regex::Regex::new(r"\b(?:chat|super)::api\b").unwrap();
+        let names_calls = regex::Regex::new(r"\b(?:chat|super)::calls\b").unwrap();
+        let mut engine_names_calls = Vec::new();
+        for path in &files {
+            let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+            // A file's tests may take the file's own names whole (`use super::*`), and they
+            // drive the engine and the tool calls through the API.
+            let code = text.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+            let code: Vec<&str> = code.lines().map(str::trim).collect();
+            let code = code.into_iter().filter(|line| !line.starts_with("//"));
+            let code = code.collect::<Vec<_>>().join("\n");
+            let inside = path.strip_prefix(&src).unwrap().components();
+            let inside: Vec<_> = inside
+                .map(|part| part.as_os_str().to_string_lossy())
+                .collect();
+            let file = inside.join("/");
+            // `chat/engine/turn.rs` and anything below `chat/engine/` are the engine's.
+            let within = path.strip_prefix(src.join("chat")).ok();
+            let area = within
+                .filter(|within| within.components().count() > 1)
+                .and_then(|within| within.components().next())
+                .map_or("", |area| area.as_os_str().to_str().unwrap());
+            // What the file names: its imports, as full paths, then any path written in place.
+            let mut named = Vec::new();
+            for found in import.captures_iter(&code) {
+                let tree: String = found[1].split_whitespace().collect();
+                paths(&tree, "", &mut named);
+            }
+            assert!(
+                !named.iter().any(|path| path.ends_with('*')),
+                "{file} has a wildcard import"
+            );
+            named.extend(import.replace_all(&code, "").lines().map(str::to_owned));
+            for path in &named {
+                if matches!(area, "engine" | "calls") {
+                    assert!(!names_api.is_match(path), "{file} names api: {path}");
+                }
+                if area == "engine" && names_calls.is_match(path) {
+                    engine_names_calls.push(format!("{file}: {path}"));
+                }
+            }
+        }
+        engine_names_calls.sort();
+        assert_eq!(
+            engine_names_calls,
+            [
+                "chat/engine/turn.rs: crate::chat::calls::tool_calls::answer_pending",
+                "chat/engine/turn_call.rs: crate::chat::calls::fanout",
+            ],
+            "the engine names calls somewhere new: say so in engine.rs"
+        );
     }
 }

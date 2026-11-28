@@ -1,6 +1,29 @@
 //! The turn task: `run_turn` and the loop of model calls and tool calls in `drive_turn`.
 
-use super::*;
+use std::sync::Arc;
+
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+use super::harness_turn;
+use super::live::Live;
+use super::prompt::offered_tools;
+use super::slots::Slot;
+use super::turn_call::{
+    Called, Compacted, Turn, call_options, callable, cut_reply, head_tokens, hours_or_minutes,
+    read_request, request_messages, window_of,
+};
+use super::turns::{Start, StopReason, TurnState, stop_asked, stop_reason};
+use crate::budget;
+use crate::chat::calls::tool_calls::answer_pending;
+use crate::chat::{Chat, NOT_IN_TEAM};
+use crate::chat_completions::{Call, ChatError, Delta, FinishReason, ToolSpec};
+use crate::chat_store;
+use crate::compaction;
+use crate::db::Db;
+use crate::money::UsdNanos;
+use crate::providers;
+use crate::sessions;
 
 /// What a turn cost, for the log.
 pub(super) struct TurnStats {
@@ -35,15 +58,15 @@ impl TurnStats {
 
 /// A call that waited for a decision and was just allowed, and by whom.
 #[derive(Debug)]
-pub(super) struct Allowed {
-    pub(super) call_id: String,
+pub(in crate::chat) struct Allowed {
+    pub(in crate::chat) call_id: String,
     /// The agent that allowed it, as `AgentRef` shows it; `None` when the user did.
-    pub(super) agent: Option<String>,
+    pub(in crate::chat) agent: Option<String>,
     /// The agent's note, if it gave one.
-    pub(super) note: Option<String>,
+    pub(in crate::chat) note: Option<String>,
     /// Whether the call is a hire's. A hire reports to agents that weren't in its chat, so its
     /// call's result says who allowed it; the user's own chat isn't told what the user did.
-    pub(super) hired: bool,
+    pub(in crate::chat) hired: bool,
 }
 
 impl Allowed {
@@ -589,14 +612,33 @@ async fn begin_turn(
     Ok(true)
 }
 
+pub(in crate::chat) async fn notice(
+    db: &Db,
+    session: i64,
+    text: impl Into<String>,
+) -> rusqlite::Result<()> {
+    let text = text.into();
+    db.call(move |conn| chat_store::insert_notice(conn, session, &text))
+        .await
+}
+
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use serde_json::json;
+
     use super::*;
     use crate::chat::test_support::{
         SEARCH, SESSION, assert_valid, brief_by_hand, calls_reply, harness, harness_limited, hire,
         kinds, make_foreman, notice_text, paused_of, read_prices_from_the_fake, reply, team_of,
         text_reply, unattended_of, until, vendor_model_prices,
     };
+    use crate::chat::{TURN_LIMITS, TurnLimits};
+    use crate::chat_store::ChatEntry;
+    use crate::context;
+    use crate::director;
+    use crate::sessions::Paused;
 
     #[tokio::test]
     async fn a_plain_answer_is_stored_with_model_cost_and_tokens() {

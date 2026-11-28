@@ -1,6 +1,16 @@
 //! Waking a chat: agents' messages, timers and the reports a finished turn sends its hirer.
 
-use super::*;
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::turns::Start;
+use crate::agents;
+use crate::auth::UserId;
+use crate::chat::error::SessionError;
+use crate::chat::{Chat, TIMER_CHECK};
+use crate::chat_store::{self, TurnKind};
+use crate::sessions::{self, Paused};
+use crate::timers;
 
 impl Chat {
     /// Cancels the timer of `user`'s session `id`, the timer line's ×. A hire that waited on it
@@ -81,7 +91,7 @@ impl Chat {
     /// When that starts no turn and the message still waits (the chat is paused, or waits for
     /// the user's decision), a hire that no longer waits for anything reports now (`settle`), as
     /// that turn would have. A message another turn took meanwhile was reported with that turn.
-    pub(super) async fn woken(self: &Arc<Self>, id: i64) -> rusqlite::Result<()> {
+    pub(in crate::chat) async fn woken(self: &Arc<Self>, id: i64) -> rusqlite::Result<()> {
         if self.wake(id).await? {
             return Ok(());
         }
@@ -174,7 +184,7 @@ impl Chat {
     /// this agent (`agents::waits_above`): it reports once that is decided. A session that waits
     /// on an ask an agent holds returns that agent instead, whose chat its ask was queued in when
     /// the wait began (`agents::wait`).
-    pub(super) async fn report(&self, id: i64) -> rusqlite::Result<Option<i64>> {
+    pub(in crate::chat) async fn report(&self, id: i64) -> rusqlite::Result<Option<i64>> {
         let holder = self
             .db
             .call(move |conn| agents::ask_holder(conn, id))
@@ -223,10 +233,13 @@ impl Chat {
 
 #[cfg(test)]
 mod tests {
-    use axum::http::Method;
-    use serde_json::Value;
+    use axum::http::{Method, StatusCode};
+    use serde_json::{Value, json};
+    use tokio::time::Instant;
 
     use super::*;
+    use crate::budget;
+    use crate::chat::api::messages::Decision;
     use crate::chat::test_support::{
         Harness, SEARCH, SESSION, app, app_as, asks_go_to_the_user, brief_by_hand, call,
         calls_reply, delta, gated, harness, hire, kinds, make_foreman, message_at, notice_text,
@@ -234,6 +247,9 @@ mod tests {
         text_reply, unattended_of, until, vendor_model_prices,
     };
     use crate::chat_completions::fake::{FakeEndpoint, Reply};
+    use crate::chat_store::ChatEntry;
+    use crate::director;
+    use crate::money::UsdNanos;
     use crate::sessions::tests::insert_user;
 
     /// A worker that stopped to ask about a tool call goes on once the user denies the call, as

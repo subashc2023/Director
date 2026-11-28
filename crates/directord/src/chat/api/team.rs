@@ -2,12 +2,26 @@
 //! who is in it and what each is doing, and what happened in it (messages, model calls, tool
 //! runs, reviews) as events on a time axis, with the spend. `GET /api/sessions/:id/team` reads it.
 
-use rusqlite::{Connection, params};
+use std::collections::HashMap;
+use std::sync::Arc;
 
-use super::*;
-use crate::money::money_from_nanos;
+use axum::extract::{Path, Query, State};
+use axum::response::sse::Event;
+use axum::{Extension, Json};
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::watch;
+use ts_rs::TS;
+
+use super::streams::OpenStream;
+use crate::agents;
+use crate::auth::UserId;
+use crate::chat::error::SessionError;
+use crate::chat::{Chat, EVENTS_CHECK, SESSIONS_CHECK};
+use crate::money::{UsdNanos, money_from_nanos};
 use crate::sentinel::{Risk, Stage, Verdict};
-use crate::sessions::DOWN;
+use crate::sessions::{self, DOWN};
 
 /// The most events one answer lists: the newest of those it covers.
 pub(super) const TEAM_EVENTS: usize = 2_000;
@@ -885,8 +899,11 @@ fn totals(conn: &Connection, root: i64, start: &str) -> rusqlite::Result<TeamTot
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use axum::body::Body;
-    use axum::http::{Method, Request};
+    use axum::http::{Method, Request, StatusCode};
+    use serde_json::{Value, json};
     use tower::ServiceExt;
 
     use super::*;

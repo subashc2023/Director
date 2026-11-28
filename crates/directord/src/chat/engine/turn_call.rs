@@ -2,15 +2,45 @@
 //! retries.
 
 use std::borrow::Cow;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
-use super::*;
-use crate::chat_store::CompactionSource;
-use crate::compaction::{Compactor, Made, Transcript};
+use futures_util::FutureExt;
+use serde_json::Value;
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+use super::live::{Live, NEXT_CALL};
+use super::prompt::{request_head, tool_chars};
+use super::turn::{TurnStats, notice};
+use super::turns::{StopReason, stop_asked, stop_reason, stopped};
+use crate::agents;
+use crate::auth::UserId;
+use crate::budget;
+use crate::chat::calls::fanout;
+use crate::chat::{Chat, MAX_RETRY_WAIT, MODEL_ATTEMPTS, NOT_IN_TEAM};
+use crate::chat_completions::{
+    Call, CallOptions, ChatError, Completion, Delta, FinishReason, Message,
+};
+use crate::chat_store::{self, CompactionSource, NewCompaction};
+use crate::compaction::{self, Compactor, Made, Transcript};
+use crate::db::Db;
+use crate::files;
+use crate::inference::{Ended, Inference, Route};
+use crate::keys::Keys;
+use crate::machines::OnMachine;
+use crate::money::UsdNanos;
+use crate::providers::{self, Base, ProviderDef};
+use crate::sessions::{self, Paused};
+use crate::storage;
+use crate::tiers::{self, Tier};
+use crate::tools;
 
 /// What the session's next model call is made from, read as one: its branch's system prompt and
 /// tools (`request_head`), its history, and its settings. The turn and `Chat::next_request` both
 /// build from it.
-pub(super) fn read_request(
+pub(in crate::chat) fn read_request(
     conn: &rusqlite::Connection,
     session: i64,
     keys: &Keys,
@@ -23,7 +53,10 @@ pub(super) fn read_request(
 
 /// A call's messages: the system prompt, one message per part (`Frozen::segments`), then the
 /// history.
-pub(super) fn request_messages(head: &chat_store::Frozen, history: Vec<Message>) -> Vec<Message> {
+pub(in crate::chat) fn request_messages(
+    head: &chat_store::Frozen,
+    history: Vec<Message>,
+) -> Vec<Message> {
     let mut messages: Vec<Message> = head
         .segments()
         .into_iter()
@@ -37,7 +70,7 @@ pub(super) fn request_messages(head: &chat_store::Frozen, history: Vec<Message>)
 /// those the call can't carry become lines (`files::fit`), the rest are read from the store when
 /// `read` (a call; the request view shows them as stored), and OpenRouter is told whether the
 /// model reads PDFs itself (`CallOptions::native_pdfs`).
-pub(super) async fn with_files<'a>(
+pub(in crate::chat) async fn with_files<'a>(
     chat: &Chat,
     route: &Route,
     call: &Call<'a>,
@@ -74,7 +107,7 @@ pub(super) fn head_tokens(head: &chat_store::Frozen) -> u32 {
 
 /// A call's options: the session's, with the session as the conversation its provider caches
 /// prompts under.
-pub(super) fn call_options(session: i64, settings: &sessions::Settings) -> CallOptions {
+pub(in crate::chat) fn call_options(session: i64, settings: &sessions::Settings) -> CallOptions {
     CallOptions {
         conversation: Some(session),
         ..settings.options
@@ -873,9 +906,74 @@ fn written(reply: &Completion) -> Option<&str> {
         .filter(|text| !text.is_empty())
 }
 
+/// A model choice resolved (`Chat::resolve_choice`).
+pub(in crate::chat) struct Resolved {
+    pub provider: &'static ProviderDef,
+    pub model: String,
+    /// For a machine's model, its machine.
+    pub machine: Option<OnMachine>,
+    /// For a harness, the `on` the choice gave, if any.
+    pub harness_on: Option<Option<String>>,
+}
+
+impl Chat {
+    /// What model `choice` (as `agents_overview` lists models) names for `user`'s chats in team
+    /// `team`: its provider, its model, and for a machine's model the machine; for a harness, its
+    /// `on` as given, which only the hire's machine can check. `Err` with why, for the model.
+    pub(in crate::chat) async fn resolve_choice(
+        &self,
+        user: UserId,
+        team: i64,
+        choice: tools::ModelChoice,
+    ) -> rusqlite::Result<Result<Resolved, String>> {
+        let provider = match providers::check_provider(&choice.provider)
+            .and_then(|p| providers::check_model(p, &choice.model).map(|()| p))
+        {
+            Ok(provider) => provider,
+            Err(why) => return Ok(Err(why)),
+        };
+        let (machine, harness_on) = match (provider.base, choice.on) {
+            (Base::Harness(_), on) => (None, Some(on)),
+            (Base::Machine, Some(name)) => {
+                let named = name.clone();
+                let found = self
+                    .db
+                    .call(move |conn| agents::model_machine_named(conn, user, team, &named))
+                    .await?;
+                match found {
+                    Some(machine) => (Some(machine), None),
+                    None => {
+                        return Ok(Err(format!(
+                            "no machine named {name:?}; agents_overview lists them"
+                        )));
+                    }
+                }
+            }
+            (Base::Machine, None) => {
+                return Ok(Err(
+                    "a machine's model needs on: its machine, as agents_overview lists it".into(),
+                ));
+            }
+            (_, Some(_)) => {
+                return Ok(Err(format!(
+                    "on is for a machine's model, not {}'s",
+                    provider.label
+                )));
+            }
+            (_, None) => (None, None),
+        };
+        Ok(Ok(Resolved {
+            provider,
+            model: choice.model,
+            machine,
+            harness_on,
+        }))
+    }
+}
+
 /// Where a session's calls go (its team, its provider and its model's machine), or the notice
 /// that says why none can be made.
-pub(super) fn callable(settings: &sessions::Settings) -> Result<Route, String> {
+pub(in crate::chat) fn callable(settings: &sessions::Settings) -> Result<Route, String> {
     // Only a hand-edited database, or a provider a later build dropped, gets here: the API
     // refuses providers that aren't in the registry.
     let Some(provider) = providers::find(&settings.provider) else {
@@ -978,12 +1076,14 @@ pub(super) fn cut_reply(live: &Live, model: &str, cost: Option<UsdNanos>) -> Com
 
 #[cfg(test)]
 mod tests {
-    use axum::http::Method;
-    use serde_json::Value;
+    use axum::http::{Method, StatusCode};
+    use director_machine::Outcome;
+    use serde_json::{Value, json};
     use tokio::sync::Notify;
 
     use super::*;
     use crate::budget::AgentBudget;
+    use crate::chat::DEFAULT_MAX_TURNS;
     use crate::chat::test_support::{
         Harness, SEARCH, SESSION, STOPPED_UNPRICED, agent_budget, app, assert_valid, brief_by_hand,
         call, calls_reply, delta, flagged, gated, harness, harness_limited, harness_with_storage,
@@ -991,9 +1091,13 @@ mod tests {
         read_prices_from_the_fake, results, retrying_after, review_reply, streams_then_holds,
         text_reply, text_reply_with_tokens, until, usd, vendor_model_prices,
     };
+    use crate::chat_completions::ToolCall;
     use crate::chat_completions::fake::Reply;
+    use crate::chat_store::ChatEntry;
     use crate::openrouter::OpenRouter;
     use crate::pricing::PriceBook;
+    use crate::providers::NotReady;
+    use crate::tools;
 
     /// A 4xx/5xx answer with an OpenRouter-shaped error message.
     fn failure(status: u16, message: &str) -> Reply {

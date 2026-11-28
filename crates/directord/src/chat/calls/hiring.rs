@@ -1,8 +1,33 @@
 //! The `agents` toolset's calls (`agents_delegate`, `agents_overview`): hiring, briefing and
-//! what a hirer is shown. A child of `chat`, so it shares the turn engine's private state; the
-//! rules that need no chat (depth, reports, machine names) are in `agents`.
+//! what a hirer is shown. Inside `chat`, so it has `Chat`'s state and what the turn engine
+//! offers; the rules that need no chat (depth, reports, machine names) are in `agents`.
 
-use super::*;
+use std::sync::Arc;
+
+use director_machine::Outcome;
+use serde_json::{Value, json};
+use tokio::time::Instant;
+
+use super::tool_calls::{denied, store_result};
+use crate::agent_types;
+use crate::agents;
+use crate::auth::UserId;
+use crate::budget;
+use crate::chat::engine::turn::Allowed;
+use crate::chat::engine::turns::Start;
+use crate::chat::error::told;
+use crate::chat::{Chat, NOT_IN_TEAM, PAUSED_MEANWHILE};
+use crate::chat_completions::{CallOptions, ToolCall};
+use crate::chat_store::{self, TurnKind};
+use crate::inference::Route;
+use crate::machines::{self, OnMachine};
+use crate::money::UsdNanos;
+use crate::pins;
+use crate::providers::{self, Base};
+use crate::sessions::{self, AgentRef, Paused, Role, SessionUpdate};
+use crate::tasks;
+use crate::tiers::{self, Tier};
+use crate::tools::{self, Delegation, Hire, NewAgent, Policy};
 
 /// A brief to an agent the caller hired (`Chat::brief`).
 struct Briefing<'a> {
@@ -13,16 +38,6 @@ struct Briefing<'a> {
     tier: Option<Tier>,
     /// What it is told, as written.
     text: &'a str,
-}
-
-/// A model choice resolved (`Chat::resolve_choice`).
-pub(super) struct Resolved {
-    pub provider: &'static ProviderDef,
-    pub model: String,
-    /// For a machine's model, its machine.
-    pub machine: Option<OnMachine>,
-    /// For a harness, the `on` the choice gave, if any.
-    pub harness_on: Option<Option<String>>,
 }
 
 impl Chat {
@@ -598,59 +613,6 @@ impl Chat {
     /// Each change is one transaction with the call's result and a notice in the asker's chat, and
     /// counts only while `session` still holds the ask (`agents::decided`, `agents::passed`), so
     /// the user's answer, or anyone's before, wins over a stale one. None is the user's word.
-    /// What model `choice` (as `agents_overview` lists models) names for `user`'s chats in team
-    /// `team`: its provider, its model, and for a machine's model the machine; for a harness, its
-    /// `on` as given, which only the hire's machine can check. `Err` with why, for the model.
-    pub(super) async fn resolve_choice(
-        &self,
-        user: UserId,
-        team: i64,
-        choice: tools::ModelChoice,
-    ) -> rusqlite::Result<Result<Resolved, String>> {
-        let provider = match providers::check_provider(&choice.provider)
-            .and_then(|p| providers::check_model(p, &choice.model).map(|()| p))
-        {
-            Ok(provider) => provider,
-            Err(why) => return Ok(Err(why)),
-        };
-        let (machine, harness_on) = match (provider.base, choice.on) {
-            (Base::Harness(_), on) => (None, Some(on)),
-            (Base::Machine, Some(name)) => {
-                let named = name.clone();
-                let found = self
-                    .db
-                    .call(move |conn| agents::model_machine_named(conn, user, team, &named))
-                    .await?;
-                match found {
-                    Some(machine) => (Some(machine), None),
-                    None => {
-                        return Ok(Err(format!(
-                            "no machine named {name:?}; agents_overview lists them"
-                        )));
-                    }
-                }
-            }
-            (Base::Machine, None) => {
-                return Ok(Err(
-                    "a machine's model needs on: its machine, as agents_overview lists it".into(),
-                ));
-            }
-            (_, Some(_)) => {
-                return Ok(Err(format!(
-                    "on is for a machine's model, not {}'s",
-                    provider.label
-                )));
-            }
-            (_, None) => (None, None),
-        };
-        Ok(Ok(Resolved {
-            provider,
-            model: choice.model,
-            machine,
-            harness_on,
-        }))
-    }
-
     pub(super) async fn decide_for(
         self: &Arc<Self>,
         session: i64,
@@ -1281,10 +1243,16 @@ fn harness_hire(
 
 #[cfg(test)]
 mod tests {
-    use axum::http::Method;
-    use serde_json::Value;
+    use std::sync::Arc;
+    use std::time::Duration;
 
-    use super::super::*;
+    use axum::http::Method;
+    use serde_json::{Value, json};
+    use tokio::time::Instant;
+
+    use crate::agent_types;
+    use crate::agents;
+    use crate::chat::api::messages::Decision;
     use crate::chat::test_support::{
         Harness, SEARCH, SESSION, agent_budget, app, asks_go_to_the_user, brief_by_hand, call,
         calls_reply, delta, gated, give_folder, harness, hire, kinds, make_foreman, notice_text,
@@ -1292,8 +1260,16 @@ mod tests {
         read_prices_from_the_fake_limited, results, retrying_after, set_director_tools, team_of,
         text_reply, until, usd, vendor_model_prices,
     };
+    use crate::chat::{PAUSED_MEANWHILE, TurnLimits};
+    use crate::chat_completions::CallOptions;
     use crate::chat_completions::fake::{FakeEndpoint, Reply};
+    use crate::chat_store::{self, ChatEntry};
+    use crate::notes;
     use crate::sessions::tests::insert_user;
+    use crate::sessions::{self, Paused};
+    use crate::teams;
+    use crate::timers;
+    use crate::wiki;
 
     /// A teammate's foreman on a machine shared with its team sees it in `agents_overview` as
     /// `gufo (Test)`, for models only; a hire on its model, or naming it so, runs there; a machine
