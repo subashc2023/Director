@@ -1,7 +1,7 @@
 // Tests for the weekly times of schedules (app/schedule-time.ts).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { clock, daysLabel, localToUtc, parseClock, runsPerMonth, utcToLocal } from "../app/schedule-time.ts";
+import { clock, daysLabel, localToUtc, parseClock, runsPerMonth, timeUntil, utcToLocal } from "../app/schedule-time.ts";
 
 const MON = 1;
 const SAT = 32;
@@ -73,4 +73,14 @@ test("a clock reads and writes HH:MM", () => {
   assert.equal(parseClock("02:00"), 120);
   assert.equal(parseClock(""), null);
   assert.equal(parseClock("24:00"), null);
+});
+
+test("a time ahead reads as how far off it is", () => {
+  const now = Date.parse("2026-11-28T10:00:00Z");
+  const at = (ms) => new Date(now + ms).toISOString();
+  assert.equal(timeUntil(at(-5000), now), "now");
+  assert.equal(timeUntil(at(30_000), now), "in under a minute");
+  assert.match(timeUntil(at(5 * 60_000), now), /^in 5 min/);
+  assert.match(timeUntil(at(3 * 3_600_000), now), /^in 3 hr/);
+  assert.match(timeUntil(at(2 * 86_400_000), now), /^in 2 days/);
 });

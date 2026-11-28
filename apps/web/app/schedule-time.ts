@@ -69,3 +69,20 @@ export function dayCount(days: number): number {
 export function runsPerMonth(days: number): number {
   return (dayCount(days) * 52) / 12;
 }
+
+const until: [limit: number, unit: Intl.RelativeTimeFormatUnit, seconds: number][] = [
+  [3600, "minute", 60],
+  [86_400, "hour", 3600],
+  [604_800, "day", 86_400],
+];
+const ahead = new Intl.RelativeTimeFormat("en", { numeric: "auto", style: "short" });
+
+/** "in 5 min.", "in 3 hr.", "tomorrow", or the date from a week on: how far off a time (an ISO string) is. */
+export function timeUntil(iso: string, now: number = Date.now()): string {
+  const seconds = Math.round((new Date(iso).getTime() - now) / 1000);
+  if (seconds < 60) return seconds <= 0 ? "now" : "in under a minute";
+  for (const [limit, unit, size] of until) {
+    if (seconds < limit) return ahead.format(Math.floor(seconds / size), unit);
+  }
+  return new Date(iso).toLocaleDateString();
+}
