@@ -11,7 +11,6 @@ use serde_json::Value;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::fanout;
 use super::live::{Live, NEXT_CALL};
 use super::prompt::{request_head, tool_chars};
 use super::turn::{TurnStats, notice};
@@ -19,6 +18,7 @@ use super::turns::{StopReason, stop_asked, stop_reason, stopped};
 use crate::agents;
 use crate::auth::UserId;
 use crate::budget;
+use crate::chat::fanout;
 use crate::chat::{Chat, MAX_RETRY_WAIT, MODEL_ATTEMPTS, NOT_IN_TEAM};
 use crate::chat_completions::{
     Call, CallOptions, ChatError, Completion, Delta, FinishReason, Message,
@@ -40,7 +40,7 @@ use crate::tools;
 /// What the session's next model call is made from, read as one: its branch's system prompt and
 /// tools (`request_head`), its history, and its settings. The turn and `Chat::next_request` both
 /// build from it.
-pub(super) fn read_request(
+pub(in crate::chat) fn read_request(
     conn: &rusqlite::Connection,
     session: i64,
     keys: &Keys,
@@ -53,7 +53,10 @@ pub(super) fn read_request(
 
 /// A call's messages: the system prompt, one message per part (`Frozen::segments`), then the
 /// history.
-pub(super) fn request_messages(head: &chat_store::Frozen, history: Vec<Message>) -> Vec<Message> {
+pub(in crate::chat) fn request_messages(
+    head: &chat_store::Frozen,
+    history: Vec<Message>,
+) -> Vec<Message> {
     let mut messages: Vec<Message> = head
         .segments()
         .into_iter()
@@ -67,7 +70,7 @@ pub(super) fn request_messages(head: &chat_store::Frozen, history: Vec<Message>)
 /// those the call can't carry become lines (`files::fit`), the rest are read from the store when
 /// `read` (a call; the request view shows them as stored), and OpenRouter is told whether the
 /// model reads PDFs itself (`CallOptions::native_pdfs`).
-pub(super) async fn with_files<'a>(
+pub(in crate::chat) async fn with_files<'a>(
     chat: &Chat,
     route: &Route,
     call: &Call<'a>,
@@ -104,7 +107,7 @@ pub(super) fn head_tokens(head: &chat_store::Frozen) -> u32 {
 
 /// A call's options: the session's, with the session as the conversation its provider caches
 /// prompts under.
-pub(super) fn call_options(session: i64, settings: &sessions::Settings) -> CallOptions {
+pub(in crate::chat) fn call_options(session: i64, settings: &sessions::Settings) -> CallOptions {
     CallOptions {
         conversation: Some(session),
         ..settings.options
@@ -904,7 +907,7 @@ fn written(reply: &Completion) -> Option<&str> {
 }
 
 /// A model choice resolved (`Chat::resolve_choice`).
-pub(super) struct Resolved {
+pub(in crate::chat) struct Resolved {
     pub provider: &'static ProviderDef,
     pub model: String,
     /// For a machine's model, its machine.
@@ -917,7 +920,7 @@ impl Chat {
     /// What model `choice` (as `agents_overview` lists models) names for `user`'s chats in team
     /// `team`: its provider, its model, and for a machine's model the machine; for a harness, its
     /// `on` as given, which only the hire's machine can check. `Err` with why, for the model.
-    pub(super) async fn resolve_choice(
+    pub(in crate::chat) async fn resolve_choice(
         &self,
         user: UserId,
         team: i64,
@@ -970,7 +973,7 @@ impl Chat {
 
 /// Where a session's calls go (its team, its provider and its model's machine), or the notice
 /// that says why none can be made.
-pub(super) fn callable(settings: &sessions::Settings) -> Result<Route, String> {
+pub(in crate::chat) fn callable(settings: &sessions::Settings) -> Result<Route, String> {
     // Only a hand-edited database, or a provider a later build dropped, gets here: the API
     // refuses providers that aren't in the registry.
     let Some(provider) = providers::find(&settings.provider) else {

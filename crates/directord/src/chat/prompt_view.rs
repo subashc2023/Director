@@ -7,11 +7,11 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use super::prompt::{chat_context, offered, tool_chars};
 use crate::agent_types::{self, AgentType, TypeRef};
 use crate::agents;
 use crate::auth::UserId;
 use crate::chat::Chat;
+use crate::chat::engine::prompt::{chat_context, offered, tool_chars};
 use crate::context::{self, ChatContext, MAX_INDEX_CHARS};
 use crate::director;
 use crate::http::ApiError;

@@ -16,31 +16,31 @@ pub(super) static NEXT_CALL: AtomicU64 = AtomicU64::new(1);
 /// The model call a turn has in flight, as far as it has streamed in: what an events stream's
 /// `live` updates carry. The turn writes it; each stream reads it.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Live {
+pub(in crate::chat) struct Live {
     /// From `NEXT_CALL`; 0 before the turn's first call.
-    pub(super) call: u64,
+    pub(in crate::chat) call: u64,
     pub(super) thinking: String,
-    pub(super) text: String,
+    pub(in crate::chat) text: String,
     /// The reply's entry, once it is stored.
-    pub(super) entry: Option<i64>,
+    pub(in crate::chat) entry: Option<i64>,
     /// The turn is waiting for a slot (`Slots`): it has made no call yet.
-    pub(super) waiting: bool,
+    pub(in crate::chat) waiting: bool,
 }
 
 /// What an events stream has sent of the call in flight: its number, the lengths of its
 /// thinking and text (bytes), whether its stored entry was named, and whether it was waiting.
 #[derive(Default)]
-pub(super) struct LiveSent {
-    pub(super) call: u64,
+pub(in crate::chat) struct LiveSent {
+    pub(in crate::chat) call: u64,
     pub(super) thinking: usize,
     pub(super) text: usize,
-    pub(super) stored: bool,
+    pub(in crate::chat) stored: bool,
     pub(super) waiting: bool,
 }
 
 impl Live {
     /// Whether this is more than `sent`.
-    pub(super) fn is_news_for(&self, sent: &LiveSent) -> bool {
+    pub(in crate::chat) fn is_news_for(&self, sent: &LiveSent) -> bool {
         self.call != sent.call
             || self.thinking.len() != sent.thinking
             || self.text.len() != sent.text
@@ -50,7 +50,7 @@ impl Live {
 
     /// What is new since `sent`: the rest of the call, or all of it (`reset`) when `sent` was
     /// another call.
-    pub(super) fn update_for(&self, sent: &LiveSent) -> LiveUpdate {
+    pub(in crate::chat) fn update_for(&self, sent: &LiveSent) -> LiveUpdate {
         let rest = |all: &str, from: usize| all.get(from..).map(str::to_owned);
         let (reset, thinking, text) = match (
             self.call == sent.call,
@@ -70,7 +70,7 @@ impl Live {
         }
     }
 
-    pub(super) fn sent(&self) -> LiveSent {
+    pub(in crate::chat) fn sent(&self) -> LiveSent {
         LiveSent {
             call: self.call,
             thinking: self.thinking.len(),
@@ -101,7 +101,7 @@ pub struct LiveUpdate {
 impl Chat {
     /// The call in flight of the session's running turn, unless it has none: no turn, one still
     /// starting, or one that has just dropped it on ending.
-    pub(super) fn live_receiver(&self, id: i64) -> Option<watch::Receiver<Live>> {
+    pub(in crate::chat) fn live_receiver(&self, id: i64) -> Option<watch::Receiver<Live>> {
         match self.lock().sessions.get(&id) {
             Some(TurnState::Running { task, live, .. })
                 if !task.is_finished() && live.has_changed().is_ok() =>

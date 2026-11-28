@@ -14,9 +14,9 @@ use tower::ServiceExt;
 
 use super::messages::{Decision, SendReply};
 use super::routes;
-use super::turns::TurnState;
 use crate::auth::UserId;
 use crate::budget::AgentBudget;
+use crate::chat::engine::turns::TurnState;
 use crate::chat::{Chat, DEFAULT_MAX_TURNS, TURN_LIMITS, TurnLimits};
 use crate::chat_completions::fake::{FakeEndpoint, Reply};
 use crate::chat_completions::{CallOptions, FinishReason, ToolCall};

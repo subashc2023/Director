@@ -6,9 +6,9 @@ use std::sync::Arc;
 use director_machine::lock::LockState;
 
 use super::error::{SessionError, check_text};
-use super::prompt::{offered, searches};
-use super::turns::Start;
 use crate::auth::UserId;
+use crate::chat::engine::prompt::{offered, searches};
+use crate::chat::engine::turns::Start;
 use crate::chat::{
     Chat, HIRE_KEEPS_ITS_TITLE, HIRES_GO_WITH, NEEDS_MODEL_MACHINE, NO_HARNESS_MACHINE, NOT_IN_TEAM,
 };

@@ -8,8 +8,8 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::error::SessionError;
-use super::live::{Live, LiveSent};
 use crate::auth::UserId;
+use crate::chat::engine::live::{Live, LiveSent};
 use crate::chat::{Chat, EVENTS_CHECK, EVENTS_ENDED_WAIT, LIVE_BATCH, SESSIONS_CHECK};
 use crate::chat_store::ChatEntry;
 

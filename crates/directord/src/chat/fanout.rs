@@ -11,10 +11,10 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::tool_calls::{CallStep, skip};
-use super::turn_call::callable;
-use super::turns::StopReason;
 use crate::auth::UserId;
 use crate::budget;
+use crate::chat::engine::turn_call::callable;
+use crate::chat::engine::turns::StopReason;
 use crate::chat::{Chat, NOT_IN_TEAM};
 use crate::chat_completions::{Call, CallOptions, ChatError, Delta, Message, ToolCall};
 use crate::chat_store;

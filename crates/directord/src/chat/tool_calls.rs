@@ -10,10 +10,10 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::error::SessionError;
-use super::turn::notice;
-use super::turns::{StopReason, stop_asked};
 use crate::agents;
 use crate::budget;
+use crate::chat::engine::turn::notice;
+use crate::chat::engine::turns::{StopReason, stop_asked};
 use crate::chat::{Chat, MAX_TOOL_CALLS_PER_REPLY, NOT_IN_TEAM};
 use crate::chat_completions::ToolCall;
 use crate::chat_store;

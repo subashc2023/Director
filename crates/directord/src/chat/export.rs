@@ -7,11 +7,13 @@ use serde_json::Value;
 use ts_rs::TS;
 
 use super::error::SessionError;
-use super::prompt::{request_head, tool_chars};
 use super::tool_calls::on_harness;
-use super::turn_call::{call_options, callable, read_request, request_messages, with_files};
 use crate::agents;
 use crate::auth::UserId;
+use crate::chat::engine::prompt::{request_head, tool_chars};
+use crate::chat::engine::turn_call::{
+    call_options, callable, read_request, request_messages, with_files,
+};
 use crate::chat::{Chat, EXPORT_FORMAT};
 use crate::chat_completions::{Call, ChatError};
 use crate::chat_store::{self, ChatEntry};

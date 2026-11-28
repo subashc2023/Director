@@ -45,35 +45,27 @@ use crate::storage;
 use crate::web::Web;
 
 mod background;
+mod engine;
 mod error;
 mod export;
 mod fanout;
-mod finished;
-mod folders;
-mod harness_turn;
 mod hiring;
-mod live;
 mod messages;
 mod picking;
-mod prompt;
 mod prompt_view;
 mod routes;
 mod settings;
-mod slots;
 mod streams;
 mod team;
 #[cfg(test)]
 mod test_support;
 mod tool_calls;
-mod turn;
-mod turn_call;
-mod turns;
-mod wake;
+use self::engine::finished;
+pub use self::engine::finished::Finished;
+use self::engine::slots::Slots;
+use self::engine::turns::{TurnState, Turns};
 use self::error::SessionError;
-pub use self::finished::Finished;
 pub use self::routes::routes;
-use self::slots::Slots;
-use self::turns::{TurnState, Turns};
 
 /// How far one turn may go before it stops and says so, and how long it waits to retry a failed
 /// model call. A new message starts a new turn with fresh limits, as does a resumed one.

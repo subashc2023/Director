@@ -10,10 +10,10 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::error::SessionError;
 use super::live::Live;
 use super::turn::{Allowed, run_turn};
 use crate::auth::UserId;
+use crate::chat::error::SessionError;
 use crate::chat::{Chat, DELETE_WAIT, HIRES_GO_WITH, SHUTDOWN_GRACE};
 use crate::machines;
 use crate::sessions;
@@ -23,7 +23,7 @@ use crate::chat::TEST_TURN_LIMIT;
 
 /// What stopped a turn, which its notices and the calls it skips say.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum StopReason {
+pub(in crate::chat) enum StopReason {
     /// The user's Stop (`Chat::stop`).
     User,
     /// The server shutting down (`Chat::shutdown`).
@@ -48,7 +48,7 @@ impl StopReason {
     }
 
     /// The result of a tool call it kept from running.
-    pub(super) fn not_run(self) -> &'static str {
+    pub(in crate::chat) fn not_run(self) -> &'static str {
         match self {
             StopReason::User => "not run: stopped by the user",
             StopReason::Shutdown => "not run: the server shut down",
@@ -57,10 +57,10 @@ impl StopReason {
 }
 
 #[derive(Default)]
-pub(super) struct Turns {
+pub(in crate::chat) struct Turns {
     /// Sessions with a turn starting or running. A turn takes itself out as it ends; one whose
     /// task panicked is dropped on the next start.
-    pub(super) sessions: HashMap<i64, TurnState>,
+    pub(in crate::chat) sessions: HashMap<i64, TurnState>,
     /// The server is shutting down (`Chat::shutdown`): no turn starts, and one whose start was
     /// already storing its message starts stopped.
     pub(super) closing: bool,
@@ -68,7 +68,7 @@ pub(super) struct Turns {
 
 /// `again` on either: an agent queued a message for the session meanwhile (`Chat::wake`), which
 /// the turn may have passed its last chance to take; when it ends, it wakes the session again.
-pub(super) enum TurnState {
+pub(in crate::chat) enum TurnState {
     /// A start is storing its user message. Held so a second start can't slip in. `stopped`: the
     /// user's Stop came meanwhile, so the turn starts stopped (`Chat::launch`).
     Starting { again: bool, stopped: bool },
@@ -83,7 +83,7 @@ pub(super) enum TurnState {
 }
 
 impl TurnState {
-    pub(super) fn is_busy(&self) -> bool {
+    pub(in crate::chat) fn is_busy(&self) -> bool {
         match self {
             TurnState::Starting { .. } => true,
             TurnState::Running { task, .. } => !task.is_finished(),
@@ -92,12 +92,12 @@ impl TurnState {
 }
 
 impl Turns {
-    pub(super) fn is_busy(&self, session: i64) -> bool {
+    pub(in crate::chat) fn is_busy(&self, session: i64) -> bool {
         self.sessions.get(&session).is_some_and(TurnState::is_busy)
     }
 
     /// The sessions whose turn is starting or running now.
-    pub(super) fn busy(&self) -> HashSet<i64> {
+    pub(in crate::chat) fn busy(&self) -> HashSet<i64> {
         self.sessions
             .iter()
             .filter(|(_, turn)| turn.is_busy())
@@ -107,7 +107,7 @@ impl Turns {
 
     /// The sessions whose turn is starting or running now, each with whether it waits for a slot
     /// (`Live::waiting`) rather than makes calls.
-    pub(super) fn waiting_for_slot(&self) -> HashMap<i64, bool> {
+    pub(in crate::chat) fn waiting_for_slot(&self) -> HashMap<i64, bool> {
         self.sessions
             .iter()
             .filter(|(_, turn)| turn.is_busy())
@@ -230,7 +230,7 @@ impl Chat {
     /// Ends the kernels that session `id` and the agents below it may have on their machines
     /// (`Op::EndSessions`): the chat is being archived or deleted. Sent in the background: a
     /// machine that is offline ends them itself after a day unused.
-    pub(super) async fn end_sessions(self: &Arc<Self>, id: i64) -> rusqlite::Result<()> {
+    pub(in crate::chat) async fn end_sessions(self: &Arc<Self>, id: i64) -> rusqlite::Result<()> {
         let held = self
             .db
             .call(move |conn| sessions::with_folders(conn, &sessions::tree(conn, id)?))
@@ -262,7 +262,7 @@ impl Chat {
     /// Claims session `id` for a turn that is about to start, or for a quick change to which
     /// branch is on screen: no other turn starts in it until the claim is dropped, or `launch`
     /// takes it over. A turn waits for its slots later, in its own task (`Slots`).
-    pub(super) fn reserve(self: &Arc<Self>, id: i64) -> Result<Reservation, SessionError> {
+    pub(in crate::chat) fn reserve(self: &Arc<Self>, id: i64) -> Result<Reservation, SessionError> {
         self.reserve_or_mark(id, false)
     }
 
@@ -301,7 +301,12 @@ impl Chat {
 
     /// Spawns the turn in the session `reservation` holds a slot for, beginning with `start`. A
     /// call just allowed (`Start::Approved`) runs without asking again.
-    pub(super) fn launch(self: &Arc<Self>, mut reservation: Reservation, id: i64, start: Start) {
+    pub(in crate::chat) fn launch(
+        self: &Arc<Self>,
+        mut reservation: Reservation,
+        id: i64,
+        start: Start,
+    ) {
         // Spawning and recording the task happen under one lock hold, with no await between.
         let mut turns = self.lock();
         let (again, stopped) = match turns.sessions.get(&id) {
@@ -374,7 +379,7 @@ impl Chat {
 
     /// Turns starting or running.
     #[cfg(test)]
-    pub(super) fn running_turns(&self) -> usize {
+    pub(in crate::chat) fn running_turns(&self) -> usize {
         self.lock().running()
     }
 
@@ -407,7 +412,7 @@ impl Chat {
 /// A claimed session (`Chat::reserve`). Released on drop unless `launch` took it over: a start
 /// whose future is dropped while storing (the client went away) must not leave it claimed. A
 /// wake that came while it was held (`TurnState::Starting`) is passed on.
-pub(super) struct Reservation {
+pub(in crate::chat) struct Reservation {
     pub(super) chat: Arc<Chat>,
     pub(super) held: Option<i64>,
 }
@@ -432,7 +437,7 @@ impl Drop for Reservation {
 
 /// What a turn begins with.
 #[derive(Debug)]
-pub(super) enum Start {
+pub(in crate::chat) enum Start {
     /// A message, or a denial's results (`Chat::decide`, `agents_decide`), just stored: call the
     /// model.
     Message,
@@ -456,7 +461,9 @@ pub(super) async fn stopped(stop: &watch::Receiver<Option<StopReason>>) -> StopR
 }
 
 /// Why the turn was stopped, if it was: a copy, so no lock is held across an await after it.
-pub(super) fn stop_asked(stop: &watch::Receiver<Option<StopReason>>) -> Option<StopReason> {
+pub(in crate::chat) fn stop_asked(
+    stop: &watch::Receiver<Option<StopReason>>,
+) -> Option<StopReason> {
     *stop.borrow()
 }
 

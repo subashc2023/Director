@@ -4,9 +4,9 @@
 use director_machine::context::LoadedContext;
 use director_machine::protocol::{Answer, Op};
 
-use super::error::SessionError;
 use crate::auth::UserId;
 use crate::chat::Chat;
+use crate::chat::error::SessionError;
 use crate::context;
 use crate::machines::{self, OnMachine};
 use crate::teams;
@@ -15,7 +15,7 @@ impl Chat {
     /// Where `raw` should be stored, as `machine` (`None`: this computer) resolves them
     /// (`Op::CheckFolders`). No folders need no machine, even an offline one; this computer's
     /// are only for those it serves (`Machines::this_computer_refusal`).
-    pub(super) async fn check_folders(
+    pub(in crate::chat) async fn check_folders(
         &self,
         user: UserId,
         machine: Option<&OnMachine>,
@@ -56,7 +56,7 @@ impl Chat {
     /// Makes `folder` on `machine` (`None`: this computer) for a hire (`Op::MakeFolder`): the new
     /// folder as the machine resolves it, or why not, as a message for the model. This
     /// computer's disk is only for those it serves (`Machines::this_computer_refusal`).
-    pub(super) async fn make_folder(
+    pub(in crate::chat) async fn make_folder(
         &self,
         user: UserId,
         machine: Option<&OnMachine>,

@@ -3,10 +3,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::error::SessionError;
 use super::turns::Start;
 use crate::agents;
 use crate::auth::UserId;
+use crate::chat::error::SessionError;
 use crate::chat::{Chat, TIMER_CHECK};
 use crate::chat_store::{self, TurnKind};
 use crate::sessions::{self, Paused};
@@ -91,7 +91,7 @@ impl Chat {
     /// When that starts no turn and the message still waits (the chat is paused, or waits for
     /// the user's decision), a hire that no longer waits for anything reports now (`settle`), as
     /// that turn would have. A message another turn took meanwhile was reported with that turn.
-    pub(super) async fn woken(self: &Arc<Self>, id: i64) -> rusqlite::Result<()> {
+    pub(in crate::chat) async fn woken(self: &Arc<Self>, id: i64) -> rusqlite::Result<()> {
         if self.wake(id).await? {
             return Ok(());
         }
@@ -184,7 +184,7 @@ impl Chat {
     /// this agent (`agents::waits_above`): it reports once that is decided. A session that waits
     /// on an ask an agent holds returns that agent instead, whose chat its ask was queued in when
     /// the wait began (`agents::wait`).
-    pub(super) async fn report(&self, id: i64) -> rusqlite::Result<Option<i64>> {
+    pub(in crate::chat) async fn report(&self, id: i64) -> rusqlite::Result<Option<i64>> {
         let holder = self
             .db
             .call(move |conn| agents::ask_holder(conn, id))

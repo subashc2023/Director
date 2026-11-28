@@ -9,10 +9,10 @@ use ts_rs::TS;
 
 use super::error::{SessionError, check_text, no_such_message};
 use super::tool_calls::{denied, on_harness};
-use super::turn::Allowed;
-use super::turn_call::callable;
-use super::turns::Start;
 use crate::auth::UserId;
+use crate::chat::engine::turn::Allowed;
+use crate::chat::engine::turn_call::callable;
+use crate::chat::engine::turns::Start;
 use crate::chat::{Chat, DENIED_BY_USER};
 use crate::chat_store::{self, ChatEntry, TurnKind};
 use crate::compaction;
@@ -621,6 +621,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::chat::engine::turns::TurnState;
     use crate::chat::test_support::{
         Harness, SEARCH, SESSION, app, app_as, assert_valid, awaiting, call, calls_reply,
         dangling_call, decide_call, decision, decision_uri, delta, fill, gated, harness,
@@ -628,7 +629,6 @@ mod tests {
         priced_harness, queue, results, streams_then_holds, team_of, text_reply, texts, timed,
         vendor_model_prices, wait_on, waiting,
     };
-    use crate::chat::turns::TurnState;
     use crate::chat::{DEFAULT_MAX_TURNS, MAX_USER_CHARS, TURN_LIMITS, routes};
     use crate::chat_completions::CallOptions;
     use crate::chat_completions::fake::FakeEndpoint;

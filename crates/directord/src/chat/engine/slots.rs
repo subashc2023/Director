@@ -18,7 +18,7 @@ use crate::poison::exit_on_poison;
 /// it never stands in the queue ahead of the user's own. Tokio's semaphores are fair, so turns
 /// start in the order they asked, and one team's backlog never takes the slots another team asks
 /// for after it.
-pub(super) struct Slots {
+pub(in crate::chat) struct Slots {
     pub(super) server: Arc<Semaphore>,
     /// One per team that has run a turn since startup, kept until the process ends: a few dozen
     /// bytes each.
@@ -39,7 +39,7 @@ pub(super) struct Slot {
 }
 
 impl Slots {
-    pub(super) fn new(server: usize) -> Self {
+    pub(in crate::chat) fn new(server: usize) -> Self {
         Slots {
             server: Arc::new(Semaphore::new(server)),
             teams: Mutex::default(),
