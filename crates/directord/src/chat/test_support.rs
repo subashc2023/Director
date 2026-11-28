@@ -1,5 +1,8 @@
 //! The chat tests' harness, fakes and helpers, shared by the `mod tests` of the chat modules.
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use axum::{Extension, Router};
@@ -10,21 +13,26 @@ use tokio::time::Instant;
 use tower::ServiceExt;
 
 use super::messages::{Decision, SendReply};
-use super::*;
+use super::routes;
+use super::turns::TurnState;
+use crate::auth::UserId;
 use crate::budget::AgentBudget;
+use crate::chat::{Chat, DEFAULT_MAX_TURNS, TURN_LIMITS, TurnLimits};
 use crate::chat_completions::fake::{FakeEndpoint, Reply};
 use crate::chat_completions::{CallOptions, FinishReason, ToolCall};
 use crate::chat_store::{self, ChatEntry};
+use crate::db::Db;
+use crate::inference::Inference;
 use crate::keys::Keys;
-use crate::machines;
+use crate::machines::{self, Machines};
 use crate::money::UsdNanos;
 use crate::openrouter::{INFERENCE_KEY_VAR, OpenRouter};
 use crate::pricing::PriceBook;
 use crate::sentinel;
 use crate::sessions::tests::{insert_user, owner};
-use crate::sessions::{Paused, QueuedMessage};
+use crate::sessions::{self, Paused, QueuedMessage};
 use crate::teams::{self, Team};
-use crate::web;
+use crate::web::{self, Web};
 
 /// The id of the session `harness` creates for its user.
 pub(super) const SESSION: i64 = 1;

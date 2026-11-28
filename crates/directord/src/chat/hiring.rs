@@ -1306,11 +1306,13 @@ fn harness_hire(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
     use axum::http::Method;
     use serde_json::{Value, json};
     use tokio::time::Instant;
 
-    use super::super::*;
     use crate::agent_types;
     use crate::agents;
     use crate::chat::messages::Decision;
@@ -1321,12 +1323,13 @@ mod tests {
         read_prices_from_the_fake_limited, results, retrying_after, set_director_tools, team_of,
         text_reply, until, usd, vendor_model_prices,
     };
+    use crate::chat::{PAUSED_MEANWHILE, TurnLimits};
     use crate::chat_completions::CallOptions;
     use crate::chat_completions::fake::{FakeEndpoint, Reply};
     use crate::chat_store::{self, ChatEntry};
     use crate::notes;
-    use crate::sessions::Paused;
     use crate::sessions::tests::insert_user;
+    use crate::sessions::{self, Paused};
     use crate::teams;
     use crate::timers;
     use crate::wiki;

@@ -284,12 +284,14 @@ impl Chat {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
     use axum::http::{Method, StatusCode};
     use director_machine::protocol::{Answer, Op};
     use serde_json::{Value, json};
     use tokio::time::Instant;
 
-    use super::super::*;
     use crate::chat::test_support::{
         Harness, SESSION, app, app_as, brief_by_hand, call, calls_reply, give_folder, harness,
         hire, kinds, make_foreman, message_at, on_machine, queued_of, read_prices_from_the_fake,

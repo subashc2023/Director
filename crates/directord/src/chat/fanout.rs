@@ -478,9 +478,10 @@ async fn stopped_or_never(stop: &mut watch::Receiver<Option<StopReason>>) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use serde_json::{Value, json};
 
-    use super::super::*;
     use crate::chat::test_support::{
         Harness, SESSION, calls_reply, gated, harness, make_foreman, read_prices_from_the_fake,
         results, text_reply, vendor_model_prices,

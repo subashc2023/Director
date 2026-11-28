@@ -411,9 +411,11 @@ fn cost(prices: Option<&TokenPrices>) -> Cost {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use serde_json::{Value, json};
 
-    use super::super::*;
+    use crate::arena::{self, Arena};
     use crate::chat::test_support::{
         Harness, calls_reply, priced_harness, results, text_reply, vendor_model_prices,
     };

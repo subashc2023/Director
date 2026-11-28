@@ -18,11 +18,12 @@ use director_machine::protocol::{Answer, Op};
 use serde_json::json;
 use tokio::sync::watch;
 
-use super::{
-    Chat, Live, NEXT_CALL, NO_HARNESS_MACHINE, NOT_IN_TEAM, Start, StopReason, TurnStats, notice,
-    stop_asked,
-};
+use super::live::{Live, NEXT_CALL};
+use super::tool_calls::notice;
+use super::turn::TurnStats;
+use super::turns::{Start, StopReason, stop_asked};
 use crate::agent_types::HiredAs;
+use crate::chat::{Chat, NO_HARNESS_MACHINE, NOT_IN_TEAM};
 use crate::chat_completions::{Completion, FinishReason, ToolCall};
 use crate::chat_store;
 use crate::context::{self, ChatContext};
@@ -756,12 +757,15 @@ fn unseen(conn: &rusqlite::Connection, session: i64, provider: &str) -> rusqlite
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
     use director_machine::Outcome;
     use director_machine::harness_runs::{ClaudeSession, Launch, MAX_PROMPT_CHARS};
     use serde_json::{Value, json};
 
-    use super::super::*;
     use super::{fit_prompt, instructions, unseen};
+    use crate::chat::error::SessionError;
     use crate::chat::messages::Decision;
     use crate::chat::test_support::{
         Harness, SESSION, assert_valid, brief_by_hand, harness, harness_with_storage, kinds,
@@ -773,8 +777,8 @@ mod tests {
     use crate::money::UsdNanos;
     use crate::notes;
     use crate::sentinel;
-    use crate::sessions::SessionUpdate;
     use crate::sessions::tests::owner;
+    use crate::sessions::{self, SessionUpdate};
     use crate::teams;
 
     /// Sends `text` to `SESSION` while its turn runs, expecting it queued.

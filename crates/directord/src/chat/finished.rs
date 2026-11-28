@@ -114,8 +114,8 @@ fn idle_tree(conn: &Connection, id: i64) -> rusqlite::Result<Option<(Finished, V
 mod tests {
     use std::time::Duration;
 
-    use super::super::test_support::*;
     use super::*;
+    use crate::chat::test_support::{Harness, SESSION, harness, text_reply};
     use crate::chat::turns::{Start, TurnState};
 
     /// Session `id`, a worker of `parent`'s.
