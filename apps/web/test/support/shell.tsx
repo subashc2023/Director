@@ -4,7 +4,13 @@ import type { ChatEntry } from "../../app/bindings/ChatEntry";
 import type { Session } from "../../app/bindings/Session";
 import type { SessionState } from "../../app/bindings/SessionState";
 import { LOADING } from "../../app/load";
-import { ShellContext, type ShellState } from "../../app/shell-state";
+import {
+  CatalogsContext,
+  ChatListContext,
+  OpenChatContext,
+  PageContext,
+  type ShellState,
+} from "../../app/shell-state";
 
 const noop = () => {};
 
@@ -49,9 +55,20 @@ export function shellState(overrides: Partial<ShellState> = {}): ShellState {
 
 /** `children` inside a memory router and the shell `value`; render it again with another value to change it. */
 export function InShell({ value, children }: { value: ShellState; children: ReactNode }) {
+  const { view, setView, context, reloadContext, bottomSlot, setBottomSlot, ...rest } = value;
+  const { sessions, refreshSessions, waiting, settings, setSettings, wikiChanged, wikiSaved, limited, ...catalogs } =
+    rest;
   return (
     <MemoryRouter>
-      <ShellContext value={value}>{children}</ShellContext>
+      <PageContext value={{ settings, setSettings, wikiChanged, wikiSaved, limited }}>
+        <ChatListContext value={{ sessions, refreshSessions, waiting }}>
+          <CatalogsContext value={catalogs}>
+            <OpenChatContext value={{ view, setView, context, reloadContext, bottomSlot, setBottomSlot }}>
+              {children}
+            </OpenChatContext>
+          </CatalogsContext>
+        </ChatListContext>
+      </PageContext>
     </MemoryRouter>
   );
 }

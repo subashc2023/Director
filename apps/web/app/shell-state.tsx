@@ -316,14 +316,29 @@ export function policyOf(policies: ToolPolicies, tool: string): Policy {
 /** What an MCP tool's name and its server's toolset id start with (tools.rs `MCP_PREFIX`). */
 export const MCP_PREFIX = "mcp__";
 
-export interface ShellState {
+/** The open chat, which the chat page publishes, and what follows it. */
+export interface OpenChat {
   view: ChatView | null;
   /** Called by the chat page when it mounts (with its view), changes it, and unmounts (null). */
   setView: (view: ChatView | null) => void;
+  /** The open session's context numbers; loading on a draft. */
+  context: Loadable<SessionContext>;
+  reloadContext: () => void;
+  /** The bottom bar's middle, where a docked composer puts its config line. */
+  bottomSlot: HTMLElement | null;
+  setBottomSlot: (element: HTMLElement | null) => void;
+}
+
+/** The account's chats, from the session list stream. */
+export interface ChatList {
   sessions: Loadable<Session[]>;
   refreshSessions: () => void;
   /** How many asks and paused agents wait for you: the Agents page's Needs you (`needsYou`). */
   waiting: number;
+}
+
+/** What the daemon offers: models, tools, providers, machines, teams and the Director's settings. */
+export interface Catalogs {
   /** What a draft's first message creates the session with unless the draft says otherwise. */
   defaults: Loadable<SessionDefaults>;
   /** The open chat's provider's models (`modelLists`' entry for it). */
@@ -364,15 +379,13 @@ export interface ShellState {
   visibility: Visibility;
   /** What every chat with the Director shares: its allowance and tool settings. */
   director: Director;
-  /** The open session's context numbers; loading on a draft. */
-  context: Loadable<SessionContext>;
-  reloadContext: () => void;
+}
+
+/** The page around the chat. */
+export interface Page {
   /** The open settings tab, null while the dialog is closed. */
   settings: SettingsTab | null;
   setSettings: (tab: SettingsTab | null) => void;
-  /** The bottom bar's middle, where a docked composer puts its config line. */
-  bottomSlot: HTMLElement | null;
-  setBottomSlot: (element: HTMLElement | null) => void;
   /** Counts the wiki pages saved or deleted here, so the page list (`WikiList`) reloads after each. */
   wikiChanged: number;
   wikiSaved: () => void;
@@ -383,13 +396,47 @@ export interface ShellState {
   limited: boolean;
 }
 
-/** Exported for the tests, which give a shell of their own; the app uses `ShellProvider`. */
-export const ShellContext = createContext<ShellState | null>(null);
+export type ShellState = OpenChat & ChatList & Catalogs & Page;
 
+// Exported for the tests, which give a shell of their own; the app uses `ShellProvider`. Four, so
+// a component re-renders only when what it reads changes: a streamed entry changes the open chat,
+// not the chat list or the settings dialog.
+export const OpenChatContext = createContext<OpenChat | null>(null);
+export const ChatListContext = createContext<ChatList | null>(null);
+export const CatalogsContext = createContext<Catalogs | null>(null);
+export const PageContext = createContext<Page | null>(null);
+
+function need<T>(value: T | null, hook: string): T {
+  if (value === null) throw new Error(`${hook} outside <ShellProvider>`);
+  return value;
+}
+
+export function useOpenChat(): OpenChat {
+  return need(useContext(OpenChatContext), "useOpenChat");
+}
+
+export function useChatList(): ChatList {
+  return need(useContext(ChatListContext), "useChatList");
+}
+
+export function useCatalogs(): Catalogs {
+  return need(useContext(CatalogsContext), "useCatalogs");
+}
+
+export function usePage(): Page {
+  return need(useContext(PageContext), "usePage");
+}
+
+/** All four at once, re-rendering on a change to any; the narrow hooks above re-render less. */
 export function useShell(): ShellState {
-  const shell = useContext(ShellContext);
-  if (shell === null) throw new Error("useShell outside <ShellProvider>");
-  return shell;
+  const openChat = useContext(OpenChatContext);
+  const chatList = useContext(ChatListContext);
+  const catalogs = useContext(CatalogsContext);
+  const page = useContext(PageContext);
+  if (openChat === null || chatList === null || catalogs === null || page === null) {
+    throw new Error("useShell outside <ShellProvider>");
+  }
+  return { ...openChat, ...chatList, ...catalogs, ...page };
 }
 
 /** What the signed-in shell shares: the chat list, the catalogs, and the open chat's state. */
@@ -410,6 +457,7 @@ export function ShellProvider({ user, limited, children }: { user: User; limited
     () => (orgs.status === "ready" ? { status: "ready", data: usableTeams(orgs.data, user.id) } : orgs),
     [orgs, user.id],
   );
+  // The catalogs follow the open chat: its team's providers and machines, its provider's models.
   const team = view?.teamId ?? (teams.status === "ready" ? (teams.data[0]?.id ?? null) : null);
   const [providers, reloadProviders] = useLoad<ProviderInfo[]>(team === null ? null : `/providers?team=${team}`);
   const [teamMachines, reloadTeamMachines] = useLoad<TeamMachine[]>(team === null ? null : `/teams/${team}/machines`);
@@ -428,6 +476,7 @@ export function ShellProvider({ user, limited, children }: { user: User; limited
   }, [reloadMachines, reloadTeamMachines]);
   // A harness chat's models are its machine's report's, not a provider's list.
   const harness = harnessOf(view?.provider);
+  const harnessMachine = view?.machineId ?? null;
   const source =
     view?.provider == null || harness !== undefined ? null : modelSource(view.provider, view.modelMachineId);
   const modelLists = useModelLists(
@@ -436,12 +485,16 @@ export function ShellProvider({ user, limited, children }: { user: User; limited
     source,
     team,
   );
-  const models =
-    harness !== undefined
-      ? harnessModels(machines, view?.machineId ?? null, harness)
-      : source === null
-        ? LOADING
-        : modelLists.get(source);
+  // Kept while its inputs are, so a new view doesn't change the catalogs.
+  const models = useMemo(
+    () =>
+      harness !== undefined
+        ? harnessModels(machines, harnessMachine, harness)
+        : source === null
+          ? LOADING
+          : modelLists.get(source),
+    [harness, machines, harnessMachine, source, modelLists],
+  );
   const reloadModels = useCallback(() => {
     if (source !== null) modelLists.reload(source);
   }, [modelLists, source]);
@@ -458,13 +511,16 @@ export function ShellProvider({ user, limited, children }: { user: User; limited
     `${view?.running ?? false}:${view?.lastEntryId ?? 0}:${view?.session?.updated_at ?? ""}:${directorHides}:${watching}`,
   );
 
-  const value = useMemo<ShellState>(
+  const openChat = useMemo<OpenChat>(
+    () => ({ view, setView, context, reloadContext, bottomSlot, setBottomSlot }),
+    [view, context, reloadContext, bottomSlot],
+  );
+  const chatList = useMemo<ChatList>(
+    () => ({ sessions, refreshSessions, waiting }),
+    [sessions, refreshSessions, waiting],
+  );
+  const catalogs = useMemo<Catalogs>(
     () => ({
-      view,
-      setView,
-      sessions,
-      refreshSessions,
-      waiting,
       defaults,
       models,
       reloadModels,
@@ -483,22 +539,8 @@ export function ShellProvider({ user, limited, children }: { user: User; limited
       teams,
       visibility,
       director,
-      context,
-      reloadContext,
-      settings,
-      setSettings,
-      bottomSlot,
-      setBottomSlot,
-      wikiChanged,
-      wikiSaved,
-      limited,
     }),
     [
-      limited,
-      view,
-      sessions,
-      refreshSessions,
-      waiting,
       defaults,
       models,
       reloadModels,
@@ -517,13 +559,19 @@ export function ShellProvider({ user, limited, children }: { user: User; limited
       teams,
       visibility,
       director,
-      context,
-      reloadContext,
-      settings,
-      bottomSlot,
-      wikiChanged,
-      wikiSaved,
     ],
   );
-  return <ShellContext value={value}>{children}</ShellContext>;
+  const page = useMemo<Page>(
+    () => ({ settings, setSettings, wikiChanged, wikiSaved, limited }),
+    [settings, wikiChanged, wikiSaved, limited],
+  );
+  return (
+    <PageContext value={page}>
+      <ChatListContext value={chatList}>
+        <CatalogsContext value={catalogs}>
+          <OpenChatContext value={openChat}>{children}</OpenChatContext>
+        </CatalogsContext>
+      </ChatListContext>
+    </PageContext>
+  );
 }

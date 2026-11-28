@@ -2,7 +2,7 @@ import { act, render, renderHook } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
 import type { Org } from "../app/bindings/Org";
 import type { User } from "../app/bindings/User";
-import { type ChatView, ShellProvider, useShell } from "../app/shell-state";
+import { type ChatView, ShellProvider, useChatList, useOpenChat, useShell } from "../app/shell-state";
 import { fakeEventSource } from "./support/event-source";
 import { ok, stubFetch } from "./support/fetch";
 import { session } from "./support/shell";
@@ -82,4 +82,34 @@ test("refreshSessions reads the chat list", async () => {
 test("useShell outside the provider throws", () => {
   vi.spyOn(console, "error").mockImplementation(() => {});
   expect(() => renderHook(() => useShell())).toThrow("useShell outside <ShellProvider>");
+});
+
+const renders = { list: 0, chat: 0 };
+function ListOnly() {
+  useChatList();
+  renders.list += 1;
+  return null;
+}
+function ChatOnly() {
+  useOpenChat();
+  renders.chat += 1;
+  return null;
+}
+
+test("a component that reads only the chat list doesn't render again when the open chat changes", async () => {
+  stubFetch(answer);
+  render(
+    <ShellProvider user={me} limited={false}>
+      <Probe />
+      <ListOnly />
+      <ChatOnly />
+    </ShellProvider>,
+  );
+  await settle();
+  const before = { ...renders };
+  act(() => shell.setView(view({ teamId: 1, lastEntryId: 5 })));
+  act(() => shell.setView(view({ teamId: 1, lastEntryId: 6 })));
+  await settle();
+  expect(renders.list).toBe(before.list);
+  expect(renders.chat).toBe(before.chat + 2);
 });
