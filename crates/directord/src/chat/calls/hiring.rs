@@ -1,6 +1,6 @@
 //! The `agents` toolset's calls (`agents_delegate`, `agents_overview`): hiring, briefing and
-//! what a hirer is shown. A child of `chat`, so it shares the turn engine's private state; the
-//! rules that need no chat (depth, reports, machine names) are in `agents`.
+//! what a hirer is shown. Inside `chat`, so it has `Chat`'s state and what the turn engine
+//! offers; the rules that need no chat (depth, reports, machine names) are in `agents`.
 
 use std::sync::Arc;
 

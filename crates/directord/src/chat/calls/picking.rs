@@ -1,5 +1,5 @@
 //! The `models` toolset's call (`models_pick`): which of the models a chat may use are the best
-//! value for a kind of job. A child of `chat`, as `hiring` is; the scores are `arena`'s and the
+//! value for a kind of job. Inside `chat`, as `hiring` is; the scores are `arena`'s and the
 //! frontier is `picking`'s.
 
 use director_machine::Outcome;

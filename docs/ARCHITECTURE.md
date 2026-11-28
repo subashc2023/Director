@@ -471,9 +471,10 @@ How the areas are held apart:
   one does, or when a wildcard import comes back.
 - **Where they meet.** `engine` hands a reply's tool calls to `answer_pending`, stops a chat's
   background commands (`cancel_jobs`) and runs compaction's shortening calls through
-  `fanout::run_calls`. `calls` starts and wakes turns. `calls` uses `api` once: switching a
+  `fanout::run_calls`. `calls` uses what `engine` marks: it starts and wakes turns, checks
+  folders, works out a model choice and writes notices. `calls` uses `api` once: switching a
   hire's model goes through `Chat::update`, the user's own checked path. The test can't see a
-  call to a method of `Chat`, so these are held by review.
+  call to a method of `Chat`, so those are held by review.
 
 - Each user has many sessions with the Director, an LLM with tools.
 - **Versions and branches.** A session's entries form a tree (`parent_id`). Editing or retrying

@@ -1,6 +1,6 @@
 //! Background commands in a chat (`plans/wake-timers.md`): `shell_start` and `shell_stop`,
-//! Stop's cancels, and the wakes their ends bring (`run_woken`). A child of `chat`, so it shares
-//! the turn engine's private state; the rows and reports are in `crate::jobs`.
+//! Stop's cancels, and the wakes their ends bring (`run_woken`). Inside `chat`, so it has
+//! `Chat`'s state and what the turn engine offers; the rows and reports are in `crate::jobs`.
 
 use std::sync::Arc;
 

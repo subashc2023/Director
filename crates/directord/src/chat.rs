@@ -320,6 +320,31 @@ mod tests {
         assert_eq!(MODEL_ATTEMPTS, 4);
     }
 
+    /// The full paths a `use` names: `a::{b, c::d}` is `a::b` and `a::c::d`.
+    fn paths(tree: &str, prefix: &str, out: &mut Vec<String>) {
+        let Some(open) = tree.find('{') else {
+            if !tree.is_empty() {
+                out.push(format!("{prefix}{tree}"));
+            }
+            return;
+        };
+        let prefix = format!("{prefix}{}", &tree[..open]);
+        let inner = &tree[open + 1..tree.rfind('}').unwrap()];
+        let (mut depth, mut from) = (0, 0);
+        for (at, c) in inner.char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    paths(&inner[from..at], &prefix, out);
+                    from = at + 1;
+                }
+                _ => {}
+            }
+        }
+        paths(&inner[from..], &prefix, out);
+    }
+
     /// The module's own shape (plans/chat-split.md). Every file names what it imports: no
     /// wildcard outside a `mod tests`. `engine` and `calls` name nothing of `api`, and `engine`
     /// names `calls` only where `engine.rs` says it does. A method of `Chat` needs no import, so
@@ -340,36 +365,48 @@ mod tests {
             }
         }
         assert!(files.len() > 25, "found only {} chat files", files.len());
-        let imports = regex::Regex::new(r"(?m)^\s*(?:pub(?:\([^)]*\))? )?use\s[^;]*;").unwrap();
+        // An import, wherever it starts: `use`, then a path. "use the folder;" in a string isn't.
+        let import =
+            regex::Regex::new(r"\buse\s+([A-Za-z_]\w*(?:::[^;]*|\s+as\s+\w+)?)\s*;").unwrap();
         let names_api = regex::Regex::new(r"\b(?:chat|super)::api\b").unwrap();
+        let names_calls = regex::Regex::new(r"\b(?:chat|super)::calls\b").unwrap();
         let mut engine_names_calls = Vec::new();
         for path in &files {
             let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
             // A file's tests may take the file's own names whole (`use super::*`), and they
             // drive the engine and the tool calls through the API.
             let code = text.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
-            let name = path.file_name().unwrap().to_str().unwrap();
-            let area = path
-                .parent()
-                .unwrap()
-                .file_name()
-                .unwrap()
-                .to_str()
-                .unwrap();
-            for import in imports.find_iter(code) {
-                let import = import.as_str().trim();
-                assert!(
-                    !import.contains('*'),
-                    "{area}/{name} has a wildcard: {import}"
-                );
+            let code: Vec<&str> = code.lines().map(str::trim).collect();
+            let code = code.into_iter().filter(|line| !line.starts_with("//"));
+            let code = code.collect::<Vec<_>>().join("\n");
+            let inside = path.strip_prefix(&src).unwrap().components();
+            let inside: Vec<_> = inside
+                .map(|part| part.as_os_str().to_string_lossy())
+                .collect();
+            let file = inside.join("/");
+            // `chat/engine/turn.rs` and anything below `chat/engine/` are the engine's.
+            let within = path.strip_prefix(src.join("chat")).ok();
+            let area = within
+                .filter(|within| within.components().count() > 1)
+                .and_then(|within| within.components().next())
+                .map_or("", |area| area.as_os_str().to_str().unwrap());
+            // What the file names: its imports, as full paths, then any path written in place.
+            let mut named = Vec::new();
+            for found in import.captures_iter(&code) {
+                let tree: String = found[1].split_whitespace().collect();
+                paths(&tree, "", &mut named);
             }
-            let lines = code.lines().map(str::trim);
-            for line in lines.filter(|line| !line.starts_with("//")) {
+            assert!(
+                !named.iter().any(|path| path.ends_with('*')),
+                "{file} has a wildcard import"
+            );
+            named.extend(import.replace_all(&code, "").lines().map(str::to_owned));
+            for path in &named {
                 if matches!(area, "engine" | "calls") {
-                    assert!(!names_api.is_match(line), "{area}/{name} names api: {line}");
+                    assert!(!names_api.is_match(path), "{file} names api: {path}");
                 }
-                if area == "engine" && line.contains("chat::calls") {
-                    engine_names_calls.push(format!("{name}: {line}"));
+                if area == "engine" && names_calls.is_match(path) {
+                    engine_names_calls.push(format!("{file}: {path}"));
                 }
             }
         }
@@ -377,8 +414,8 @@ mod tests {
         assert_eq!(
             engine_names_calls,
             [
-                "turn.rs: use crate::chat::calls::tool_calls::answer_pending;",
-                "turn_call.rs: use crate::chat::calls::fanout;",
+                "chat/engine/turn.rs: crate::chat::calls::tool_calls::answer_pending",
+                "chat/engine/turn_call.rs: crate::chat::calls::fanout",
             ],
             "the engine names calls somewhere new: say so in engine.rs"
         );
