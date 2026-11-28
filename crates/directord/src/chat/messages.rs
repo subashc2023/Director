@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::error::{SessionError, check_text, no_such_message};
-use super::tool_calls::{denied, on_harness};
 use crate::auth::UserId;
+use crate::chat::calls::tool_calls::{denied, on_harness};
 use crate::chat::engine::turn::Allowed;
 use crate::chat::engine::turn_call::callable;
 use crate::chat::engine::turns::Start;

@@ -9,11 +9,11 @@ use director_machine::jobs::StartCall;
 use director_machine::protocol::{Answer, Op};
 use tokio::time::Instant;
 
-use super::error::SessionError;
 use super::tool_calls::{CallStep, store_result};
 use crate::agents;
 use crate::auth::UserId;
 use crate::chat::Chat;
+use crate::chat::error::SessionError;
 use crate::chat_completions::ToolCall;
 use crate::chat_store;
 use crate::jobs;
@@ -241,7 +241,7 @@ impl Chat {
 
     /// Asks each job's machine to stop it, without waiting: Stop's cancels, and a job whose start
     /// went unanswered. Each one's end comes in its machine's next report.
-    pub(super) fn cancel_jobs(&self, jobs: Vec<(i64, Option<i64>)>) {
+    pub(in crate::chat) fn cancel_jobs(&self, jobs: Vec<(i64, Option<i64>)>) {
         for (job, machine) in jobs {
             let machines = Arc::clone(&self.env.machines);
             tokio::spawn(async move {

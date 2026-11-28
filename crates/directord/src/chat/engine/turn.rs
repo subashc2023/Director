@@ -15,7 +15,7 @@ use super::turn_call::{
 };
 use super::turns::{Start, StopReason, TurnState, stop_asked, stop_reason};
 use crate::budget;
-use crate::chat::tool_calls::answer_pending;
+use crate::chat::calls::tool_calls::answer_pending;
 use crate::chat::{Chat, NOT_IN_TEAM};
 use crate::chat_completions::{Call, ChatError, Delta, FinishReason, ToolSpec};
 use crate::chat_store;

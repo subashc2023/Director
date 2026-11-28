@@ -18,7 +18,7 @@ use super::turns::{StopReason, stop_asked, stop_reason, stopped};
 use crate::agents;
 use crate::auth::UserId;
 use crate::budget;
-use crate::chat::fanout;
+use crate::chat::calls::fanout;
 use crate::chat::{Chat, MAX_RETRY_WAIT, MODEL_ATTEMPTS, NOT_IN_TEAM};
 use crate::chat_completions::{
     Call, CallOptions, ChatError, Completion, Delta, FinishReason, Message,

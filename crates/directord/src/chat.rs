@@ -44,14 +44,11 @@ use crate::sessions::{self, Session};
 use crate::storage;
 use crate::web::Web;
 
-mod background;
+mod calls;
 mod engine;
 mod error;
 mod export;
-mod fanout;
-mod hiring;
 mod messages;
-mod picking;
 mod prompt_view;
 mod routes;
 mod settings;
@@ -59,7 +56,6 @@ mod streams;
 mod team;
 #[cfg(test)]
 mod test_support;
-mod tool_calls;
 use self::engine::finished;
 pub use self::engine::finished::Finished;
 use self::engine::slots::Slots;

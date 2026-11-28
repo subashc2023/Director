@@ -9,11 +9,11 @@ use director_machine::{Outcome, terminal};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::error::SessionError;
 use crate::agents;
 use crate::budget;
 use crate::chat::engine::turn::notice;
 use crate::chat::engine::turns::{StopReason, stop_asked};
+use crate::chat::error::SessionError;
 use crate::chat::{Chat, MAX_TOOL_CALLS_PER_REPLY, NOT_IN_TEAM};
 use crate::chat_completions::ToolCall;
 use crate::chat_store;
@@ -40,7 +40,7 @@ use crate::wiki;
 /// the calls after it stay unanswered), the sentinel has denied `DENIALS_IN_A_ROW` calls in a
 /// row, counted in `denials` across the turn's replies, or the machine is locked (in both, the
 /// calls after it are not run, and a notice says why).
-pub(super) async fn answer_pending(
+pub(in crate::chat) async fn answer_pending(
     chat: &Arc<Chat>,
     session: i64,
     stop: &watch::Receiver<Option<StopReason>>,
@@ -973,7 +973,7 @@ pub(super) fn denial(reviewed: &sentinel::Reviewed) -> String {
 /// The result a hire's call gets when `by` denies its ask (`Chat::decide`, `agents_decide`), with
 /// `note`: the hire's turn goes on from it, as from the sentinel's denial, since whoever denied it
 /// isn't in its chat to say what next.
-pub(super) fn denied(by: &str, note: Option<&str>) -> String {
+pub(in crate::chat) fn denied(by: &str, note: Option<&str>) -> String {
     let said = note.map_or(String::new(), |note| {
         format!(": {}", note.trim().trim_end_matches('.'))
     });
@@ -1033,7 +1033,7 @@ where
 
 /// `Invalid` for `what` in a chat on a harness, whose CLI keeps its own history on its machine:
 /// there's no request here to show, and nothing here to compact, edit or branch.
-pub(super) fn on_harness(provider: &str, what: &str) -> Result<(), SessionError> {
+pub(in crate::chat) fn on_harness(provider: &str, what: &str) -> Result<(), SessionError> {
     match providers::find(provider).filter(|_| providers::harness_of(provider).is_some()) {
         Some(provider) => Err(SessionError::Invalid(format!(
             "{} keeps its own history on its machine: {what} doesn't apply",
