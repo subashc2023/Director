@@ -1,10 +1,10 @@
-import { fireEvent, render, screen } from "@testing-library/react";
-import { beforeEach, expect, test } from "vitest";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { beforeEach, expect, test, vi } from "vitest";
 import type { SignInRequest } from "../app/bindings/SignInRequest";
 import { SignInRequests } from "../app/signin-requests";
 import { FakeEventSource, fakeEventSource, latest } from "./support/event-source";
 import { ok, stubFetch } from "./support/fetch";
-import { settle } from "./support/time";
+import { fakeTimers, settle } from "./support/time";
 
 const request = (id: string, device: string, numbers: [number, number, number]) =>
   ({ id, device, address: null, numbers, waited_secs: 3 }) as SignInRequest;
@@ -16,14 +16,26 @@ test("a limited login opens no stream", () => {
   expect(FakeEventSource.instances).toHaveLength(0);
 });
 
-test("a renew opens a new stream in place of the old one", () => {
+test("a renew is left to the browser, which opens the stream again by itself", () => {
   render(<SignInRequests limited={false} />);
-  const first = latest();
-  expect(first.url).toBe("/api/me/events");
-  first.send("renew");
-  expect(first.closed).toBe(true);
-  expect(FakeEventSource.instances).toHaveLength(2);
-  expect(latest().closed).toBe(false);
+  const source = latest();
+  expect(source.url).toBe("/api/me/events");
+  source.send("renew");
+  source.drop();
+  source.open();
+  expect(FakeEventSource.instances).toHaveLength(1);
+  source.send("signin_requests", [request("a", "Pixel", [12, 34, 56])]);
+  expect(screen.getByRole("heading").textContent).toBe("Sign in on Pixel?");
+});
+
+test("a refused stream isn't asked again", async () => {
+  fakeTimers();
+  const { paths } = stubFetch(() => ok(null));
+  render(<SignInRequests limited={false} />);
+  await latest().refuse();
+  act(() => vi.advanceTimersByTime(5000));
+  expect(FakeEventSource.instances).toHaveLength(1);
+  expect(paths()).toEqual([]);
 });
 
 test("the oldest request shows, and the next one after it's denied", async () => {
