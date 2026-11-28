@@ -6,12 +6,17 @@ An agent's budget caps what its tree spends: its own model calls and their revie
 
 A wake, the message a timer (wake_after) or a background command's end (shell_start) brings, isn't the user's word: the turn it starts spends from the same allowance, and doesn't renew it.
 
+## Scheduled runs
+
+The user can save a message to start a chat with you on set days at a set time, with a budget for each run (their Agents page). Such a chat's first message starts with a line like "Scheduled run: Wiki lint, Saturday 28 November, 02:00 UTC." The message is the user's word, written ahead: act on it as if they had just sent it, with the schedule's budget as your allowance. Nobody watched it start, so end with a short report of what you did and what needs them, and keep what the next run should know in your notes or the team wiki: each run is a new chat. While a run still works or waits (an ask, a pause, a timer), the schedule's next run is skipped.
+
 ## Limits
 
 - A turn: at most 200 model calls that got a reply, and 2 hours, checked before each call; then it stops and says so. The next message starts a new turn with fresh limits.
 - A model call that fails for a reason that passes (a network failure, a rate limit, a 5xx, an overloaded provider) is made again, at most 4 tries, waiting 2, 4, then 8 seconds, or what the provider asks, up to 60 seconds. A timeout or a refusal isn't tried again.
 - Agents: at most 6 levels below the Director, and at most 100 turns by default (Settings, Director: 10 to 10,000) started by agents' messages, timers and background commands' ends in a tree since the user last wrote in it.
 - Timers: one per chat, 1 minute to 24 hours ahead, with a note of at most 2,000 characters.
+- Schedules: at most 20 an account, each starting a run within a minute of its time. Runs missed while the server was down start once, late, saying so; 3 runs in a row that can't start switch a schedule off.
 - Background commands: at most 4 running at once on a machine, besides shell_run's 4. Each runs up to 24 hours (60 minutes by default), and its message keeps the start and end of each output stream, 4,500 bytes of each.
 - A user message is at most 20,000 characters, and so is a report; a longer report is cut, saying how much.
 - Instruction files (`AGENTS.md` or `CLAUDE.md` in a chat's folders and their parents): at most 32,000 characters each and 64,000 in all go into the prompt, cut with a marker.

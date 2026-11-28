@@ -683,13 +683,15 @@ How the areas are held apart:
   clears the mark with its result. The repair at the next startup (and before each new turn)
   answers a call still marked running "outcome unknown", and every other unfinished call "not
   run".
-- **No automatic resume, except what an agent's own tools ask for.** Resuming on its own would
-  spend money with nobody watching. A turn stopped to ask about a tool call resumes only on the
-  user's allow. What does start a turn unasked is bounded twice: an agent's report, a timer an
-  agent set (`wake_after`) and a background command's end (`shell_start`) each spend from the
-  allowance since the user's last message, which they never renew, and past the account's limit of
-  such turns in a tree since the user's last word (100 by default, Settings → Director) the chat
-  pauses.
+- **No automatic resume, except what an agent's own tools ask for, and the user's schedules.**
+  Resuming on its own would spend money with nobody watching. A turn stopped to ask about a tool
+  call resumes only on the user's allow. What does start a turn unasked is bounded twice: an
+  agent's report, a timer an agent set (`wake_after`) and a background command's end
+  (`shell_start`) each spend from the allowance since the user's last message, which they never
+  renew, and past the account's limit of such turns in a tree since the user's last word (100 by
+  default, Settings → Director) the chat pauses. A schedule (scheduled runs, in Agents) is the user's
+  own word written ahead: each run is a new chat with a budget of its own, so it is bounded by that
+  budget times the runs, and only a full login may save one.
 - **Stop cuts the model call in flight.** It drops the request, which closes the connection, the
   provider's cue to stop generating. What had streamed is stored as the reply: its text and
   thinking, never tool calls or native content. The cost is unknown, so the spend counts the call
@@ -1077,6 +1079,22 @@ Config changes its own.
   cancel the tree's timers and stop its jobs; this computer's jobs end with the server, and startup
   reports them lost. A session lists its timer and running jobs (`Session::timer`, `Session::jobs`);
   `DELETE /api/sessions/:id/timer` and `POST /api/sessions/:id/jobs/:job/stop` cancel one.
+- **Scheduled runs** (`schedules.rs`, `chat/api/schedules.rs`, migration 67,
+  `plans/scheduled-agents.md`). A schedule is an account's saved new-chat request (`spec`, read
+  leniently so a change to `NewSession` never breaks one), a team, days of the week and a minute of
+  the day in UTC, and a budget per run; the web app shows the time in the user's zone, so a run
+  moves an hour on their clock with daylight saving. `Chat::run_schedules` sleeps until the next is
+  due (at most a minute) and starts it through `create`'s own checks, as a chat with the Director
+  whose first message is the saved one after a line naming the schedule and the time, with the
+  schedule's budget as its allowance and `chat_sessions.schedule_id` set. One transaction moves
+  `next_run_at` past now before the run starts, so a crash loses a run rather than starting it
+  twice, and runs missed while the server was down start once, late. One run of a schedule goes at
+  a time: while its newest run's tree still works or waits (the opposite of finished work), the
+  next is skipped, and Run now (`POST /api/schedules/:id/run`) is refused. A shutdown leaves a due
+  run due. A run that can't start is recorded on the schedule (`last_outcome`, `last_reason`) and
+  told once by the sweep; three in a row switch the schedule off. A run is on the Agents board
+  from the start, so its pauses reach Needs you and the push. A limited login may list, switch off,
+  delete and Run now, never save. Deleting a schedule keeps its runs; deleting its team deletes it.
 
 ## Notifications
 
@@ -1104,14 +1122,16 @@ When you're away, Director tells your phone or computer that work waits for you,
   asks (`agents::held_asks`) and its Budget or Unattended pauses. Each is sent once while the
   account is away, keyed in `chat_sessions.notified` (`ask:<call id>`, `paused:<kind>`), which the
   sweep clears once it's decided or lifted; so an ask still waiting when you walk away reaches you
-  then. A Stopped pause isn't sent. *Rejected:* a hook at each place an ask lands (there are three).
+  then. A Stopped pause isn't sent. A schedule's run that couldn't start is sent once too
+  (`schedules.notified`), linking to the Agents page. *Rejected:* a hook at each place an ask lands
+  (there are three).
 - **Finished work.** When a root chat's turn ends (not a compaction asked for by hand) and nothing
   in its tree runs, waits on an ask, a timer or a job, or is paused for its budget or turns,
   `Chat::tell_if_finished` tells the notifier (`Chat::watch_finished`). It sends the reply's first
   80 characters while the owner is away and has Finished work on (`users.notify_finished`, on by
   default). It's sent only then: it waits for nobody, so it isn't swept.
 - **Email,** off by default (`users.notify_email`), on a server that sends mail: the same
-  notifications, at most one per chat an hour, with a link to the chat.
+  notifications, at most one per chat or schedule an hour, with a link.
 - **The key** is made on first start and kept in `push_key`, sealed under `secret.key` like a saved
   provider key, so snapshots carry it sealed. If it doesn't open, a new one replaces it and every
   device is removed; each turns notifications on again.
