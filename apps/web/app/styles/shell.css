@@ -1015,6 +1015,11 @@ main[data-fill] {
   font-size: var(--text-xs);
 }
 
+/* A schedule's run: a calendar glyph, so its title keeps the room. */
+.nav-scheduled {
+  display: inline-flex;
+}
+
 /* The project a chat you started manages (labels.ts `projectName`): a short tag, cut if long. */
 .nav-project {
   max-width: 8rem;
@@ -1192,6 +1197,12 @@ main[data-fill] {
 .schedule-days .row {
   flex-wrap: wrap;
   gap: var(--space-2);
+}
+
+/* Time and budget: the label above its field, as Name's and Message's are. */
+.schedule-form > div > label {
+  display: block;
+  margin-bottom: var(--space-2);
 }
 
 .schedule-form label.check {

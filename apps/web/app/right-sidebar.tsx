@@ -10,6 +10,7 @@ import {
   WrenchOff,
 } from "lucide-react";
 import { useId } from "react";
+import { useLocation } from "react-router";
 import { openRight, setPrefs, usePrefs, type RightTab } from "./prefs";
 import { useShell, type ChatView } from "./shell-state";
 import { ConfigTab } from "./config-tab";
@@ -79,8 +80,15 @@ export function RightSidebar() {
   );
 }
 
-function RightPanel({ tab }: { tab: RightTab }) {
+/** The open chat's view; none on the Agents page, whose schedule editor sets a draft for its pickers alone. */
+function useChatView(): ChatView | null {
   const { view } = useShell();
+  const onAgents = useLocation().pathname.startsWith("/agents");
+  return onAgents ? null : view;
+}
+
+function RightPanel({ tab }: { tab: RightTab }) {
+  const view = useChatView();
   if (view === null) return <p className="panel muted">No chat open.</p>;
   // Keyed by chat, so what was typed or shown for one (a budget, the next request) isn't shown for
   // the next; the open tab is a pref, and stays.
@@ -105,7 +113,7 @@ function RightPanel({ tab }: { tab: RightTab }) {
  * opens its menu on the left.
  */
 export function RightBottomCorner() {
-  const { view } = useShell();
+  const view = useChatView();
   const { rightOpen } = usePrefs();
   if (view === null) return null;
   return rightOpen ? <ReachSwitches view={view} /> : <ReachButton view={view} />;
