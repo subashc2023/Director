@@ -45,16 +45,16 @@ mod testing;
 mod update;
 
 pub use folders::NewFolder;
-use folders::*;
-use link::*;
+use folders::{list_local_folder, list_machine_folder, make_local_folder, make_machine_folder};
 pub use link::{harness_ready, harnesses, mcp_servers};
-use lock::*;
-use sharing::*;
+use link::{link, read_harnesses, read_mcp};
+use lock::{account_passkeys, finish_unlock, lock_machine, start_unlock};
 pub use sharing::{ModelAccess, SharedMachine, clear_model_machine, model_access, shared_with};
+use sharing::{model_teams, share_models, team_machines, unshare_models};
 #[cfg(test)]
 pub use testing::{FakeCli, StandIn};
 pub use update::DownloadTarget;
-use update::*;
+use update::{Download, Program, download, machine_download, update_program};
 
 /// How often the daemon pings a machine's link: the traffic keeps it open through NATs and
 /// proxies, and the answers show the machine is still there.
@@ -887,5 +887,45 @@ mod tests {
         let uri = "/api/machines/join-codes";
         let (status, _, body) = send_with(&app, Method::POST, uri, HOST, &headers, None).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+
+    /// No file in the server takes a module's names whole (`use ...::*`) outside its tests
+    /// (`plans/http-tests.md`): each says what it uses.
+    #[test]
+    fn no_wildcard_imports_outside_test_modules() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut folders = vec![src.clone()];
+        let mut files = Vec::new();
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+        assert!(files.len() > 80, "found only {} files", files.len());
+        let wildcard =
+            regex::Regex::new(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?use\s[^;]*\*[^;]*;").unwrap();
+        let tests = regex::Regex::new(
+            r"(?m)^#\[cfg\(test\)\]\n(?:#\[[^\n]*\]\n)*(?:pub(?:\([^)]*\))? )?mod \w+ \{",
+        )
+        .unwrap();
+        let mut found = Vec::new();
+        for path in &files {
+            let text = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+            let code = tests.split(&text).next().unwrap();
+            for import in wildcard.find_iter(code) {
+                let file = path.strip_prefix(&src).unwrap().display();
+                found.push(format!("{file}: {}", import.as_str().trim()));
+            }
+        }
+        found.sort();
+        assert!(
+            found.is_empty(),
+            "wildcard imports outside tests: {found:#?}"
+        );
     }
 }
