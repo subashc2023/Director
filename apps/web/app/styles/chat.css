@@ -250,27 +250,6 @@
   max-width: 8rem;
 }
 
-/* Settings → Director's context limits: each label, its field and its Save to a row, aligned;
-   then what compacts, set apart as the settings are. */
-.context-limits {
-  display: grid;
-  grid-template-columns: max-content minmax(0, 8rem) max-content;
-  gap: var(--space-3) var(--space-4);
-  align-items: center;
-  margin-bottom: var(--space-8);
-}
-
-.context-limits .budget-form {
-  display: grid;
-  grid-column: 1 / -1;
-  grid-template-columns: subgrid;
-  align-items: center;
-}
-
-.context-limits input {
-  width: 100%;
-}
-
 .agent-list {
   margin: 0;
   padding-left: var(--space-7);

@@ -407,6 +407,63 @@ dialog.settings::backdrop {
   font-weight: 600;
 }
 
+/*
+ * A setting on a row (Settings → Director): its name and hint on the left, its control on the
+ * right, in a column of controls that starts at the same place on each row. A phone stacks them.
+ */
+.setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4) var(--space-8);
+  padding: var(--space-6) 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.setting-row:first-of-type {
+  border-top: 1px solid var(--line);
+}
+
+.setting-name {
+  min-width: 0;
+}
+
+.setting-name label,
+.setting-name span {
+  font-weight: 600;
+}
+
+.setting-name p {
+  margin: var(--space-1) 0 0;
+}
+
+.setting-control {
+  display: flex;
+  flex: none;
+  align-items: center;
+  width: 18rem;
+}
+
+.setting-control .budget-form {
+  align-items: center;
+}
+
+/* One width for every number, whatever its largest value. */
+.setting-control input {
+  width: 7rem;
+}
+
+@media (max-width: 719.98px) {
+  .setting-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .setting-control {
+    width: auto;
+  }
+}
+
 /* Radio groups drawn as buttons and swatches. The radio itself stays for the keyboard. */
 :is(.segmented, .palettes, .accents) label {
   position: relative;

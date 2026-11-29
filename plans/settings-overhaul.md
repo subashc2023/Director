@@ -72,10 +72,19 @@ Three moves were proposed with the grouping and dropped once the code was read:
 
 ## Steps
 
-1. This plan; the groups, the page header, Profile and Security, and the phone list (one PR).
-2. The Director page's rows and its two notes (a second PR).
+1. The groups, the page header, Profile and Security, and the phone list.
+2. The Director page's rows and its two notes.
+
+Each step is a commit after this plan's own, and the three go in one pull request.
 
 Each step is checked on a local daemon with its own data folder, in both themes and at phone
 width, before its PR.
 
 ## Progress
+
+- **2026-11-29, step 1.** The groups, the page header, Profile and Security, and the phone list,
+  with the server's messages and the docs saying Security or Profile where they said Account.
+  Checked on the local daemon: both widths, focus moving to Back and back to the row.
+- **2026-11-29, step 2.** The Director page in rows, and Notes and Tools as links (Tools opens a
+  new chat with the right sidebar's Tools tab). Number fields now take the text fields' style,
+  which also fixes the Config tab's budget field. Checked dark and light, desktop and phone.

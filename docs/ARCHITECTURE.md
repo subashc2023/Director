@@ -1218,9 +1218,15 @@ When you're away, Director tells your phone or computer that work waits for you,
   it hired; its Tools are the Director's in a chat with it, for every chat (`right-sidebar.tsx`).
   The Tasks tab shows the chat's task list, each task handed to a hire opening into the hire's own,
   from its tree's team stream (`tasks-tab.tsx`).
-  Settings → Director sets the allowance, who answers asks, the turns without you, the context
-  limits and what compacts (Compaction, in The chat), and lists the notes, each opening in the wiki's editor. An
-  open chat starts following its events when the list says a turn started there.
+  An open chat starts following its events when the list says a turn started there.
+- **Settings** is a dialog over the page (`settings-dialog.tsx`, `plans/settings-overhaul.md`),
+  its pages grouped by whose settings they are: You (Profile, Security, Notifications,
+  Appearance), Agents (Director, Models, Machines), Teams (Organizations, Providers, Usage) and
+  Server (All accounts, for the server's owner alone). Its header names the open page and what it
+  applies to; under 720px it shows the list or one page, with a Back button. Settings → Director
+  sets the allowance, who answers asks, the turns without you, the context limits and what
+  compacts (Compaction, in The chat), each on a row, and links to the Prompt tab for its notes
+  and the Tools tab for its tools.
 - **Needs you.** The count of asks the user holds (`awaiting_approval` with `awaiting_with` null)
   plus paused chats, computed in the browser from the session list stream with no request of its
   own (`needsYou(sessions)`); an archived agent and everything below it count for nothing. It shows on the Agents item in the left strip, in the tab's title
