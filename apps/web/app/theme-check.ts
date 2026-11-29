@@ -43,6 +43,8 @@ const CONTRAST_RULES: readonly ContrastRule[] = [
   { fg: "success", on: ["success-tint"], min: 4.5 },
   { fg: "danger", on: ["danger-tint"], min: 4.5 },
   { fg: "accent", on: [...SURFACES, ...TINTS, ...CHOSEN], min: 3 },
+  // Links are text in the accent, on the page, a panel or a dialog.
+  { fg: "accent", on: ["bg", "surface", "raised"], min: 4.5 },
   { fg: "fg", on: CHOSEN, min: 7 },
   { fg: "fg-muted", on: CHOSEN, min: 4.5 },
   ...(["success", "danger", "info"] as const).map((fg): ContrastRule => ({ fg, on: CHOSEN, min: 3 })),

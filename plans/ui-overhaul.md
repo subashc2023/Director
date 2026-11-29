@@ -244,3 +244,15 @@ anything in Safari.
   - F: 5ed6259.
   - `pnpm check` passes on the branch. Seen on the QA daemon in Obsidian under Amber and Fuchsia,
     Zinc dark under Fuchsia and Zinc light under Blue. Not pushed or deployed.
+- 2026-11-29: the owner found the accent missing from much of the app, the right sidebar most of
+  all, and chose one rule: what is on, chosen or a link is the accent's. This ends the exception
+  for the Tools tab above.
+  - A switch that is on is filled with the accent; its thumb is `on-accent`.
+  - A tool's policy: Allow is chosen like any option (the accent's tint and edge), Ask is filled
+    with the accent, and Deny is outlined in red on its tint.
+  - A link in text (an `<a>` with no class) is the accent; a styled link (a card's title, a file
+    chip) keeps its colour.
+  - Light Amber is darker (`#9a5f08`, was `#a8680a`): as text it was 4.1:1 on the page.
+    theme-check.ts now wants the accent at 4.5:1 on `bg`, `surface` and `raised`.
+  - Left as they are, since they mean something else: green, red and cyan states, the projects'
+    colours, the context meter's grey parts, tags and plain buttons.

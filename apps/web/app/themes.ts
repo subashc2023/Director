@@ -181,9 +181,12 @@ export const PALETTES: readonly Palette[] = [
   },
 ];
 
-/** No green: it means "worked", "done" and "online" (`success`), and theme-check.ts keeps accents away from it. */
+/**
+ * No green: it means "worked", "done" and "online" (`success`), and theme-check.ts keeps accents away from it.
+ * Links are written in the accent, so each reads as text (4.5:1) on every palette of its mode.
+ */
 export const ACCENTS: readonly Accent[] = [
-  { id: "amber", label: "Amber", light: "#a8680a", dark: "#f5b942" },
+  { id: "amber", label: "Amber", light: "#9a5f08", dark: "#f5b942" },
   { id: "blue", label: "Blue", light: "#2563eb", dark: "#60a5fa" },
   { id: "violet", label: "Violet", light: "#7c3aed", dark: "#a78bfa" },
   { id: "fuchsia", label: "Fuchsia", light: "#a21caf", dark: "#e879f9" },

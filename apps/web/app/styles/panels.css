@@ -204,7 +204,7 @@
   margin: 0;
 }
 
-/* Off: an outlined track; on: a filled one, neutral like every chosen option. The thumb contrasts with both. */
+/* Off: an outlined track; on: filled with the accent, like everything chosen. The thumb contrasts with both. */
 .track {
   position: relative;
   flex: none;
@@ -227,12 +227,12 @@
 }
 
 .switch input:checked + .track {
-  background: var(--fg);
-  border-color: var(--fg);
+  background: var(--accent);
+  border-color: var(--accent);
 }
 
 .switch input:checked + .track::after {
-  background: var(--surface);
+  background: var(--on-accent);
   transform: translateX(1rem);
 }
 

@@ -340,8 +340,7 @@ dialog.settings::backdrop {
 
 /*
  * What is chosen is the accent's: its tint as the fill, the accent as the edge. The accent's own
- * fill stays for the one primary action and for what waits for you. (A tool's policy, below, is
- * the exception: it shows what differs from the default.)
+ * fill stays for the one primary action and for what waits for you (a tool's Ask, below).
  */
 .segmented label:has(input:checked) {
   color: var(--fg);
@@ -371,23 +370,21 @@ dialog.settings::backdrop {
   z-index: 1;
 }
 
-/* A tool's policy shows what differs from the default: Allow is quiet, Ask and Deny outlined. */
+/*
+ * A tool's policy: Allow is chosen like any option; Ask, which waits for you, is filled with the
+ * accent; Deny is outlined in red on its tint.
+ */
 .segmented.policy label {
   color: var(--fg-muted);
 }
 
-.segmented.policy label:has(input:checked) {
-  color: var(--fg);
-  background: var(--control);
-  border-color: var(--line-strong);
-}
-
 .segmented.policy label[data-id="ask"]:has(input:checked) {
-  border-color: var(--accent);
-  box-shadow: inset 0 0 0 1px var(--accent);
+  color: var(--on-accent);
+  background: var(--accent);
 }
 
 .segmented.policy label[data-id="deny"]:has(input:checked) {
+  background: var(--danger-tint);
   border-color: var(--danger);
   box-shadow: inset 0 0 0 1px var(--danger);
 }
