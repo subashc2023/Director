@@ -7,10 +7,12 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crate::chat::Chat;
+use sha2::{Digest, Sha256};
+
+use crate::chat::{Chat, NOT_IN_TEAM};
 use crate::chat_completions::{Call, CallOptions, ChatError, Effort, Message};
 use crate::inference::{Ended, Route};
-use crate::openrouter::{OpenRouter, OpenRouterError};
+use crate::openrouter::{self, OpenRouter, OpenRouterError};
 use crate::providers::{self, Base};
 use crate::summaries::{self, Outcome, SummaryModel, Waiting};
 use crate::teams::Team;
@@ -28,27 +30,27 @@ const MAX_OUTPUT_TOKENS: u32 = 100;
 
 /// When the summarizer calls and waits. `PACING`, except in tests.
 #[derive(Clone, Copy, Debug)]
-pub(in crate::chat) struct Pacing {
+struct Pacing {
     /// At least this between two calls: free models allow about 20 a minute.
-    pub between: Duration,
+    between: Duration,
     /// After a call that was limited or failed in a way that passes (`ChatError::RateLimited`,
     /// `Unavailable`): the first wait, doubled after each one in a row, up to `max_backoff`.
-    pub first_backoff: Duration,
-    pub max_backoff: Duration,
+    first_backoff: Duration,
+    max_backoff: Duration,
     /// After every model failed for a message: when it's tried again.
-    pub retry: Duration,
+    retry: Duration,
     /// How long a team without the key a model needs is passed over, unless a new message comes.
-    pub skip: Duration,
+    skip: Duration,
     /// How often a key's free requests left today are read again (OpenRouter's `/key`).
-    pub reserve_check: Duration,
+    reserve_check: Duration,
     /// The free requests a key keeps for its chats: at this many or fewer, it isn't used.
     /// `None`: no reserve, and `/key` isn't read.
-    pub reserve: Option<u32>,
+    reserve: Option<u32>,
     /// How long one call may take.
-    pub call_limit: Duration,
+    call_limit: Duration,
 }
 
-pub(in crate::chat) const PACING: Pacing = Pacing {
+const PACING: Pacing = Pacing {
     between: Duration::from_secs(3),
     first_backoff: Duration::from_secs(60),
     max_backoff: Duration::from_secs(60 * 60),
@@ -61,6 +63,8 @@ pub(in crate::chat) const PACING: Pacing = Pacing {
 
 /// The longest the summarizer sleeps with nothing to do before it looks again.
 const IDLE_CHECK: Duration = Duration::from_secs(60 * 60);
+/// The shortest: whatever the times stored say, it never looks again at once.
+const IDLE_FLOOR: Duration = Duration::from_secs(1);
 
 /// What the summarizer calls with, and how often.
 pub struct Summarizer {
@@ -82,7 +86,7 @@ impl Summarizer {
     }
 
     #[cfg(test)]
-    pub(in crate::chat) fn with_pacing(mut self, pacing: Pacing) -> Self {
+    fn with_pacing(mut self, pacing: Pacing) -> Self {
         self.pacing = pacing;
         self
     }
@@ -90,19 +94,20 @@ impl Summarizer {
 
 /// What the summarizer remembers between messages.
 #[derive(Default)]
-pub(in crate::chat) struct Memory {
+struct Memory {
     last_call: Option<Instant>,
     /// The wait after the last limited or unavailable call, while they come in a row.
     backoff: Option<Duration>,
     /// Teams passed over until then: they lack the key, or the account no longer may use them.
     skipped: HashMap<i64, Instant>,
-    /// Each team's free requests left today, as last read, less the calls made since; when read.
-    left: HashMap<i64, (Option<u32>, Instant)>,
+    /// Each OpenRouter key's free requests left today, as last read, less the calls made since;
+    /// when read. By the key's SHA-256, since the owner's teams share the server's key.
+    left: HashMap<[u8; 32], (Option<u32>, Instant)>,
 }
 
 /// What `Chat::summarize_next` did.
 #[derive(Debug, PartialEq)]
-pub(in crate::chat) enum Step {
+enum Step {
     /// Labeled a message, or stored its failure: the next may follow.
     Stored,
     /// Passed over a team; nothing was stored.
@@ -124,9 +129,10 @@ enum Tried {
         model: String,
         error: String,
     },
-    /// Limited, or failed in a way that passes: nothing counts.
+    /// No model gave a label, and one was limited or failed in a way that passes, waiting at
+    /// least as long as it asked: nothing counts.
     Pause(Option<Duration>),
-    /// The team can't make the calls now.
+    /// The team can't make the calls now: no key, or its key was refused.
     Skip,
     /// The team's key has too few free requests left today.
     Low,
@@ -171,7 +177,7 @@ impl Chat {
     }
 
     /// Labels the next message due (`summaries::next_waiting`), or says how long to wait.
-    pub(in crate::chat) async fn summarize_next(
+    async fn summarize_next(
         &self,
         summarizer: &Summarizer,
         memory: &mut Memory,
@@ -185,17 +191,24 @@ impl Chat {
             .call(move |conn| summaries::next_waiting(conn, &skip))
             .await?;
         let Some(waiting) = waiting else {
-            let retry = self.db.call(|conn| summaries::next_retry_in(conn)).await?;
+            let skip: HashSet<i64> = memory.skipped.keys().copied().collect();
+            let retry = self
+                .db
+                .call(move |conn| summaries::next_retry_in(conn, &skip))
+                .await?;
             let soonest_skip = memory.skipped.values().min().map(|until| *until - now);
             let wait = [retry.map(seconds), soonest_skip]
                 .into_iter()
                 .flatten()
                 .fold(IDLE_CHECK, Duration::min);
-            return Ok(Step::Idle(wait));
+            return Ok(Step::Idle(wait.max(IDLE_FLOOR)));
         };
+        // Counted against the message, not its team: the team's other members' go on.
         let Some(team) = waiting.team else {
-            memory.skipped.insert(waiting.team_id, now + pacing.skip);
-            return Ok(Step::Skipped);
+            let model = summarizer.models[0].name();
+            self.store_failure(waiting.entry, model, NOT_IN_TEAM.to_owned(), pacing.retry)
+                .await?;
+            return Ok(Step::Stored);
         };
         match self.try_models(summarizer, memory, team, &waiting).await {
             Tried::Labeled { label, model } => {
@@ -223,18 +236,7 @@ impl Chat {
             Tried::Failed { model, error } => {
                 memory.backoff = None;
                 tracing::warn!(session = waiting.session, entry = waiting.entry, %model, %error, "a model couldn't label a message");
-                let entry = waiting.entry;
-                self.db
-                    .call(move |conn| {
-                        let outcome = Outcome::Failed {
-                            model: &model,
-                            error: &error,
-                            retry_in: pacing.retry,
-                        };
-                        let tx = conn.transaction()?;
-                        summaries::store(&tx, entry, &outcome)?;
-                        tx.commit()
-                    })
+                self.store_failure(waiting.entry, model, error, pacing.retry)
                     .await?;
                 Ok(Step::Stored)
             }
@@ -244,7 +246,8 @@ impl Chat {
                     .map_or(pacing.first_backoff, |last| last * 2)
                     .min(pacing.max_backoff);
                 memory.backoff = Some(wait);
-                Ok(Step::Backoff(asked.map_or(wait, |asked| asked.max(wait))))
+                let asked = asked.map_or(wait, |asked| asked.min(pacing.max_backoff));
+                Ok(Step::Backoff(wait.max(asked)))
             }
             Tried::Skip => {
                 memory.skipped.insert(waiting.team_id, now + pacing.skip);
@@ -258,6 +261,28 @@ impl Chat {
                 Ok(Step::Skipped)
             }
         }
+    }
+
+    /// Stores a failure of `entry`'s label, tried again after `retry` (`summaries::store`).
+    async fn store_failure(
+        &self,
+        entry: i64,
+        model: String,
+        error: String,
+        retry: Duration,
+    ) -> rusqlite::Result<()> {
+        self.db
+            .call(move |conn| {
+                let outcome = Outcome::Failed {
+                    model: &model,
+                    error: &error,
+                    retry_in: retry,
+                };
+                let tx = conn.transaction()?;
+                summaries::store(&tx, entry, &outcome)?;
+                tx.commit()
+            })
+            .await
     }
 
     /// Asks each model in turn for `waiting`'s label until one gives it, on `team`'s keys.
@@ -274,7 +299,7 @@ impl Chat {
             Message::System(PROMPT.to_owned()),
             Message::User(text.into()),
         ];
-        let mut failed = None;
+        let (mut failed, mut paused) = (None, None);
         for model in &summarizer.models {
             let route = Route {
                 // The owner's model server (`Base::Variable`) is for the owner's teams, but here
@@ -292,10 +317,17 @@ impl Chat {
             if self.inference.ready(&route).is_err() {
                 return Tried::Skip;
             }
-            if model.provider.id == providers::DEFAULT_PROVIDER
-                && let Some(reserve) = pacing.reserve
+            let key = match model.provider.id == providers::DEFAULT_PROVIDER {
+                true => self
+                    .inference
+                    .keys()
+                    .get(team, openrouter::INFERENCE_KEY_VAR)
+                    .map(|key| <[u8; 32]>::from(Sha256::digest(key.expose()))),
+                false => None,
+            };
+            if let (Some(key), Some(reserve)) = (key, pacing.reserve)
                 && !self
-                    .has_free_requests(summarizer, memory, team, reserve)
+                    .has_free_requests(summarizer, memory, team, key, reserve)
                     .await
             {
                 return Tried::Low;
@@ -304,7 +336,7 @@ impl Chat {
                 tokio::time::sleep_until(last + pacing.between).await;
             }
             memory.last_call = Some(Instant::now());
-            if let Some((left, _)) = memory.left.get_mut(&team.id) {
+            if let Some((left, _)) = key.and_then(|key| memory.left.get_mut(&key)) {
                 *left = left.map(|left| left.saturating_sub(1));
             }
             let call = Call {
@@ -335,31 +367,46 @@ impl Chat {
                     }
                 }
                 Ok(Ended::Stopped { .. }) => ChatError::Timeout(pacing.call_limit).to_string(),
-                Err(ChatError::NotConfigured(_)) => return Tried::Skip,
+                // The key, not the message: wait for it to change rather than give up on each.
+                Err(
+                    ChatError::NotConfigured(_)
+                    | ChatError::Rejected { .. }
+                    | ChatError::PaymentRequired(_),
+                ) => return Tried::Skip,
+                // The next model may answer; the most any limited one asked to wait.
                 Err(ChatError::RateLimited { retry_after, .. }) => {
-                    return Tried::Pause(retry_after);
+                    paused = Some(paused.flatten().max(retry_after));
+                    continue;
                 }
-                Err(ChatError::Unavailable(_)) => return Tried::Pause(None),
+                Err(ChatError::Unavailable(_)) => {
+                    paused = Some(paused.flatten());
+                    continue;
+                }
                 Err(err) => err.to_string(),
             };
             failed = Some((model.name(), error));
+        }
+        if let Some(asked) = paused {
+            return Tried::Pause(asked);
         }
         let (model, error) = failed.expect("there is a model");
         Tried::Failed { model, error }
     }
 
-    /// Whether `team`'s OpenRouter key has more than `reserve` free requests left today, read
-    /// at most every `reserve_check`. Yes when it can't be read: the call will say.
+    /// Whether `team`'s OpenRouter key, whose SHA-256 is `key`, has more than `reserve` free
+    /// requests left today, read at most every `reserve_check`. Yes when it can't be read: the
+    /// call will say.
     async fn has_free_requests(
         &self,
         summarizer: &Summarizer,
         memory: &mut Memory,
         team: Team,
+        key: [u8; 32],
         reserve: u32,
     ) -> bool {
         let pacing = summarizer.pacing;
         let fresh = |(_, read): &(Option<u32>, Instant)| read.elapsed() < pacing.reserve_check;
-        let left = match memory.left.get(&team.id).filter(|known| fresh(known)) {
+        let left = match memory.left.get(&key).filter(|known| fresh(known)) {
             Some((left, _)) => *left,
             None => {
                 let left = match summarizer.openrouter.key_status(team).await {
@@ -373,7 +420,7 @@ impl Chat {
                         None
                     }
                 };
-                memory.left.insert(team.id, (left, Instant::now()));
+                memory.left.insert(key, (left, Instant::now()));
                 left
             }
         };
@@ -507,10 +554,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_limit_counts_nothing_and_a_refusal_passes_to_the_next_model() {
+    async fn a_limit_or_an_outage_tries_the_next_model_then_waits_and_counts_nothing() {
         let h = harness(vec![
+            // Both limited, then both out: two waits, the second doubled.
             error_reply(429),
             error_reply(503),
+            error_reply(503),
+            error_reply(429),
+            // The first refuses; the second answers.
             error_reply(404),
             text_reply("From the second model"),
         ])
@@ -540,16 +591,90 @@ mod tests {
             .iter()
             .map(|seen| seen.body["model"].clone())
             .collect();
+        let (nemotron, gemma) = (
+            "nvidia/nemotron-3.5-lightning:free",
+            "google/gemma-4-26b-a4b-it:free",
+        );
+        assert_eq!(models, [nemotron, gemma, nemotron, gemma, nemotron, gemma]);
+        assert_eq!(memory.backoff, None, "a label ends the backoff");
+    }
+
+    #[tokio::test]
+    async fn a_refused_key_passes_its_team_over_and_counts_nothing() {
+        let h = harness(vec![error_reply(401), error_reply(402)]).await;
+        message(&h, SESSION, LONG, None);
+        let (summarizer, mut memory) = (summarizer(""), Memory::default());
+        for _ in 0..2 {
+            assert_eq!(next(&h, &summarizer, &mut memory).await, Step::Skipped);
+            assert!(matches!(
+                next(&h, &summarizer, &mut memory).await,
+                Step::Idle(_)
+            ));
+            // A message comes.
+            memory.skipped.clear();
+        }
+        assert_eq!(stored(&h), []);
         assert_eq!(
-            models,
+            h.fake.seen().len(),
+            2,
+            "one call each time, not one a model"
+        );
+    }
+
+    /// A failed message of a team passed over doesn't wake the summarizer when it comes due:
+    /// the team's skip ends first.
+    #[tokio::test]
+    async fn a_skipped_teams_retry_doesnt_wake_it() {
+        let h = harness(vec![error_reply(400), error_reply(400)]).await;
+        let long = message(&h, SESSION, LONG, None);
+        let (summarizer, mut memory) = (summarizer(""), Memory::default());
+        assert_eq!(next(&h, &summarizer, &mut memory).await, Step::Stored);
+        // Due at once (`QUICK.retry`), but its team is passed over for an hour.
+        assert_eq!(stored(&h), [(long, None, 1, true)]);
+        let team = crate::chat::test_support::team_of(&h.db, h.user).id;
+        memory.skipped.insert(team, Instant::now() + QUICK.skip);
+
+        let Step::Idle(wait) = next(&h, &summarizer, &mut memory).await else {
+            panic!("not idle");
+        };
+        assert!(wait > QUICK.skip - Duration::from_secs(5), "{wait:?}");
+    }
+
+    #[tokio::test]
+    async fn a_message_whose_account_left_its_team_fails_alone() {
+        let h = harness(vec![text_reply("Still labeled")]).await;
+        let other = h.new_session("vendor/model").await;
+        let older = message(&h, other, &format!("Older: {LONG}"), None);
+        let newer = message(&h, SESSION, LONG, None);
+        // `SESSION`'s team becomes one its account isn't in.
+        h.db.call_now(|conn| {
+            let bob = crate::sessions::tests::insert_user(conn, "bob@example.com");
+            let theirs = crate::teams::personal(conn, bob)?.unwrap().id;
+            conn.execute(
+                "UPDATE chat_sessions SET team_id = ?1 WHERE id = ?2",
+                [theirs, SESSION],
+            )
+            .map(drop)
+        })
+        .unwrap();
+        // Tried again after an hour, so the next message comes first.
+        let later = Pacing {
+            retry: Duration::from_secs(60 * 60),
+            ..QUICK
+        };
+        let summarizer = summarizer("").with_pacing(later);
+        let mut memory = Memory::default();
+
+        assert_eq!(next(&h, &summarizer, &mut memory).await, Step::Stored);
+        assert_eq!(next(&h, &summarizer, &mut memory).await, Step::Stored);
+        assert_eq!(
+            stored(&h),
             [
-                "nvidia/nemotron-3.5-lightning:free",
-                "nvidia/nemotron-3.5-lightning:free",
-                "nvidia/nemotron-3.5-lightning:free",
-                "google/gemma-4-26b-a4b-it:free"
+                (older, Some("Still labeled".into()), 1, false),
+                (newer, None, 1, true)
             ]
         );
-        assert_eq!(memory.backoff, None, "a label ends the backoff");
+        assert_eq!(h.fake.seen().len(), 1);
     }
 
     #[tokio::test]

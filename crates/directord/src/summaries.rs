@@ -177,12 +177,17 @@ pub fn next_waiting(conn: &Connection, skip: &HashSet<i64>) -> rusqlite::Result<
     Ok(None)
 }
 
-/// Seconds until the soonest failed message is due again; `None` when none waits.
-pub fn next_retry_in(conn: &Connection) -> rusqlite::Result<Option<f64>> {
+/// Seconds until the soonest failed message of a team not in `skip` is due again; `None` when
+/// none waits.
+pub fn next_retry_in(conn: &Connection, skip: &HashSet<i64>) -> rusqlite::Result<Option<f64>> {
+    let skip = serde_json::to_string(skip).expect("ids serialize");
     conn.query_row(
-        "SELECT (julianday(min(retry_at)) - julianday('now')) * 86400.0 FROM summaries
-         WHERE retry_at IS NOT NULL",
-        [],
+        "SELECT (julianday(min(m.retry_at)) - julianday('now')) * 86400.0 FROM summaries m
+         JOIN chat_entries e ON e.id = m.entry_id
+         JOIN chat_sessions s ON s.id = e.session_id
+         WHERE m.retry_at IS NOT NULL
+           AND s.team_id NOT IN (SELECT value FROM json_each(?1))",
+        [skip],
         |row| row.get(0),
     )
 }
