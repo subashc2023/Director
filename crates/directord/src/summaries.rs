@@ -2,7 +2,7 @@
 //! chat's title is its first message's. A free model writes each one; `Chat::run_summaries` makes
 //! the calls. This file holds the parts with no `Chat` in them.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -265,6 +265,17 @@ pub fn store(conn: &Connection, entry: i64, outcome: &Outcome) -> rusqlite::Resu
         }
         _ => Ok(false),
     }
+}
+
+/// The labels of session `session`'s messages, by entry id.
+pub fn of_session(conn: &Connection, session: i64) -> rusqlite::Result<BTreeMap<i64, String>> {
+    conn.prepare(
+        "SELECT m.entry_id, m.summary FROM summaries m
+         JOIN chat_entries e ON e.id = m.entry_id
+         WHERE e.session_id = ?1 AND m.summary IS NOT NULL",
+    )?
+    .query_map([session], |row| Ok((row.get(0)?, row.get(1)?)))?
+    .collect()
 }
 
 #[cfg(test)]

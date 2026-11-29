@@ -19,6 +19,7 @@ use crate::chat_completions::{Call, ChatError};
 use crate::chat_store::{self, ChatEntry};
 use crate::sentinel;
 use crate::sessions::{self, Session, SessionContext, SessionState};
+use crate::summaries;
 
 /// The body the session's next model call would send (`GET /api/sessions/:id/request`).
 #[derive(Debug, Serialize, TS)]
@@ -154,7 +155,7 @@ impl Chat {
         let mut session = self.owned(user, id).await?;
         session.running = running;
         let awaiting = session.awaiting_approval.clone();
-        let (entries, has_older, awaiting_review, queued) = self
+        let (entries, has_older, awaiting_review, (queued, summaries)) = self
             .db
             .call(move |conn| {
                 let review = match &awaiting {
@@ -169,7 +170,9 @@ impl Chat {
                     }
                     _ => false,
                 };
-                Ok((entries, has_older, review, chat_store::queued(conn, id)?))
+                let queued = chat_store::queued(conn, id)?;
+                let labels = summaries::of_session(conn, id)?;
+                Ok((entries, has_older, review, (queued, labels)))
             })
             .await?;
         Ok(SessionState {
@@ -178,6 +181,7 @@ impl Chat {
             has_older,
             awaiting_review,
             queued,
+            summaries,
         })
     }
 
