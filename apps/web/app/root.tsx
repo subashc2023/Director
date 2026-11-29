@@ -11,7 +11,8 @@ export function Layout({ children }: { children: ReactNode }) {
     <html lang="en">
       <head>
         <meta charSet="utf-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        {/* Cover: the page reaches a curved screen's corners, and pads by its safe areas (base.css). */}
+        <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
         <title>Director</title>
         {/* So Add to Home Screen, and Install, open it in a window of its own. */}
         <link rel="manifest" href="/manifest.webmanifest" />

@@ -28,6 +28,14 @@
   /* The account corner's circle, centred in its square. */
   --avatar: 2.25rem;
   /*
+   * How far in from each edge of the screen nothing is cut off or covered: a phone's curved
+   * corners, its notch and its home indicator (viewport-fit=cover in root.tsx). 0 on a desktop.
+   */
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  /*
    * The spacing steps (padding, margin, gap) and the type sizes: test/themes.test.mjs fails on any
    * other length in those properties but 0, 1px and em.
    */

@@ -1,9 +1,10 @@
 /* The settings dialog */
 
 dialog.settings {
-  width: min(64rem, calc(100vw - 2rem));
+  /* Centred, with room for the screen's safe areas (base.css) either side. */
+  width: min(64rem, calc(100vw - 2rem - 2 * max(var(--safe-left), var(--safe-right))));
   max-width: none;
-  height: min(60rem, calc(100dvh - 4rem));
+  height: min(60rem, calc(100dvh - 4rem - 2 * max(var(--safe-top), var(--safe-bottom))));
   max-height: none;
   padding: 0;
   color: var(--fg);
