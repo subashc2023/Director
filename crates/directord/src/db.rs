@@ -26,7 +26,21 @@ const LAST_RELEASE_BEFORE_BASELINE: &str = "director-0.1.0-7ef1364a16";
 /// Schema migrations after the baseline, applied in order and numbered from 68; `PRAGMA
 /// user_version` counts on from the baseline's 67. Append only: never edit or reorder an entry
 /// once it has shipped.
-const MIGRATIONS: &[&str] = &[];
+const MIGRATIONS: &[&str] = &[
+    // 68: the summarizer's label for each long message a user typed (`plans/summaries.md`).
+    // `summary` is NULL while it has failed; `attempts`, `error` and `retry_at` say how often, why
+    // and when to try again. `model` is the `provider:model` of the last call made for it.
+    // `retry_at` is NULL once it has a label or was given up on. Gone with its entry.
+    "CREATE TABLE summaries (
+        entry_id    INTEGER PRIMARY KEY REFERENCES chat_entries(id) ON DELETE CASCADE,
+        summary     TEXT CHECK (summary IS NULL OR length(summary) BETWEEN 1 AND 60),
+        model       TEXT NOT NULL,
+        attempts    INTEGER NOT NULL CHECK (attempts >= 1),
+        error       TEXT,
+        retry_at    TEXT,
+        updated_at  TEXT NOT NULL
+    ) STRICT;",
+];
 
 /// The schema version this build writes (`migrate` counts it from the list it's given).
 #[cfg(test)]
@@ -1538,9 +1552,10 @@ mod tests {
     }
 
     #[test]
-    fn a_database_at_the_baseline_is_left_as_it_is() {
+    fn a_database_at_this_builds_version_is_left_as_it_is() {
         let dir = tempfile::tempdir().unwrap();
         let path = database_at(dir.path(), BASELINE_VERSION);
+        drop(Db::open(&path).unwrap());
         let before = snapshot(&path);
 
         let db = Db::open(&path).unwrap();
@@ -1551,7 +1566,40 @@ mod tests {
         drop(db);
 
         assert_eq!(snapshot(&path), before);
-        assert_eq!((before.0, before.3), (67, vec!["kept".to_string()]));
+        assert_eq!(
+            (before.0, before.3),
+            (SCHEMA_VERSION, vec!["kept".to_string()])
+        );
+    }
+
+    /// Migration 68: a label is 1 to 60 characters, or NULL while it has failed, and goes with
+    /// its entry.
+    #[test]
+    fn a_summary_is_short_and_goes_with_its_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = database_at(dir.path(), BASELINE_VERSION);
+        let db = Db::open(&path).unwrap();
+        let conn = db.conn.lock().unwrap();
+        conn.execute_batch(
+            "INSERT INTO chat_sessions (id, title, model) VALUES (1, 't', 'a/b');
+             INSERT INTO chat_entries (id, session_id, kind, text) VALUES (1, 1, 'user', 't');",
+        )
+        .unwrap();
+        let store = |summary: Option<&str>| {
+            conn.execute(
+                "INSERT OR REPLACE INTO summaries (entry_id, summary, model, attempts, updated_at)
+                 VALUES (1, ?1, 'openrouter:a/b:free', 1, 'now')",
+                [summary],
+            )
+        };
+        for summary in [None, Some("a"), Some(&*"é".repeat(60))] {
+            store(summary).unwrap();
+        }
+        for summary in ["", &*"é".repeat(61)] {
+            assert!(store(Some(summary)).is_err(), "{summary:?} was stored");
+        }
+        conn.execute("DELETE FROM chat_sessions", []).unwrap();
+        assert_eq!(rows::<i64>(&conn, "SELECT count(*) FROM summaries"), [0]);
     }
 
     #[test]
