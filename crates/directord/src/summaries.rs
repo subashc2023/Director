@@ -106,7 +106,7 @@ const WRAPPERS: &[(char, char)] = &[
 
 /// A model's reply as a label: its first non-blank line, without a markdown heading's `#`s,
 /// wrapping quotes or emphasis, or a final period, control characters removed, cut to
-/// `LABEL_MAX_CHARS` characters. `None` when nothing is left.
+/// `LABEL_MAX_CHARS` characters at a word (`cut`). `None` when nothing is left.
 pub fn label(reply: &str) -> Option<String> {
     let line = reply.lines().map(str::trim).find(|line| !line.is_empty())?;
     let line: String = line
@@ -127,9 +127,22 @@ pub fn label(reply: &str) -> Option<String> {
     if label.ends_with('.') && !label.ends_with("..") {
         label.pop();
     }
-    let label: String = label.chars().take(LABEL_MAX_CHARS).collect();
-    let label = label.trim_end();
+    let label = cut(&label, LABEL_MAX_CHARS);
     (!label.is_empty()).then(|| label.to_owned())
+}
+
+/// `text` in at most `max` characters: when it's longer, cut before the word the limit falls in,
+/// unless it's all one word, and without a space or a `,`, `;` or `:` left at the end.
+fn cut(text: &str, max: usize) -> &str {
+    let kept = match text.char_indices().nth(max) {
+        None => text,
+        Some((end, next)) if next.is_whitespace() => &text[..end],
+        Some((end, _)) => match text[..end].rfind(char::is_whitespace) {
+            Some(space) => &text[..space],
+            None => &text[..end],
+        },
+    };
+    kept.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':'))
 }
 
 /// A message waiting for its label (`next_waiting`).
@@ -356,11 +369,21 @@ mod tests {
     }
 
     #[test]
-    fn a_long_label_is_cut_on_a_character_boundary() {
+    fn a_long_label_is_cut_at_a_word_or_a_character_boundary() {
         let long = "word ".repeat(20);
         let cut = label(&long).unwrap();
-        assert!(cut.chars().count() <= LABEL_MAX_CHARS, "{cut:?}");
-        assert!(!cut.ends_with(' '));
+        assert_eq!(cut, "word ".repeat(12).trim_end());
+        // A model that echoed the message's first sentence (seen live).
+        let echoed =
+            "Update director-machine on this machine (fedora) to the server's current build";
+        assert_eq!(
+            label(echoed).unwrap(),
+            "Update director-machine on this machine (fedora) to the"
+        );
+        let comma = format!("{}, and more words after it", "a".repeat(58));
+        assert_eq!(label(&comma).unwrap(), "a".repeat(58));
+        let one_word = "x".repeat(70);
+        assert_eq!(label(&one_word).unwrap(), "x".repeat(60));
         let emoji = "🎉".repeat(70);
         assert_eq!(label(&emoji).unwrap(), "🎉".repeat(60));
         let mixed = format!("{}é🎉", "a".repeat(59));
