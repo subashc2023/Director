@@ -664,7 +664,7 @@ fn sign_in_email(device: Option<&str>, address: Option<&str>, link: &str) -> Str
         "Someone with your password is signing in to Director on {device}{from}.\n\n\
          If it's you, open this link and pick the number that screen shows:\n{link}\n\n\
          It works once, within 15 minutes.\n\n\
-         If it's not you, someone has your password: change it in Settings, Account.\n",
+         If it's not you, someone has your password: change it in Settings, Security.\n",
         device = device.unwrap_or("an unknown device"),
     )
 }

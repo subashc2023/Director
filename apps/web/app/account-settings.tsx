@@ -23,34 +23,12 @@ import { usePage } from "./shell-state";
 import { formatDateTime } from "./format";
 import { useSubmit, value } from "./form";
 
-export function AccountSettings({
-  user,
-  serverOwner,
-  passkeys,
-}: {
-  user: User;
-  serverOwner: boolean;
-  passkeys: string | null;
-}) {
+/** Settings → Profile: the account's name, its data as a file, and deleting it. */
+export function ProfileSettings({ user, serverOwner }: { user: User; serverOwner: boolean }) {
   return (
     <>
       <section>
-        <h3>Profile</h3>
         <ProfileForm user={user} />
-      </section>
-      <section>
-        <h3>Password</h3>
-        <PasswordForm />
-      </section>
-      <section>
-        <h3>Passkeys</h3>
-        <LimitedNote />
-        <Passkeys domain={passkeys} />
-        <EmailSignIn />
-      </section>
-      <section>
-        <h3>Sign-ins</h3>
-        <Logins />
       </section>
       <section>
         <h3>Your data</h3>
@@ -66,6 +44,31 @@ export function AccountSettings({
           <DeleteAccountForm />
         </section>
       )}
+    </>
+  );
+}
+
+/**
+ * Settings → Security: the password, passkeys and email sign-in, and the browsers signed in.
+ * `passkeys`: the domain passkeys work at, if the server offers them.
+ */
+export function SecuritySettings({ passkeys }: { passkeys: string | null }) {
+  return (
+    <>
+      <LimitedNote />
+      <section>
+        <h3>Password</h3>
+        <PasswordForm />
+      </section>
+      <section>
+        <h3>Passkeys</h3>
+        <Passkeys domain={passkeys} />
+        <EmailSignIn />
+      </section>
+      <section>
+        <h3>Sign-ins</h3>
+        <Logins />
+      </section>
     </>
   );
 }

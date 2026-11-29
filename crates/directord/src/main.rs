@@ -659,7 +659,7 @@ async fn passkeys_off(email: &str) -> Result<(), BoxError> {
     };
     println!(
         "Removed {passkeys} passkey(s) and {logins} sign-in(s) of {email}: it signs in with its \
-         password alone now. Add a passkey again in Settings → Account."
+         password alone now. Add a passkey again in Settings → Security."
     );
     Ok(())
 }

@@ -593,7 +593,7 @@ async fn new_join_code(
         if passkeys == 0 {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
-                "add a passkey first (Settings → Account): on this server, adding a machine takes one",
+                "add a passkey first (Settings → Security): on this server, adding a machine takes one",
             ));
         }
     }

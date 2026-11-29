@@ -63,6 +63,7 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [robust-tools](robust-tools.md) | done, except the real Tavily search, which waits for the owner's OK | ARCHITECTURE: Tools and approvals, Machines; docs/machines.md |
 | [scheduled-agents](scheduled-agents.md) | done; deployed as director-0.1.0-7ef1364a16 (schema 67) | ARCHITECTURE: Principles (8), Agents (Scheduled runs), Notifications; README; the manual's limits.md |
 | [self-fix-loop](self-fix-loop.md) | done through step 5; step 7, the paid run, waits for the owner's OK | ARCHITECTURE: Agents (the team wiki's `director/self-fix`) |
+| [settings-overhaul](settings-overhaul.md) | done | ARCHITECTURE: The web app (Settings) |
 | [shared-machine-models](shared-machine-models.md) | done; deployed in the super-agent build (its own Status line, not edited, says not deployed) | ARCHITECTURE: Machines (sharing models); docs/machines.md |
 | [sign-in-anywhere](sign-in-anywhere.md) | done; deployed as director-0.1.0-fd67d371c3 | README (Passkeys); ARCHITECTURE: Security and access (Signing in anywhere); hosting (Mail); machines (The lock) |
 | [stop-cancels-the-call](stop-cancels-the-call.md) | done | ARCHITECTURE: Turns |

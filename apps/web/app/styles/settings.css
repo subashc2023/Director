@@ -16,22 +16,54 @@ dialog.settings::backdrop {
   background: var(--backdrop);
 }
 
+/*
+ * The sidebar's title over its groups of pages, and the open page's name over the page. The one
+ * close button sits in the top-right corner, over whichever header is there.
+ */
 .settings-frame {
+  position: relative;
   display: grid;
-  grid-template-columns: 12rem minmax(0, 1fr);
+  grid-template-columns: 13rem minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr);
   grid-template-areas:
-    "head head"
+    "title head"
     "nav panel";
   height: 100%;
+}
+
+.settings-close {
+  position: absolute;
+  top: var(--space-6);
+  right: var(--space-5);
+  z-index: 1;
+}
+
+.settings-frame .icon-btn {
+  width: 2.25rem;
+  height: 2.25rem;
+  padding: 0;
+}
+
+.settings-title {
+  grid-area: title;
+  display: flex;
+  align-items: center;
+  padding: var(--space-5) var(--space-6) var(--space-5) calc(var(--space-6) + var(--space-5));
+  /* As tall as the close button and its margins, which sit over it on a phone. */
+  min-height: calc(2.25rem + 2 * var(--space-6));
+  font-size: var(--text-lg);
+  font-weight: 600;
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
 }
 
 .settings-head {
   grid-area: head;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: var(--space-5) var(--space-5) var(--space-5) var(--space-8);
+  gap: var(--space-4);
+  /* Room on the right for the close button. */
+  padding: var(--space-6) calc(var(--space-9) + var(--space-8)) var(--space-6) var(--space-8);
   border-bottom: 1px solid var(--line);
 }
 
@@ -40,10 +72,13 @@ dialog.settings::backdrop {
   font-size: var(--text-lg);
 }
 
-.settings-head .icon-btn {
-  width: 2.25rem;
-  height: 2.25rem;
-  padding: 0;
+.settings-head p {
+  margin: 0;
+}
+
+/* Only a phone goes back from a page to the list. */
+.settings-back {
+  display: none;
 }
 
 .settings-nav {
@@ -51,8 +86,27 @@ dialog.settings::backdrop {
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
-  padding: var(--space-6);
+  min-height: 0;
+  padding: var(--space-4) var(--space-6) var(--space-6);
+  overflow-y: auto;
   border-right: 1px solid var(--line);
+}
+
+.settings-nav [role="group"] {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+/* A group's name, as the right sidebar names its panel's parts. */
+.settings-group {
+  margin: var(--space-7) 0 var(--space-2);
+  padding: 0 var(--space-5);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--fg-muted);
 }
 
 .settings-nav button {
@@ -75,6 +129,10 @@ dialog.settings::backdrop {
   color: var(--fg);
   background: var(--accent-tint);
   box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.settings-chevron {
+  display: none;
 }
 
 /* Positioned, so visually hidden text inside it can't stretch the dialog's own scroll area. */
@@ -259,32 +317,75 @@ dialog.settings::backdrop {
   transform: rotate(45deg);
 }
 
+/*
+ * A phone shows the list of pages or one page: the list as full-width rows, each opening its
+ * page, and the page with a Back button in its header.
+ */
 @media (max-width: 719.98px) {
   .settings-frame {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto auto minmax(0, 1fr);
+  }
+
+  .settings-frame[data-view="index"] {
+    grid-template-areas:
+      "title"
+      "nav";
+  }
+
+  .settings-frame[data-view="page"] {
     grid-template-areas:
       "head"
-      "nav"
       "panel";
   }
 
-  /* Four tabs in a row: text only, and scrolling if a phone is still too narrow for them. */
-  .settings-nav {
-    flex-direction: row;
-    padding: var(--space-4);
-    overflow-x: auto;
+  .settings-frame[data-view="index"] :is(.settings-head, .settings-panel),
+  .settings-frame[data-view="page"] :is(.settings-title, .settings-nav) {
+    display: none;
+  }
+
+  .settings-title {
+    padding-left: var(--space-7);
     border-right: 0;
-    border-bottom: 1px solid var(--line);
+  }
+
+  .settings-head {
+    padding-left: var(--space-4);
+  }
+
+  .settings-back {
+    display: inline-flex;
+    flex: none;
+  }
+
+  .settings-nav {
+    padding: 0 0 var(--space-7);
+    border-right: 0;
+  }
+
+  .settings-group {
+    margin: var(--space-8) 0 var(--space-3);
+    padding: 0 var(--space-7);
   }
 
   .settings-nav button {
-    padding: var(--space-4);
-    white-space: nowrap;
+    padding: var(--space-6) var(--space-7);
+    border-bottom: 1px solid var(--line);
   }
 
-  .settings-nav svg {
-    display: none;
+  .settings-nav [role="group"] button:first-of-type {
+    border-top: 1px solid var(--line);
+  }
+
+  /* The list marks no page as open: none is. */
+  .settings-nav button[aria-current] {
+    color: var(--fg-muted);
+    background: none;
+    box-shadow: none;
+  }
+
+  .settings-chevron {
+    display: block;
+    margin-left: auto;
   }
 
   .settings-panel {
@@ -304,6 +405,63 @@ dialog.settings::backdrop {
   padding: 0;
   margin-bottom: var(--space-4);
   font-weight: 600;
+}
+
+/*
+ * A setting on a row (Settings → Director): its name and hint on the left, its control on the
+ * right, in a column of controls that starts at the same place on each row. A phone stacks them.
+ */
+.setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4) var(--space-8);
+  padding: var(--space-6) 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.setting-row:first-of-type {
+  border-top: 1px solid var(--line);
+}
+
+.setting-name {
+  min-width: 0;
+}
+
+.setting-name label,
+.setting-name span {
+  font-weight: 600;
+}
+
+.setting-name p {
+  margin: var(--space-1) 0 0;
+}
+
+.setting-control {
+  display: flex;
+  flex: none;
+  align-items: center;
+  width: 18rem;
+}
+
+.setting-control .budget-form {
+  align-items: center;
+}
+
+/* One width for every number, whatever its largest value. */
+.setting-control input {
+  width: 7rem;
+}
+
+@media (max-width: 719.98px) {
+  .setting-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .setting-control {
+    width: auto;
+  }
 }
 
 /* Radio groups drawn as buttons and swatches. The radio itself stays for the keyboard. */

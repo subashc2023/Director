@@ -159,7 +159,7 @@ a:not([class]) {
 
 /* Controls: a fill and a border that stand out from every surface they sit on. */
 
-input:is(:not([type]), [type="text"], [type="email"], [type="password"], [type="search"]),
+input:is(:not([type]), [type="text"], [type="email"], [type="password"], [type="search"], [type="number"]),
 button,
 .button,
 select,
@@ -171,7 +171,7 @@ textarea {
   background: var(--control);
 }
 
-input:is(:not([type]), [type="text"], [type="email"], [type="password"], [type="search"]) {
+input:is(:not([type]), [type="text"], [type="email"], [type="password"], [type="search"], [type="number"]) {
   min-width: 0;
 }
 

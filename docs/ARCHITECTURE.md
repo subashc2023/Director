@@ -79,7 +79,7 @@ How accounts work:
 
 - **Passwords** are hashed with Argon2id and are 15 to 256 characters.
 - **Failed sign-ins** are throttled per email, five per 15 minutes.
-- **Reset links.** The server's owner sees every account (Settings → Accounts, `GET
+- **Reset links.** The server's owner sees every account (Settings → All accounts, `GET
   /api/accounts`) and makes a reset link for any but their own (`POST
   /api/accounts/:id/reset-link`); nothing is emailed, so they hand it over. It is `/reset#<token>`
   (the fragment never reaches a server log), stored as its SHA-256 in `password_resets`, one per
@@ -92,7 +92,7 @@ How accounts work:
   memberships, in one transaction; the key store is reloaded after. Refused for the server's
   owner (403), while a chat of its runs a turn (the stored `turn`), and while it is the only
   owner of an org others are in (409, naming it).
-- **The export** (`GET /api/me/export`, Settings → Account) is JSON Lines: the account, each org
+- **The export** (`GET /api/me/export`, Settings → Profile) is JSON Lines: the account, each org
   it is in with its role and the teams it is in, then each of its chats as that chat's own export
   writes it. No secret is in it: no password hash, login, saved key, token or machine.
 - **Public requests** that cost a hash or test a secret (sign-up, sign-in, a reset, an invite's
@@ -1218,9 +1218,15 @@ When you're away, Director tells your phone or computer that work waits for you,
   it hired; its Tools are the Director's in a chat with it, for every chat (`right-sidebar.tsx`).
   The Tasks tab shows the chat's task list, each task handed to a hire opening into the hire's own,
   from its tree's team stream (`tasks-tab.tsx`).
-  Settings → Director sets the allowance, who answers asks, the turns without you, the context
-  limits and what compacts (Compaction, in The chat), and lists the notes, each opening in the wiki's editor. An
-  open chat starts following its events when the list says a turn started there.
+  An open chat starts following its events when the list says a turn started there.
+- **Settings** is a dialog over the page (`settings-dialog.tsx`, `plans/settings-overhaul.md`),
+  its pages grouped by whose settings they are: You (Profile, Security, Notifications,
+  Appearance), Agents (Director, Models, Machines), Teams (Organizations, Providers, Usage) and
+  Server (All accounts, for the server's owner alone). Its header names the open page and what it
+  applies to; under 720px it shows the list or one page, with a Back button. Settings → Director
+  sets the allowance, who answers asks, the turns without you, the context limits and what
+  compacts (Compaction, in The chat), each on a row, and links to the Prompt tab for its notes
+  and the Tools tab for its tools.
 - **Needs you.** The count of asks the user holds (`awaiting_approval` with `awaiting_with` null)
   plus paused chats, computed in the browser from the session list stream with no request of its
   own (`needsYou(sessions)`); an archived agent and everything below it count for nothing. It shows on the Agents item in the left strip, in the tab's title

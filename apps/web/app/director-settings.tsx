@@ -1,10 +1,11 @@
-import { useId, useState } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import type { AsksGoTo } from "./bindings/AsksGoTo";
 import type { Compactor } from "./bindings/Compactor";
 import type { ModelTiers } from "./bindings/ModelTiers";
 import { useCatalogs, usePage } from "./shell-state";
 import { Loaded, useLoad } from "./load";
+import { openRight } from "./prefs";
 import { promptHref } from "./prompt-view";
 
 /** Who answers a hired agent's ask first, as the menu names them. */
@@ -28,55 +29,79 @@ const WARN_PERCENT = { min: 10, max: 90 };
 const WARN_EVERY_PERCENT = { min: 5, max: 50 };
 const COMPACT_PERCENT = { min: 50, max: 100 };
 
+/** A setting on a row: its name, and a hint where one is needed, on the left; its control on the right. */
+function Row({ id, label, hint, children }: { id?: string; label: string; hint?: string | null; children: ReactNode }) {
+  return (
+    <div className="setting-row">
+      <div className="setting-name">
+        {id === undefined ? <span>{label}</span> : <label htmlFor={id}>{label}</label>}
+        {hint && <p className="muted small">{hint}</p>}
+      </div>
+      <div className="setting-control">{children}</div>
+    </div>
+  );
+}
+
+/** Reads a whole number from `min` to `max`, times `scale` (1000 for a field in thousands of tokens). */
+function whole(range: { min: number; max: number }, scale = 1) {
+  return (typed: string) => {
+    const number = Number(typed);
+    return Number.isInteger(number) && number >= range.min && number <= range.max ? number * scale : null;
+  };
+}
+
 /**
- * A whole number from `min` to `max` in its field, saved on its own: `save` gets it times
- * `scale` (1000 for a field in thousands of tokens), as the setting holds it.
+ * A number typed into its row's field and saved on its own: Save shows once the field changes,
+ * and `save` gets `parse` of what was typed, which is null while that isn't a value it takes.
+ * `shown`: the saved value, as the field shows it.
  */
-function NumberSetting({
+function NumberRow({
   label,
-  value,
-  range,
-  scale = 1,
+  hint,
+  unit,
+  shown,
+  field,
+  parse,
   save,
 }: {
   label: string;
-  value: number;
-  range: { min: number; max: number };
-  scale?: number;
+  hint?: string;
+  unit?: string;
+  shown: string;
+  field: { min: number; max?: number; step: number; inputMode: "numeric" | "decimal" };
+  parse: (typed: string) => number | null;
   save: (value: number) => void;
 }) {
   const id = useId();
   /** What is being typed; null while the field shows the saved value. */
   const [typed, setTyped] = useState<string | null>(null);
-  const number = typed === null ? null : Number(typed);
-  const ok = number !== null && Number.isInteger(number) && number >= range.min && number <= range.max;
+  const parsed = typed === null ? null : parse(typed);
   return (
-    <form
-      className="budget-form"
-      onSubmit={(event) => {
-        event.preventDefault();
-        if (number === null || !ok) return;
-        save(number * scale);
-        setTyped(null);
-      }}
-    >
-      <label htmlFor={id}>{label}</label>
-      <input
-        id={id}
-        type="number"
-        min={range.min}
-        max={range.max}
-        step="1"
-        inputMode="numeric"
-        value={typed ?? String(value / scale)}
-        onChange={(event) => setTyped(event.target.value)}
-      />
-      {typed !== null && (
-        <button type="submit" disabled={!ok}>
-          Save
-        </button>
-      )}
-    </form>
+    <Row id={id} label={label} hint={hint}>
+      <form
+        className="budget-form"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (parsed === null) return;
+          save(parsed);
+          setTyped(null);
+        }}
+      >
+        <input
+          id={id}
+          type="number"
+          {...field}
+          value={typed ?? shown}
+          onChange={(event) => setTyped(event.target.value)}
+        />
+        {unit !== undefined && <span className="muted">{unit}</span>}
+        {typed !== null && (
+          <button type="submit" disabled={parsed === null}>
+            Save
+          </button>
+        )}
+      </form>
+    </Row>
   );
 }
 
@@ -84,16 +109,11 @@ function NumberSetting({
  * Settings → Director: what every chat with it shares (`/api/director`): the allowance a new chat
  * starts with, who answers its agents' asks and how many turns they run without you, when chats
  * are warned that their context is filling up, and when and with what they compact. Its notes are
- * edited in the Prompt tab. Its tools are set in
- * any chat's Config → Tools.
+ * edited in the Prompt tab, and its tools in the right sidebar's Tools tab.
  */
 export function DirectorSettings() {
   const { director } = useCatalogs();
   const { setSettings } = usePage();
-  /** The dollars being typed; null while the field shows the saved allowance. */
-  const [typed, setTyped] = useState<string | null>(null);
-  /** The turns being typed; null while the field shows the saved number. */
-  const [typedTurns, setTypedTurns] = useState<string | null>(null);
   const id = useId();
   const [tiers] = useLoad<ModelTiers>("/models/tiers");
 
@@ -101,10 +121,7 @@ export function DirectorSettings() {
   if (settings.status !== "ready") {
     return <Loaded what="your Director's settings" state={settings} retry={director.reload} />;
   }
-  const usd = typed === null ? null : Number(typed);
-  const nanos = usd === null || !Number.isFinite(usd) ? null : Math.round(usd * 1e9);
-  const turns = typedTurns === null ? null : Number(typedTurns);
-  const turnsOk = turns !== null && Number.isInteger(turns) && turns >= TURNS.min && turns <= TURNS.max;
+  const integer = { step: 1, inputMode: "numeric" } as const;
   return (
     <>
       {director.error && (
@@ -113,39 +130,22 @@ export function DirectorSettings() {
         </p>
       )}
       <section>
-        <h3>Allowance</h3>
-        <p className="muted small">What a new chat and its agents may spend per message from you.</p>
-        <form
-          className="budget-form"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (nanos === null || nanos <= 0) return;
-            director.save({ allowance: nanos });
-            setTyped(null);
+        <h3>Chats</h3>
+        <NumberRow
+          label="Allowance"
+          hint="Dollars a new chat may spend per message"
+          shown={String(settings.data.allowance / 1e9)}
+          field={{ min: 0.01, step: 0.01, inputMode: "decimal" }}
+          parse={(typed) => {
+            const nanos = Math.round(Number(typed) * 1e9);
+            return Number.isFinite(nanos) && nanos > 0 ? nanos : null;
           }}
-        >
-          <label htmlFor={id}>Dollars</label>
-          <input
-            id={id}
-            type="number"
-            min="0.01"
-            step="0.01"
-            inputMode="decimal"
-            value={typed ?? String(settings.data.allowance / 1e9)}
-            onChange={(event) => setTyped(event.target.value)}
-          />
-          {typed !== null && (
-            <button type="submit" disabled={nanos === null || nanos <= 0}>
-              Save
-            </button>
-          )}
-        </form>
+          save={(allowance) => director.save({ allowance })}
+        />
       </section>
       <section>
         <h3>Agents</h3>
-        <p className="muted small">Protected asks always come to you.</p>
-        <div className="setting">
-          <label htmlFor={`${id}-asks`}>Asks go to</label>
+        <Row id={`${id}-asks`} label="Asks go to" hint="Protected asks always come to you">
           <select
             id={`${id}-asks`}
             value={settings.data.asks_go_to}
@@ -160,66 +160,59 @@ export function DirectorSettings() {
               </option>
             ))}
           </select>
-        </div>
-        <form
-          className="budget-form"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (!turnsOk) return;
-            director.save({ unattended_turns: turns });
-            setTypedTurns(null);
-          }}
-        >
-          <label htmlFor={`${id}-turns`}>Turns without you</label>
-          <input
-            id={`${id}-turns`}
-            type="number"
-            min={TURNS.min}
-            max={TURNS.max}
-            step="1"
-            inputMode="numeric"
-            value={typedTurns ?? String(settings.data.unattended_turns)}
-            onChange={(event) => setTypedTurns(event.target.value)}
-          />
-          {typedTurns !== null && (
-            <button type="submit" disabled={!turnsOk}>
-              Save
-            </button>
-          )}
-        </form>
+        </Row>
+        <NumberRow
+          label="Turns without you"
+          shown={String(settings.data.unattended_turns)}
+          field={{ ...integer, ...TURNS }}
+          parse={whole(TURNS)}
+          save={(turns) => director.save({ unattended_turns: turns })}
+        />
       </section>
       <section>
         <h3>Context</h3>
         <p className="muted small">The first warning comes at whichever is reached first.</p>
-        <div className="context-limits">
-          <NumberSetting
-            label="Warn at k tokens"
-            value={settings.data.context_warn_tokens}
-            range={WARN_TOKENS_K}
-            scale={1000}
-            save={(tokens) => director.save({ context_warn_tokens: tokens })}
-          />
-          <NumberSetting
-            label="or % of window"
-            value={settings.data.context_warn_percent}
-            range={WARN_PERCENT}
-            save={(percent) => director.save({ context_warn_percent: percent })}
-          />
-          <NumberSetting
-            label="Then every %"
-            value={settings.data.context_warn_every_percent}
-            range={WARN_EVERY_PERCENT}
-            save={(percent) => director.save({ context_warn_every_percent: percent })}
-          />
-          <NumberSetting
-            label="Compact at %"
-            value={settings.data.context_compact_percent}
-            range={COMPACT_PERCENT}
-            save={(percent) => director.save({ context_compact_percent: percent })}
-          />
-        </div>
-        <div className="setting">
-          <label htmlFor={`${id}-compactor`}>Compact with</label>
+        <NumberRow
+          label="Warn at"
+          unit="k tokens"
+          shown={String(settings.data.context_warn_tokens / 1000)}
+          field={{ ...integer, ...WARN_TOKENS_K }}
+          parse={whole(WARN_TOKENS_K, 1000)}
+          save={(tokens) => director.save({ context_warn_tokens: tokens })}
+        />
+        <NumberRow
+          label="Or at"
+          unit="% of the window"
+          shown={String(settings.data.context_warn_percent)}
+          field={{ ...integer, ...WARN_PERCENT }}
+          parse={whole(WARN_PERCENT)}
+          save={(percent) => director.save({ context_warn_percent: percent })}
+        />
+        <NumberRow
+          label="Then every"
+          unit="%"
+          shown={String(settings.data.context_warn_every_percent)}
+          field={{ ...integer, ...WARN_EVERY_PERCENT }}
+          parse={whole(WARN_EVERY_PERCENT)}
+          save={(percent) => director.save({ context_warn_every_percent: percent })}
+        />
+        <NumberRow
+          label="Compact at"
+          unit="%"
+          shown={String(settings.data.context_compact_percent)}
+          field={{ ...integer, ...COMPACT_PERCENT }}
+          parse={whole(COMPACT_PERCENT)}
+          save={(percent) => director.save({ context_compact_percent: percent })}
+        />
+        <Row
+          id={`${id}-compactor`}
+          label="Compact with"
+          hint={
+            settings.data.compaction === "fast" && tiers.status === "ready" && tiers.data.fast === null
+              ? "Fast tier not set"
+              : null
+          }
+        >
           <select
             id={`${id}-compactor`}
             value={settings.data.compaction}
@@ -234,24 +227,27 @@ export function DirectorSettings() {
               </option>
             ))}
           </select>
-          {settings.data.compaction === "fast" && tiers.status === "ready" && tiers.data.fast === null && (
-            <p className="muted small">Fast tier not set</p>
-          )}
-        </div>
+        </Row>
       </section>
       <section>
-        <h3>Notes</h3>
-        <p className="muted small">
-          Edited in the{" "}
+        <h3>Elsewhere</h3>
+        <Row label="Notes">
           <Link to={promptHref("director", null)} onClick={() => setSettings(null)}>
             Prompt tab
           </Link>
-          .
-        </p>
-      </section>
-      <section>
-        <h3>Tools</h3>
-        <p className="muted small">Set in any chat's Config → Tools, for every chat.</p>
+        </Row>
+        {/* A new chat is the Director's, whose Tools tab sets them for every chat with it. */}
+        <Row label="Tools">
+          <Link
+            to="/chat"
+            onClick={() => {
+              setSettings(null);
+              openRight("tools");
+            }}
+          >
+            Tools tab
+          </Link>
+        </Row>
       </section>
     </>
   );

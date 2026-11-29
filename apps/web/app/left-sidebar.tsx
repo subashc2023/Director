@@ -25,7 +25,7 @@ import { projectName } from "./labels";
 import { errorText, Loaded } from "./load";
 import { modelAlias } from "./model-picker";
 import { openLeft, setPrefs, usePrefs } from "./prefs";
-import type { SettingsTab } from "./settings-dialog";
+import type { SettingsView } from "./settings-dialog";
 import { storageWarning } from "./storage";
 import { StatusDot } from "./status-dot";
 import { PromptList } from "./prompt-list";
@@ -260,7 +260,7 @@ export function UserCorner({
 }: {
   user: User;
   storage: Use | null;
-  onSettings: (tab: SettingsTab) => void;
+  onSettings: (view: SettingsView) => void;
 }) {
   const { leftOpen } = usePrefs();
   const navigate = useNavigate();
@@ -306,7 +306,7 @@ export function UserCorner({
           type="button"
           onClick={() => {
             menu.current?.hidePopover();
-            onSettings("account");
+            onSettings("index");
           }}
         >
           <Settings size={ICON_SIZE.menu} aria-hidden="true" />
