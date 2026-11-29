@@ -277,10 +277,48 @@ requests and no money, and it needs your go when we get there.
 
 ## Follow-ups (not in this change)
 
+- An open chat could read its labels again when one lands after its turn has ended.
 - Choosing the summarizer's model in Settings rather than an environment variable.
 - Summaries of replies, and of agents' briefs and reports for the team view.
 - The sentinel could share the worker's pacing for its own calls to free models.
 
 ## Progress
 
-- 2026-11-28: approved with every pick. Built on the branch `summaries`.
+- 2026-11-28: approved with every pick (`1f051d6`). Built on the branch `summaries`, one commit
+  per step, each with `pnpm check` green.
+- Step 1 (`a26c9e8`): migration 68 as written. `parse_models` also refuses an id that isn't
+  valid, and `label` drops a markdown heading's `#`s and emphasis besides quotes.
+- Step 2 (`59fdfbf`): as planned, with these choices, some made after the review below:
+  - Every failure passes to the next model. Only when no model gave a label does the worker wait
+    (one was limited or out) or count a failure (a refusal, an unusable reply, the 30 s limit, a
+    reply with no label).
+  - A key refused (401, 403, 402) passes its team over, as a missing one does, rather than
+    giving up on each message.
+  - The worker is poked wherever a message is stored: a new chat, a message, the queue
+    delivered during a turn or a Claude Code or Codex turn, and a wake.
+  - On `ollama:<model>`, the call goes out as the server owner's team would make it, so every
+    team's messages are labeled on the owner's model server.
+- Step 3 (`a42c2a2`): as planned. Breaking the title rule fails its test.
+- Step 4 (`24dbf77`): as planned. The stream test waits a check and a half to see nothing sent,
+  then sees the label within three checks.
+- Step 5 (`577c651`): as planned. The chat keeps the same labels object while they don't change,
+  so the rail doesn't measure again for nothing. Breaking the rail's use of labels fails its test.
+- Step 6: the README's variable table and ARCHITECTURE's The chat (Titles and labels).
+- A review of the branch found one bug, now fixed with a test: a failed message of a team passed
+  over came due and woke the worker again and again until the team's skip ended. And three
+  changes besides those in step 2: a message whose account has left its team fails alone instead
+  of passing the whole team over; the free requests left are counted by key, since the owner's
+  teams share the server's; a wait a provider asks for is capped at an hour.
+- The end-to-end check, on a local daemon with a fresh database and the Ollama path pointed at a
+  stand-in model, so nothing left this Mac and no key was used:
+  - A new chat whose long first message took 4 s to answer had the label as its title within a
+    second, in the header and the sidebar, while its turn ran.
+  - The real page's rail named the two long messages by their labels and the short one by its
+    words.
+  - Four long messages stored while the daemon was down were labeled at its start, newest first,
+    3 s apart.
+  - With `off`, and with the default models and no OpenRouter key, nothing was stored or sent.
+  - Not shown on an open page: a label that lands after its chat's turn has ended reaches the
+    rail at the next load (the events stream closes with the turn). Titles don't wait: the
+    header and the sidebar read the session list.
+- Waiting for your go: the live run on your OpenRouter key (about 10 free requests, no money).
