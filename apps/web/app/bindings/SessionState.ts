@@ -24,4 +24,10 @@ awaiting_review: ToolReview | null,
  * that ended without taking them (Stop, a limit, an error, an approval), for the next
  * message, which stores them first.
  */
-queued: Array<QueuedMessage>, };
+queued: Array<QueuedMessage>, 
+/**
+ * Labels of the session's long user messages, by entry id (`summaries`). A message missing
+ * here shows its first words. A `BTreeMap`, so the same labels serialize the same: the
+ * events stream sends `state` again only when its JSON changes.
+ */
+summaries: { [key in number]: string }, };

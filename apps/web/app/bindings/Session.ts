@@ -9,7 +9,8 @@ import type { UsdNanos } from "./UsdNanos";
 
 export type Session = { id: number, 
 /**
- * The first line of the first message, cut to 80 characters (then "…").
+ * The first line of the first message, cut to 80 characters (then "…"), until the message's
+ * label replaces it (`summaries::store`), or the title its user, hirer or schedule gave.
  */
 title: string, 
 /**

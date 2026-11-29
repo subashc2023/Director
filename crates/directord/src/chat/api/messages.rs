@@ -247,6 +247,7 @@ impl Chat {
                 Ok(entry)
             })
             .await?;
+        self.summaries_due();
         self.launch(reservation, id, Start::Message);
         Ok(SendReply::Started {
             entry: Box::new(entry),

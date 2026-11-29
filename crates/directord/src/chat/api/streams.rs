@@ -253,6 +253,7 @@ mod tests {
     };
     use crate::chat_completions::fake::Reply;
     use crate::sessions::tests::insert_user;
+    use crate::summaries;
 
     /// The ids of a `state` event's entries.
     fn sent_ids(event: &SentEvent) -> Vec<i64> {
@@ -440,6 +441,53 @@ mod tests {
         });
         assert!(reply_sent, "{before:#?}");
         g.gates[1].notify_one();
+        stream.rest().await;
+    }
+
+    /// A label that lands while the chat's turn runs reaches its open page within a check
+    /// (`EVENTS_CHECK`); while nothing changes, nothing is sent again.
+    #[tokio::test]
+    async fn the_events_stream_sends_a_label_when_it_lands_and_nothing_while_nothing_changes() {
+        let g = gated(vec![text_reply("Done.")]);
+        let h = harness(g.replies).await;
+        let long = "Please look into why the nightly backup job on the server failed twice this \
+                    week and tell me what to change.";
+        let Ok(SendReply::Started { entry }) =
+            h.chat.send(h.user, SESSION, long.into(), None).await
+        else {
+            panic!("the turn starts")
+        };
+        g.arrived.wait(0).await;
+        let mut stream = EventStream::open(&app(&h), &format!("?after={}", entry.id()), &[]).await;
+        let first = stream.next().await.unwrap();
+        assert_eq!(
+            (first.kind.as_str(), &first.data["summaries"]),
+            ("state", &json!({}))
+        );
+        assert_eq!(stream.next().await.unwrap().kind, "live");
+        // Past a check, with nothing changed.
+        let quiet = EVENTS_CHECK + Duration::from_millis(500);
+        let more = tokio::time::timeout(quiet, stream.next()).await;
+        assert!(more.is_err(), "{more:?}");
+
+        let id = entry.id();
+        h.db.call(move |conn| {
+            let labeled = summaries::Outcome::Labeled {
+                label: "Nightly backup failures",
+                model: "openrouter:a/b:free",
+            };
+            summaries::store(conn, id, &labeled).map(drop)
+        })
+        .await
+        .unwrap();
+        let next = tokio::time::timeout(EVENTS_CHECK * 3, stream.next()).await;
+        let labeled = next.expect("within 3 checks").unwrap();
+        assert_eq!(labeled.kind, "state");
+        assert_eq!(
+            labeled.data["summaries"],
+            json!({ id.to_string(): "Nightly backup failures" })
+        );
+        g.gates[0].notify_one();
         stream.rest().await;
     }
 

@@ -51,6 +51,7 @@ mod sentinel_eval;
 mod sessions;
 mod sse;
 mod storage;
+mod summaries;
 mod tasks;
 mod teams;
 mod tiers;
@@ -248,6 +249,14 @@ async fn run() -> Result<(), BoxError> {
     )?);
     let model = env_or("DIRECTOR_MODEL", DEFAULT_MODEL)?;
     tracing::info!(%model, "the model new OpenRouter chats start with");
+    let summary_models = summaries::parse_models(&env_or("DIRECTOR_SUMMARY_MODEL", "")?)?;
+    match &summary_models {
+        Some(models) => {
+            let models: Vec<String> = models.iter().map(summaries::SummaryModel::name).collect();
+            tracing::info!(models = %models.join(", "), "the models that label long messages");
+        }
+        None => tracing::info!("long messages aren't labeled: DIRECTOR_SUMMARY_MODEL is off"),
+    }
     // A server with a public URL never offers its own disk to anyone.
     let this_computer = public_url.is_none().then(|| Arc::clone(&data_dir));
     // A release keeps its `director-machine` builds in `downloads/`, beside this program
@@ -346,7 +355,7 @@ async fn run() -> Result<(), BoxError> {
             orgs: Arc::new(orgs::Orgs::new(db.clone(), keys)),
             notifier: Arc::clone(&notifier),
             db,
-            openrouter,
+            openrouter: Arc::clone(&openrouter),
             chat: Arc::clone(&chat),
             inference,
             machines: Arc::clone(&machines),
@@ -367,6 +376,10 @@ async fn run() -> Result<(), BoxError> {
     tokio::spawn(Arc::clone(&chat).run_timers());
     tokio::spawn(Arc::clone(&chat).run_schedules());
     tokio::spawn(Arc::clone(&chat).run_woken());
+    if let Some(models) = summary_models {
+        let summarizer = chat::Summarizer::new(models, openrouter);
+        tokio::spawn(Arc::clone(&chat).run_summaries(summarizer));
+    }
     let (changed, closed) = chat.watch_list();
     tokio::spawn(Arc::clone(&notifier).run_sweeps(changed, closed));
     let (_, closed) = chat.watch_list();

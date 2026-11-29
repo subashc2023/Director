@@ -129,6 +129,10 @@ export function reply(id: number, text: string): ChatEntry {
   };
 }
 
-export function sessionState(of: Session, entries: ChatEntry[]): SessionState {
-  return { session: of, entries, has_older: false, awaiting_review: null, queued: [] };
+export function sessionState(
+  of: Session,
+  entries: ChatEntry[],
+  summaries: SessionState["summaries"] = {},
+): SessionState {
+  return { session: of, entries, has_older: false, awaiting_review: null, queued: [], summaries };
 }

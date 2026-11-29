@@ -279,12 +279,17 @@ pub(super) async fn drive_turn(
         }
         // Messages sent since the last step: the model gets them with this call. Their folders
         // aren't read again: that waits for a message sent when no turn runs.
-        db.call(move |conn| {
-            let tx = conn.transaction()?;
-            chat_store::deliver_queued(&tx, session)?;
-            tx.commit()
-        })
-        .await?;
+        let delivered = db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let delivered = chat_store::deliver_queued(&tx, session)?;
+                tx.commit()?;
+                Ok(delivered)
+            })
+            .await?;
+        if delivered > 0 {
+            chat.summaries_due();
+        }
 
         // The session's model and tool settings are read before every call, so a change made
         // during a turn applies from the next call: which tools run, not which are sent. The
@@ -479,6 +484,7 @@ pub(super) async fn drive_turn(
             if !more {
                 return Ok(());
             }
+            chat.summaries_due();
             calls = 0;
             started = Instant::now();
             continue;

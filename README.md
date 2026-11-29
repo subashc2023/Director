@@ -164,6 +164,7 @@ Daemon settings are environment variables:
 | `TAVILY_API_KEY`            | unset                        | Tavily key for the `web_search` tool, offered only with one. Or Settings.               |
 | `DIRECTOR_OLLAMA_URL`       | unset                        | An OpenAI-compatible model server's `/v1` root. Unset: off. Server owner's teams only.  |
 | `DIRECTOR_MODEL`            | `anthropic/claude-haiku-5.5` | The model new OpenRouter sessions start with. A `:free` model costs nothing.            |
+| `DIRECTOR_SUMMARY_MODEL`    | Nemotron 3.5 Lightning, then Gemma 4 26B A4B (`:free`) | The free models that label long messages and title new chats, in order: OpenRouter `:free` ids or `ollama:<model>`, comma-separated. `off` stops them. A paid model stops the daemon from starting. |
 
 Other providers' base URLs are fixed. The daemon ignores the SDKs' variables such as
 `ANTHROPIC_BASE_URL`: following one would send that provider's key wherever it points.

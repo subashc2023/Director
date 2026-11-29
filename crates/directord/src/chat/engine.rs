@@ -13,6 +13,7 @@ pub(super) mod harness_turn;
 pub(super) mod live;
 pub(super) mod prompt;
 pub(super) mod slots;
+pub(super) mod summaries;
 pub(super) mod turn;
 pub(super) mod turn_call;
 pub(super) mod turns;

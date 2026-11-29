@@ -455,6 +455,7 @@ turned on at the computer, so a stolen login or a compromised server can't open 
   - `folders.rs`: checking a chat's folders, making one, and reading their files.
   - `live.rs`: the call in flight.
   - `wake.rs`: wakes, timers, agents' messages and reports.
+  - `summaries.rs`: the summarizer, which labels long messages.
   - `finished.rs`: telling the notifier a chat's work is done.
 - `calls/`, what a tool call does:
   - `tool_calls.rs`: answering calls and `run_tool`.
@@ -473,7 +474,7 @@ How the areas are held apart:
 
 - **Imports by name.** A file imports what it uses by name; only a `mod tests` may take its own
   file's names with a wildcard.
-- **Marks.** An area offers the others only what it marks `pub(in crate::chat)`: 57 marks in
+- **Marks.** An area offers the others only what it marks `pub(in crate::chat)`: 58 marks in
   `engine`, 12 in `calls`, none in `api`.
 - **Direction.** `engine` and `calls` import nothing from `api`. A test in `chat.rs` fails when
   one does, or when a wildcard import comes back.
@@ -624,6 +625,30 @@ How the areas are held apart:
   for any agent. `PATCH /api/sessions/:id` stars, archives or renames (`starred_at`,
   `archived_at`; `title`, trimmed, one line of 1 to 80 characters), none moving `updated_at`,
   and the list puts starred chats first and archived ones last.
+- **Titles and labels** (`summaries.rs`, `chat/engine/summaries.rs`, migration 68,
+  `plans/summaries.md`). A new chat is titled by its first message's first line
+  (`sessions::title_from`). A message the user typed that runs past 60 characters, whitespace
+  collapsed, gets a label of at most 60 from a free model; agents' briefs and reports get none.
+  The first message's label becomes the title while the title is still that first line, so a
+  renamed, scheduled or hired chat keeps its own, and `updated_at` stays. The rail previews
+  labels, which `SessionState::summaries` carries (a `BTreeMap`, so an open chat's events stream
+  sends `state` again only when one lands).
+  - **The worker.** `Chat::run_summaries` is one task for the server, started unless
+    `DIRECTOR_SUMMARY_MODEL` is `off`. It labels the newest message due first, one call at a time
+    and at least 3 s apart, on the chat team's key: Nemotron 3.5 Lightning, then Gemma 4 26B A4B,
+    unless the variable names others. Only `:free` OpenRouter ids or `ollama:<model>` are taken,
+    so it never spends. Each call sends a short prompt and the message's first 4,000 characters,
+    no tools and no thinking, for at most 100 tokens within 30 s. A user message stored anywhere
+    pokes it (`summaries_due`); otherwise it looks again within an hour.
+  - **Failures.** Each passes to the next model. When none gave a label and one was limited (429)
+    or out, the worker waits 60 s, doubling to an hour, and counts nothing. Otherwise the message
+    is tried again in 10 minutes, and after 3 failures keeps its first words; so is a message
+    whose account has left its team. A team without the key, or whose key was refused (401, 403,
+    402), is passed over for an hour or until a message comes. A key with 10 or fewer free
+    requests left today (OpenRouter's `/key`, read at most every 10 minutes, counted by key, since
+    the owner's teams share the server's) is kept for its chats.
+  - **Stored** in `summaries`, one row per message tried: the label (NULL while it fails), the
+    `provider:model` last called, attempts, the last error, when to retry, gone with its entry.
   Archiving stops the agent and every agent below it as Stop does (a running turn ends and
   reports "stopped" to its hirer), and only the agent is marked. It comes back on Unarchive, on
   the user's next word in it or in any agent below it (`sessions::attended` clears the mark up

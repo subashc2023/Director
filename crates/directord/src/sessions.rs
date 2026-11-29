@@ -154,7 +154,8 @@ pub fn agent_from_row(row: &rusqlite::Row) -> rusqlite::Result<AgentRef> {
 #[ts(export)]
 pub struct Session {
     pub id: i64,
-    /// The first line of the first message, cut to 80 characters (then "…").
+    /// The first line of the first message, cut to 80 characters (then "…"), until the message's
+    /// label replaces it (`summaries::store`), or the title its user, hirer or schedule gave.
     pub title: String,
     /// For a chat the user starts, `foreman` (a chat with their Director) without folders and
     /// `manager` (its project's) with them (`top_role`); a manager or a worker for an agent one
@@ -258,6 +259,10 @@ pub struct SessionState {
     /// that ended without taking them (Stop, a limit, an error, an approval), for the next
     /// message, which stores them first.
     pub queued: Vec<QueuedMessage>,
+    /// Labels of the session's long user messages, by entry id (`summaries`). A message missing
+    /// here shows its first words. A `BTreeMap`, so the same labels serialize the same: the
+    /// events stream sends `state` again only when its JSON changes.
+    pub summaries: BTreeMap<i64, String>,
 }
 
 /// A message sent while the session's turn ran (`POST /api/sessions/:id/messages`), not stored

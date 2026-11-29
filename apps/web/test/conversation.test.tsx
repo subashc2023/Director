@@ -111,3 +111,15 @@ test("unmounting closes the stream", () => {
   unmount();
   expect(latest().closed).toBe(true);
 });
+
+test("the rail shows a long message's label once it comes, and a short one's own words", () => {
+  const long = `${"Please look into why the nightly backup failed ".repeat(3)}and fix it`;
+  const entries = [userEntry(1, "Hi"), reply(2, "Hello"), userEntry(3, long), reply(4, "On it")];
+  show(sessionState(running, entries));
+  const lines = () =>
+    screen.getAllByRole("button", { name: /^Message \d/ }).map((line) => line.getAttribute("aria-label"));
+  expect(lines()).toEqual(["Message 1: Hi", `Message 2: ${long.slice(0, 120).trimEnd()}…`]);
+
+  latest().send("state", sessionState(running, [], { 3: "Nightly backup failure" }));
+  expect(lines()).toEqual(["Message 1: Hi", "Message 2: Nightly backup failure"]);
+});

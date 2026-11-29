@@ -61,6 +61,7 @@ pub use self::api::routes::routes;
 use self::engine::finished;
 pub use self::engine::finished::Finished;
 use self::engine::slots::Slots;
+pub use self::engine::summaries::Summarizer;
 use self::engine::turns::{TurnState, Turns};
 use self::error::SessionError;
 
@@ -175,6 +176,8 @@ pub struct Chat {
     schedules_changed: Notify,
     /// The schedules whose run is starting now, by the loop or Run now: one at a time.
     starting: Mutex<HashSet<i64>>,
+    /// Told when a user message is stored, so the summarizer (`run_summaries`) looks again.
+    summaries_wake: Notify,
 }
 
 /// What the tools and the turn loop need besides the database and the model.
@@ -230,6 +233,7 @@ impl Chat {
             timer_set: Notify::new(),
             schedules_changed: Notify::new(),
             starting: Mutex::default(),
+            summaries_wake: Notify::new(),
         }
     }
 
