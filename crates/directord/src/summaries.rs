@@ -16,9 +16,11 @@ use crate::teams::{self, Team};
 pub const LABEL_MAX_CHARS: usize = 60;
 
 /// The models the summarizer tries, in order, when `DIRECTOR_SUMMARY_MODEL` is unset or empty.
+/// Gemma comes first: on the live messages, Nemotron did what one asked and titled long lists of
+/// steps by one of their steps, whatever the prompt said.
 const DEFAULT_MODELS: &[&str] = &[
-    "nvidia/nemotron-3.5-lightning:free",
     "google/gemma-4-26b-a4b-it:free",
+    "nvidia/nemotron-3.5-lightning:free",
 ];
 
 /// Calls for one message that may fail before it keeps its first words for good.
@@ -310,8 +312,8 @@ mod tests {
         assert_eq!(
             names("").unwrap().unwrap(),
             [
-                "openrouter:nvidia/nemotron-3.5-lightning:free",
-                "openrouter:google/gemma-4-26b-a4b-it:free"
+                "openrouter:google/gemma-4-26b-a4b-it:free",
+                "openrouter:nvidia/nemotron-3.5-lightning:free"
             ]
         );
         assert_eq!(names(" off ").unwrap(), None);
