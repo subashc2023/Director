@@ -1226,7 +1226,13 @@ When you're away, Director tells your phone or computer that work waits for you,
   applies to; under 720px it shows the list or one page, with a Back button. Settings → Director
   sets the allowance, who answers asks, the turns without you, the context limits and what
   compacts (Compaction, in The chat), each on a row, and links to the Prompt tab for its notes
-  and the Tools tab for its tools.
+  and the Tools tab for its tools. Settings → Appearance is per device (`prefs.ts`, in
+  `localStorage`): the mode, the palettes, the accent, tinted backgrounds, Corners (Square, or
+  Round from `styles/corners.css`, the one file that sets a radius; `plans/corners.md`), and how
+  tool calls, your messages and the chat's width show.
+- **A curved screen.** The page covers the whole screen (`viewport-fit=cover`) and the shell pads
+  by its safe areas (`--safe-*` in `base.css`), so in the home-screen app on a phone the bars'
+  buttons stay clear of the screen's corners and its home indicator.
 - **Needs you.** The count of asks the user holds (`awaiting_approval` with `awaiting_with` null)
   plus paused chats, computed in the browser from the session list stream with no request of its
   own (`needsYou(sessions)`); an archived agent and everything below it count for nothing. It shows on the Agents item in the left strip, in the tab's title

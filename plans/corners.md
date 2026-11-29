@@ -1,7 +1,7 @@
 # Corners: clear of a phone's curved screen, and Square or Round
 
-Status: active 2026-11-29. The user said "go ahead" (2026-11-29) after the two parts below were
-proposed.
+Status: done 2026-11-29: steps 1 and 2 built on branch `corners`. The user said "go ahead"
+(2026-11-29) after the two parts below were proposed.
 
 ## Goal
 
@@ -52,3 +52,15 @@ safe areas, so step 1 is checked there by setting the four variables by hand, an
 only once deployed.
 
 ## Progress
+
+- **2026-11-29, step 1.** The viewport covers the screen, the shell pads by `--safe-*`, and the
+  account and corner menus, a message's sheet and the settings dialog leave the same room.
+  Checked on the local daemon at phone width with the insets set by hand to an iPhone's (47px
+  top, 34px bottom): the bars' buttons, the account menu and Settings sit clear of them. Not yet
+  checked on a real phone.
+- **2026-11-29, step 2.** Appearance → Corners, after Backgrounds. `corners.css` lists its rules
+  in `:where()` so each weighs the same and the exceptions, last, win. A test in
+  `themes.test.mjs` fails if another stylesheet sets a radius or a rule in `corners.css` isn't
+  under Round. Checked dark and light, desktop and phone: Square computes no radius anywhere, and
+  Round keeps the frame and Settings' rows on a phone square. A message's sheet, which needs a
+  touch screen, was not opened.
