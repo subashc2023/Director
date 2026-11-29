@@ -35,6 +35,10 @@
   --safe-right: env(safe-area-inset-right, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --safe-left: env(safe-area-inset-left, 0px);
+  /* The radii of Appearance → Corners → Round (corners.css): chips, controls and boxes, what floats. */
+  --radius-sm: 4px;
+  --radius: 6px;
+  --radius-lg: 10px;
   /*
    * The spacing steps (padding, margin, gap) and the type sizes: test/themes.test.mjs fails on any
    * other length in those properties but 0, 1px and em.

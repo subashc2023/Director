@@ -4,9 +4,9 @@
  * checks if one does), so a palette can't leave a rule half-themed. Until the tokens are applied,
  * the page uses the browser's own Canvas colours.
  *
- * The look is plain and square: no rounded corners anywhere (so no border-radius), and one
- * monospace font for everything: JetBrains Mono, bundled in base.css, so it looks the same on
- * every device.
+ * The look is plain and square, and one monospace font for everything: JetBrains Mono, bundled in
+ * base.css, so it looks the same on every device. Appearance → Corners → Round rounds the boxes on
+ * the page; those rules are all in corners.css, and no other file sets border-radius.
  *
  * The rules are in styles/, a file per area. Their order here is the cascade's: where two rules
  * tie, the later file's wins, so a new file goes where its rules should rank.
@@ -17,3 +17,4 @@
 @import "./styles/settings.css";
 @import "./styles/chat.css";
 @import "./styles/team.css";
+@import "./styles/corners.css";

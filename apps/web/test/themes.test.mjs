@@ -11,6 +11,7 @@ const LAYOUT_VARS = [
     (name) => `team-${name}`,
   ),
   ...["top", "right", "bottom", "left"].map((edge) => `safe-${edge}`),
+  ...["radius-sm", "radius", "radius-lg"],
   ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((step) => `space-${step}`),
   ...["xs", "sm", "md", "lg", "xl", "2xl"].map((size) => `text-${size}`),
 ];
@@ -123,4 +124,20 @@ test("the stylesheets have no colour literals, use only known variables, and tak
     return cssProblems(css, [...tokenNames, ...LAYOUT_VARS]).map((problem) => `${file} ${problem}`);
   });
   assert.equal(problems.length, 0, `${problems.length} problem(s)\n  ${problems.join("\n  ")}`);
+});
+
+test("only corners.css rounds a corner, and only under Appearance → Corners → Round", () => {
+  const styles = new URL("../app/styles/", import.meta.url);
+  const strip = (css) => css.replace(/\/\*[\s\S]*?\*\//g, "");
+  for (const name of readdirSync(styles).filter((name) => name !== "corners.css")) {
+    const css = strip(readFileSync(new URL(name, styles), "utf8"));
+    assert.doesNotMatch(css, /border-[a-z-]*radius\s*:/, `styles/${name} sets a radius; it belongs in corners.css`);
+  }
+  const corners = strip(readFileSync(new URL("corners.css", styles), "utf8"));
+  // Each rule's selector, with any @media around it set aside.
+  const selectors = [...corners.matchAll(/([^{}]+)\{[^{}]*\}/g)].map((match) => match[1].trim());
+  assert.ok(selectors.length > 0);
+  for (const selector of selectors) {
+    assert.ok(selector.startsWith(':root[data-corners="round"]'), `not under Round: ${selector}`);
+  }
 });
