@@ -142,6 +142,12 @@ a {
   color: inherit;
 }
 
+/* A link in text is the accent's, like everything that can be pressed or is chosen. A link with a
+   class is a styled thing of its own (a card's title, a file chip, a row) and keeps its colour. */
+a:not([class]) {
+  color: var(--accent);
+}
+
 .visually-hidden {
   position: absolute;
   width: 1px;
