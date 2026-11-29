@@ -29,10 +29,10 @@ const PROMPT: &str = "You title chats in a chat app's sidebar. You are sent a me
                       in. No quotes, no final period.";
 
 /// Messages and their titles, sent before the message as earlier turns (`messages`). Told only
-/// the rules, a small model wrote lists of keywords ("deploy merge papercut budget") and once
-/// titled an English message in Portuguese; these show a request it mustn't follow, a log and a
-/// message that isn't in English.
-const EXAMPLES: [(&str, &str); 3] = [
+/// the rules, a small model wrote lists of keywords ("deploy merge papercut budget"); these show
+/// a request it mustn't follow and a log. None is in another language: shown one in Spanish,
+/// Gemma titled short English messages in Spanish.
+const EXAMPLES: [(&str, &str); 2] = [
     (
         "Now run the whole test suite again, and if everything passes, push the branch and open \
          a pull request. Tell me when it's up.",
@@ -43,11 +43,6 @@ const EXAMPLES: [(&str, &str); 3] = [
          while writing /var/lib/app/cache\n\nCan you find out why the service user can't write \
          there and fix it?",
         "Deploy can't write its cache directory",
-    ),
-    (
-        "¿Me ayudas a planear un viaje de una semana a Japón en abril? Me interesan Kioto y \
-         Osaka, y no quiero gastar más de 2000 euros.",
-        "Planear una semana en Japón en abril",
     ),
 ];
 

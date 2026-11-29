@@ -367,3 +367,14 @@ requests and no money, and it needs your go when we get there.
     try the bigger model: Gemma 4 26B A4B goes first and Nemotron is the fallback, and the model is
     sent the message's first 1,500 characters instead of 4,000, since a long message says what
     it's about at its start.
+- 2026-11-29: that change merged in pull request #32 (`212a78c`) and deployed as
+  director-0.1.0-212a78c486, with the labels deleted in the same command as the upgrade. Gemma
+  labeled all 14 on the first try.
+  - Fixed: the request to make tool calls was titled, not done ("Execute parallel tool calls three
+    times"), and the two long lists of steps were titled by what they're for ("Update
+    director-machine on Fedora"). 11 of the 14 were good.
+  - Worse: three short English messages were titled in Spanish ("Texto sin sentido o ruido" for the
+    row of "a"s), the language of the example sent just before the message.
+  - The fix: the Spanish example is gone. The prompt still asks for the message's own language;
+    the example was only there for Nemotron's one Portuguese title, and Nemotron is now the
+    fallback.
