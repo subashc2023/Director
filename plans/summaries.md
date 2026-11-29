@@ -354,3 +354,16 @@ requests and no money, and it needs your go when we get there.
     list of keywords, in the language the message is written in, and three example messages with
     their titles go before the message as earlier turns: a request not to follow, a log, and one
     in Spanish.
+- 2026-11-29: the second fix merged in pull request #31 (`584bee6`) and deployed as
+  director-0.1.0-584bee66ed. This time the labels were deleted in the same command as the upgrade,
+  so the new daemon labeled all 14 at its start, by Nemotron on the first try.
+  - Fixed: titles read as a person's ("Test the Director harness with subagents", "Fix papercut
+    and open a draft PR"), with no lists of keywords, and the English message was titled in
+    English. 7 of the 14 were good and 4 usable.
+  - Still wrong: "now do 3 parallel tool calls 3 times…" was done again ("Running analysis pass
+    one... Running analysis pass two..."), and the two long lists of steps for updating a machine
+    were titled by a step ("1. Run step 1 now", "Run: export XDG_RUNTIME_DIR=…").
+  - Each prompt so far fixed some labels and broke others on the same model, so the owner chose to
+    try the bigger model: Gemma 4 26B A4B goes first and Nemotron is the fallback, and the model is
+    sent the message's first 1,500 characters instead of 4,000, since a long message says what
+    it's about at its start.

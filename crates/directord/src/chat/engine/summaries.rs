@@ -51,8 +51,9 @@ const EXAMPLES: [(&str, &str); 3] = [
     ),
 ];
 
-/// Most of a message the model is sent, in characters: its start says what it's about.
-const MAX_SENT_CHARS: usize = 4_000;
+/// Most of a message the model is sent, in characters: its start says what it's about. Sent
+/// 4,000, a small model titled a long list of steps by one of the steps.
+const MAX_SENT_CHARS: usize = 1_500;
 
 /// The message as the model is sent it: its first `MAX_SENT_CHARS` characters, between tags.
 fn framed(text: &str) -> String {
@@ -571,7 +572,7 @@ mod tests {
         let seen = h.fake.seen();
         assert_eq!(seen.len(), 1);
         let body = &seen[0].body;
-        assert_eq!(body["model"], "nvidia/nemotron-3.5-lightning:free");
+        assert_eq!(body["model"], "google/gemma-4-26b-a4b-it:free");
         assert_eq!(body["reasoning"], json!({ "effort": "none" }));
         let sent = body["messages"].as_array().unwrap();
         assert_eq!(sent.len(), 2 + 2 * EXAMPLES.len());
@@ -663,11 +664,11 @@ mod tests {
             .iter()
             .map(|seen| seen.body["model"].clone())
             .collect();
-        let (nemotron, gemma) = (
-            "nvidia/nemotron-3.5-lightning:free",
+        let (gemma, nemotron) = (
             "google/gemma-4-26b-a4b-it:free",
+            "nvidia/nemotron-3.5-lightning:free",
         );
-        assert_eq!(models, [nemotron, gemma, nemotron, gemma, nemotron, gemma]);
+        assert_eq!(models, [gemma, nemotron, gemma, nemotron, gemma, nemotron]);
         assert_eq!(memory.backoff, None, "a label ends the backoff");
     }
 
