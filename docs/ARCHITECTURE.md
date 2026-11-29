@@ -638,11 +638,12 @@ How the areas are held apart:
     `DIRECTOR_SUMMARY_MODEL` is `off`. It labels the newest message due first, one call at a time
     and at least 3 s apart, on the chat team's key: Gemma 4 26B A4B, then Nemotron 3.5 Lightning,
     unless the variable names others. Only `:free` OpenRouter ids or `ollama:<model>` are taken,
-    so it never spends. Each call sends a short prompt, three example messages with their titles
+    so it never spends. Each call sends a short prompt, two example messages with their titles
     as earlier turns, then the message's first 1,500 characters between `<message>` tags, as text
     to title rather than a request: sent bare, a small model did what the message asked, told
     only the rules, it wrote lists of keywords, and sent 4,000 characters of steps, it titled them
-    by one step. No tools and no thinking, at most 100 tokens
+    by one step. The examples are in English only: shown one in Spanish, Gemma titled short
+    English messages in Spanish. No tools and no thinking, at most 100 tokens
     within 30 s. A user message stored anywhere pokes it (`summaries_due`); otherwise it looks
     again within an hour.
   - **Failures.** Each passes to the next model. When none gave a label and one was limited (429)
