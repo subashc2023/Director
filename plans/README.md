@@ -29,6 +29,7 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [cleanup](cleanup.md) | done; deployed 2026-11-19 as director-0.1.0-08b6b987b1 | Each doc as it lands; this run restructured ARCHITECTURE and split the README |
 | [collapse-migrations](collapse-migrations.md) | done; deployed as director-0.1.0-8617e4f5f1 (schema 67, unchanged) | AGENTS.md (Don't touch); hosting (Schema versions); `crates/directord/schema.sql` |
 | [compaction-warnings](compaction-warnings.md) | done; deployed with cheap-compaction | ARCHITECTURE: The chat (the context window) |
+| [corners](corners.md) | active | ARCHITECTURE: The web app (Settings) |
 | [direct-providers](direct-providers.md) | done | ARCHITECTURE: Providers and models |
 | [director-chat](director-chat.md) | done | ARCHITECTURE: The chat, Turns |
 | [director-chats](director-chats.md) | done | ARCHITECTURE: Agents (allowance), The chat (star, archive, delete); README |
