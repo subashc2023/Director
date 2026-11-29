@@ -649,7 +649,7 @@ async fn finish_adding(
         );
     }
     said.push_str(
-        "\n\nIf it wasn't you, remove it in Settings, Account, and change your password.\n",
+        "\n\nIf it wasn't you, remove it in Settings, Security, and change your password.\n",
     );
     notify(&auth, user, "A passkey was added to Director", said);
     Ok((StatusCode::CREATED, Json(added)))
@@ -687,7 +687,7 @@ async fn remove(
         "A passkey was removed from Director",
         format!(
             "The passkey {name} was removed from your Director account, and the sign-ins made \
-             with it ended.\n\nIf it wasn't you, change your password in Settings, Account.\n"
+             with it ended.\n\nIf it wasn't you, change your password in Settings, Security.\n"
         ),
     );
     Ok(StatusCode::NO_CONTENT)

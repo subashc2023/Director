@@ -109,12 +109,12 @@ organization, then an invite link, and send it yourself (nothing is emailed). Wi
 `DIRECTOR_SIGNUP=open`, anyone can also make an account from the sign-in page, with a personal team
 of its own; it isn't in any organization until invited, and never uses the deployment's keys. It
 works once, for 7 days. When someone loses their password, the owner makes them a reset link in
-Settings → Accounts and hands it over; it works once, for 24 hours, and signs out their other
-devices. In Settings → Account, anyone can export their account and chats as one file (the files
+Settings → All accounts and hands it over; it works once, for 24 hours, and signs out their other
+devices. In Settings → Profile, anyone can export their account and chats as one file (the files
 attached to chats are named in it, not included), and anyone but the owner can delete their account. If the owner loses theirs, stop the daemon and delete the
 `users` row in `data/director.db`; when no account is left, the next visit offers sign-up again.
 
-**Passkeys.** In Settings → Account, anyone can add a passkey (Windows Hello, Face ID, a phone, a
+**Passkeys.** In Settings → Security, anyone can add a passkey (Windows Hello, Face ID, a phone, a
 security key), after their password. Signing in then takes the password and then the passkey.
 - They work at the server's public URL, or at `http://localhost:<port>` on a server without one;
   not at `127.0.0.1`, a Tailscale name or another address.
@@ -129,7 +129,7 @@ security key), after their password. Signing in then takes the password and then
   providers there (Bitwarden on an iPhone, say) and offers Try again. Or **Approve on another
   device**: a signed-in device picks the number this one shows and taps its passkey. Or, on a
   server that sends mail, **Email me a link**: the link shows the number to pick, or, opened in the
-  same browser, signs it in. Each account can turn email off in Settings → Account.
+  same browser, signs it in. Each account can turn email off in Settings → Security.
 - **A sign-in approved that way is limited:** it lasts a day and can't change security settings
   (password, passkeys, other sign-ins, org admin, adding machines). It offers **Add a passkey
   here**, without the password for 10 minutes; that passkey waits until a device signed in with a passkey taps **Keep**, or until a

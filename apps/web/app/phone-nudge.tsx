@@ -26,7 +26,7 @@ function hide() {
 /**
  * Under an empty draft on a computer, while none of the account's passkeys has been on a phone:
  * Add a phone, before you're away from the computer and need it (`plans/sign-in-anywhere.md`,
- * piece 3). It opens Settings → Account, whose Add a phone takes the password and goes straight
+ * piece 3). It opens Settings → Security, whose Add a phone takes the password and goes straight
  * to the browser's phone sheet.
  */
 export function PhoneNudge() {
@@ -40,7 +40,7 @@ export function PhoneNudge() {
     <ul className="first-run" aria-label="Phone">
       <li className="muted">Phone not set up</li>
       <li>
-        <button type="button" className="link" onClick={() => setSettings("account")}>
+        <button type="button" className="link" onClick={() => setSettings("security")}>
           Add a phone
         </button>
       </li>

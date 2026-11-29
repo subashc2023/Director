@@ -13,7 +13,7 @@ import { usePage } from "./shell-state";
  * Under an empty draft, what a sign-in without a passkey here leaves to do
  * (`plans/sign-in-anywhere.md`, The rules). A limited login is offered Add a passkey here; once
  * one waits, it says to keep it from a signed-in device. A full login is told of a passkey that
- * waits, and Review opens Settings → Account, where Keep and Remove are.
+ * waits, and Review opens Settings → Security, where Keep and Remove are.
  */
 export function PasskeyNotes() {
   const { limited, setSettings } = usePage();
@@ -43,7 +43,7 @@ export function PasskeyNotes() {
     } catch (cause) {
       if (isAlreadyThere(cause)) setSaid("This device has one already.");
       // The password is due by now: Settings asks for it.
-      else if (!(cause instanceof DOMException)) setSettings("account");
+      else if (!(cause instanceof DOMException)) setSettings("security");
     } finally {
       setBusy(false);
     }
@@ -80,7 +80,7 @@ export function PasskeyNotes() {
       <ul className="first-run" aria-label="New passkey">
         <li className="muted">New passkey waiting</li>
         <li>
-          <button type="button" className="link" onClick={() => setSettings("account")}>
+          <button type="button" className="link" onClick={() => setSettings("security")}>
             Review
           </button>
         </li>

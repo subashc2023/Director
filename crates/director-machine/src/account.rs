@@ -179,7 +179,7 @@ pub(crate) fn lock_off() -> Result<(), String> {
 fn pin_lock(config: &mut Config, hours: u32) -> Result<String, String> {
     let passkeys = account_passkeys(config)?;
     if passkeys.is_empty() {
-        return Err("the account has no passkey yet; add one in Settings → Account".to_owned());
+        return Err("the account has no passkey yet; add one in Settings → Security".to_owned());
     }
     let pinned_at = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)

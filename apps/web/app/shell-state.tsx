@@ -23,7 +23,7 @@ import { errorText, LOADING, useLoad, useSaved, type Loadable, type SavedSpec } 
 import { modelMachines, modelSource, sourceMachine, type ModelMachine } from "./model-picker";
 import { needsYou } from "./needs-you";
 import { usePrefs } from "./prefs";
-import type { SettingsTab } from "./settings-dialog";
+import type { SettingsView } from "./settings-dialog";
 import { usableTeams, type UsableTeam } from "./teams";
 import { useSessions } from "./sessions-stream";
 
@@ -383,9 +383,9 @@ export interface Catalogs {
 
 /** The page around the chat. */
 export interface Page {
-  /** The open settings tab, null while the dialog is closed. */
-  settings: SettingsTab | null;
-  setSettings: (tab: SettingsTab | null) => void;
+  /** What the settings dialog shows, null while it is closed. */
+  settings: SettingsView | null;
+  setSettings: (view: SettingsView | null) => void;
   /** Counts the wiki pages saved or deleted here, so the page list (`WikiList`) reloads after each. */
   wikiChanged: number;
   wikiSaved: () => void;
@@ -433,7 +433,7 @@ export function ShellProvider({ user, limited, children }: { user: User; limited
   const prefs = usePrefs();
   const [view, setView] = useState<ChatView | null>(null);
   const [bottomSlot, setBottomSlot] = useState<HTMLElement | null>(null);
-  const [settings, setSettings] = useState<SettingsTab | null>(null);
+  const [settings, setSettings] = useState<SettingsView | null>(null);
   const [wikiChanged, setWikiChanged] = useState(0);
   const wikiSaved = useCallback(() => setWikiChanged((count) => count + 1), []);
   const [sessions, refreshSessions] = useSessions();

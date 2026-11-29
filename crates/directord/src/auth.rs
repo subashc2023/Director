@@ -1371,7 +1371,7 @@ async fn make_reset_link(
     require_server_owner(&auth.db, user_id).await?;
     if id == user_id.0 {
         return Err(ApiError::bad_request(
-            "change your own password under Settings, Account",
+            "change your own password under Settings, Security",
         ));
     }
     let (token, token_hash) = new_token()?;

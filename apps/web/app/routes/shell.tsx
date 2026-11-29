@@ -231,8 +231,8 @@ function Grid({
         user={user}
         serverOwner={serverOwner}
         passkeys={passkeys}
-        tab={settings}
-        onTab={setSettings}
+        view={settings}
+        onView={setSettings}
         onClose={() => setSettings(null)}
       />
     </div>

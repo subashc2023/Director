@@ -79,7 +79,7 @@ How accounts work:
 
 - **Passwords** are hashed with Argon2id and are 15 to 256 characters.
 - **Failed sign-ins** are throttled per email, five per 15 minutes.
-- **Reset links.** The server's owner sees every account (Settings → Accounts, `GET
+- **Reset links.** The server's owner sees every account (Settings → All accounts, `GET
   /api/accounts`) and makes a reset link for any but their own (`POST
   /api/accounts/:id/reset-link`); nothing is emailed, so they hand it over. It is `/reset#<token>`
   (the fragment never reaches a server log), stored as its SHA-256 in `password_resets`, one per
@@ -92,7 +92,7 @@ How accounts work:
   memberships, in one transaction; the key store is reloaded after. Refused for the server's
   owner (403), while a chat of its runs a turn (the stored `turn`), and while it is the only
   owner of an org others are in (409, naming it).
-- **The export** (`GET /api/me/export`, Settings → Account) is JSON Lines: the account, each org
+- **The export** (`GET /api/me/export`, Settings → Profile) is JSON Lines: the account, each org
   it is in with its role and the teams it is in, then each of its chats as that chat's own export
   writes it. No secret is in it: no password hash, login, saved key, token or machine.
 - **Public requests** that cost a hash or test a secret (sign-up, sign-in, a reset, an invite's
