@@ -9,6 +9,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::auth::UserId;
 use crate::providers::{self, ProviderDef};
+use crate::sessions;
 use crate::teams::{self, Team};
 
 /// Longest label, in characters; a message no longer than this is its own label.
@@ -202,8 +203,11 @@ pub enum Outcome<'a> {
     },
 }
 
-/// Stores a label, or a failure with when to try again.
-pub fn store(conn: &Connection, entry: i64, outcome: &Outcome) -> rusqlite::Result<()> {
+/// Stores a label, or a failure with when to try again. A label of a chat's first message also
+/// becomes its title, while that is still what `sessions::title_from` made of the message: not a
+/// chat renamed, started with files alone, run by a schedule or hired. `updated_at` stays, as
+/// `sessions::rename` leaves it. Whether the title changed. Call it in a transaction.
+pub fn store(conn: &Connection, entry: i64, outcome: &Outcome) -> rusqlite::Result<bool> {
     let attempts: i64 = conn
         .query_row(
             "SELECT attempts FROM summaries WHERE entry_id = ?1",
@@ -237,7 +241,30 @@ pub fn store(conn: &Connection, entry: i64, outcome: &Outcome) -> rusqlite::Resu
              updated_at = excluded.updated_at",
         params![entry, summary, model, attempts, error, retry],
     )?;
-    Ok(())
+    let Some(label) = summary else {
+        return Ok(false);
+    };
+    let first: Option<(i64, String, String)> = conn
+        .query_row(
+            "SELECT s.id, s.title, e.text FROM chat_entries e
+             JOIN chat_sessions s ON s.id = e.session_id
+             WHERE e.id = ?1 AND s.schedule_id IS NULL AND s.parent_id IS NULL
+               AND e.id = (SELECT min(id) FROM chat_entries
+                           WHERE session_id = s.id AND kind = 'user')",
+            [entry],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    match first {
+        Some((session, title, text)) if title == sessions::title_from(&text) => {
+            conn.execute(
+                "UPDATE chat_sessions SET title = ?2 WHERE id = ?1",
+                params![session, label],
+            )?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
 }
 
 #[cfg(test)]

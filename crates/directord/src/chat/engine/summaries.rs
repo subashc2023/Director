@@ -201,15 +201,23 @@ impl Chat {
             Tried::Labeled { label, model } => {
                 memory.backoff = None;
                 let entry = waiting.entry;
-                self.db
+                let retitled = self
+                    .db
                     .call(move |conn| {
+                        let tx = conn.transaction()?;
                         let outcome = Outcome::Labeled {
                             label: &label,
                             model: &model,
                         };
-                        summaries::store(conn, entry, &outcome)
+                        let retitled = summaries::store(&tx, entry, &outcome)?;
+                        tx.commit()?;
+                        Ok(retitled)
                     })
                     .await?;
+                // The sidebar shows the new title now, not at its next look.
+                if retitled {
+                    self.list_changed();
+                }
                 Ok(Step::Stored)
             }
             Tried::Failed { model, error } => {
@@ -223,7 +231,9 @@ impl Chat {
                             error: &error,
                             retry_in: pacing.retry,
                         };
-                        summaries::store(conn, entry, &outcome)
+                        let tx = conn.transaction()?;
+                        summaries::store(&tx, entry, &outcome)?;
+                        tx.commit()
                     })
                     .await?;
                 Ok(Step::Stored)
@@ -383,6 +393,7 @@ mod tests {
     use crate::chat_completions::fake::Reply;
     use crate::keys::Keys;
     use crate::openrouter::INFERENCE_KEY_VAR;
+    use crate::sessions;
     use serde_json::{Value, json};
 
     const LONG: &str = "Can you help me figure out why the login page keeps redirecting me back \
@@ -648,5 +659,101 @@ mod tests {
             .await
             .expect("the task ends")
             .unwrap();
+    }
+
+    /// The title and `updated_at` of `session`.
+    fn title_of(h: &Harness, session: i64) -> (String, String) {
+        h.db.call_now(move |conn| {
+            conn.query_row(
+                "SELECT title, updated_at FROM chat_sessions WHERE id = ?1",
+                [session],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .unwrap()
+    }
+
+    /// `SESSION` as `Chat::create_as` leaves a chat that starts with `text`: titled by it.
+    fn starts_with(h: &Harness, text: &str) {
+        let title = sessions::title_from(text);
+        h.db.call_now(move |conn| {
+            conn.execute("UPDATE chat_sessions SET title = ?1", [title])
+                .map(drop)
+        })
+        .unwrap();
+        message(h, SESSION, text, None);
+    }
+
+    #[tokio::test]
+    async fn the_first_messages_label_becomes_the_title_and_the_list_hears() {
+        let h = harness(vec![text_reply("Login redirect loop"), text_reply("Later")]).await;
+        starts_with(&h, LONG);
+        let (_, updated_at) = title_of(&h, SESSION);
+        let (mut changed, _) = h.chat.watch_list();
+        changed.mark_unchanged();
+        let (summarizer, mut memory) = (summarizer(""), Memory::default());
+
+        assert_eq!(next(&h, &summarizer, &mut memory).await, Step::Stored);
+        assert_eq!(
+            title_of(&h, SESSION),
+            ("Login redirect loop".to_owned(), updated_at.clone())
+        );
+        assert!(changed.has_changed().unwrap());
+
+        // A later message's label leaves it.
+        changed.mark_unchanged();
+        message(&h, SESSION, &format!("And also: {LONG}"), None);
+        assert_eq!(next(&h, &summarizer, &mut memory).await, Step::Stored);
+        assert_eq!(title_of(&h, SESSION).0, "Login redirect loop");
+        assert!(!changed.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn renamed_scheduled_and_hired_chats_keep_their_titles() {
+        let replies = (0..3).map(|_| text_reply("A label")).collect();
+        let h = harness(replies).await;
+        let user = h.user;
+        // Renamed before the label landed.
+        starts_with(&h, LONG);
+        h.db.call_now(move |conn| sessions::rename(conn, user, SESSION, "Mine"))
+            .unwrap();
+        // Run by a schedule.
+        let scheduled = h.new_session("vendor/model").await;
+        // Hired by `SESSION`.
+        let hired = h.new_session("vendor/model").await;
+        h.db.call_now(move |conn| {
+            conn.execute_batch(&format!(
+                "INSERT INTO schedules (id, user_id, team_id, name, spec, days, minute,
+                                        budget_nanos, enabled)
+                 SELECT 1, user_id, team_id, 'Daily', '{{}}', 127, 0, 1, 0
+                 FROM chat_sessions WHERE id = {SESSION};
+                 UPDATE chat_sessions SET schedule_id = 1 WHERE id = {scheduled};
+                 UPDATE chat_sessions SET role = 'worker', budget_nanos = 1,
+                                          parent_id = {SESSION} WHERE id = {hired};"
+            ))
+        })
+        .unwrap();
+        for session in [scheduled, hired] {
+            let title = sessions::title_from(LONG);
+            h.db.call_now(move |conn| {
+                conn.execute(
+                    "UPDATE chat_sessions SET title = ?2 WHERE id = ?1",
+                    rusqlite::params![session, title],
+                )
+                .map(drop)
+            })
+            .unwrap();
+            message(&h, session, LONG, None);
+        }
+        let (summarizer, mut memory) = (summarizer(""), Memory::default());
+        for _ in 0..3 {
+            assert_eq!(next(&h, &summarizer, &mut memory).await, Step::Stored);
+        }
+
+        assert_eq!(title_of(&h, SESSION).0, "Mine");
+        for session in [scheduled, hired] {
+            assert_eq!(title_of(&h, session).0, sessions::title_from(LONG));
+        }
+        assert_eq!(stored(&h).len(), 3, "each is labeled for the rail");
     }
 }
