@@ -1,10 +1,11 @@
 # Short summaries: chat titles and the rail's previews
 
-Status: **deferred.** Proposed 2026-11-13 and never approved; refreshed 2026-11-28 against today's
-code (after the chat split, per-team keys, renaming and the collapsed migrations). Nothing here is
-built. The rail (`apps/web/app/message-rail.tsx`) is built and merged, and previews each user
-message's first 120 characters. This plan makes the preview, and new chats' titles, a summary
-where the message is long.
+Status: approved 2026-11-28 with every pick as written: on for every team with an OpenRouter key,
+old messages summarized too, and a reserve of 10 free requests a day. Proposed 2026-11-13 and
+refreshed 2026-11-28 against today's code (after the chat split, per-team keys, renaming and the
+collapsed migrations). The rail (`apps/web/app/message-rail.tsx`) previews each user message's
+first 120 characters. This plan makes the preview, and new chats' titles, a summary where the
+message is long.
 
 ## Goal
 
@@ -81,7 +82,7 @@ Nemotron or something along those lines."
   - A paid model is refused when the daemon starts. So the summarizer never spends money, and it
     needs no budget, allowance or ledger entry.
 
-## Open questions (my pick first)
+## Open questions (my pick first; each answered 2026-11-28 with the pick)
 
 1. **Where your text goes.** Free models are usually served by providers that may log prompts or
    train on them. OpenRouter routes to them only if the key's account allows it in its privacy
@@ -279,3 +280,7 @@ requests and no money, and it needs your go when we get there.
 - Choosing the summarizer's model in Settings rather than an environment variable.
 - Summaries of replies, and of agents' briefs and reports for the team view.
 - The sentinel could share the worker's pacing for its own calls to free models.
+
+## Progress
+
+- 2026-11-28: approved with every pick. Built on the branch `summaries`.
