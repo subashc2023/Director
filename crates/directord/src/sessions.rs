@@ -154,7 +154,8 @@ pub fn agent_from_row(row: &rusqlite::Row) -> rusqlite::Result<AgentRef> {
 #[ts(export)]
 pub struct Session {
     pub id: i64,
-    /// The first line of the first message, cut to 80 characters (then "…").
+    /// The first line of the first message, cut to 80 characters (then "…"), until the message's
+    /// label replaces it (`summaries::store`), or the title its user, hirer or schedule gave.
     pub title: String,
     /// For a chat the user starts, `foreman` (a chat with their Director) without folders and
     /// `manager` (its project's) with them (`top_role`); a manager or a worker for an agent one

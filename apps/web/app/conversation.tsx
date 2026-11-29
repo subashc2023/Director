@@ -82,6 +82,13 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
   const [awaitingReview, setAwaitingReview] = useState(initial?.awaiting_review ?? null);
   /** Messages sent while the turn ran, waiting for its next step (or for the next message). */
   const [queued, setQueued] = useState<QueuedMessage[]>(initial?.queued ?? []);
+  /** Labels of long user messages, by entry id; a message without one shows its first words. */
+  const [labels, setLabelsTo] = useState<Labels>(initial?.summaries ?? {});
+  /** Keeps `labels` the same object while they don't change, so the rail doesn't re-measure. */
+  const setLabels = useCallback(
+    (next: Labels) => setLabelsTo((current) => (sameLabels(current, next) ? current : next)),
+    [],
+  );
   const [draft, setDraft] = useState<ConfigPatch>({});
   const [deciding, setDeciding] = useState(false);
   /** An edit, retry or version switch is on its way to the daemon. */
@@ -162,6 +169,7 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
       setSession(state.session);
       setAwaitingReview(state.awaiting_review);
       setQueued(state.queued);
+      setLabels(state.summaries);
       if (!state.session.running) setRunning(false);
     },
   });
@@ -332,8 +340,15 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
   );
   useEffect(() => setView(view), [view, setView]);
   useEffect(() => () => setView(null), [setView]);
-  // Kept stable while the entries don't change, so the rail doesn't re-measure for no reason.
-  const userMessages = useMemo(() => entries.filter((entry): entry is UserEntry => entry.kind === "user"), [entries]);
+  // Kept stable while the entries and labels don't change, so the rail doesn't re-measure for no
+  // reason.
+  const railMessages = useMemo(
+    () =>
+      entries
+        .filter((entry): entry is UserEntry => entry.kind === "user")
+        .map((entry) => ({ id: entry.id, text: entry.text, summary: labels[entry.id] ?? null })),
+    [entries, labels],
+  );
 
   /** Answers the call the turn stopped at; allowing it resumes the turn. */
   async function decide(callId: string, allow: boolean) {
@@ -354,6 +369,7 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
         setSession(state.session);
         setAwaitingReview(state.awaiting_review);
         setQueued(state.queued);
+        setLabels(state.summaries);
       }
       refreshSessions();
     } catch (cause) {
@@ -468,6 +484,7 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
       setSession(state.session);
       setAwaitingReview(state.awaiting_review);
       setQueued(state.queued);
+      setLabels(state.summaries);
       setRunning(state.session.running);
     } catch (cause) {
       setError(errorText(cause));
@@ -495,6 +512,7 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
       setSession(state.session);
       setAwaitingReview(state.awaiting_review);
       setQueued(state.queued);
+      setLabels(state.summaries);
       setRunning(state.session.running);
       refreshSessions();
       return true;
@@ -525,6 +543,7 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
       setSession(state.session);
       setAwaitingReview(state.awaiting_review);
       setQueued(state.queued);
+      setLabels(state.summaries);
       setRunning(state.session.running);
       refreshSessions();
     } catch (cause) {
@@ -612,7 +631,7 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
   return (
     <div className="chat">
       <div className="chat-main">
-        <MessageRail messages={userMessages} scroller={scroller} />
+        <MessageRail messages={railMessages} scroller={scroller} />
         <div ref={scroller} className="chat-scroll">
           <div className="chat-column transcript" role="log" aria-live="polite" aria-label="Conversation">
             {hasOlder && <p className="muted small">Older entries aren't shown: this chat has more than 500.</p>}
@@ -667,4 +686,13 @@ function FirstRun() {
       ))}
     </ul>
   );
+}
+
+type Labels = SessionState["summaries"];
+
+/** Whether `a` and `b` hold the same labels for the same messages. */
+function sameLabels(a: Labels, b: Labels): boolean {
+  const ours = Object.entries(a);
+  const theirs = b as Record<string, string>;
+  return ours.length === Object.keys(theirs).length && ours.every(([id, label]) => theirs[id] === label);
 }

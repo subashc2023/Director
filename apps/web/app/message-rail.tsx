@@ -7,14 +7,17 @@ const PREVIEW_CHARS = 120;
 export interface RailMessage {
   id: number;
   text: string;
+  /** Its label, for a long message the summarizer has labeled (`SessionState.summaries`). */
+  summary: string | null;
 }
 
 /**
  * A short line per user message, stacked around the middle of the transcript's left side. A click
  * on a line scrolls its message to the top of `scroller` (smoothly, unless the device asks for
  * reduced motion) and marks that line, even where the transcript can't scroll that far; the
- * pointer or keyboard focus on a line shows the message's first words beside it. Once the
- * transcript moves anywhere else, the line of the message being read is marked (messageInView).
+ * pointer or keyboard focus on a line shows the message's label, or its first words, beside it.
+ * Once the transcript moves anywhere else, the line of the message being read is marked
+ * (messageInView).
  *
  * Messages are found in `scroller` by their turn's `data-turn` attribute, which conversation.tsx
  * sets to the user message's id.
@@ -133,7 +136,7 @@ export function MessageRail({
             key={message.id}
             type="button"
             className="rail-line"
-            aria-label={`Message ${index + 1}: ${firstWords(message.text)}`}
+            aria-label={`Message ${index + 1}: ${preview(message)}`}
             aria-current={message.id === reading ? "location" : undefined}
             onClick={() => jump(message.id)}
             onPointerEnter={(event) => event.pointerType !== "touch" && show(message.id, event.currentTarget)}
@@ -147,7 +150,7 @@ export function MessageRail({
       {/* The line's label says the same to a screen reader. */}
       {peek !== null && peeked !== undefined && (
         <div className="rail-peek" style={{ top: peek.top }} aria-hidden="true">
-          {firstWords(peeked.text)}
+          {preview(peeked)}
         </div>
       )}
     </div>
@@ -170,6 +173,11 @@ function messageInView(area: HTMLElement, messages: RailMessage[]): number | nul
     found = message.id;
   }
   return found;
+}
+
+/** What a line shows of its message: the label, or the first words. */
+function preview(message: RailMessage): string {
+  return firstWords(message.summary ?? message.text);
 }
 
 /** `text` on one line, cut to PREVIEW_CHARS characters (not UTF-16 units). */
