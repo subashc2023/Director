@@ -340,3 +340,17 @@ requests and no money, and it needs your go when we get there.
   - The fix (`56491c5`): the message goes between `<message>` tags and the prompt says it's only
     text to label; a label over 60 characters is cut before the word the limit falls in. Labels
     already stored stay as they are, and so do the titles they gave.
+- 2026-11-29: the fix merged in pull request #30 (`3d66aee`) and deployed as
+  director-0.1.0-3d66aee735. To try it on the same messages, the 14 stored labels were deleted on
+  the server (the upgrade's snapshot kept them); a message sent later woke the worker, and
+  Nemotron labeled all 14 again within 40 s, with no error. Titles stayed, as expected.
+  - Fixed: none did what its message asked ("parallel tool calls repeated thrice",
+    "director-machine update"), none echoed or was cut mid-word, and the row of "a"s became
+    "filler text placeholder".
+  - Worse: many read as lists of keywords ("deploy merge papercut budget", "install papercut fixer
+    director self-fix tower dev director"), and an English message was labeled in Portuguese
+    ("diretor atualizando máquina fedora").
+  - The second fix: the prompt asks for a title a person would give, in sentence case and not a
+    list of keywords, in the language the message is written in, and three example messages with
+    their titles go before the message as earlier turns: a request not to follow, a log, and one
+    in Spanish.
