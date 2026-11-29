@@ -1,7 +1,9 @@
 # Short summaries: chat titles and the rail's previews
 
 Status: approved 2026-11-28 with every pick as written: on for every team with an OpenRouter key,
-old messages summarized too, and a reserve of 10 free requests a day. Proposed 2026-11-13 and
+old messages summarized too, and a reserve of 10 free requests a day. Done 2026-11-28: merged in
+pull request #29 as `b5c3361` and deployed as director-0.1.0-b5c3361db4; the live run's fix to the
+prompt and the cut follows in its own pull request. Proposed 2026-11-13 and
 refreshed 2026-11-28 against today's code (after the chat split, per-team keys, renaming and the
 collapsed migrations). The rail (`apps/web/app/message-rail.tsx`) previews each user message's
 first 120 characters. This plan makes the preview, and new chats' titles, a summary where the
@@ -321,4 +323,20 @@ requests and no money, and it needs your go when we get there.
   - Not shown on an open page: a label that lands after its chat's turn has ended reaches the
     rail at the next load (the events stream closes with the turn). Titles don't wait: the
     header and the sidebar read the session list.
-- Waiting for your go: the live run on your OpenRouter key (about 10 free requests, no money).
+- 2026-11-28: merged in pull request #29 (`b5c3361`) once its CI passed, and deployed as
+  director-0.1.0-b5c3361db4 (schema 68).
+- The live run, on the server with the owner's OpenRouter key: the browser pane wasn't signed in,
+  so no made-up chat; the backlog was the run. Within 40 s of the start, all 14 long messages the
+  owner had typed were labeled, newest first, 3 s apart, by Nemotron on the first try, with no
+  error and no limit reached. Five chats whose titles were still their first line took their
+  label. What it showed:
+  - Most labels fit ("Software test feedback", "Fix papercut TOWER", "Reviewing change
+    request"), some flatly ("update progress", "deployed pull request").
+  - Sent bare, the model did what a message asked: "now do 3 parallel tool calls 3 times…" came
+    back as "Starting first tool call...", and 3,600 characters of steps for updating a machine
+    as its third ("Start the swap process").
+    A row of "a"s came back as "gibberish (this is the label)".
+  - A reply that echoed the message's first sentence was cut mid-word ("…to the serv").
+  - The fix (`56491c5`): the message goes between `<message>` tags and the prompt says it's only
+    text to label; a label over 60 characters is cut before the word the limit falls in. Labels
+    already stored stay as they are, and so do the titles they gave.

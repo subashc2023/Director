@@ -628,7 +628,8 @@ How the areas are held apart:
 - **Titles and labels** (`summaries.rs`, `chat/engine/summaries.rs`, migration 68,
   `plans/summaries.md`). A new chat is titled by its first message's first line
   (`sessions::title_from`). A message the user typed that runs past 60 characters, whitespace
-  collapsed, gets a label of at most 60 from a free model; agents' briefs and reports get none.
+  collapsed, gets a label of at most 60 from a free model, cut at a word when the model's reply
+  is longer; agents' briefs and reports get none.
   The first message's label becomes the title while the title is still that first line, so a
   renamed, scheduled or hired chat keeps its own, and `updated_at` stays. The rail previews
   labels, which `SessionState::summaries` carries (a `BTreeMap`, so an open chat's events stream
@@ -637,8 +638,9 @@ How the areas are held apart:
     `DIRECTOR_SUMMARY_MODEL` is `off`. It labels the newest message due first, one call at a time
     and at least 3 s apart, on the chat team's key: Nemotron 3.5 Lightning, then Gemma 4 26B A4B,
     unless the variable names others. Only `:free` OpenRouter ids or `ollama:<model>` are taken,
-    so it never spends. Each call sends a short prompt and the message's first 4,000 characters,
-    no tools and no thinking, for at most 100 tokens within 30 s. A user message stored anywhere
+    so it never spends. Each call sends a short prompt and the message's first 4,000 characters
+    between `<message>` tags, as text to label rather than a request (sent bare, a small model did
+    what the message asked), no tools and no thinking, for at most 100 tokens within 30 s. A user message stored anywhere
     pokes it (`summaries_due`); otherwise it looks again within an hour.
   - **Failures.** Each passes to the next model. When none gave a label and one was limited (429)
     or out, the worker waits 60 s, doubling to an hour, and counts nothing. Otherwise the message
