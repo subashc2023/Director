@@ -1,7 +1,7 @@
 # Settings overhaul: grouped pages, a header per page, a phone list
 
-Status: active. Branch `settings-overhaul`. The user said "go ahead with settings overhaul"
-(2026-11-29) after the grouping below was proposed.
+Status: done 2026-11-29: steps 1 and 2 built on branch `settings-overhaul`. The user said "go ahead
+with settings overhaul" (2026-11-29) after the grouping below was proposed.
 
 ## Goal
 
