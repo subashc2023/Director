@@ -366,6 +366,7 @@ impl Chat {
                 Ok(Ok((session, entry)))
             })
             .await??;
+        self.summaries_due();
         // Nothing else knows the new session yet, so it can't be busy. A shutdown that began
         // since the message was stored refuses it, and the next start repairs the turn as
         // interrupted (`agents::repair_interrupted`), as after a crash.

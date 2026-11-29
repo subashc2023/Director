@@ -81,7 +81,10 @@ impl Chat {
             })
             .await?;
         match started {
-            true => self.launch(reservation, id, Start::Woken),
+            true => {
+                self.summaries_due();
+                self.launch(reservation, id, Start::Woken);
+            }
             false => self.list_changed(),
         }
         Ok(started)

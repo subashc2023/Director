@@ -355,7 +355,7 @@ async fn run() -> Result<(), BoxError> {
             orgs: Arc::new(orgs::Orgs::new(db.clone(), keys)),
             notifier: Arc::clone(&notifier),
             db,
-            openrouter,
+            openrouter: Arc::clone(&openrouter),
             chat: Arc::clone(&chat),
             inference,
             machines: Arc::clone(&machines),
@@ -376,6 +376,10 @@ async fn run() -> Result<(), BoxError> {
     tokio::spawn(Arc::clone(&chat).run_timers());
     tokio::spawn(Arc::clone(&chat).run_schedules());
     tokio::spawn(Arc::clone(&chat).run_woken());
+    if let Some(models) = summary_models {
+        let summarizer = chat::Summarizer::new(models, openrouter);
+        tokio::spawn(Arc::clone(&chat).run_summaries(summarizer));
+    }
     let (changed, closed) = chat.watch_list();
     tokio::spawn(Arc::clone(&notifier).run_sweeps(changed, closed));
     let (_, closed) = chat.watch_list();

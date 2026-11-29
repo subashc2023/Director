@@ -1,15 +1,15 @@
 //! Short labels for long user messages (`plans/summaries.md`): the rail previews them, and a new
 //! chat's title is its first message's. A free model writes each one; `Chat::run_summaries` makes
 //! the calls. This file holds the parts with no `Chat` in them.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the worker, plans/summaries.md's step 2, calls them"
-    )
-)]
 
+use std::collections::HashSet;
+use std::time::Duration;
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::auth::UserId;
 use crate::providers::{self, ProviderDef};
+use crate::teams::{self, Team};
 
 /// Longest label, in characters; a message no longer than this is its own label.
 pub const LABEL_MAX_CHARS: usize = 60;
@@ -19,6 +19,9 @@ const DEFAULT_MODELS: &[&str] = &[
     "nvidia/nemotron-3.5-lightning:free",
     "google/gemma-4-26b-a4b-it:free",
 ];
+
+/// Calls for one message that may fail before it keeps its first words for good.
+pub const MAX_ATTEMPTS: i64 = 3;
 
 /// What turns the summarizer off in `DIRECTOR_SUMMARY_MODEL`.
 const OFF: &str = "off";
@@ -105,7 +108,10 @@ const WRAPPERS: &[(char, char)] = &[
 /// `LABEL_MAX_CHARS` characters. `None` when nothing is left.
 pub fn label(reply: &str) -> Option<String> {
     let line = reply.lines().map(str::trim).find(|line| !line.is_empty())?;
-    let line: String = line.chars().filter(|c| c.is_whitespace() || !c.is_control()).collect();
+    let line: String = line
+        .chars()
+        .filter(|c| c.is_whitespace() || !c.is_control())
+        .collect();
     let mut label = collapsed(line.trim_start_matches('#'));
     loop {
         let unwrapped = WRAPPERS.iter().find_map(|&(open, close)| {
@@ -123,6 +129,115 @@ pub fn label(reply: &str) -> Option<String> {
     let label: String = label.chars().take(LABEL_MAX_CHARS).collect();
     let label = label.trim_end();
     (!label.is_empty()).then(|| label.to_owned())
+}
+
+/// A message waiting for its label (`next_waiting`).
+#[derive(Debug)]
+pub struct Waiting {
+    pub entry: i64,
+    pub session: i64,
+    pub text: String,
+    pub team_id: i64,
+    /// The team whose keys pay, as the session's account may use it; `None` once it may not.
+    pub team: Option<Team>,
+}
+
+/// The newest message a user typed (a user entry no other agent sent) that needs a label and is
+/// due: never tried, or failed fewer than `MAX_ATTEMPTS` times and past its `retry_at`. Messages
+/// of the teams in `skip` are passed over, and so are chats with no account or team.
+pub fn next_waiting(conn: &Connection, skip: &HashSet<i64>) -> rusqlite::Result<Option<Waiting>> {
+    let mut statement = conn.prepare(
+        "SELECT e.id, e.session_id, e.text, s.team_id, s.user_id
+         FROM chat_entries e
+         JOIN chat_sessions s ON s.id = e.session_id
+         LEFT JOIN summaries m ON m.entry_id = e.id
+         WHERE e.kind = 'user' AND e.from_session_id IS NULL AND length(e.text) > ?1
+           AND s.team_id IS NOT NULL AND s.user_id IS NOT NULL
+           AND (m.entry_id IS NULL
+                OR (m.retry_at IS NOT NULL
+                    AND m.retry_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))
+         ORDER BY e.id DESC",
+    )?;
+    let mut rows = statement.query([LABEL_MAX_CHARS as i64])?;
+    while let Some(row) = rows.next()? {
+        let (team_id, text): (i64, String) = (row.get(3)?, row.get(2)?);
+        if skip.contains(&team_id) || !needs_summary(&text) {
+            continue;
+        }
+        let user = UserId(row.get(4)?);
+        return Ok(Some(Waiting {
+            entry: row.get(0)?,
+            session: row.get(1)?,
+            text,
+            team_id,
+            team: teams::usable(conn, user, team_id)?,
+        }));
+    }
+    Ok(None)
+}
+
+/// Seconds until the soonest failed message is due again; `None` when none waits.
+pub fn next_retry_in(conn: &Connection) -> rusqlite::Result<Option<f64>> {
+    conn.query_row(
+        "SELECT (julianday(min(retry_at)) - julianday('now')) * 86400.0 FROM summaries
+         WHERE retry_at IS NOT NULL",
+        [],
+        |row| row.get(0),
+    )
+}
+
+/// How a call for a message's label ended, for `store`.
+pub enum Outcome<'a> {
+    Labeled {
+        label: &'a str,
+        /// `provider:model`.
+        model: &'a str,
+    },
+    /// Every model failed in a way that counts: tried again after `retry_in`, unless that was
+    /// the message's `MAX_ATTEMPTS`th failure.
+    Failed {
+        model: &'a str,
+        error: &'a str,
+        retry_in: Duration,
+    },
+}
+
+/// Stores a label, or a failure with when to try again.
+pub fn store(conn: &Connection, entry: i64, outcome: &Outcome) -> rusqlite::Result<()> {
+    let attempts: i64 = conn
+        .query_row(
+            "SELECT attempts FROM summaries WHERE entry_id = ?1",
+            [entry],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0)
+        + 1;
+    let (summary, model, error, retry) = match *outcome {
+        Outcome::Labeled { label, model } => (Some(label), model, None, None),
+        Outcome::Failed {
+            model,
+            error,
+            retry_in,
+        } => {
+            let retry = (attempts < MAX_ATTEMPTS)
+                .then(|| format!("+{:.3} seconds", retry_in.as_secs_f64()));
+            (None, model, Some(error), retry)
+        }
+    };
+    conn.execute(
+        "INSERT INTO summaries (entry_id, summary, model, attempts, error, retry_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5,
+                 CASE WHEN ?6 IS NULL THEN NULL
+                      ELSE strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?6) END,
+                 strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         ON CONFLICT (entry_id) DO UPDATE SET
+             summary = excluded.summary, model = excluded.model, attempts = excluded.attempts,
+             error = excluded.error, retry_at = excluded.retry_at,
+             updated_at = excluded.updated_at",
+        params![entry, summary, model, attempts, error, retry],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

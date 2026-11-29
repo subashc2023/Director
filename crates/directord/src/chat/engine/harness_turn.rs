@@ -553,7 +553,8 @@ impl Turn<'_> {
     /// when nothing is, and the turn ends (`chat_store::deliver_or_end`).
     async fn queued(&self) -> rusqlite::Result<Option<String>> {
         let session = self.session;
-        self.chat
+        let queued = self
+            .chat
             .db
             .call(move |conn| {
                 let tx = conn.transaction()?;
@@ -566,7 +567,11 @@ impl Turn<'_> {
                 let texts: Vec<String> = queued.into_iter().map(|message| message.text).collect();
                 Ok(Some(texts.join("\n\n")))
             })
-            .await
+            .await?;
+        if queued.is_some() {
+            self.chat.summaries_due();
+        }
+        Ok(queued)
     }
 
     /// Director's answer to what the CLI asks, as it decides its own tools' calls, or that the
