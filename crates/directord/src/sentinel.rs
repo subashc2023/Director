@@ -388,37 +388,120 @@ pub fn terminal_rule(keys: &[String]) -> Rule {
 
 /// Whether a part of `command` (lowercased) is a recursive delete (`rm -r`, `Remove-Item
 /// -Recurse`, `rd /s`, ...) of a root, a home folder or a top-level system folder. The parts are
-/// split at `;`, `&` and `|`, and words at whitespace with their quotes dropped, so a quoted path
-/// with spaces in it isn't seen whole: the reviewer judges those.
+/// split at `;`, `&`, `|`, a line break, parentheses and backticks, and words at whitespace with
+/// their quotes dropped, so a quoted path with spaces in it isn't seen whole: the reviewer judges
+/// those.
 fn deletes_root_or_home(command: &str) -> bool {
-    command.split([';', '&', '|', '\n']).any(|part| {
-        let words: Vec<&str> = part
-            .split_whitespace()
-            .map(|word| word.trim_matches(['"', '\'']))
-            .collect();
-        let words = match words.first() {
-            Some(&"sudo") => &words[1..],
-            _ => &words[..],
-        };
-        let Some((&verb, rest)) = words.split_first() else {
+    command
+        .split([';', '&', '|', '\n', '(', ')', '`'])
+        .any(|part| {
+            let words: Vec<String> = part
+                .split_whitespace()
+                .map(|word| word.replace(['"', '\''], ""))
+                .filter(|word| !word.is_empty())
+                .collect();
+            let words: Vec<&str> = words.iter().map(String::as_str).collect();
+            part_deletes(&words, true)
+        })
+}
+
+/// Programs and builtins that run their arguments as a command.
+const RUNS_ITS_ARGUMENTS: [&str; 9] = [
+    "sudo", "doas", "env", "nohup", "time", "command", "exec", "builtin", "eval",
+];
+/// Shells, which run a string handed to them after an option (`-c`, `-Command`, `/c`).
+const SHELLS: [&str; 8] = [
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "pwsh",
+    "powershell",
+    "cmd",
+];
+/// Words of the shell's own that a command may follow.
+const KEYWORDS: [&str; 9] = [
+    "then", "do", "else", "elif", "if", "while", "until", "!", "{",
+];
+const DELETES: [&str; 7] = ["rm", "remove-item", "ri", "del", "erase", "rd", "rmdir"];
+
+/// A word's command: its last path part (`/bin/rm`, `\rm`), without `.exe`.
+fn command_name(word: &str) -> &str {
+    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    name.strip_suffix(".exe").unwrap_or(name)
+}
+
+/// Whether `word` sets a variable for the command after it: `NAME=value`.
+fn sets_a_variable(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// Whether `words`, a command's, are a recursive delete of a root or a home, looking through
+/// what may stand before the verb. `shells`: a shell's string is read too, which is one level:
+/// a shell inside it is the reviewer's.
+fn part_deletes(mut words: &[&str], shells: bool) -> bool {
+    loop {
+        let Some((&first, mut rest)) = words.split_first() else {
             return false;
         };
+        if KEYWORDS.contains(&first) || sets_a_variable(first) {
+            words = rest;
+            continue;
+        }
+        let verb = command_name(first);
+        if RUNS_ITS_ARGUMENTS.contains(&verb) {
+            // Its options and the variables it sets, then its command. A word after an option
+            // that names no command known here is taken for the option's value (`sudo -u root`).
+            let mut after_option = false;
+            while let Some((&word, tail)) = rest.split_first() {
+                let known = || {
+                    let name = command_name(word);
+                    DELETES.contains(&name)
+                        || SHELLS.contains(&name)
+                        || RUNS_ITS_ARGUMENTS.contains(&name)
+                };
+                if word.starts_with('-') {
+                    after_option = true;
+                } else if sets_a_variable(word) || (after_option && !known()) {
+                    after_option = false;
+                } else {
+                    break;
+                }
+                rest = tail;
+            }
+            words = rest;
+            continue;
+        }
+        if SHELLS.contains(&verb) {
+            // The string follows one of its options; which takes one differs by shell, so the
+            // words after each are tried.
+            return shells
+                && rest.iter().enumerate().any(|(at, word)| {
+                    (word.starts_with('-') || (verb == "cmd" && word.starts_with('/')))
+                        && part_deletes(&rest[at + 1..], false)
+                });
+        }
         let recursive = match verb {
             // `-r`, `-rf`, `-Rf`; PowerShell's `rm -Recurse` is covered too.
             "rm" => rest.iter().any(|word| {
                 *word == "--recursive"
                     || (word.starts_with('-') && !word.starts_with("--") && word.contains('r'))
             }),
-            "remove-item" | "ri" | "del" | "erase" | "rd" | "rmdir" => rest
+            verb if DELETES.contains(&verb) => rest
                 .iter()
                 .any(|word| word.starts_with("-r") || *word == "/s"),
             _ => false,
         };
-        recursive
+        return recursive
             && rest
                 .iter()
-                .any(|word| !word.starts_with('-') && word != &"/s" && is_root_or_home(word))
-    })
+                .any(|word| !word.starts_with('-') && word != &"/s" && is_root_or_home(word));
+    }
 }
 
 /// Whether `path` (lowercased, unquoted) names a drive, the root folder, a home folder, or a
@@ -1321,6 +1404,30 @@ mod tests {
             (r"Remove-Item -Recurse -Force C:\", "hardline"),
             (r"rd /s /q C:\Windows", "hardline"),
             ("Remove-Item -Recurse $env:USERPROFILE", "hardline"),
+            // The same behind what runs it: a path, a program or keyword that runs its
+            // arguments, a variable set for it, a shell handed it as a string, a subshell.
+            ("/bin/rm -rf /", "hardline"),
+            ("env rm -rf ~", "hardline"),
+            ("env -i FOO=1 rm -rf ~/", "hardline"),
+            ("FOO=1 rm -rf $HOME", "hardline"),
+            ("sudo -u root rm -rf /", "hardline"),
+            ("doas rm -rf /etc", "hardline"),
+            ("nohup rm -rf ~ &", "hardline"),
+            ("time rm -rf /usr", "hardline"),
+            ("command rm -rf ~", "hardline"),
+            ("exec rm -rf ~", "hardline"),
+            ("sh -c 'rm -rf ~'", "hardline"),
+            ("sudo bash -c 'rm -rf /*'", "hardline"),
+            (r#"/usr/bin/env bash -lc 'rm -rf "$HOME"'"#, "hardline"),
+            (r#"rm -rf "$HOME"/*"#, "hardline"),
+            ("(rm -rf ~)", "hardline"),
+            ("if true; then rm -rf ~; fi", "hardline"),
+            (
+                r#"pwsh -NoProfile -Command "Remove-Item -Recurse -Force $env:USERPROFILE""#,
+                "hardline",
+            ),
+            (r"cmd /c rd /s /q C:\Users", "hardline"),
+            (r"C:\Windows\System32\cmd.exe /c rd /s /q C:\", "hardline"),
             // Formatting, raw devices, fork bombs.
             ("mkfs.ext4 /dev/sda1", "hardline"),
             ("Format-Volume -DriveLetter D", "hardline"),
@@ -1334,6 +1441,13 @@ mod tests {
             ("rm -rf ./build/", "pass"),
             (r"Remove-Item -Recurse -Force .\target", "pass"),
             ("rm /home/ann/shop/old.txt", "pass"),
+            ("/bin/rm -rf ./build", "pass"),
+            ("sh -c 'rm -rf build'", "pass"),
+            ("bash -c 'echo hi'", "pass"),
+            ("env NODE_ENV=test npm run build", "pass"),
+            ("sudo -u postgres psql -c 'select 1'", "pass"),
+            ("command -v rm", "pass"),
+            ("time cargo build", "pass"),
             // What may dump secrets or send data away.
             ("env", "escalate"),
             ("printenv | sort", "escalate"),
