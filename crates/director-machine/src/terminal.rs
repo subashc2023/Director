@@ -545,8 +545,13 @@ impl Terminal {
             rows.pop();
         }
         let (row, col) = screen.cursor_position();
+        // Output past `pty::KEPT_BYTES` that came while no one read: the screen is still right.
+        let dropped = match self.pty.take_dropped() {
+            0 => String::new(),
+            bytes => format!("[{bytes} bytes of output came unread and were dropped]\n"),
+        };
         format!(
-            "Terminal ({}, {ROWS}×{COLS}), cursor at row {}, column {}:\n{}",
+            "{dropped}Terminal ({}, {ROWS}×{COLS}), cursor at row {}, column {}:\n{}",
             self.shell,
             row + 1,
             col + 1,
