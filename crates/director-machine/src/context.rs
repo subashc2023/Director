@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -77,10 +77,14 @@ pub(crate) fn load(
     data_dir: &Path,
     roots: &Roots,
 ) -> Result<LoadedContext, String> {
-    if let Some(folder) = folders
-        .iter()
-        .find(|folder| !roots.allows(Path::new(folder)))
-    {
+    // Folders are stored resolved: one with `..`, or that leads outside what's shared, isn't
+    // one, and the files around it go unnamed. One that is gone is left to the loaders.
+    let shared = |folder: &str| {
+        let path = Path::new(folder);
+        !path.components().any(|part| part == Component::ParentDir)
+            && roots.allows(&dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+    };
+    if let Some(folder) = folders.iter().find(|folder| !shared(folder)) {
         return Err(folders::not_shared(folder));
     }
     let mut skipped = Vec::new();
@@ -653,6 +657,14 @@ mod tests {
         let t = tree();
         let roots = Roots::Under(vec![t.top.join("ws2")]);
         let why = load(&[s(&t.top.join("ws"))], &t.data, &roots).unwrap_err();
+        assert!(why.contains("isn't shared on this machine"), "{why}");
+        // Nor one reached from a shared folder with `..`: its type files' names stay unsaid.
+        put(
+            &t.top.join("ws").join(".claude/agents/private-name.md"),
+            "x",
+        );
+        let around = format!("{}/../ws", s(&t.top.join("ws2")));
+        let why = load(&[around], &t.data, &roots).unwrap_err();
         assert!(why.contains("isn't shared on this machine"), "{why}");
     }
 

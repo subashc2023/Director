@@ -108,10 +108,7 @@ pub(crate) fn list_folder(raw: Option<&str>, roots: &Roots) -> Result<FolderList
             path_str(&home)?
         }
     };
-    let path = resolve_folder(raw)?;
-    if !roots.allows(&path) {
-        return Err(not_shared(raw));
-    }
+    let path = resolve_shared(raw, roots)?;
     let cant_read = |err: std::io::Error| format!("{} can't be read: {err}", path.display());
     let mut folders = Vec::new();
     for entry in std::fs::read_dir(&path).map_err(cant_read)? {
@@ -151,10 +148,7 @@ pub(crate) fn check(raw: &[String], data_dir: &Path, roots: &Roots) -> Result<Ve
     }
     let mut resolved: Vec<PathBuf> = Vec::with_capacity(raw.len());
     for given in raw {
-        let path = resolve_folder(given)?;
-        if !roots.allows(&path) {
-            return Err(not_shared(given));
-        }
+        let path = resolve_shared(given, roots)?;
         if path.parent().is_none() {
             return Err(format!("{given} is a filesystem root"));
         }
@@ -262,16 +256,8 @@ fn path_str(path: &Path) -> Result<&str, String> {
 /// of the user this runs as (`~name` stays a relative path). `director-machine share` resolves a
 /// root with it.
 pub fn resolve_folder(raw: &str) -> Result<PathBuf, String> {
-    let expanded;
-    let given = match raw.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with(std::path::is_separator) => {
-            let home = std::env::home_dir().ok_or("there is no home folder for ~ to stand for")?;
-            // Joining a path that starts with a separator would replace the home folder.
-            expanded = home.join(rest.trim_start_matches(std::path::is_separator));
-            expanded.as_path()
-        }
-        _ => Path::new(raw),
-    };
+    let expanded = expand_home(raw)?;
+    let given = expanded.as_path();
     if !given.is_absolute() {
         return Err(format!("{raw} is not an absolute path"));
     }
@@ -297,6 +283,38 @@ pub fn resolve_folder(raw: &str) -> Result<PathBuf, String> {
         return Err(format!("{raw} is not a folder"));
     }
     Ok(path)
+}
+
+/// `raw` with a leading `~` as the home folder.
+fn expand_home(raw: &str) -> Result<PathBuf, String> {
+    Ok(match raw.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(std::path::is_separator) => {
+            let home = std::env::home_dir().ok_or("there is no home folder for ~ to stand for")?;
+            // Joining a path that starts with a separator would replace the home folder.
+            home.join(rest.trim_start_matches(std::path::is_separator))
+        }
+        _ => PathBuf::from(raw),
+    })
+}
+
+/// `raw` as `resolve_folder` resolves it, if `roots` serves that; otherwise `not_shared`. A path
+/// that can't be resolved gets the reason only when it is shared as written (no `..`): outside,
+/// it is answered as not shared whatever the reason, so the answer says nothing of what is
+/// there, whether a path exists or is a folder.
+pub(crate) fn resolve_shared(raw: &str, roots: &Roots) -> Result<PathBuf, String> {
+    match resolve_folder(raw) {
+        Ok(path) if roots.allows(&path) => Ok(path),
+        Ok(_) => Err(not_shared(raw)),
+        Err(why) => {
+            let inside = expand_home(raw).is_ok_and(|written| {
+                !written
+                    .components()
+                    .any(|part| part == Component::ParentDir)
+                    && roots.allows(&written)
+            });
+            Err(if inside { why } else { not_shared(raw) })
+        }
+    }
 }
 
 /// `path` as a string, for the API and the database.
@@ -552,6 +570,24 @@ mod tests {
                 "{path}: {err}"
             );
         }
+        // Outside, a folder that doesn't exist is answered as one that does: the answer says
+        // nothing of what is outside.
+        for path in [tree.given("missing"), format!("{inner}/../../missing")] {
+            assert_eq!(
+                list_folder(Some(&path), &shared).unwrap_err(),
+                not_shared(&path),
+                "{path}"
+            );
+            assert_eq!(
+                check(std::slice::from_ref(&path), &tree.data, &shared).unwrap_err(),
+                not_shared(&path),
+                "{path}"
+            );
+        }
+        // Inside, it still says what is wrong.
+        let err =
+            list_folder(Some(&format!("{}/missing", tree.resolved("a"))), &shared).unwrap_err();
+        assert!(err.contains("does not exist"), "{err}");
         // With no path, the home folder isn't shared here, so the first root is listed; a
         // machine sharing nothing says so.
         assert_eq!(list_folder(None, &shared).unwrap().path, tree.resolved("a"));
