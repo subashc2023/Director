@@ -55,6 +55,7 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [openai-responses](openai-responses.md) | done | ARCHITECTURE: Providers and models |
 | [openrouter-supply](openrouter-supply.md) | done; the cleanup run cut it to a balance and key panel in Settings → Providers | ARCHITECTURE: Providers and models |
 | [organizations-and-machines](organizations-and-machines.md) | done | ARCHITECTURE: Accounts, orgs, teams, keys; Machines; docs/hosting.md; docs/machines.md |
+| [ownership-by-type](ownership-by-type.md) | proposed, waiting for approval | The plan |
 | [polish-run](polish-run.md) | done | README; ARCHITECTURE: Retired (the desktop app) |
 | [prompt-layers](prompt-layers.md) | done; deployed as director-0.1.0-15a1fd6321 | ARCHITECTURE: The chat (the system entry) |
 | [providers-and-tool-policy](providers-and-tool-policy.md) | done | ARCHITECTURE: Tools and approvals, Accounts, orgs, teams, keys (keys), Providers and models |
