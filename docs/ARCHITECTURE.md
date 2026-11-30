@@ -69,8 +69,10 @@ dependency plus a string type in the UI.
 
 1. **The `Host` check.** A request whose `Host` is neither a loopback name nor the public URL's
    host (`DIRECTOR_PUBLIC_URL`) is rejected, which blocks DNS rebinding.
-2. **The `Origin` check.** A non-GET request whose `Origin` is neither a loopback origin nor the
-   public URL is rejected.
+2. **The `Origin` check.** A non-GET request whose `Origin` is neither the daemon's own loopback
+   origin (its port, or the dev server's named in `DIRECTOR_DEV_ORIGIN`) nor the public URL is
+   rejected. Cookies aren't held to a port, so a page another program serves on another local
+   port is a stranger here.
 3. **The login check.** A route that isn't public needs a login: a random token in an HttpOnly,
    `SameSite=Strict` cookie. On a server with a public URL it is also `Secure` and named
    `__Host-director_login`, so a page on another subdomain can't plant a login of its own there.

@@ -54,6 +54,8 @@ pub struct AppState {
     pub notifier: Arc<Notifier>,
     /// Where browsers reach this server from elsewhere, if they do (`DIRECTOR_PUBLIC_URL`).
     pub public_url: Option<Arc<PublicUrl>>,
+    /// Which loopback pages may change state (`require_known_origin`).
+    pub loopback: LoopbackOrigins,
     /// Counted for the `load` line as each request is logged (`log_request`).
     pub requests: Arc<Requests>,
 }
@@ -166,7 +168,7 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> io::Result<Router> {
             limit_public,
         ))
         .layer(middleware::from_fn_with_state(
-            state.public_url.clone(),
+            (state.public_url.clone(), Arc::new(state.loopback)),
             require_known_origin,
         ))
         .layer(middleware::from_fn_with_state(
@@ -395,18 +397,18 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 /// Refuses a state-changing request (anything but GET and HEAD) that a page on another site
-/// sent: its `Origin` must be http(s) on a loopback name, any port (so the Vite dev server
-/// works), or the public URL's. Requests without `Origin`, such as `curl`'s, pass; the browser
-/// always sends it on cross-site POSTs. `SameSite=Strict` already keeps the login cookie off
-/// those requests; this is the second layer. With no CORS headers anywhere, a preflight
-/// (OPTIONS) from another origin is refused here too.
+/// sent: its `Origin` must be one `LoopbackOrigins` allows or the public URL's. Requests without
+/// `Origin`, such as `curl`'s, pass; the browser always sends it on cross-site POSTs.
+/// `SameSite=Strict` keeps the login cookie off those requests, but not off one from another
+/// loopback port, which is the same site to a browser: this check is what refuses that. With no
+/// CORS headers anywhere, a preflight (OPTIONS) from another origin is refused here too.
 async fn require_known_origin(
-    State(public): State<Option<Arc<PublicUrl>>>,
+    State((public, loopback)): State<(Option<Arc<PublicUrl>>, Arc<LoopbackOrigins>)>,
     req: Request,
     next: Next,
 ) -> Response {
     let known = |origin: &str| {
-        is_loopback_origin(origin)
+        loopback.allows(origin)
             || public
                 .as_ref()
                 .is_some_and(|url| origin.eq_ignore_ascii_case(&url.origin))
@@ -421,9 +423,44 @@ async fn require_known_origin(
     next.run(req).await
 }
 
+/// The loopback pages that may change state: the daemon's own, on the port it listens on, and
+/// the dev server's if one is named (`DIRECTOR_DEV_ORIGIN`). A page another program serves on
+/// another local port gets the login cookie too, since cookies aren't held to a port.
+#[derive(Clone, Debug, Default)]
+pub struct LoopbackOrigins {
+    /// The port the daemon listens on (`DIRECTOR_ADDR`).
+    pub port: u16,
+    /// The Vite dev server's origin, `http://localhost:7778`, while the web app is worked on.
+    pub dev: Option<String>,
+}
+
+impl LoopbackOrigins {
+    /// True for `http://`, a loopback host and the daemon's port (80 when none is written), and
+    /// nothing else (so not `null`, and not a name with a path or credentials); or the dev
+    /// origin, exactly.
+    fn allows(&self, origin: &str) -> bool {
+        if self.dev.as_deref() == Some(origin) {
+            return true;
+        }
+        origin
+            .strip_prefix("http://")
+            .is_some_and(|host| is_loopback_host(host) && port_of(host) == Some(self.port))
+    }
+}
+
+/// The port a loopback `host` names, 80 when it names none.
+fn port_of(host: &str) -> Option<u16> {
+    match host.rsplit_once(':') {
+        Some((_, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            port.parse().ok()
+        }
+        _ => Some(80),
+    }
+}
+
 /// True for `http://` or `https://` followed by a loopback host and optional port, and nothing
-/// else (so not `null`, and not a name with a path or credentials).
-fn is_loopback_origin(origin: &str) -> bool {
+/// else: what `DIRECTOR_DEV_ORIGIN` may be.
+pub fn is_loopback_origin(origin: &str) -> bool {
     origin
         .strip_prefix("http://")
         .or_else(|| origin.strip_prefix("https://"))
@@ -950,9 +987,14 @@ mod tests {
         assert_eq!(status, StatusCode::NO_CONTENT);
     }
 
+    /// A page on another loopback port is another site: cookies aren't held to a port, so only
+    /// the daemon's own port (7777 here), and the dev server's when one is named, may write.
     #[tokio::test]
     async fn cross_origin_writes_are_refused_but_local_and_originless_ones_pass() {
         let app = api_only();
+        let mut dev_state = test_state();
+        dev_state.loopback.dev = Some("http://localhost:7778".to_owned());
+        let dev = router(dev_state, None).unwrap();
         let signin = |origin: Option<&'static str>| {
             let app = app.clone();
             async move {
@@ -978,6 +1020,11 @@ mod tests {
             "null",
             "tauri://localhost",
             "http://tauri.localhost",
+            "http://localhost:7778",
+            "http://127.0.0.1:8080",
+            "http://localhost",
+            "https://localhost",
+            "https://localhost:7777",
         ] {
             assert_eq!(
                 signin(Some(origin)).await,
@@ -988,12 +1035,24 @@ mod tests {
         // Not 403: these reach the handler, which has no such account.
         for origin in [
             None,
-            Some("http://localhost:7778"),
             Some("http://127.0.0.1:7777"),
             Some("http://[::1]:7777"),
-            Some("https://localhost"),
+            Some("http://localhost:7777"),
         ] {
             assert_eq!(signin(origin).await, StatusCode::UNAUTHORIZED, "{origin:?}");
+        }
+        // The dev server's origin, when it is named, and still no other port.
+        for (origin, status) in [
+            ("http://localhost:7778", StatusCode::UNAUTHORIZED),
+            ("http://127.0.0.1:7777", StatusCode::UNAUTHORIZED),
+            ("http://127.0.0.1:7778", StatusCode::FORBIDDEN),
+            ("http://localhost:7779", StatusCode::FORBIDDEN),
+        ] {
+            let headers = [("origin", origin)];
+            let body = Some(json!({ "email": EMAIL, "password": PASSWORD }));
+            let uri = "/api/auth/signin";
+            let (got, _, _) = send_with(&dev, Method::POST, uri, HOST, &headers, body).await;
+            assert_eq!(got, status, "{origin}");
         }
         // Reads are not subject to the check, and no CORS headers are ever sent.
         let (status, headers, _) = send_with(

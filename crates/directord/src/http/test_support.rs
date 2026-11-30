@@ -171,6 +171,11 @@ pub(crate) fn state_offering(
         inference,
         machines,
         public_url: public_url.map(Arc::new),
+        // The port `HOST` names.
+        loopback: crate::http::LoopbackOrigins {
+            port: 7777,
+            dev: None,
+        },
         requests: Arc::default(),
     }
 }

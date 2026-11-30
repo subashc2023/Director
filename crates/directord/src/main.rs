@@ -157,6 +157,16 @@ async fn run() -> Result<(), BoxError> {
             http::PublicUrl::parse(raw).map_err(|why| format!("DIRECTOR_PUBLIC_URL {why}"))?,
         )),
     };
+    // Empty is unset. The Vite dev server's origin, whose page may then change state.
+    let dev_origin = match env_or("DIRECTOR_DEV_ORIGIN", "")?.as_str() {
+        "" => None,
+        raw if http::is_loopback_origin(raw) => Some(raw.to_owned()),
+        _ => {
+            return Err(
+                "DIRECTOR_DEV_ORIGIN must be a loopback origin, like http://localhost:7778".into(),
+            );
+        }
+    };
     match &public_url {
         Some(url) => tracing::info!(
             public_url = url.origin(),
@@ -366,6 +376,10 @@ async fn run() -> Result<(), BoxError> {
             inference,
             machines: Arc::clone(&machines),
             public_url,
+            loopback: http::LoopbackOrigins {
+                port: addr.port(),
+                dev: dev_origin,
+            },
             requests,
         },
         web_dir.as_deref(),
@@ -937,6 +951,7 @@ mod tests {
             inference,
             machines: Arc::clone(&machines),
             public_url: None,
+            loopback: http::LoopbackOrigins::default(),
             requests: Arc::default(),
         };
         let app = http::router(state, None).unwrap();
