@@ -1,4 +1,4 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
 import type { LiveUpdate } from "../app/bindings/LiveUpdate";
 import type { SessionState } from "../app/bindings/SessionState";
@@ -122,4 +122,35 @@ test("the rail shows a long message's label once it comes, and a short one's own
 
   latest().send("state", sessionState(running, [], { 3: "Nightly backup failure" }));
   expect(lines()).toEqual(["Message 1: Hi", "Message 2: Nightly backup failure"]);
+});
+
+/** Gives the chat's scroll area a layout: jsdom has none. `height` may change as entries go in. */
+function layOut(container: HTMLElement, height: () => number, shown = 500) {
+  const area = container.querySelector<HTMLElement>(".chat-scroll")!;
+  Object.defineProperty(area, "scrollHeight", { configurable: true, get: height });
+  Object.defineProperty(area, "clientHeight", { configurable: true, value: shown });
+  return {
+    area,
+    /** Scrolls to `top`, as the reader would. */
+    scrollTo(top: number) {
+      area.scrollTop = top;
+      fireEvent.scroll(area);
+    },
+  };
+}
+
+test("a streaming reply keeps the end in view only while it is: scrolled up, the page stays put", () => {
+  const scrolled = vi.spyOn(Element.prototype, "scrollIntoView");
+  const { container } = show(asked);
+  const { scrollTo } = layOut(container, () => 2000);
+  scrollTo(400);
+  scrolled.mockClear();
+  latest().send("live", live("Hel"));
+  latest().send("state", sessionState(running, [userEntry(1, "Hi"), reply(2, "Hello")]));
+  expect(scrolled).not.toHaveBeenCalled();
+
+  // Back at the end (within a few pixels), it follows again.
+  scrollTo(1480);
+  latest().send("live", live("More"));
+  expect(scrolled).toHaveBeenCalled();
 });
