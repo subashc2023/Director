@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { api, ApiError, json } from "./api";
 import type { ChatEntry } from "./bindings/ChatEntry";
@@ -81,7 +81,7 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
   const { defaults, models, teams, director } = useCatalogs();
   const [session, setSession] = useState<Session | null>(initial?.session ?? null);
   const [entries, setEntries] = useState(initial?.entries ?? []);
-  /** Whether the last whole load left older entries out (`SessionState.has_older`). */
+  /** Whether the branch has entries older than the first on screen (`SessionState.has_older`). */
   const [hasOlder, setHasOlder] = useState(initial?.has_older ?? false);
   const [running, setRunning] = useState(initial?.session.running ?? false);
   /** The sentinel's review of the call waiting for approval, when its review left it to the user. */
@@ -106,8 +106,13 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
   const [error, setError] = useState<string | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
   const lastId = useRef(0);
+  /** The id of the oldest entry on screen, which a read of older ones is above. */
+  const firstId = useRef(0);
   /** Whether the end of the transcript is in view, so new text should keep it there. */
   const atEnd = useRef(true);
+  /** The scroll position from the bottom to keep while older entries go in above. */
+  const keepFromBottom = useRef<number | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const wasRunning = useRef(running);
   const end = useRef<HTMLDivElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
@@ -140,9 +145,17 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
   // A hire's is its chat's, which the list has fresh when it changes there.
   const autopilot = listedSession?.autopilot ?? session?.autopilot ?? draftAutopilot;
 
-  // Anything new keeps the end in view if it was.
+  // Older entries going in above leave what's on screen where it was; anything else new keeps the
+  // end in view if it was.
+  useLayoutEffect(() => {
+    const area = scroller.current;
+    if (keepFromBottom.current === null || area === null) return;
+    area.scrollTop = area.scrollHeight - keepFromBottom.current;
+    keepFromBottom.current = null;
+  }, [entries]);
   useEffect(() => {
     lastId.current = entries.at(-1)?.id ?? 0;
+    firstId.current = entries[0]?.id ?? 0;
     if (atEnd.current) end.current?.scrollIntoView({ block: "end" });
   }, [entries]);
   // When the scroll area changes height (the message box growing as you type, the window
@@ -577,6 +590,27 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
     }
   }
 
+  /** Puts the page of entries above the oldest on screen in front of it. */
+  async function showOlder() {
+    const first = firstId.current;
+    if (session === null || loadingOlder || first === 0) return;
+    setLoadingOlder(true);
+    setError(null);
+    try {
+      const state = await api<SessionState>(`/sessions/${session.id}?before=${first}`);
+      // Another branch went on screen meanwhile: these are above something no longer shown.
+      if (firstId.current !== first) return;
+      const area = scroller.current;
+      keepFromBottom.current = area === null ? null : area.scrollHeight - area.scrollTop;
+      setEntries((current) => [...state.entries.filter((entry) => entry.id < first), ...current]);
+      setHasOlder(state.has_older);
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setLoadingOlder(false);
+    }
+  }
+
   /** Stops the turn, and on an agent every agent below it, pausing them all (`Stop all`). */
   async function stop() {
     if (session === null) return;
@@ -657,7 +691,13 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
         <MessageRail messages={railMessages} scroller={scroller} />
         <div ref={scroller} className="chat-scroll">
           <div className="chat-column transcript" role="log" aria-live="polite" aria-label="Conversation">
-            {hasOlder && <p className="muted small">Older entries aren't shown: this chat has more than 500.</p>}
+            {hasOlder && (
+              <p className="small">
+                <button type="button" className="link" disabled={loadingOlder} onClick={() => void showOlder()}>
+                  {loadingOlder ? "Loading…" : "Show older"}
+                </button>
+              </p>
+            )}
             <Transcript
               sessionId={session.id}
               entries={entries}
