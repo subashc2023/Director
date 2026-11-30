@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::context::{self, LoadedContext};
 #[cfg(test)]
 use crate::context::{LoadedFile, SkillRef};
-use crate::file_tools::FileTool;
+use crate::file_tools::{self, FileTool};
 use crate::folders::{self, FolderListing, Roots, SharedFolder};
 use crate::harness::HarnessReport;
 use crate::harness_runs::{Launch, Runs};
@@ -857,16 +857,17 @@ fn read_text(folders: &[String], data_dir: &Path, path: &str) -> Result<String, 
             "{shown} has a name that usually holds secrets; it isn't read as input"
         ));
     }
-    let size = std::fs::metadata(scoped.path())
-        .map_err(|err| format!("{shown}: {err}"))?
-        .len();
+    let io = |err: std::io::Error| format!("{shown}: {err}");
+    let mut file = file_tools::open_regular(scoped.path(), "an input is a file").map_err(io)??;
+    let size = file.metadata().map_err(io)?.len();
     if size > MAX_READ_TEXT_BYTES {
         return Err(format!(
             "{shown} is {size} bytes, over the {} MB an input may be",
             MAX_READ_TEXT_BYTES >> 20
         ));
     }
-    let bytes = std::fs::read(scoped.path()).map_err(|err| format!("{shown}: {err}"))?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes).map_err(io)?;
     if bytes.contains(&0) {
         return Err(format!("{shown} looks binary (it has NUL bytes)"));
     }

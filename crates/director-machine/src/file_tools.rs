@@ -290,14 +290,37 @@ pub fn read_file(path: &Path, offset: usize, limit: usize) -> Outcome {
     }
 }
 
-fn read_lines(path: &Path, offset: usize, limit: usize) -> io::Result<Result<String, String>> {
-    if path.is_dir() {
+/// Opens the file at `path` to read, if it is a regular one; otherwise why not, ending with
+/// `directory` for a directory. On Unix it opens without waiting (`O_NONBLOCK`, which a regular
+/// file ignores) and then checks what it opened, so a named pipe, whose open and reads may wait
+/// for good, is refused even if swapped in after a check.
+pub(crate) fn open_regular(path: &Path, directory: &str) -> io::Result<Result<File, String>> {
+    if fs::metadata(path)?.is_dir() {
         return Ok(Err(format!(
-            "{} is a directory; list it with list_dir",
+            "{} is a directory; {directory}",
             path.display()
         )));
     }
-    let mut reader = BufReader::with_capacity(SNIFF_BYTES, File::open(path)?);
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Ok(Err(format!(
+            "{} is not a regular file (a pipe, socket or device), which the file tools don't open",
+            path.display()
+        )));
+    }
+    Ok(Ok(file))
+}
+
+fn read_lines(path: &Path, offset: usize, limit: usize) -> io::Result<Result<String, String>> {
+    let file = match open_regular(path, "list it with list_dir")? {
+        Ok(file) => file,
+        Err(why) => return Ok(Err(why)),
+    };
+    let mut reader = BufReader::with_capacity(SNIFF_BYTES, file);
     if reader.fill_buf()?.contains(&0) {
         return Ok(Err(format!(
             "{} looks binary (it has NUL bytes); read_file shows text only",
@@ -427,19 +450,19 @@ fn edit(
     replace_all: bool,
 ) -> io::Result<Result<String, String>> {
     let shown = path.display();
-    let meta = fs::metadata(path)?;
-    if meta.is_dir() {
-        return Ok(Err(format!(
-            "{shown} is a directory; edit_file edits a file"
-        )));
-    }
+    let mut file = match open_regular(path, "edit_file edits a file")? {
+        Ok(file) => file,
+        Err(why) => return Ok(Err(why)),
+    };
+    let meta = file.metadata()?;
     if meta.len() > MAX_EDITED_BYTES {
         return Ok(Err(format!(
             "{shown} is over {} MB, too big for edit_file; write_file replaces a file whole",
             MAX_EDITED_BYTES >> 20
         )));
     }
-    let bytes = fs::read(path)?;
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(&mut file, &mut bytes)?;
     if bytes[..bytes.len().min(SNIFF_BYTES)].contains(&0) {
         return Ok(Err(format!(
             "{shown} looks binary (it has NUL bytes); edit_file edits text"
@@ -987,6 +1010,32 @@ mod tests {
 
         fs::write(&path, "").unwrap();
         assert!(read_file(&path, 1, 1).output.ends_with("is empty"));
+    }
+
+    /// A named pipe is refused before it is opened, by every tool that reads: opening one for
+    /// reading waits for a writer, and reading it waits for an end, either of which may never
+    /// come.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_is_refused_rather_than_waited_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("pipe");
+        let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (done, answers) = std::sync::mpsc::channel();
+        let path = pipe.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(read_file(&path, 1, MAX_LINES));
+            let _ = done.send(edit_file(&path, "a", "b", false));
+        });
+        for _ in 0..2 {
+            let out = answers
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("answered, not waiting on the pipe");
+            assert!(out.is_error, "{}", out.output);
+            assert!(out.output.contains("not a regular file"), "{}", out.output);
+        }
     }
 
     #[test]
