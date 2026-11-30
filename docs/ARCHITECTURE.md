@@ -312,7 +312,10 @@ program. Stop interrupts a cell; for a send it ends only the wait.
 On a server where the account has a passkey, joining a machine turns its lock on. Chats then
 can't use the machine until one of the account's passkeys unlocks it from the web, for 12 hours at
 a time. The machine checks the passkey itself, against public keys it pinned when the lock was
-turned on at the computer, so a stolen login or a compromised server can't open it. The rest is in
+turned on at the computer, so a stolen login, a copied database or a server bug can't open it. A
+compromised server can't forge an unlock either, but it serves the page that asks for the passkey,
+and an unlock is signed for the server's address as a sign-in is, so it could ask for a sign-in
+and use the tap as an unlock. The window's end, like Lock now, stops what runs. The rest is in
 [machines.md](machines.md#the-lock).
 
 ### Shared models

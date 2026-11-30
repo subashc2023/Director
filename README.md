@@ -55,7 +55,8 @@ that runs on each computer, wired together end to end. They support these featur
 - **Machines.** A chat's folders, files, shell, Python and terminal are on a computer running
   `director-machine`, which keeps a link open to the daemon and serves only the folders shared on
   it. A machine can also offer its model server, its MCP servers, and Claude Code or Codex to your
-  chats, and a passkey can lock it. See [docs/machines.md](docs/machines.md).
+  chats, and a passkey can lock it against a stolen login (not against the server itself, which
+  serves the page that asks for the passkey). See [docs/machines.md](docs/machines.md).
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has how it fits together and the decisions behind it.
 

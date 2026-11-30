@@ -1,11 +1,11 @@
 //! `install` and `uninstall`: running `run` at login through the OS's service manager.
 
 use crate::config::{config_path, load};
-use std::path::{Path, PathBuf};
+use director_machine::service_files::{AGENT_LABEL, UNIT_NAME, agent_path, home, systemd_dir};
+use std::path::Path;
 
-/// The systemd user unit, the launchd agent and the scheduled task `install` writes.
-const UNIT_NAME: &str = "director-machine.service";
-const AGENT_LABEL: &str = "com.director.machine";
+/// The scheduled task `install` writes on Windows (the unit and the agent are in
+/// `service_files`).
 const TASK_NAME: &str = "director-machine";
 /// The script the task runs (`task_script`), beside the config.
 const SCRIPT_NAME: &str = "director-machine-task.cmd";
@@ -560,26 +560,6 @@ fn plain_path(path: &Path) -> Result<&str, String> {
                 path.display()
             )
         })
-}
-
-fn home() -> Result<PathBuf, String> {
-    std::env::home_dir().ok_or_else(|| "there is no home folder".to_owned())
-}
-
-/// Where systemd looks for a user's own units.
-fn systemd_dir() -> Result<PathBuf, String> {
-    Ok(match std::env::var_os("XDG_CONFIG_HOME") {
-        Some(dir) => PathBuf::from(dir),
-        None => home()?.join(".config"),
-    }
-    .join("systemd")
-    .join("user"))
-}
-
-fn agent_path() -> Result<PathBuf, String> {
-    Ok(home()?
-        .join("Library/LaunchAgents")
-        .join(format!("{AGENT_LABEL}.plist")))
 }
 
 /// This user as Task Scheduler names them: `DOMAIN\name`, the domain being this computer's name

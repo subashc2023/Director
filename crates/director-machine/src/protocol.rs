@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::context::{self, LoadedContext};
 #[cfg(test)]
 use crate::context::{LoadedFile, SkillRef};
-use crate::file_tools::FileTool;
+use crate::file_tools::{self, FileTool};
 use crate::folders::{self, FolderListing, Roots, SharedFolder};
 use crate::harness::HarnessReport;
 use crate::harness_runs::{Launch, Runs};
@@ -605,9 +605,11 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
     let roots = &serving.roots;
     let data_dir = shared.data_dir.as_path();
     let now = Instant::now();
-    // Any request is a moment to end the kernels and terminals unused for a day.
+    // Any request is a moment to end the kernels and terminals unused for a day, and what
+    // runs past the lock's window.
     shared.kernels.reap(now);
     shared.terminals.reap(now);
+    end_if_locked(shared, now);
     if needs_unlock(&op)
         && serving
             .limits
@@ -857,16 +859,17 @@ fn read_text(folders: &[String], data_dir: &Path, path: &str) -> Result<String, 
             "{shown} has a name that usually holds secrets; it isn't read as input"
         ));
     }
-    let size = std::fs::metadata(scoped.path())
-        .map_err(|err| format!("{shown}: {err}"))?
-        .len();
+    let io = |err: std::io::Error| format!("{shown}: {err}");
+    let mut file = file_tools::open_regular(scoped.path(), "an input is a file").map_err(io)??;
+    let size = file.metadata().map_err(io)?.len();
     if size > MAX_READ_TEXT_BYTES {
         return Err(format!(
             "{shown} is {size} bytes, over the {} MB an input may be",
             MAX_READ_TEXT_BYTES >> 20
         ));
     }
-    let bytes = std::fs::read(scoped.path()).map_err(|err| format!("{shown}: {err}"))?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes).map_err(io)?;
     if bytes.contains(&0) {
         return Err(format!("{shown} looks binary (it has NUL bytes)"));
     }
@@ -904,6 +907,25 @@ const NO_HARNESS: &str = "harnesses run only on their owner's machines, through 
 /// Why the server's own disk refuses `Update`: only a `director-machine` replaces itself.
 const NO_UPDATE: &str = "only the director-machine program updates itself";
 
+/// Stops what runs here once the lock's window has ended by `now`, as Lock now does: shells,
+/// MCP calls, harnesses, kernels, terminals and background commands, once per window. Checked
+/// at every request, every message from the server (pings included, every 30 s) and every look
+/// at the config, so nothing a server started goes on long on a locked machine.
+pub fn end_if_locked(shared: &Shared, now: Instant) {
+    let Ok(serving) = shared.serving() else {
+        return;
+    };
+    if serving
+        .limits
+        .lock
+        .as_ref()
+        .is_some_and(|lock| lock.window_ended(now))
+    {
+        shared.stop_all();
+        shared.jobs.cancel_all();
+    }
+}
+
 /// Whether `op` waits while the machine is locked: everything that reads files, runs a tool or
 /// changes the disk. Listing and checking folders, stopping a shell, forgetting a background
 /// command's end, model calls and the lock's own ops don't.
@@ -917,8 +939,9 @@ fn needs_unlock(op: &Op) -> bool {
         | Op::Python { .. }
         | Op::Terminal { .. }
         | Op::Harness { .. } => true,
-        // A running harness is stopped by the lock: a write to one finds none.
-        Op::HarnessWrite { .. } => false,
+        // The lock stops a running harness, at Lock now or its window's end; one that got past
+        // that still can't be steered.
+        Op::HarnessWrite { .. } => true,
         Op::ListFolder { .. }
         | Op::CheckFolders { .. }
         | Op::Cancel { .. }

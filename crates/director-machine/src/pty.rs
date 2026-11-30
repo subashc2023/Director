@@ -5,14 +5,19 @@
 //! (`Tree`): on Unix its session, so its shell's background jobs too. Its output is read on a thread of its own, all the time: a console
 //! whose output isn't read stops its program.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
 use std::path::Path;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::process::Tree;
+
+/// The most output kept for a read to take: a program that prints while no one reads drops its
+/// oldest output past this, rather than growing this program's memory until it is killed.
+pub const KEPT_BYTES: usize = 1 << 20;
 
 /// What reading a terminal found.
 #[derive(Debug, PartialEq, Eq)]
@@ -29,9 +34,44 @@ pub struct Pty {
     process: sys::Process,
     tree: Tree,
     input: File,
-    output: Receiver<Vec<u8>>,
+    output: Arc<Output>,
     #[cfg(windows)]
     console: sys::Console,
+}
+
+/// The program's output, from the reader thread to `Pty::read`.
+#[derive(Default)]
+struct Output {
+    kept: Mutex<Kept>,
+    came: Condvar,
+}
+
+#[derive(Default)]
+struct Kept {
+    data: VecDeque<u8>,
+    /// Bytes dropped unread since `Pty::take_dropped` last asked.
+    dropped: u64,
+    ended: bool,
+}
+
+impl Kept {
+    /// Adds `bytes`, then drops the oldest past `most`. The screen they would have drawn is
+    /// drawn again by what follows, and `vt100` finds its place after a cut escape sequence.
+    fn push(&mut self, bytes: &[u8], most: usize) {
+        self.data.extend(bytes);
+        let over = self.data.len().saturating_sub(most);
+        self.data.drain(..over);
+        self.dropped += over as u64;
+    }
+}
+
+impl Output {
+    fn lock(&self) -> MutexGuard<'_, Kept> {
+        // Nothing that could panic runs while it is held.
+        self.kept
+            .lock()
+            .expect("a terminal's output lock is never poisoned")
+    }
 }
 
 impl Pty {
@@ -52,18 +92,24 @@ impl Pty {
                 return Err(err);
             }
         };
-        let (sender, output) = mpsc::channel();
+        let output = Arc::new(Output::default());
+        let filling = Arc::clone(&output);
         let mut reading = spawned.output;
         std::thread::spawn(move || {
             let mut chunk = vec![0u8; 16 * 1024];
             loop {
-                match reading.read(&mut chunk) {
-                    Ok(0) | Err(_) => return,
-                    Ok(read) => {
-                        if sender.send(chunk[..read].to_vec()).is_err() {
-                            return;
-                        }
-                    }
+                let read = reading.read(&mut chunk);
+                let mut kept = filling.lock();
+                match read {
+                    Ok(0) | Err(_) => kept.ended = true,
+                    Ok(read) => kept.push(&chunk[..read], KEPT_BYTES),
+                }
+                let ended = kept.ended;
+                drop(kept);
+                filling.came.notify_all();
+                // Its `Pty` gone too, nothing will read it: the thread ends with the output.
+                if ended || Arc::strong_count(&filling) == 1 {
+                    return;
                 }
             }
         });
@@ -83,17 +129,27 @@ impl Pty {
         self.input.flush()
     }
 
-    /// What the program wrote since the last read, waiting at most `wait` for the first of it.
+    /// What the program wrote since the last read (its newest `KEPT_BYTES` at most), waiting at
+    /// most `wait` for the first of it.
     pub fn read(&self, wait: Duration) -> Read {
-        let mut data = match self.output.recv_timeout(wait) {
-            Ok(data) => data,
-            Err(RecvTimeoutError::Timeout) => return Read::Nothing,
-            Err(RecvTimeoutError::Disconnected) => return Read::Ended,
-        };
-        while let Ok(more) = self.output.try_recv() {
-            data.extend_from_slice(&more);
+        let kept = self.output.lock();
+        let (mut kept, _) = self
+            .output
+            .came
+            .wait_timeout_while(kept, wait, |kept| kept.data.is_empty() && !kept.ended)
+            .expect("a terminal's output lock is never poisoned");
+        if !kept.data.is_empty() {
+            Read::Data(kept.data.drain(..).collect())
+        } else if kept.ended {
+            Read::Ended
+        } else {
+            Read::Nothing
         }
-        Read::Data(data)
+    }
+
+    /// How many bytes of output were dropped unread since this was last asked.
+    pub fn take_dropped(&self) -> u64 {
+        std::mem::take(&mut self.output.lock().dropped)
     }
 
     /// The program's exit code, once it has exited.
@@ -523,6 +579,53 @@ mod tests {
             }
         }
         seen
+    }
+
+    /// Past its limit the kept output loses its oldest bytes, and counts them.
+    #[test]
+    fn kept_output_drops_its_oldest_bytes_past_the_limit() {
+        let mut kept = Kept::default();
+        kept.push(b"abcdef", 4);
+        assert_eq!(
+            (kept.data.iter().copied().collect::<Vec<u8>>(), kept.dropped),
+            (b"cdef".to_vec(), 2)
+        );
+        kept.push(b"gh", 4);
+        assert_eq!(
+            (kept.data.iter().copied().collect::<Vec<u8>>(), kept.dropped),
+            (b"efgh".to_vec(), 4)
+        );
+        kept.push(b"0123456789", 4);
+        assert_eq!(
+            (kept.data.iter().copied().collect::<Vec<u8>>(), kept.dropped),
+            (b"6789".to_vec(), 14)
+        );
+    }
+
+    /// A program that prints while no one reads doesn't grow this one past `KEPT_BYTES`.
+    #[cfg(unix)]
+    #[test]
+    fn output_nobody_reads_is_kept_to_a_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pty = start(dir.path());
+        pty.write(b"head -c 3000000 /dev/zero | tr '\\0' x; exit\r")
+            .unwrap();
+        let started = Instant::now();
+        while pty.exited().is_none() {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "it didn't finish"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // The reader may still be draining what was written last.
+        std::thread::sleep(Duration::from_millis(300));
+        let Read::Data(data) = pty.read(Duration::from_secs(5)) else {
+            panic!("nothing was kept");
+        };
+        assert!(data.len() <= KEPT_BYTES, "{}", data.len());
+        assert!(pty.take_dropped() >= 3_000_000 - KEPT_BYTES as u64);
+        assert_eq!(pty.take_dropped(), 0, "counted once");
     }
 
     #[test]

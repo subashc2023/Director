@@ -559,6 +559,7 @@ async fn serve_link(
                     continue;
                 }
                 _ = check_config.tick() => {
+                    protocol::end_if_locked(shared, Instant::now());
                     if let Some(shares) = watch.check(shared, servers, harnesses) {
                         // An error means the link dropped: the next one's hello says it.
                         let changed = FromMachine::Changed {
@@ -578,6 +579,8 @@ async fn serve_link(
                 }
                 Ok(Some(Ok(message))) => {
                     heard = tokio::time::Instant::now();
+                    // Pings included: the lock's window may have ended since the last.
+                    protocol::end_if_locked(shared, Instant::now());
                     message
                 }
                 Ok(Some(Err(err))) => return Err(err.to_string()),
@@ -1011,6 +1014,51 @@ mod tests {
         assert!(matches!(write(), Answer::Ran(_)));
         protocol::serve(Op::Lock, &shared);
         assert!(matches!(write(), Answer::NeedsUnlock));
+
+        // Unlocked again, a background command runs past the window's end: the end stops it,
+        // as Lock now would, and once. A write to a harness waits for an unlock like the rest.
+        let Answer::Challenge(Ok(challenge)) = protocol::serve(Op::UnlockStart, &shared) else {
+            panic!("a challenge");
+        };
+        let signed = soft.sign(&serde_json::to_value(&challenge.options).unwrap());
+        let finish = Op::UnlockFinish {
+            challenge: challenge.id,
+            credential: Box::new(serde_json::from_value(signed).unwrap()),
+        };
+        protocol::serve(finish, &shared);
+        let started = protocol::serve(
+            Op::Run {
+                call_id: "long".to_owned(),
+                folders: vec![text(&a).to_owned()],
+                tool: "shell_start".to_owned(),
+                arguments: r#"{"command":"sleep 60"}"#.to_owned(),
+                ask: false,
+                approved: true,
+            },
+            &shared,
+        );
+        assert!(matches!(started, Answer::Ran(_)), "{started:?}");
+        assert_eq!(shared.jobs.running(), 1);
+        let ended = Instant::now() + Duration::from_secs(12 * 3600);
+        protocol::end_if_locked(&shared, ended - Duration::from_secs(1));
+        assert_eq!(shared.jobs.running(), 1, "still open");
+        protocol::end_if_locked(&shared, ended);
+        let stopping = Instant::now();
+        while shared.jobs.running() > 0 {
+            assert!(
+                stopping.elapsed() < Duration::from_secs(10),
+                "it didn't stop"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let harness_write = Op::HarnessWrite {
+            harness: 1,
+            line: Some("go on".to_owned()),
+        };
+        assert!(matches!(
+            protocol::serve(harness_write, &shared),
+            Answer::NeedsUnlock
+        ));
         // `lock off`, with no restart: it runs.
         let mut watch = ConfigWatch::new(path.clone(), stamp_of(&path), &back);
         config.lock = None;

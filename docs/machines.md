@@ -36,10 +36,14 @@ The chat's file tools, its `shell_run`, its Python and its terminal run on that 
     the sentinel, so real misses will happen: Claude Code's similar reviewer missed 17% of real
     overeager actions. `directord sentinel-eval` measures it again (paid, about $0.35).
 - **Protected names:** reading or changing a file whose name usually holds secrets (`.env` files,
-  keys, `.npmrc`, anything under `.ssh`), and writing inside `.git`, whose hooks run code, always
-  asks you. The reviewer sees such a write first, so you're asked with what it would do, and
-  its denial stands. A shell command whose working folder is like that (inside `.ssh`, say) asks
-  you too. A Python cell or terminal line runs at the chat's folder itself, so this doesn't apply.
+  keys, `.npmrc`, anything under `.ssh`, `.aws`, `.kube` or `.config/gh`, and the sign-ins of
+  Claude Code, Codex, Docker and Cargo), and writing inside `.git`, whose hooks run code, always
+  asks you. The whole path counts, so sharing `.aws` itself doesn't make `credentials` in it
+  ordinary. The reviewer sees such a write first, so you're asked with what it would do, and its
+  denial stands. A shell command whose working folder is like that (inside `.ssh`, say) asks you
+  too. A Python cell or terminal line runs at the chat's folder itself, so this doesn't apply.
+  The program's own file, and the unit or launch agent `service install` writes, are never
+  written by a file tool, as the data folder isn't.
 - **Environment:** a command gets only an allowlisted environment, so the computer's API keys don't
   reach it.
 - **Shell switch:** `director-machine shell off`, run on that computer, refuses every shell call
@@ -267,7 +271,15 @@ director-machine harness remove claude|codex
 On a server where your account has a passkey, `join` turns the machine's lock on. Chats then
 can't use the machine until one of your passkeys unlocks it from the web, for 12 hours at a time.
 The machine checks the passkey itself, against public keys it pinned when the lock was turned on
-at the computer, so a stolen login or a compromised server can't open it.
+at the computer, so a stolen login, a copied database or a bug in the server can't open it.
+
+- **What it doesn't hold against: a compromised server.** It can't forge an unlock, but it serves
+  the web app that asks for your passkey, and an unlock is signed for the server's address like a
+  sign-in, saying nothing of which machine. A server someone else controls could show a sign-in
+  and pass your tap on as an unlock, so your next passkey prompt there may open a machine. A
+  prompt you didn't expect is a reason to stop.
+- **A process that leaves its session** (`setsid`, a daemon) isn't stopped by the lock, as it
+  isn't by Stop: the lock ends what it started, not what got away from it.
 
 - **While locked,** it still lists and checks folders, stops shells and answers model calls. It
   runs no tool, MCP tools included, reads no instructions and makes no folder.
@@ -288,8 +300,9 @@ at the computer, so a stolen login or a compromised server can't open it.
   until it's kept.
 - **It locks again** on a restart (an update's too), on `lock on` (even with nothing changed), when
   its lock settings change, on Lock now, or when the window ends. The window is measured on the
-  machine's own clock. Lock now, `lock on` and a settings change also stop the shells running and
-  end the Python sessions and terminals.
+  machine's own clock. Each of these also stops what runs: shells, background commands, MCP
+  calls, Claude Code and Codex, the Python sessions and the terminals. The window's end is seen
+  within 30 s, at the server's next ping, so a build that runs past hour 12 is stopped too.
 - **It isn't a sandbox.** While unlocked, chats' tools run as they otherwise do. Without
   "Running it as its own user", a shell could also change the config to keep it open.
 - **An older `director-machine` ignores the lock,** so downgrading drops it, and the web then

@@ -43,6 +43,9 @@ const KEPT_CHARS: usize = 8_000;
 const VALUE_CHARS: usize = 4_000;
 /// Most of a kernel's own error output kept, for when it dies.
 const KEPT_ERROR_BYTES: usize = 4_096;
+/// The longest line a kernel's stdout may send: an answer, cut to `KEPT_CHARS` twice and
+/// `VALUE_CHARS` and written as JSON, is far under it. Past it the kernel is taken as broken.
+const MAX_ANSWER_BYTES: usize = 1 << 20;
 /// How long finding Python may take.
 const FIND_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -109,7 +112,12 @@ enum Line {
 struct KernelAnswer {
     id: u64,
     status: String,
+    /// At most `KEPT_CHARS` from each end: `kernel.py` cuts it before it sends it.
     output: String,
+    /// The characters it cut from the middle of `output`.
+    #[serde(default)]
+    left_out: usize,
+    /// At most `VALUE_CHARS` and one more, to say it was cut.
     value: Option<String>,
 }
 
@@ -352,8 +360,11 @@ impl Kernel {
         let answers = wake.clone();
         let prefix = format!("{tag} ");
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
+            let mut reader = BufReader::new(stdout);
+            while let Some(line) = read_line_within(&mut reader, MAX_ANSWER_BYTES) {
+                let Ok(line) = String::from_utf8(line) else {
+                    continue;
+                };
                 let Some(json) = line.strip_prefix(&prefix) else {
                     continue;
                 };
@@ -485,6 +496,25 @@ impl Kernel {
     }
 }
 
+/// One line of `reader` without its newline (and `\r`), or `None` at its end or once a line runs
+/// past `max` bytes, after which the reader isn't read on: a kernel can't make this program hold
+/// an endless line. A last line with no newline is a line.
+fn read_line_within(reader: &mut impl BufRead, max: usize) -> Option<Vec<u8>> {
+    let mut line = Vec::new();
+    let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
+    if reader.take(limit).read_until(b'\n', &mut line).ok()? == 0 {
+        return None;
+    }
+    if line.last() == Some(&b'\n') {
+        line.pop();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        return Some(line);
+    }
+    (line.len() <= max).then_some(line)
+}
+
 /// A cell's answer as the model sees it: what it printed, its start and end when long, then its
 /// last expression's value; `why` it was interrupted, when it was.
 fn shown(answer: &KernelAnswer, why: Option<&str>) -> Outcome {
@@ -496,12 +526,15 @@ fn shown(answer: &KernelAnswer, why: Option<&str>) -> Outcome {
     }
     let output = answer.output.trim_end_matches('\n');
     let total = output.chars().count();
-    if total > 2 * KEPT_CHARS {
+    if answer.left_out > 0 || total > 2 * KEPT_CHARS {
         let head: String = output.chars().take(KEPT_CHARS).collect();
-        let tail: String = output.chars().skip(total - KEPT_CHARS).collect();
+        let tail: String = output
+            .chars()
+            .skip(total.saturating_sub(KEPT_CHARS))
+            .collect();
         text.push_str(&format!(
             "{head}\n[{} characters left out: the whole output is in _output]\n{tail}",
-            total - 2 * KEPT_CHARS
+            answer.left_out + total.saturating_sub(2 * KEPT_CHARS)
         ));
     } else {
         text.push_str(output);
@@ -626,6 +659,51 @@ mod tests {
             run(&kernels, "chat-1", dir.path(), "len(_output)"),
             Outcome::ok("20001".into())
         );
+        // Megabytes of it, and a long value: cut by the kernel before they're sent, so the
+        // answer's line stays small; the whole output is still in `_output`.
+        let huge = run(
+            &kernels,
+            "chat-1",
+            dir.path(),
+            "print('a' * 10_000 + 'x' * 5_000_000 + 'b' * 10_000)",
+        );
+        assert!(
+            huge.output.starts_with(&"a".repeat(KEPT_CHARS)),
+            "{}",
+            &huge.output[..100]
+        );
+        assert!(
+            huge.output
+                .contains("\n[5004000 characters left out: the whole output is in _output]\n"),
+        );
+        assert!(huge.output.ends_with(&"b".repeat(KEPT_CHARS)));
+        assert_eq!(
+            run(&kernels, "chat-1", dir.path(), "len(_output)"),
+            Outcome::ok("5020001".into())
+        );
+        // The value is the repr: a quote, then the v's.
+        let value = run(&kernels, "chat-1", dir.path(), "'v' * 1_000_000");
+        assert_eq!(value.output, format!("'{}…", "v".repeat(VALUE_CHARS - 1)));
+    }
+
+    /// `kernel.py` cuts with the same numbers as `shown`.
+    #[test]
+    fn the_kernel_cuts_as_shown_says() {
+        assert!(KERNEL.contains(&format!("\nKEPT_CHARS = {KEPT_CHARS}\n")));
+        assert!(KERNEL.contains(&format!("\nVALUE_CHARS = {VALUE_CHARS}\n")));
+    }
+
+    /// A line is read to `MAX_ANSWER_BYTES` at most: past it, reading stops.
+    #[test]
+    fn a_kernel_line_past_the_limit_ends_the_reading() {
+        let text = format!("short\r\n{}\nafter\n", "x".repeat(10));
+        let mut reader = BufReader::new(text.as_bytes());
+        assert_eq!(read_line_within(&mut reader, 8), Some(b"short".to_vec()));
+        assert_eq!(read_line_within(&mut reader, 8), None);
+        let mut reader = BufReader::new(&b"exactly8\nlast"[..]);
+        assert_eq!(read_line_within(&mut reader, 8), Some(b"exactly8".to_vec()));
+        assert_eq!(read_line_within(&mut reader, 8), Some(b"last".to_vec()));
+        assert_eq!(read_line_within(&mut reader, 8), None);
     }
 
     #[test]

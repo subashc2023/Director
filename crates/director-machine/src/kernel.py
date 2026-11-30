@@ -4,7 +4,8 @@ kernels.rs runs it as `python -c <this> <tag>`).
 Requests come as JSON lines on stdin: {"id": n, "code": "..."} runs a cell, and
 {"interrupt": n} raises KeyboardInterrupt in cell n, as soon as it runs if it hasn't started yet.
 Each cell's answer is one line on stdout: the tag, a space, then {"id": n, "status": "ok" |
-"error" | "interrupted", "output": "...", "value": "..." or null}. Lines without the tag are
+"error" | "interrupted", "output": "...", "left_out": n, "value": "..." or null}, a long output
+cut to its start and end with the count of what was left out. Lines without the tag are
 something else's, and the machine skips them.
 
 A cell's output is everything written to stdout and stderr while it runs, by Python or by any
@@ -27,6 +28,10 @@ import threading
 import traceback
 
 TAG = sys.argv[1] if len(sys.argv) > 1 else ""
+# What of a long output and value is sent (kernels.rs's KEPT_CHARS and VALUE_CHARS): the start
+# and end, and the start, so an answer's line stays small however much a cell prints.
+KEPT_CHARS = 8000
+VALUE_CHARS = 4000
 STD_HANDLES = {0: -10, 1: -11, 2: -12}  # STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
 
 # The cell running now, and the cells an interrupt was sent for. An interrupt is a signal handled
@@ -140,7 +145,14 @@ def main():
             output = captured.read().decode("utf-8", errors="replace")
             captured.close()
         namespace["_output"] = output
-        answer = {"id": cell, "status": status, "output": output, "value": value}
+        sent, left_out = output.rstrip("\n"), 0
+        if len(sent) > 2 * KEPT_CHARS:
+            left_out = len(sent) - 2 * KEPT_CHARS
+            sent = sent[:KEPT_CHARS] + sent[-KEPT_CHARS:]
+        if value is not None and len(value) > VALUE_CHARS + 1:
+            value = value[:VALUE_CHARS + 1]
+        answer = {"id": cell, "status": status, "output": sent, "left_out": left_out,
+                  "value": value}
         proto_out.write(TAG + " " + json.dumps(answer) + "\n")
         proto_out.flush()
 
