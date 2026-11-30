@@ -424,6 +424,9 @@ const SHELLS: [&str; 8] = [
     "powershell",
     "cmd",
 ];
+/// How many of a shell's options are tried for its string: a command of thousands of them is
+/// read once for each.
+const SHELL_OPTIONS: usize = 8;
 /// Words of the shell's own that a command may follow.
 const KEYWORDS: [&str; 9] = [
     "then", "do", "else", "elif", "if", "while", "until", "!", "{",
@@ -483,12 +486,16 @@ fn part_deletes(mut words: &[&str], shells: bool) -> bool {
         }
         if SHELLS.contains(&verb) {
             // The string follows one of its options; which takes one differs by shell, so the
-            // words after each are tried.
+            // words after each of its first few are tried.
             return shells
-                && rest.iter().enumerate().any(|(at, word)| {
-                    (word.starts_with('-') || (verb == "cmd" && word.starts_with('/')))
-                        && part_deletes(&rest[at + 1..], false)
-                });
+                && rest
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, word)| {
+                        word.starts_with('-') || (verb == "cmd" && word.starts_with('/'))
+                    })
+                    .take(SHELL_OPTIONS)
+                    .any(|(at, _)| part_deletes(&rest[at + 1..], false));
         }
         let recursive = match verb {
             // `-r`, `-rf`, `-Rf`; PowerShell's `rm -Recurse` is covered too.
@@ -1537,6 +1544,10 @@ mod tests {
             ),
             (r"cmd /c rd /s /q C:\Users", "hardline"),
             (r"C:\Windows\System32\cmd.exe /c rd /s /q C:\", "hardline"),
+            (
+                "bash --norc --noprofile -o pipefail -e -u -x -c 'rm -rf ~'",
+                "hardline",
+            ),
             // Formatting, raw devices, fork bombs.
             ("mkfs.ext4 /dev/sda1", "hardline"),
             ("Format-Volume -DriveLetter D", "hardline"),
