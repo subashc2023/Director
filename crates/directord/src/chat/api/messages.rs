@@ -609,7 +609,7 @@ impl Chat {
             .await?;
         drop(held);
         shown?;
-        self.state(user, id, None).await
+        self.state(user, id, chat_store::Page::Newest).await
     }
 }
 
@@ -773,7 +773,7 @@ mod tests {
             "no session was created"
         );
         let entries = db
-            .call(|conn| chat_store::entries(conn, 1, None))
+            .call(|conn| chat_store::entries(conn, 1, chat_store::Page::Newest))
             .await
             .unwrap();
         assert!(entries.is_empty());
@@ -902,7 +902,11 @@ mod tests {
         h.chat.stop(h.user, SESSION).await.unwrap();
         h.ended(SESSION).await;
 
-        let state = h.chat.state(h.user, SESSION, None).await.unwrap();
+        let state = h
+            .chat
+            .state(h.user, SESSION, chat_store::Page::Newest)
+            .await
+            .unwrap();
         let queued: Vec<&str> = state.queued.iter().map(|m| m.text.as_str()).collect();
         assert_eq!(queued, ["later"]);
         h.say("next").await;
@@ -914,7 +918,11 @@ mod tests {
             .map(|m| m["content"].as_str().unwrap())
             .collect();
         assert_eq!(users, ["first", "later", "next"]);
-        let state = h.chat.state(h.user, SESSION, None).await.unwrap();
+        let state = h
+            .chat
+            .state(h.user, SESSION, chat_store::Page::Newest)
+            .await
+            .unwrap();
         assert!(state.queued.is_empty());
     }
 
@@ -952,7 +960,11 @@ mod tests {
             )
             .with_limits(h.chat.env.limits),
         );
-        let state = h.chat.state(h.user, SESSION, None).await.unwrap();
+        let state = h
+            .chat
+            .state(h.user, SESSION, chat_store::Page::Newest)
+            .await
+            .unwrap();
         let queued: Vec<&str> = state.queued.iter().map(|m| m.text.as_str()).collect();
         assert_eq!(queued, ["later"]);
         let entries = h.say("next").await;
@@ -968,7 +980,11 @@ mod tests {
             kinds(&entries),
             ["user", "notice", "user", "user", "assistant"]
         );
-        let state = h.chat.state(h.user, SESSION, None).await.unwrap();
+        let state = h
+            .chat
+            .state(h.user, SESSION, chat_store::Page::Newest)
+            .await
+            .unwrap();
         assert!(state.queued.is_empty());
     }
 
@@ -1002,7 +1018,11 @@ mod tests {
         );
         g.gates[2].notify_one();
         h.chat.wait_for_turn(SESSION).await;
-        let state = h.chat.state(h.user, SESSION, None).await.unwrap();
+        let state = h
+            .chat
+            .state(h.user, SESSION, chat_store::Page::Newest)
+            .await
+            .unwrap();
         assert!(state.queued.is_empty());
         // Its end is stored, so the next start doesn't repair a turn that finished.
         let turn: Option<String> =

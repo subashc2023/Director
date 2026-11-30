@@ -308,7 +308,7 @@ impl Harness {
 
     pub(super) async fn full_transcript_of(&self, session: i64) -> Vec<ChatEntry> {
         self.db
-            .call(move |conn| chat_store::entries(conn, session, None))
+            .call(move |conn| chat_store::entries(conn, session, chat_store::Page::Newest))
             .await
             .unwrap()
     }

@@ -142,12 +142,12 @@ impl Chat {
         Ok(page)
     }
 
-    /// The session and its entries after `after` (see `chat_store::entries`).
+    /// The session and the entries `page` names (see `chat_store::entries`).
     pub async fn state(
         &self,
         user: UserId,
         id: i64,
-        after: Option<i64>,
+        page: chat_store::Page,
     ) -> Result<SessionState, SessionError> {
         // Read before the session and the entries: `running: false` then means the entries are
         // complete and `awaiting_approval`, which a turn sets just before it ends, is final.
@@ -162,10 +162,12 @@ impl Chat {
                     Some(call) => sentinel::review_of(conn, id, call)?,
                     None => None,
                 };
-                let entries = chat_store::entries(conn, id, after)?;
-                // A full page may have left older entries out; a shorter one has them all.
+                let entries = chat_store::entries(conn, id, page)?;
+                // A full page may have left older entries out; a shorter one has them all. A
+                // read after an id has what came before it.
+                let after = matches!(page, chat_store::Page::After(_));
                 let has_older = match entries.first() {
-                    Some(first) if after.is_none() && entries.len() == chat_store::PAGE_LIMIT => {
+                    Some(first) if !after && entries.len() == chat_store::PAGE_LIMIT => {
                         chat_store::has_before(conn, id, first.id())?
                     }
                     _ => false,
@@ -504,7 +506,14 @@ mod tests {
             .map(|e| e["kind"].as_str().unwrap())
             .collect();
         assert_eq!(kinds, ["user", "assistant"]);
+        // `before` reads the other way: what came before the second message.
+        let second = entries[3]["id"].as_i64().unwrap();
+        let (_, above) = call(&app, Method::GET, &format!("{uri}?before={second}"), None).await;
+        assert_eq!(above["entries"], json!(entries[..3]));
         let (status, _) = call(&app, Method::GET, &format!("{uri}?after=nope"), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let both = format!("{uri}?after=1&before={second}");
+        let (status, _) = call(&app, Method::GET, &both, None).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
         let (status, _) = call(&app, Method::POST, &format!("{uri}/stop"), Some(json!({}))).await;
@@ -736,7 +745,11 @@ mod tests {
         };
         // A page's worth: all of it is shown.
         h.db.call(add(chat_store::PAGE_LIMIT)).await.unwrap();
-        let state = h.chat.state(h.user, session, None).await.unwrap();
+        let state = h
+            .chat
+            .state(h.user, session, chat_store::Page::Newest)
+            .await
+            .unwrap();
         assert_eq!(
             (state.entries.len(), state.has_older),
             (chat_store::PAGE_LIMIT, false)
@@ -744,13 +757,36 @@ mod tests {
         // One more: the oldest is left out, and the state says so. A read after an id has
         // what came before it, so it never does.
         h.db.call(add(1)).await.unwrap();
-        let state = h.chat.state(h.user, session, None).await.unwrap();
+        let state = h
+            .chat
+            .state(h.user, session, chat_store::Page::Newest)
+            .await
+            .unwrap();
         assert_eq!(
             (state.entries.len(), state.has_older),
             (chat_store::PAGE_LIMIT, true)
         );
-        let after = h.chat.state(h.user, session, Some(0)).await.unwrap();
+        let after = h
+            .chat
+            .state(h.user, session, chat_store::Page::After(0))
+            .await
+            .unwrap();
         assert!(!after.has_older);
+        // The page above the first one shown has what it left out, and nothing older.
+        let first = state.entries[0].id();
+        let above = h
+            .chat
+            .state(h.user, session, chat_store::Page::Before(first))
+            .await
+            .unwrap();
+        let ids: Vec<i64> = above.entries.iter().map(|entry| entry.id()).collect();
+        let all = h
+            .chat
+            .state(h.user, session, chat_store::Page::After(0))
+            .await
+            .unwrap();
+        assert_eq!(ids, vec![all.entries[0].id()]);
+        assert!(!above.has_older);
     }
 
     /// The export is the account, the orgs it is in with its role and its teams there, then its

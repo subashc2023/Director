@@ -23,7 +23,7 @@ use crate::agents;
 use crate::auth::UserId;
 use crate::chat::error::SessionError;
 use crate::chat::{Chat, EVENTS_KEEPALIVE, EVENTS_LIFETIME};
-use crate::chat_store::ChatEntry;
+use crate::chat_store::{ChatEntry, Page};
 use crate::files;
 use crate::http::ApiError;
 use crate::providers;
@@ -219,15 +219,32 @@ struct After {
     after: Option<i64>,
 }
 
-/// The session with entries with `id > after`, oldest first, at most 500; without `after`, the
-/// newest 500.
+#[derive(Deserialize)]
+struct Paging {
+    after: Option<i64>,
+    before: Option<i64>,
+}
+
+/// The session with entries with `id > after`, oldest first, at most 500; with `before`, the
+/// newest 500 older than it (the page above what's on screen); without either, the newest 500.
+/// 400 for both.
 async fn show(
     State(chat): State<Arc<Chat>>,
     Extension(user): Extension<UserId>,
     Path(id): Path<i64>,
-    Query(query): Query<After>,
+    Query(query): Query<Paging>,
 ) -> Result<Json<SessionState>, SessionError> {
-    Ok(Json(chat.state(user, id, query.after).await?))
+    let page = match (query.after, query.before) {
+        (None, None) => Page::Newest,
+        (Some(after), None) => Page::After(after),
+        (None, Some(before)) => Page::Before(before),
+        (Some(_), Some(_)) => {
+            return Err(SessionError::Invalid(
+                "give after or before, not both".into(),
+            ));
+        }
+    };
+    Ok(Json(chat.state(user, id, page).await?))
 }
 
 async fn update(
