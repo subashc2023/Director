@@ -2,6 +2,7 @@
 
 Status: approved 2026-11-30 with every pick as written ("Approve all picks", then "Approved"). The
 user said "Write the plan" the same day, after a review of the whole repository listed these gaps.
+Done 2026-11-30: the four steps merged as #37 to #40 and deployed as director-0.1.0-73f1844db5.
 
 ## Goal
 
@@ -285,4 +286,16 @@ of step 3's. All five held; none was dropped.
 - **IPv6 forms.** All three passed the guard. IPv4-compatible addresses are read as the IPv4
   address they carry; `64:ff9b:1::/48` and Teredo (`2001::/32`) are refused whole.
 
-The plan is built. Each step waits on its pull request; nothing is deployed.
+**Merged and deployed** (2026-11-30). The four steps merged in order as #37 to #40, each a merge
+commit; main's tip was 73f1844.
+
+- **Found on the way:** Windows CI failed two `edit_file` tests on steps 3 and 4 with "Access is
+  denied". Gap 15's `open_regular` kept the file open while `replace_file` renamed over it, which
+  Windows refuses. `edit` now closes it first (396a0f9), and the Windows checks passed.
+- **The deploy:** release director-0.1.0-73f1844db5, installed with `upgrade.sh` (snapshot
+  `pre-upgrade-20261130T200337Z.db`). Afterwards `/api/health` answered, the log had no warnings,
+  and director.subash.us answered 200 with `Strict-Transport-Security` (gap 7). Every login ended
+  at this deploy, as decision 4 said.
+- **Not checked live:** the link loop's paths end to end (the window's end stopping a link, the
+  64-request cap). Gap 15's pipe check runs on Unix only. Machines get steps 3 and 4 with their
+  next Update.
