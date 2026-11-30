@@ -463,6 +463,8 @@ fn edit(
     }
     let mut bytes = Vec::new();
     io::Read::read_to_end(&mut file, &mut bytes)?;
+    // Closed before replace_file renames over it: Windows won't replace a file still open.
+    drop(file);
     if bytes[..bytes.len().min(SNIFF_BYTES)].contains(&0) {
         return Ok(Err(format!(
             "{shown} looks binary (it has NUL bytes); edit_file edits text"
