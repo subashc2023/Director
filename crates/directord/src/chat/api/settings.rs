@@ -147,7 +147,7 @@ impl Chat {
             return Ok(None);
         };
         match self.env.machines.find(user, id).await? {
-            Some(machine) => Ok(Some(machine)),
+            Some(machine) => Ok(Some(machine.into_machine())),
             None => Err(SessionError::Invalid(format!("no machine {id}"))),
         }
     }

@@ -168,6 +168,8 @@ pub(super) async fn update_program(
     Json(input): Json<UpdateProgram>,
 ) -> Result<StatusCode, ApiError> {
     let machine = machines.find(user, id).await?.ok_or_else(no_such_machine)?;
+    // The checked machine's id from here on, not the path's.
+    let id = machine.id;
     let name = &machine.name;
     if !machines.is_online(id) {
         let offline = unavailable(name, &RelayError::Offline);

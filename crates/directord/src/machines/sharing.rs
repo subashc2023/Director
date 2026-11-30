@@ -166,9 +166,10 @@ pub(super) async fn share_models(
     let added = machines
         .db
         .call(move |conn| {
-            if find(conn, user, id)?.is_none() {
+            let Some(machine) = find(conn, user, id)? else {
                 return Ok(Err(no_such_machine()));
-            }
+            };
+            let id = machine.id;
             if teams::usable(conn, user, team)?.is_none() {
                 return Ok(Err(ApiError::new(StatusCode::NOT_FOUND, "no such team")));
             }
