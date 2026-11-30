@@ -10,6 +10,7 @@ use crate::auth::UserId;
 use crate::chat::engine::prompt::{offered, searches};
 use crate::chat::engine::turns::Start;
 use crate::chat::error::{SessionError, check_text};
+use crate::chat::owned::Mine;
 use crate::chat::{
     Chat, HIRE_KEEPS_ITS_TITLE, HIRES_GO_WITH, NEEDS_MODEL_MACHINE, NO_HARNESS_MACHINE, NOT_IN_TEAM,
 };
@@ -394,10 +395,10 @@ impl Chat {
     /// provider must be one the session's team may use (`Inference::base_for`).
     pub async fn update(
         self: &Arc<Self>,
-        user: UserId,
-        id: i64,
+        mine: Mine,
         update: SessionUpdate,
     ) -> Result<Session, SessionError> {
+        let (user, id) = (mine.user(), mine.id());
         let model = update.model;
         let hidden_toolsets = update
             .hidden_toolsets
@@ -662,7 +663,7 @@ impl Chat {
         // An archived chat or agent is stopped, with the agents below it, as Stop does, and their
         // kernels end.
         if marks.archived == Some(true) {
-            self.stop(user, id).await?;
+            self.stop(mine).await?;
             self.end_sessions(id).await?;
         } else if marks.starred.is_some()
             || marks.archived.is_some()
@@ -2053,7 +2054,7 @@ mod tests {
             assert_eq!(seen[0].body["model"], "qwen3:8b");
             assert!(seen[0].body["max_tokens"].is_u64(), "{}", seen[0].body);
         }
-        let context = h.chat.context(h.user, SESSION).await.unwrap();
+        let context = h.chat.context(h.mine(SESSION).await).await.unwrap();
         assert_eq!(
             (context.window_tokens, context.window_known),
             (32_768, true)
@@ -2077,7 +2078,7 @@ mod tests {
             .await
             .unwrap();
         h.streamed(SESSION, "Wai").await;
-        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.chat.stop(h.mine(SESSION).await).await.unwrap();
         h.ended(SESSION).await;
         tokio::time::timeout(Duration::from_secs(10), async {
             while model.abandoned() == 0 {

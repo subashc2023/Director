@@ -209,7 +209,7 @@ mod tests {
             .await
             .unwrap();
         waiting(&h, SESSION).await;
-        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.chat.stop(h.mine(SESSION).await).await.unwrap();
         h.ended(SESSION).await;
         let entries = h.transcript().await;
         assert_eq!(kinds(&entries), ["user", "notice"]);
@@ -330,7 +330,7 @@ mod tests {
             .await
             .unwrap();
         waiting(&h, second).await;
-        h.chat.stop(h.user, second).await.unwrap();
+        h.chat.stop(h.mine(second).await).await.unwrap();
         h.ended(second).await;
         // Price list, three workers, yours.
         assert_eq!(h.fake.seen().len(), 5);

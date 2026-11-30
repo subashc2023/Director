@@ -10,6 +10,7 @@ use tokio::time::Instant;
 use crate::auth::UserId;
 use crate::chat::engine::live::{Live, LiveSent};
 use crate::chat::error::SessionError;
+use crate::chat::owned::Mine;
 use crate::chat::{Chat, EVENTS_CHECK, EVENTS_ENDED_WAIT, LIVE_BATCH, SESSIONS_CHECK};
 use crate::chat_store::{ChatEntry, Page};
 
@@ -30,15 +31,13 @@ impl Drop for OpenStream {
 }
 
 impl Chat {
-    /// An events stream over `user`'s session `id`, sending entries after `after`; `NotFound`
-    /// before anything is sent.
+    /// An events stream over chat `mine`, sending entries after `after`.
     pub(super) async fn follow(
         self: &Arc<Self>,
-        user: UserId,
-        id: i64,
+        mine: Mine,
         after: Option<i64>,
     ) -> Result<Follow, SessionError> {
-        self.owned(user, id).await?;
+        let (user, id) = (mine.user(), mine.id());
         Ok(Follow {
             _open: OpenStream::new(&self.streams),
             chat: Arc::clone(self),
@@ -211,7 +210,8 @@ impl Follow {
             Some(after) => Page::After(after),
             None => Page::Newest,
         };
-        let mut state = self.chat.state(self.user, self.session, page).await?;
+        let mine = self.chat.owned(self.user, self.session).await?;
+        let mut state = self.chat.state(mine, page).await?;
         self.next_check = Instant::now() + EVENTS_CHECK;
         let running = self.chat.live_receiver(self.session);
         let same =

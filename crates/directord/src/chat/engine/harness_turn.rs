@@ -1188,6 +1188,7 @@ mod tests {
             .owned(h.user, session)
             .await
             .unwrap()
+            .into_session()
             .awaiting_approval;
         assert_eq!(awaiting.as_deref(), Some("toolu_1"));
         let sent = heard.lock().unwrap().clone();
@@ -1215,8 +1216,7 @@ mod tests {
 
         h.chat
             .decide(
-                h.user,
-                session,
+                h.mine(session).await,
                 Decision {
                     call_id: "toolu_1".to_owned(),
                     allow: true,
@@ -1374,6 +1374,7 @@ mod tests {
             .owned(h.user, session)
             .await
             .unwrap()
+            .into_session()
             .awaiting_approval;
         assert_eq!(awaiting, None);
     }
@@ -1451,6 +1452,7 @@ mod tests {
                 .owned(h.user, session)
                 .await
                 .unwrap()
+                .into_session()
                 .awaiting_approval;
             assert_eq!(awaiting.is_some(), asks, "{path}");
         }
@@ -1499,7 +1501,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), second)
             .await
             .unwrap();
-        h.chat.stop(h.user, session).await.unwrap();
+        h.chat.stop(h.mine(session).await).await.unwrap();
         h.chat.wait_for_turn(session).await;
 
         let heard = heard.lock().unwrap().clone();
@@ -1576,7 +1578,13 @@ mod tests {
         };
         assert_eq!(tool_calls[0].name, "shell");
         assert_eq!(tool_calls[0].id, "exec-1");
-        let awaiting = h.chat.owned(user, session).await.unwrap().awaiting_approval;
+        let awaiting = h
+            .chat
+            .owned(user, session)
+            .await
+            .unwrap()
+            .into_session()
+            .awaiting_approval;
         assert_eq!(awaiting.as_deref(), Some("exec-1"));
         let sent = heard.lock().unwrap().clone();
         let turn = sent
@@ -1588,8 +1596,7 @@ mod tests {
 
         h.chat
             .decide(
-                user,
-                session,
+                h.chat.owned(user, session).await.unwrap(),
                 Decision {
                     call_id: "exec-1".to_owned(),
                     allow: true,
@@ -1665,20 +1672,39 @@ mod tests {
             Err(SessionError::Invalid(why)) => why,
             other => panic!("{other:?}"),
         };
-        let why = invalid(h.chat.compact(user, session, None).await);
+        let why = invalid(
+            h.chat
+                .compact(h.chat.owned(user, session).await.unwrap(), None)
+                .await,
+        );
         assert!(why.starts_with("Codex keeps its own history"), "{why}");
-        invalid(h.chat.next_request(user, session).await.map(|_| ()));
+        invalid(
+            h.chat
+                .next_request(h.chat.owned(user, session).await.unwrap())
+                .await
+                .map(|_| ()),
+        );
         invalid(
             h.chat
                 .send(user, session, "again".into(), Some(1))
                 .await
                 .map(|_| ()),
         );
-        invalid(h.chat.show_branch(user, session, 1).await.map(|_| ()));
+        invalid(
+            h.chat
+                .show_branch(h.chat.owned(user, session).await.unwrap(), 1)
+                .await
+                .map(|_| ()),
+        );
         let elsewhere: SessionUpdate =
             serde_json::from_value(json!({"provider": "openrouter", "model": "vendor/model"}))
                 .unwrap();
-        let why = invalid(h.chat.update(user, session, elsewhere).await.map(|_| ()));
+        let why = invalid(
+            h.chat
+                .update(h.chat.owned(user, session).await.unwrap(), elsewhere)
+                .await
+                .map(|_| ()),
+        );
         assert!(why.contains("stays on its harness"), "{why}");
     }
 

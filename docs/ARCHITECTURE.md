@@ -138,6 +138,13 @@ How accounts work:
   - **Labels:** a passkey's provider comes from the AAGUID its browser reports (a small table in
     `passkeys.rs`), its sync from the backup flag, and devices from the User-Agent
     (`device.rs`).
+- **An id from outside** (a URL's, or one a model names in a tool call) is checked once, and the
+  code past the check holds a value only the check makes (`plans/ownership-by-type.md`). A chat
+  route takes a `Mine` (`chat/owned.rs`), the account's chat or a 404 "no such session", the same
+  for one that doesn't exist, and every `Chat` method a route calls takes it, not an id. The
+  history tools take an `agents::Readable` and a brief an `agents::Hire`. A test reads the routes
+  under `/sessions/{id}` from the source and checks each answers another account with that 404.
+  Inside, the engine's ids stay plain: they came from the turn, never from a request.
 - **The served UI** gets a strict Content-Security-Policy. The hashes of React Router's inline
   scripts are computed from `index.html` at startup.
 - **Files attached to chats** come from the same origin as the UI

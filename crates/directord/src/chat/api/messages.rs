@@ -7,12 +7,12 @@ use director_machine::Outcome;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::auth::UserId;
 use crate::chat::calls::tool_calls::{denied, on_harness};
 use crate::chat::engine::turn::Allowed;
 use crate::chat::engine::turn_call::callable;
 use crate::chat::engine::turns::Start;
 use crate::chat::error::{SessionError, check_text, no_such_message};
+use crate::chat::owned::Mine;
 use crate::chat::{Chat, DENIED_BY_USER};
 use crate::chat_store::{self, ChatEntry, TurnKind};
 use crate::compaction;
@@ -126,7 +126,7 @@ impl Chat {
     #[cfg(test)]
     pub async fn send(
         self: &Arc<Self>,
-        user: UserId,
+        user: crate::auth::UserId,
         id: i64,
         text: String,
         version_of: Option<i64>,
@@ -137,7 +137,8 @@ impl Chat {
             files: Vec::new(),
             keep: Vec::new(),
         };
-        self.send_message(user, id, message).await
+        self.send_message(self.owned(user, id).await?, message)
+            .await
     }
 
     /// Stores the user's message in the session, with its files (`attach`: checked and put in the
@@ -150,8 +151,7 @@ impl Chat {
     /// since it forks what a running turn works on.
     pub async fn send_message(
         self: &Arc<Self>,
-        user: UserId,
-        id: i64,
+        mine: Mine,
         message: Outgoing,
     ) -> Result<SendReply, SessionError> {
         let Outgoing {
@@ -160,7 +160,8 @@ impl Chat {
             files,
             keep,
         } = message;
-        let session = self.owned(user, id).await?;
+        let id = mine.id();
+        let session = mine.into_session();
         check_text(&text, !files.is_empty() || !keep.is_empty())?;
         if version_of.is_some() {
             on_harness(&session.provider, "editing or retrying an earlier message")?;
@@ -357,13 +358,8 @@ impl Chat {
 
     /// File `file` of session `id` and its bytes (`GET /api/sessions/:id/files/:file`).
     /// `NoSuchFile` when it isn't that session's; `FileStore` when its bytes can't be read.
-    pub async fn file(
-        &self,
-        user: UserId,
-        id: i64,
-        file: i64,
-    ) -> Result<(FileInfo, Arc<[u8]>), SessionError> {
-        self.owned(user, id).await?;
+    pub async fn file(&self, mine: Mine, file: i64) -> Result<(FileInfo, Arc<[u8]>), SessionError> {
+        let id = mine.id();
         let found = self
             .db
             .call(move |conn| chat_store::file(conn, id, file))
@@ -384,8 +380,8 @@ impl Chat {
 
     /// Takes queued message `queued` back before its turn stores it; `NotQueued` when it is no
     /// longer queued.
-    pub async fn unqueue(&self, user: UserId, id: i64, queued: i64) -> Result<(), SessionError> {
-        self.owned(user, id).await?;
+    pub async fn unqueue(&self, mine: Mine, queued: i64) -> Result<(), SessionError> {
+        let id = mine.id();
         let removed = self
             .db
             .call(move |conn| {
@@ -411,11 +407,11 @@ impl Chat {
     /// one counts.
     pub async fn decide(
         self: &Arc<Self>,
-        user: UserId,
-        id: i64,
+        mine: Mine,
         decision: Decision,
     ) -> Result<(), SessionError> {
-        let session = self.owned(user, id).await?;
+        let id = mine.id();
+        let session = mine.into_session();
         let call_id = decision.call_id;
         if session.awaiting_approval.as_deref() != Some(call_id.as_str()) {
             return Err(SessionError::NotWaiting);
@@ -501,11 +497,11 @@ impl Chat {
     /// such denial on the branch on screen, or Run anyway was already chosen on it.
     pub async fn run_anyway(
         self: &Arc<Self>,
-        user: UserId,
-        id: i64,
+        mine: Mine,
         call_id: String,
     ) -> Result<ChatEntry, SessionError> {
-        let session = self.owned(user, id).await?;
+        let id = mine.id();
+        let session = mine.into_session();
         self.check_ready(id, &session.provider).await?;
         let reservation = self.reserve(id)?;
         let (context, read) = self.message_context(id).await?;
@@ -539,11 +535,11 @@ impl Chat {
     /// waits for a decision; an interrupted turn is repaired first, as `send` does.
     pub async fn compact(
         self: &Arc<Self>,
-        user: UserId,
-        id: i64,
+        mine: Mine,
         focus: Option<String>,
     ) -> Result<(), SessionError> {
-        let session = self.owned(user, id).await?;
+        let id = mine.id();
+        let session = mine.into_session();
         on_harness(&session.provider, "compacting by hand: it compacts itself")?;
         let focus = focus.filter(|focus| !focus.trim().is_empty());
         if focus
@@ -580,12 +576,11 @@ impl Chat {
     /// tool call waits for a decision: either belongs to the branch on screen.
     pub async fn show_branch(
         self: &Arc<Self>,
-        user: UserId,
-        id: i64,
+        mine: Mine,
         entry: i64,
     ) -> Result<SessionState, SessionError> {
-        let session = self.owned(user, id).await?;
-        on_harness(&session.provider, "another branch")?;
+        let (user, id) = (mine.user(), mine.id());
+        on_harness(&mine.provider, "another branch")?;
         let held = self.reserve(id)?;
         let shown = self
             .db
@@ -609,7 +604,7 @@ impl Chat {
             .await?;
         drop(held);
         shown?;
-        self.state(user, id, chat_store::Page::Newest).await
+        self.state(mine, chat_store::Page::Newest).await
     }
 }
 
@@ -622,6 +617,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::auth::UserId;
     use crate::chat::engine::turns::TurnState;
     use crate::chat::test_support::{
         Harness, SEARCH, SESSION, app, app_as, assert_valid, awaiting, call, calls_reply,
@@ -899,12 +895,12 @@ mod tests {
             .unwrap();
         h.streamed(SESSION, "Wor").await;
         queue(&h, "later").await;
-        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.chat.stop(h.mine(SESSION).await).await.unwrap();
         h.ended(SESSION).await;
 
         let state = h
             .chat
-            .state(h.user, SESSION, chat_store::Page::Newest)
+            .state(h.mine(SESSION).await, chat_store::Page::Newest)
             .await
             .unwrap();
         let queued: Vec<&str> = state.queued.iter().map(|m| m.text.as_str()).collect();
@@ -920,7 +916,7 @@ mod tests {
         assert_eq!(users, ["first", "later", "next"]);
         let state = h
             .chat
-            .state(h.user, SESSION, chat_store::Page::Newest)
+            .state(h.mine(SESSION).await, chat_store::Page::Newest)
             .await
             .unwrap();
         assert!(state.queued.is_empty());
@@ -962,7 +958,7 @@ mod tests {
         );
         let state = h
             .chat
-            .state(h.user, SESSION, chat_store::Page::Newest)
+            .state(h.mine(SESSION).await, chat_store::Page::Newest)
             .await
             .unwrap();
         let queued: Vec<&str> = state.queued.iter().map(|m| m.text.as_str()).collect();
@@ -982,7 +978,7 @@ mod tests {
         );
         let state = h
             .chat
-            .state(h.user, SESSION, chat_store::Page::Newest)
+            .state(h.mine(SESSION).await, chat_store::Page::Newest)
             .await
             .unwrap();
         assert!(state.queued.is_empty());
@@ -1003,7 +999,7 @@ mod tests {
         let h = harness(g.replies).await;
         h.say("first").await;
         h.say("second").await;
-        h.chat.compact(h.user, SESSION, None).await.unwrap();
+        h.chat.compact(h.mine(SESSION).await, None).await.unwrap();
         g.arrived.wait(2).await;
 
         let sent = h.chat.send(h.user, SESSION, "meanwhile".into(), None).await;
@@ -1020,7 +1016,7 @@ mod tests {
         h.chat.wait_for_turn(SESSION).await;
         let state = h
             .chat
-            .state(h.user, SESSION, chat_store::Page::Newest)
+            .state(h.mine(SESSION).await, chat_store::Page::Newest)
             .await
             .unwrap();
         assert!(state.queued.is_empty());
@@ -1086,7 +1082,7 @@ mod tests {
             call_id: "a".into(),
             allow: true,
         };
-        h.chat.decide(h.user, SESSION, allow).await.unwrap();
+        h.chat.decide(h.mine(SESSION).await, allow).await.unwrap();
         g.arrived.wait(3).await;
         queued(SESSION, "and say so").await;
         g.gates[3].notify_one();
@@ -1319,7 +1315,7 @@ mod tests {
         assert_eq!(h.request_messages(1).len(), 2);
 
         // The old branch's call was answered, the way a new message answers it.
-        let old = h.chat.show_branch(h.user, SESSION, 1).await.unwrap();
+        let old = h.chat.show_branch(h.mine(SESSION).await, 1).await.unwrap();
         assert_eq!(
             results(&old.entries),
             [(
@@ -1507,7 +1503,7 @@ mod tests {
             allow: true,
         };
         assert!(matches!(
-            h.chat.decide(h.user, SESSION, again).await,
+            h.chat.decide(h.mine(SESSION).await, again).await,
             Err(SessionError::NotWaiting)
         ));
     }
@@ -2151,7 +2147,7 @@ mod tests {
             shown.contains("[image/png, 16 bytes]") && !shown.contains(&png),
             "{shown}"
         );
-        let export = h.chat.export(h.user, SESSION).await.unwrap();
+        let export = h.chat.export(h.mine(SESSION).await).await.unwrap();
         assert!(export.contains("\"files\":[{\"id\":"), "{export}");
 
         // The image is served inline, the table as a download, each sandboxed.
@@ -2442,8 +2438,11 @@ mod tests {
             }],
             keep: Vec::new(),
         };
-        let SendReply::Queued { message } =
-            h.chat.send_message(h.user, SESSION, message).await.unwrap()
+        let SendReply::Queued { message } = h
+            .chat
+            .send_message(h.mine(SESSION).await, message)
+            .await
+            .unwrap()
         else {
             panic!("expected it queued");
         };

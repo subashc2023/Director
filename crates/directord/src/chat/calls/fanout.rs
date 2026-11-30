@@ -612,7 +612,7 @@ mod tests {
         g.gates[0].notify_one();
         // Time for the released reply to land; the others hold until they are cut.
         tokio::time::sleep(Duration::from_millis(500)).await;
-        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.chat.stop(h.mine(SESSION).await).await.unwrap();
         h.ended(SESSION).await;
 
         let got = results(&h.transcript().await);

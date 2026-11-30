@@ -22,6 +22,7 @@ use super::team::{TeamStreamQuery, get_team};
 use crate::agents;
 use crate::auth::UserId;
 use crate::chat::error::SessionError;
+use crate::chat::owned::Mine;
 use crate::chat::{Chat, EVENTS_KEEPALIVE, EVENTS_LIFETIME};
 use crate::chat_store::{ChatEntry, Page};
 use crate::files;
@@ -99,8 +100,7 @@ async fn prompt_view(
 /// (at once without a running turn). `Last-Event-ID` takes precedence over `after`.
 async fn events(
     State(chat): State<Arc<Chat>>,
-    Extension(user): Extension<UserId>,
-    Path(id): Path<i64>,
+    mine: Mine,
     Query(query): Query<After>,
     headers: HeaderMap,
 ) -> Result<Response, SessionError> {
@@ -114,7 +114,7 @@ async fn events(
         ),
         None => None,
     };
-    let follow = chat.follow(user, id, resumed.or(query.after)).await?;
+    let follow = chat.follow(mine, resumed.or(query.after)).await?;
     let events = stream::unfold(follow, |mut follow| async move {
         let events = follow.next().await?;
         Some((
@@ -189,11 +189,10 @@ async fn sessions_events(
 /// `renew` ends it (`renewing`). 404 for another account's session.
 async fn team_events(
     State(chat): State<Arc<Chat>>,
-    Extension(user): Extension<UserId>,
-    Path(id): Path<i64>,
+    mine: Mine,
     Query(query): Query<TeamStreamQuery>,
 ) -> Result<Response, SessionError> {
-    let follow = chat.follow_team(user, id, query.window).await?;
+    let follow = chat.follow_team(mine, query.window).await?;
     let events = stream::unfold(follow, |mut follow| async move {
         let event = follow.next().await?;
         Some((Ok::<_, Infallible>(event), follow))
@@ -230,8 +229,7 @@ struct Paging {
 /// 400 for both.
 async fn show(
     State(chat): State<Arc<Chat>>,
-    Extension(user): Extension<UserId>,
-    Path(id): Path<i64>,
+    mine: Mine,
     Query(query): Query<Paging>,
 ) -> Result<Json<SessionState>, SessionError> {
     let page = match (query.after, query.before) {
@@ -244,26 +242,24 @@ async fn show(
             ));
         }
     };
-    Ok(Json(chat.state(user, id, page).await?))
+    Ok(Json(chat.state(mine, page).await?))
 }
 
 async fn update(
     State(chat): State<Arc<Chat>>,
-    Extension(user): Extension<UserId>,
-    Path(id): Path<i64>,
+    mine: Mine,
     Json(input): Json<SessionUpdate>,
 ) -> Result<Json<Session>, SessionError> {
-    Ok(Json(chat.update(user, id, input).await?))
+    Ok(Json(chat.update(mine, input).await?))
 }
 
 /// 204 once the chat and its hires are gone (`Chat::delete`); 400 for a hire, 409 while its tree
 /// is still stopping.
 async fn delete_session(
     State(chat): State<Arc<Chat>>,
-    Extension(user): Extension<UserId>,
-    Path(id): Path<i64>,
+    mine: Mine,
 ) -> Result<StatusCode, SessionError> {
-    chat.delete(user, id).await?;
+    chat.delete(mine).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -271,8 +267,7 @@ async fn delete_session(
 /// message queued for it. JSON only, like `create`.
 async fn send(
     State(chat): State<Arc<Chat>>,
-    Extension(user): Extension<UserId>,
-    Path(id): Path<i64>,
+    mine: Mine,
     Json(input): Json<NewChatMessage>,
 ) -> Result<(StatusCode, Json<SendReply>), SessionError> {
     let message = Outgoing {
@@ -281,7 +276,7 @@ async fn send(
         files: input.files,
         keep: input.keep,
     };
-    let reply = chat.send_message(user, id, message).await?;
+    let reply = chat.send_message(mine, message).await?;
     Ok((StatusCode::ACCEPTED, Json(reply)))
 }
 
@@ -291,10 +286,10 @@ async fn send(
 /// that chat's, or a chat that isn't the account's.
 async fn file(
     State(chat): State<Arc<Chat>>,
-    Extension(user): Extension<UserId>,
-    Path((id, file)): Path<(i64, i64)>,
+    mine: Mine,
+    Path((_, file)): Path<(i64, i64)>,
 ) -> Result<Response, SessionError> {
-    let (info, bytes) = chat.file(user, id, file).await?;
+    let (info, bytes) = chat.file(mine, file).await?;
     let disposition = match info.kind.is_image() {
         true => "inline",
         false => "attachment",
@@ -322,19 +317,15 @@ async fn file(
 /// The exact body of the session's next model call; 503 without the key it needs.
 async fn next_request(
     State(chat): State<Arc<Chat>>,
-    Extension(user): Extension<UserId>,
-    Path(id): Path<i64>,
+    mine: Mine,
 ) -> Result<Json<NextRequest>, SessionError> {
-    Ok(Json(chat.next_request(user, id).await?))
+    Ok(Json(chat.next_request(mine).await?))
 }
 
 /// The session as a JSON Lines download (`Chat::export`).
-async fn export(
-    State(chat): State<Arc<Chat>>,
-    Extension(user): Extension<UserId>,
-    Path(id): Path<i64>,
-) -> Result<Response, SessionError> {
-    let lines = chat.export(user, id).await?;
+async fn export(State(chat): State<Arc<Chat>>, mine: Mine) -> Result<Response, SessionError> {
+    let id = mine.id();
+    let lines = chat.export(mine).await?;
     let headers = [
         (header::CONTENT_TYPE, "application/x-ndjson".to_owned()),
         (
@@ -378,30 +369,29 @@ async fn my_storage(
 /// job that isn't running in that chat.
 async fn stop_job(
     State(chat): State<Arc<Chat>>,
-    Extension(user): Extension<UserId>,
-    Path((id, job)): Path<(i64, i64)>,
+    mine: Mine,
+    Path((_, job)): Path<(i64, i64)>,
 ) -> Result<StatusCode, SessionError> {
-    chat.stop_job_for(user, id, job).await?;
+    chat.stop_job_for(mine, job).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// 204 once the session has no timer, whether or not it had one.
 async fn cancel_timer(
     State(chat): State<Arc<Chat>>,
-    Extension(user): Extension<UserId>,
-    Path(id): Path<i64>,
+    mine: Mine,
 ) -> Result<StatusCode, SessionError> {
-    chat.cancel_timer(user, id).await?;
+    chat.cancel_timer(mine).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// 204 once queued message `queued` is taken back; 404 when its turn already took it.
 async fn unqueue(
     State(chat): State<Arc<Chat>>,
-    Extension(user): Extension<UserId>,
-    Path((id, queued)): Path<(i64, i64)>,
+    mine: Mine,
+    Path((_, queued)): Path<(i64, i64)>,
 ) -> Result<StatusCode, SessionError> {
-    chat.unqueue(user, id, queued).await?;
+    chat.unqueue(mine, queued).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -409,23 +399,21 @@ async fn unqueue(
 /// or a tool call waits for a decision; 400 for an entry that isn't a user message here.
 async fn branch(
     State(chat): State<Arc<Chat>>,
-    Extension(user): Extension<UserId>,
-    Path(id): Path<i64>,
+    mine: Mine,
     Json(input): Json<ShowBranch>,
 ) -> Result<Json<SessionState>, SessionError> {
-    Ok(Json(chat.show_branch(user, id, input.entry_id).await?))
+    Ok(Json(chat.show_branch(mine, input.entry_id).await?))
 }
 
 /// 202 when the call was allowed and the turn runs on, 204 when it was denied. JSON only, like
 /// `send`: an allow spends money.
 async fn decide(
     State(chat): State<Arc<Chat>>,
-    Extension(user): Extension<UserId>,
-    Path(id): Path<i64>,
+    mine: Mine,
     Json(input): Json<Decision>,
 ) -> Result<StatusCode, SessionError> {
     let allow = input.allow;
-    chat.decide(user, id, input).await?;
+    chat.decide(mine, input).await?;
     Ok(if allow {
         StatusCode::ACCEPTED
     } else {
@@ -437,11 +425,10 @@ async fn decide(
 /// JSON only, like `send`. 400 when the call has no denial to run anyway on the branch on screen.
 async fn run_anyway(
     State(chat): State<Arc<Chat>>,
-    Extension(user): Extension<UserId>,
-    Path(id): Path<i64>,
+    mine: Mine,
     Json(input): Json<RunAnyway>,
 ) -> Result<(StatusCode, Json<ChatEntry>), SessionError> {
-    let entry = chat.run_anyway(user, id, input.call_id).await?;
+    let entry = chat.run_anyway(mine, input.call_id).await?;
     Ok((StatusCode::ACCEPTED, Json(entry)))
 }
 
@@ -449,11 +436,10 @@ async fn run_anyway(
 /// decision. JSON only, like `send`: it spends money.
 async fn compact(
     State(chat): State<Arc<Chat>>,
-    Extension(user): Extension<UserId>,
-    Path(id): Path<i64>,
+    mine: Mine,
     Json(input): Json<CompactRequest>,
 ) -> Result<StatusCode, SessionError> {
-    chat.compact(user, id, input.focus).await?;
+    chat.compact(mine, input.focus).await?;
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -463,20 +449,18 @@ struct StopRequest {}
 
 async fn stop(
     State(chat): State<Arc<Chat>>,
-    Extension(user): Extension<UserId>,
-    Path(id): Path<i64>,
+    mine: Mine,
     Json(_): Json<StopRequest>,
 ) -> Result<StatusCode, SessionError> {
-    chat.stop(user, id).await?;
+    chat.stop(mine).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn context(
     State(chat): State<Arc<Chat>>,
-    Extension(user): Extension<UserId>,
-    Path(id): Path<i64>,
+    mine: Mine,
 ) -> Result<Json<SessionContext>, SessionError> {
-    Ok(Json(chat.context(user, id).await?))
+    Ok(Json(chat.context(mine).await?))
 }
 
 /// What a draft shows before its first message creates the session.
@@ -527,6 +511,36 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 
+    /// Each method and path of `routes()` under `/sessions/{id}`, read from this file's source,
+    /// with its handler: a route added later is in `another_users_session_is_404_everywhere…`
+    /// without anyone listing it.
+    fn session_routes() -> Vec<(Method, String, &'static str)> {
+        let source = include_str!("routes.rs");
+        let start = source.find("pub fn routes()").unwrap();
+        let routes = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        let mut found = Vec::new();
+        for block in routes.split(".route(").skip(1) {
+            let path = block.split('"').nth(1).unwrap();
+            if !path.starts_with("/sessions/{id}") {
+                continue;
+            }
+            for (name, method) in [
+                ("get(", Method::GET),
+                ("post(", Method::POST),
+                ("patch(", Method::PATCH),
+                ("put(", Method::PUT),
+                ("delete(", Method::DELETE),
+            ] {
+                for (at, _) in block.match_indices(name) {
+                    let rest = &block[at + name.len()..];
+                    let handler = &rest[..rest.find([')', '.']).unwrap()];
+                    found.push((method.clone(), path.to_owned(), handler));
+                }
+            }
+        }
+        found
+    }
+
     #[tokio::test]
     async fn another_users_session_is_404_everywhere_and_nothing_happens() {
         let h = harness(vec![text_reply("never sent")]).await;
@@ -535,25 +549,41 @@ mod tests {
                 .await
                 .unwrap();
         let theirs = app_as(&h, bob);
-        let uri = format!("/sessions/{SESSION}");
+        // A body each handler would take from the owner, so a 404 isn't a 400 or a 422.
+        let body = |handler: &str| match handler {
+            "update" => json!({ "model": "a/b" }),
+            "send" => json!({ "text": "hello" }),
+            "branch" => json!({ "entry_id": 1 }),
+            "decide" => json!({ "call_id": "c", "allow": true }),
+            "run_anyway" => json!({ "call_id": "c" }),
+            _ => json!({}),
+        };
 
-        for (method, path, body) in [
-            (Method::GET, uri.clone(), None),
-            (Method::PATCH, uri.clone(), Some(json!({ "model": "a/b" }))),
-            (
-                Method::POST,
-                messages_uri(SESSION),
-                Some(json!({ "text": "hello" })),
-            ),
-            (Method::POST, format!("{uri}/stop"), Some(json!({}))),
-            (Method::GET, format!("{uri}/context"), None),
-            (Method::GET, format!("{uri}/events"), None),
-            // A session that doesn't exist at all answers the same way.
-            (Method::GET, "/sessions/999".to_owned(), None),
-        ] {
-            let (status, body) = call(&theirs, method.clone(), &path, body).await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
-            assert_eq!(body["error"], "no such session");
+        let routes = session_routes();
+        assert!(routes.len() >= 19, "{routes:?}");
+        for (method, path, handler) in routes {
+            let body = match method {
+                Method::GET | Method::DELETE => None,
+                _ => Some(body(handler)),
+            };
+            for session in [SESSION, 999] {
+                // The chat's id, and 1 for any other part (a file, a job, a queued message).
+                let uri = path
+                    .split('/')
+                    .map(|part| match part {
+                        "{id}" => session.to_string(),
+                        _ if part.starts_with('{') => "1".to_owned(),
+                        _ => part.to_owned(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let (status, reply) = call(&theirs, method.clone(), &uri, body.clone()).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{handler}: {method} {uri}");
+                assert_eq!(
+                    reply["error"], "no such session",
+                    "{handler}: {method} {uri}"
+                );
+            }
         }
         let (status, listed) = call(&theirs, Method::GET, "/sessions", None).await;
         assert_eq!((status, listed), (StatusCode::OK, json!([])));
@@ -561,6 +591,7 @@ mod tests {
         // Nothing started, stored or changed for the owner either.
         assert!(h.fake.seen().is_empty());
         assert!(h.transcript().await.is_empty());
+        let uri = format!("/sessions/{SESSION}");
         let (_, mine) = call(&app(&h), Method::GET, &uri, None).await;
         assert_eq!(mine["session"]["model"], "vendor/model");
         let (_, listed) = call(&app(&h), Method::GET, "/sessions", None).await;

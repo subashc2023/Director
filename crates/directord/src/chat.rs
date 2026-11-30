@@ -23,8 +23,9 @@
 //! one running turn. At most `MAX_TEAM_TURNS` turns of one team run at once, of which at most
 //! `MAX_AGENT_TURNS` are agents', and the server's limit across all teams; a turn beyond them
 //! waits for a slot (`Slots`). That bounds what many open tabs can spend, one team can't take
-//! every slot, and agents can't take the user's last. Ownership is checked here, once per
-//! request: a session that is someone else's is `NotFound`, the same as a missing one.
+//! every slot, and agents can't take the user's last. Ownership is checked once per
+//! request, by the `Mine` a route takes (`owned.rs`): a session that is someone else's is
+//! `NotFound`, the same as a missing one.
 //!
 //! The code is in three areas, each a folder (plans/chat-split.md): `engine` is how a turn runs,
 //! `calls` is what a tool call does, and `api` is what a request does. `Chat`, the limits below,
@@ -40,14 +41,13 @@ use std::time::Duration;
 use tokio::sync::{Notify, broadcast, watch};
 
 use crate::arena::{self, Arena};
-use crate::auth::UserId;
 use crate::db::Db;
 use crate::files::FileStore;
 use crate::inference::Inference;
 use crate::machines::Machines;
 use crate::poison::exit_on_poison;
 use crate::sentinel::Sentinel;
-use crate::sessions::{self, Session};
+
 use crate::storage;
 use crate::web::Web;
 
@@ -55,6 +55,7 @@ mod api;
 mod calls;
 mod engine;
 mod error;
+mod owned;
 #[cfg(test)]
 mod test_support;
 pub use self::api::routes::routes;
@@ -293,14 +294,6 @@ impl Chat {
     /// Tells the session list streams that a session's `running` or `paused` may have changed.
     fn list_changed(&self) {
         self.list_changed.send_replace(());
-    }
-
-    /// `user`'s session `id`, or `NotFound`.
-    async fn owned(&self, user: UserId, id: i64) -> Result<Session, SessionError> {
-        self.db
-            .call(move |conn| sessions::get(conn, user, id))
-            .await?
-            .ok_or(SessionError::NotFound)
     }
 }
 

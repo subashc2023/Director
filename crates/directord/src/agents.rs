@@ -800,35 +800,82 @@ fn lay_out(found: Vec<Found>, top: Option<i64>, top_level: u32) -> Board {
     board
 }
 
-/// Whether session `reader` may read agent `agent`'s conversation (`history_search`,
-/// `history_read`): a chat with the Director (`director`), any agent its account hired, in any of
-/// its chats; any other agent, one below it. Never another account's, nor a chat with the
-/// Director, which shares nothing with another but notes, settings and the wiki.
-pub fn readable(
-    conn: &Connection,
-    reader: i64,
-    director: bool,
-    agent: i64,
-) -> rusqlite::Result<bool> {
-    if director {
-        return conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM chat_sessions a JOIN chat_sessions r ON r.id = ?1
-                            WHERE a.id = ?2 AND a.user_id = r.user_id
-                              AND a.parent_id IS NOT NULL)",
-            params![reader, agent],
-            |row| row.get(0),
-        );
+pub use self::checked::{Hire, Readable, hire, readable};
+
+/// Agent ids a model names in a tool call, as values only their checks make
+/// (`plans/ownership-by-type.md`): the fields are private to this module.
+mod checked {
+    use rusqlite::{Connection, OptionalExtension, params};
+
+    /// An agent session `reader` may read (`readable`).
+    #[derive(Debug, Clone, Copy)]
+    pub struct Readable {
+        id: i64,
     }
-    conn.query_row(
-        "WITH RECURSIVE down(id) AS (
-             SELECT id FROM chat_sessions WHERE parent_id = ?1
-             UNION ALL
-             SELECT c.id FROM chat_sessions c JOIN down ON c.parent_id = down.id
-         )
-         SELECT EXISTS (SELECT 1 FROM down WHERE id = ?2)",
-        params![reader, agent],
-        |row| row.get(0),
-    )
+
+    impl Readable {
+        pub fn id(self) -> i64 {
+            self.id
+        }
+    }
+
+    /// An agent session `hirer` hired itself (`hire`).
+    #[derive(Debug, Clone, Copy)]
+    pub struct Hire {
+        id: i64,
+    }
+
+    impl Hire {
+        pub fn id(self) -> i64 {
+            self.id
+        }
+    }
+
+    /// Agent `agent`, if session `reader` may read its conversation (`history_search`,
+    /// `history_read`): a chat with the Director (`director`), any agent its account hired, in
+    /// any of its chats; any other agent, one below it. Never another account's, nor a chat with
+    /// the Director, which shares nothing with another but notes, settings and the wiki.
+    pub fn readable(
+        conn: &Connection,
+        reader: i64,
+        director: bool,
+        agent: i64,
+    ) -> rusqlite::Result<Option<Readable>> {
+        let found: bool = if director {
+            conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM chat_sessions a JOIN chat_sessions r ON r.id = ?1
+                                WHERE a.id = ?2 AND a.user_id = r.user_id
+                                  AND a.parent_id IS NOT NULL)",
+                params![reader, agent],
+                |row| row.get(0),
+            )?
+        } else {
+            conn.query_row(
+                "WITH RECURSIVE down(id) AS (
+                     SELECT id FROM chat_sessions WHERE parent_id = ?1
+                     UNION ALL
+                     SELECT c.id FROM chat_sessions c JOIN down ON c.parent_id = down.id
+                 )
+                 SELECT EXISTS (SELECT 1 FROM down WHERE id = ?2)",
+                params![reader, agent],
+                |row| row.get(0),
+            )?
+        };
+        Ok(found.then_some(Readable { id: agent }))
+    }
+
+    /// Agent `agent`, if session `hirer` hired it (`agents_delegate` with an `agent`, and the
+    /// model it moves the hire to).
+    pub fn hire(conn: &Connection, hirer: i64, agent: i64) -> rusqlite::Result<Option<Hire>> {
+        let parent: Option<Option<i64>> = conn
+            .query_row(
+                "SELECT parent_id FROM chat_sessions WHERE id = ?1 AND role IS NOT NULL",
+                [agent],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok((parent == Some(Some(hirer))).then_some(Hire { id: agent }))
+    }
 }
 
 /// The first paragraph of the answer in agent `id`'s newest report to `hirer`, else the report's
@@ -1351,7 +1398,7 @@ mod tests {
     /// A chat with the Director reads any agent its account hired; a manager, only those below
     /// it; nobody, another account's agent or a chat with the Director.
     #[tokio::test]
-    async fn who_may_read_whose_history() {
+    async fn who_may_read_whose_history_and_who_hired_whom() {
         let db = crate::db::Db::open_in_memory().unwrap();
         let seen = db
             .call(|conn| {
@@ -1379,7 +1426,25 @@ mod tests {
                     (2, false, 2),
                     (3, false, 2),
                 ] {
-                    seen.push(readable(conn, reader, director, agent)?);
+                    seen.push(readable(conn, reader, director, agent)?.is_some());
+                }
+                // A hire is one the hirer made itself: not one below it, nor its own chat, nor
+                // another account's.
+                for (hirer, agent, hired) in [
+                    (1, 2, true),
+                    (2, 3, true),
+                    (1, 3, false),
+                    (5, 2, false),
+                    (1, 1, false),
+                    (1, 10, false),
+                    (9, 10, true),
+                ] {
+                    let hire = hire(conn, hirer, agent)?;
+                    assert_eq!(
+                        hire.map(Hire::id),
+                        hired.then_some(agent),
+                        "{hirer} {agent}"
+                    );
                 }
                 Ok(seen)
             })

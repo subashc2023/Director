@@ -5,18 +5,18 @@ use std::time::Duration;
 
 use super::turns::Start;
 use crate::agents;
-use crate::auth::UserId;
 use crate::chat::error::SessionError;
+use crate::chat::owned::Mine;
 use crate::chat::{Chat, TIMER_CHECK};
 use crate::chat_store::{self, TurnKind};
 use crate::sessions::{self, Paused};
 use crate::timers;
 
 impl Chat {
-    /// Cancels the timer of `user`'s session `id`, the timer line's ×. A hire that waited on it
+    /// Cancels the timer of chat `mine`, the timer line's ×. A hire that waited on it
     /// with no turn running reports its last turn now (`settle`), which wakes its hirer.
-    pub async fn cancel_timer(self: &Arc<Self>, user: UserId, id: i64) -> Result<(), SessionError> {
-        self.owned(user, id).await?;
+    pub async fn cancel_timer(self: &Arc<Self>, mine: Mine) -> Result<(), SessionError> {
+        let id = mine.id();
         let cancelled = self.db.call(move |conn| timers::cancel(conn, id)).await?;
         if cancelled {
             self.settle(id).await?;
@@ -285,7 +285,7 @@ mod tests {
             call_id: "a".into(),
             allow: false,
         };
-        h.chat.decide(h.user, worker, deny).await.unwrap();
+        h.chat.decide(h.mine(worker).await, deny).await.unwrap();
         until(&h, SESSION, &["user", "assistant"]).await;
         h.chat.wait_idle().await;
         let worked = h.transcript_of(worker).await;
@@ -431,7 +431,7 @@ mod tests {
         brief_by_hand(&h, worker, SESSION).await;
         h.streamed(worker, "Hel").await;
 
-        h.chat.stop(h.user, worker).await.unwrap();
+        h.chat.stop(h.mine(worker).await).await.unwrap();
         h.ended(worker).await;
         h.chat.wait_idle().await;
         assert_eq!(paused_of(&h, worker).await, Some(Paused::Stopped));
@@ -752,7 +752,7 @@ mod tests {
         h.say("something else meanwhile").await;
         assert_eq!(timer_of(&h, SESSION).await, timer);
 
-        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.chat.stop(h.mine(SESSION).await).await.unwrap();
         assert_eq!(timer_of(&h, SESSION).await, None);
     }
 
@@ -945,7 +945,7 @@ mod tests {
         assert!(timer_of(&h, worker).await.is_some());
         assert!(queued_of(&h, SESSION).await.is_empty());
 
-        h.chat.stop(h.user, worker).await.unwrap();
+        h.chat.stop(h.mine(worker).await).await.unwrap();
         h.chat.wait_idle().await;
         assert_eq!(timer_of(&h, worker).await, None);
         let report = format!("Report from worker #{worker} (hired):\n\nWaiting for CI.");

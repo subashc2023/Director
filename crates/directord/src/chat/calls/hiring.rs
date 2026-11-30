@@ -421,9 +421,18 @@ impl Chat {
                 "budget_usd is more than your own budget of ${own}"
             )));
         }
+        let not_yours =
+            move || format!("agent {id} isn't one you hired; agents_overview lists yours");
+        let Some(hire) = self
+            .db
+            .call(move |conn| agents::hire(conn, session, id))
+            .await?
+        else {
+            return Ok(Err(not_yours()));
+        };
         let switched = match model.is_some() || tier.is_some() {
             true => match self
-                .switch_model(session, settings, id, (model, tier))
+                .switch_model(session, settings, hire, (model, tier))
                 .await?
             {
                 Ok(now_on) => Some(now_on),
@@ -437,16 +446,14 @@ impl Chat {
             .db
             .call(move |conn| {
                 let tx = conn.transaction()?;
-                let not_yours =
-                    || format!("agent {id} isn't one you hired; agents_overview lists yours");
-                let (Some((agent, Some(parent))), Some((hirer, _))) =
-                    (agents::agent(&tx, id)?, agents::agent(&tx, session)?)
-                else {
+                // Again, in the transaction that changes it: the hire may be gone meanwhile.
+                let (Some(_), Some((agent, _)), Some((hirer, _))) = (
+                    agents::hire(&tx, session, hire.id())?,
+                    agents::agent(&tx, hire.id())?,
+                    agents::agent(&tx, session)?,
+                ) else {
                     return Ok(Err(not_yours()));
                 };
-                if parent != session {
-                    return Ok(Err(not_yours()));
-                }
                 // Stop's pause can come while this call runs: the brief would undo it.
                 if sessions::paused(&tx, session)?.is_some() {
                     return Ok(Err(PAUSED_MEANWHILE.to_owned()));
@@ -510,32 +517,24 @@ impl Chat {
         self: &Arc<Self>,
         session: i64,
         settings: &sessions::Settings,
-        id: i64,
+        hire: agents::Hire,
         (model, tier): (Option<tools::ModelChoice>, Option<Tier>),
     ) -> rusqlite::Result<Result<String, String>> {
+        let id = hire.id();
         let (Some(user), Some(team)) = (settings.user, settings.team) else {
             return Ok(Err(format!("not run: {NOT_IN_TEAM}")));
         };
         let (target, tiers) = self
             .db
             .call(move |conn| {
-                let yours =
-                    matches!(agents::agent(conn, id)?, Some((_, Some(hirer))) if hirer == session);
-                let target = match yours {
-                    true => Some((
-                        sessions::settings(conn, id)?.machine,
-                        sessions::paused(conn, session)?.is_some(),
-                    )),
-                    false => None,
-                };
+                let target = (
+                    sessions::settings(conn, id)?.machine,
+                    sessions::paused(conn, session)?.is_some(),
+                );
                 Ok((target, tiers::load(conn, user)?))
             })
             .await?;
-        let Some((agent_machine, hirer_paused)) = target else {
-            return Ok(Err(format!(
-                "agent {id} isn't one you hired; agents_overview lists yours"
-            )));
-        };
+        let (agent_machine, hirer_paused) = target;
         if hirer_paused {
             return Ok(Err(PAUSED_MEANWHILE.to_owned()));
         }
@@ -594,7 +593,11 @@ impl Chat {
             model_machine_id: model_machine.map(|machine| Some(machine.id)),
             ..Default::default()
         };
-        match self.update(user, id, update).await {
+        let hire = match self.owned(user, id).await {
+            Ok(hire) => hire,
+            Err(err) => return told(err).map(Err),
+        };
+        match self.update(hire, update).await {
             Ok(_) => Ok(Ok(format!("{provider} {model}{place}"))),
             Err(err) => told(err).map(Err),
         }
@@ -1672,7 +1675,7 @@ mod tests {
             call_id: "a".into(),
             allow: true,
         };
-        h.chat.decide(h.user, worker, allow).await.unwrap();
+        h.chat.decide(h.mine(worker).await, allow).await.unwrap();
         until(
             &h,
             SESSION,
@@ -2527,7 +2530,7 @@ mod tests {
         // The session says which type, for the Config tab.
         let shown = h
             .chat
-            .state(h.user, tester, chat_store::Page::Newest)
+            .state(h.mine(tester).await, chat_store::Page::Newest)
             .await
             .unwrap()
             .session;
@@ -2668,7 +2671,10 @@ mod tests {
             call_id: "s1".into(),
             allow: true,
         };
-        h.chat.decide(h.user, committer, decision).await.unwrap();
+        h.chat
+            .decide(h.mine(committer).await, decision)
+            .await
+            .unwrap();
         h.chat.wait_idle().await;
 
         assert_eq!(git(&["log", "-1", "--format=%s"]), "Add notes\n");

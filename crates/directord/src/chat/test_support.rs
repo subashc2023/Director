@@ -17,6 +17,7 @@ use crate::budget::AgentBudget;
 use crate::chat::api::messages::{Decision, SendReply};
 use crate::chat::api::routes::routes;
 use crate::chat::engine::turns::TurnState;
+use crate::chat::owned::Mine;
 use crate::chat::{Chat, DEFAULT_MAX_TURNS, TURN_LIMITS, TurnLimits};
 use crate::chat_completions::fake::{FakeEndpoint, Reply};
 use crate::chat_completions::{CallOptions, FinishReason, ToolCall};
@@ -292,6 +293,11 @@ impl Harness {
         tokio::time::timeout(Duration::from_secs(5), self.chat.wait_for_turn(session))
             .await
             .expect("the turn ends without waiting for its reply");
+    }
+
+    /// The user's chat `session`, checked as a route checks it.
+    pub(super) async fn mine(&self, session: i64) -> Mine {
+        self.chat.owned(self.user, session).await.unwrap()
     }
 
     pub(super) async fn transcript(&self) -> Vec<ChatEntry> {
@@ -808,7 +814,7 @@ pub(super) async fn decide_call(h: &Harness, call_id: &str, allow: bool) {
         allow,
     };
     h.chat
-        .decide(h.user, SESSION, decision)
+        .decide(h.mine(SESSION).await, decision)
         .await
         .expect("decision accepted");
     h.chat.wait_for_turn(SESSION).await;
@@ -1004,7 +1010,7 @@ pub(super) async fn set_director_tools(h: &Harness, hidden: &'static str, polici
 }
 
 pub(super) async fn agent_budget(h: &Harness, session: i64) -> Option<AgentBudget> {
-    h.chat.context(h.user, session).await.unwrap().agent
+    h.chat.context(h.mine(session).await).await.unwrap().agent
 }
 
 /// Hires an agent of `role` below `parent`, with a budget of `budget` nanodollars and a reply

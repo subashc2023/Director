@@ -176,7 +176,7 @@ dropped if the test passes:
   equivalent on macOS.
 - **Authorization by convention.** Store functions take bare ids, so a handler that forgets
   `Chat::owned` would leak. None does today; a type that only `owned` can make is a refactor of
-  its own.
+  its own. Planned and built as `plans/ownership-by-type.md`.
 - **The web app's findings** (the transcript jumps to the end while a reply streams,
   `conversation.tsx:137`; a chat past 500 entries can't show the rest). Not security.
 
