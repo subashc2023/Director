@@ -249,4 +249,21 @@ each gap. Not merged, not deployed.
   README tells hot-reload users to put it in `.env`.
 - **Gap 12.** hosting.md's nginx lines show both locations with the header set.
 
-Steps 3 and 4: not started.
+**Step 3, the machine: built** on branch `security-gaps-machine` (2026-11-30), on top of step 2's,
+a commit for each gap (gap 9 in two). Not merged; machines get it with their next Update.
+
+- **Gap 8.** `.kube` and `.azure` joined `PROTECTED_DIRS`; the rest are `PROTECTED_PATHS`. Also:
+  a path is now judged whole, not from the shared folder down, since sharing `.aws` itself made
+  `credentials` in it ordinary. The unit and launch agent paths moved into the library
+  (`service_files`) so `fs_scope` can name them; a unit or agent not yet written is refused too.
+- **Gap 15.** Reading opens with `O_NONBLOCK` and checks what it opened, so a pipe swapped in
+  after a check is caught. `write_file` already went through a temporary file.
+- **Gap 9.** The next answer says how many bytes went unread. `kernel.py` didn't cut anything
+  before: it now sends 8,000 characters from each end and the value's first 4,000, and the
+  machine reads its lines to 1 MB, ending the kernel past that.
+- **Gap 10.** As decided. The window is also checked at each look at the config, and the lock
+  says its end once (`window_ended`), so the stop runs once.
+- **Gap 11.** machines.md, ARCHITECTURE and the README's one line say it. The README didn't make
+  the claim; its line now says whom the lock holds against.
+
+Step 4: not started.
