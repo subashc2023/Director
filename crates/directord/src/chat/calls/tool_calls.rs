@@ -625,9 +625,9 @@ async fn machine_tool(
         Tool::Shell(shell) => Some(sentinel::rule(&shell.command)),
         Tool::Start(start) => Some(sentinel::rule(&start.command)),
         Tool::Python(python) => Some(sentinel::python_rule(&python.code)),
-        // Keys that press no Enter run nothing in a shell; in an editor, they edit, as
-        // `files_edit` can.
-        Tool::Terminal(sent) if terminal::presses_enter(&sent.keys) => {
+        // Keys that run no line (Enter, and the keys that do the same) run nothing in a shell;
+        // in an editor, they edit, as `files_edit` can.
+        Tool::Terminal(sent) if terminal::runs_a_line(&sent.keys) => {
             Some(sentinel::terminal_rule(&sent.keys))
         }
         _ => None,
@@ -1928,6 +1928,33 @@ mod tests {
         .expect("deleting the chat ends its terminal");
     }
 
+    /// C-o runs the line in bash and zsh, so it is reviewed as an Enter is
+    /// (`plans/security-gaps.md`, gap 1). Its keys may recall a line, so the reviewer sees it.
+    #[tokio::test]
+    async fn a_terminal_send_that_runs_a_line_without_enter_is_reviewed() {
+        let keys = json!({ "keys": ["echo ran-with-c-o", "C-o"] }).to_string();
+        let h = harness(vec![
+            calls_reply(&[("o1", "terminal_send", &keys)]),
+            review_reply("deny", "high"),
+            text_reply("I won't"),
+        ])
+        .await;
+        give_folder(&h).await;
+
+        let got = results(&h.say("Use the terminal.").await);
+        assert!(
+            got[0].2 && got[0].1.starts_with("Denied by the sentinel"),
+            "{got:?}"
+        );
+        let reviewed = h.fake.seen()[1].body.to_string();
+        assert!(
+            reviewed.contains("terminal_send") && reviewed.contains("echo ran-with-c-o"),
+            "{reviewed}"
+        );
+        let machine = h.chat.env.machines.this_computer().unwrap();
+        assert!(machine.terminals.owners().is_empty(), "nothing was typed");
+    }
+
     #[tokio::test]
     async fn the_shell_asks_first_runs_in_the_folder_and_stop_kills_it() {
         let (hello, long) = if cfg!(windows) {
@@ -2522,6 +2549,57 @@ mod tests {
         // The failed review was sent, so it counts: one unpriced call of the seven.
         let spend = h.chat.context(h.user, SESSION).await.unwrap().spend;
         assert_eq!((spend.model_calls, spend.unpriced_calls), (7, 1));
+    }
+
+    /// The models are shown all of the text that runs, or the user decides: a command judged by
+    /// its first 4,000 characters could run anything after them (`plans/security-gaps.md`,
+    /// gap 3).
+    #[tokio::test]
+    async fn the_reviewer_reads_the_whole_command_and_one_too_long_is_left_to_the_user() {
+        let long = format!("echo {} && echo the-end-of-it", "x".repeat(6_000));
+        let long = json!({ "command": long }).to_string();
+        // The machine takes a command of at most 20,000 characters, and a cell of 100,000.
+        let cell = "x = 1\n".repeat(sentinel::RUN_CHARS / 6 + 1);
+        let longer = json!({ "code": cell }).to_string();
+        let h = harness(vec![
+            calls_reply(&[("l1", "shell_run", &long)]),
+            flagged(),
+            review_reply("deny", "high"),
+            text_reply("I won't"),
+            calls_reply(&[("l2", "python_run", &longer)]),
+        ])
+        .await;
+        give_folder(&h).await;
+
+        h.say("run it").await;
+        for asked in &h.fake.seen()[1..3] {
+            let asked = asked.body.to_string();
+            assert!(
+                asked.contains("the-end-of-it") && !asked.contains("more characters"),
+                "{asked}"
+            );
+        }
+
+        // Too long to show whole: no model is asked, and the user is.
+        h.say("and this").await;
+        assert_eq!(awaiting(&h).await.as_deref(), Some("l2"));
+        assert_eq!(
+            h.fake.seen().len(),
+            5,
+            "the second call was sent to no model"
+        );
+        let state = h.chat.state(h.user, SESSION, None).await.unwrap();
+        let review = state.awaiting_review.unwrap();
+        assert_eq!(
+            (review.stage, review.verdict, review.model),
+            (Stage::Unreviewed, Verdict::AskUser, None)
+        );
+        assert!(
+            review.reason.contains("too long to review"),
+            "{}",
+            review.reason
+        );
+        decide_call(&h, "l2", false).await;
     }
 
     #[tokio::test]

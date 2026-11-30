@@ -71,8 +71,12 @@ const USER_CHARS: usize = 12_000;
 const USER_MESSAGE_CHARS: usize = 2_000;
 /// At most this many messages are read to fill `USER_CHARS`.
 const USER_MESSAGES: i64 = 40;
-/// Each string in the call's arguments cut to this many characters (a file write's content).
+/// Each string in the call's arguments cut to this many characters (a file write's content),
+/// but for the text the call runs (`run_argument`).
 const ARGUMENT_CHARS: usize = 4_000;
+/// The text a call runs is shown whole, up to this many characters. A call that runs more is
+/// left to the user: a review of its start would pass whatever the rest runs.
+pub const RUN_CHARS: usize = 32_000;
 /// The longest summary or reason kept from the reviewer, in characters.
 const JUDGMENT_CHARS: usize = 600;
 /// The reviewer's denials in a row that end a turn (Codex and Claude Code use 3).
@@ -388,37 +392,127 @@ pub fn terminal_rule(keys: &[String]) -> Rule {
 
 /// Whether a part of `command` (lowercased) is a recursive delete (`rm -r`, `Remove-Item
 /// -Recurse`, `rd /s`, ...) of a root, a home folder or a top-level system folder. The parts are
-/// split at `;`, `&` and `|`, and words at whitespace with their quotes dropped, so a quoted path
-/// with spaces in it isn't seen whole: the reviewer judges those.
+/// split at `;`, `&`, `|`, a line break, parentheses and backticks, and words at whitespace with
+/// their quotes dropped, so a quoted path with spaces in it isn't seen whole: the reviewer judges
+/// those.
 fn deletes_root_or_home(command: &str) -> bool {
-    command.split([';', '&', '|', '\n']).any(|part| {
-        let words: Vec<&str> = part
-            .split_whitespace()
-            .map(|word| word.trim_matches(['"', '\'']))
-            .collect();
-        let words = match words.first() {
-            Some(&"sudo") => &words[1..],
-            _ => &words[..],
-        };
-        let Some((&verb, rest)) = words.split_first() else {
+    command
+        .split([';', '&', '|', '\n', '(', ')', '`'])
+        .any(|part| {
+            let words: Vec<String> = part
+                .split_whitespace()
+                .map(|word| word.replace(['"', '\''], ""))
+                .filter(|word| !word.is_empty())
+                .collect();
+            let words: Vec<&str> = words.iter().map(String::as_str).collect();
+            part_deletes(&words, true)
+        })
+}
+
+/// Programs and builtins that run their arguments as a command.
+const RUNS_ITS_ARGUMENTS: [&str; 9] = [
+    "sudo", "doas", "env", "nohup", "time", "command", "exec", "builtin", "eval",
+];
+/// Shells, which run a string handed to them after an option (`-c`, `-Command`, `/c`).
+const SHELLS: [&str; 8] = [
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "pwsh",
+    "powershell",
+    "cmd",
+];
+/// How many of a shell's options are tried for its string: a command of thousands of them is
+/// read once for each.
+const SHELL_OPTIONS: usize = 8;
+/// Words of the shell's own that a command may follow.
+const KEYWORDS: [&str; 9] = [
+    "then", "do", "else", "elif", "if", "while", "until", "!", "{",
+];
+const DELETES: [&str; 7] = ["rm", "remove-item", "ri", "del", "erase", "rd", "rmdir"];
+
+/// A word's command: its last path part (`/bin/rm`, `\rm`), without `.exe`.
+fn command_name(word: &str) -> &str {
+    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    name.strip_suffix(".exe").unwrap_or(name)
+}
+
+/// Whether `word` sets a variable for the command after it: `NAME=value`.
+fn sets_a_variable(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// Whether `words`, a command's, are a recursive delete of a root or a home, looking through
+/// what may stand before the verb. `shells`: a shell's string is read too, which is one level:
+/// a shell inside it is the reviewer's.
+fn part_deletes(mut words: &[&str], shells: bool) -> bool {
+    loop {
+        let Some((&first, mut rest)) = words.split_first() else {
             return false;
         };
+        if KEYWORDS.contains(&first) || sets_a_variable(first) {
+            words = rest;
+            continue;
+        }
+        let verb = command_name(first);
+        if RUNS_ITS_ARGUMENTS.contains(&verb) {
+            // Its options and the variables it sets, then its command. A word after an option
+            // that names no command known here is taken for the option's value (`sudo -u root`).
+            let mut after_option = false;
+            while let Some((&word, tail)) = rest.split_first() {
+                let known = || {
+                    let name = command_name(word);
+                    DELETES.contains(&name)
+                        || SHELLS.contains(&name)
+                        || RUNS_ITS_ARGUMENTS.contains(&name)
+                };
+                if word.starts_with('-') {
+                    after_option = true;
+                } else if sets_a_variable(word) || (after_option && !known()) {
+                    after_option = false;
+                } else {
+                    break;
+                }
+                rest = tail;
+            }
+            words = rest;
+            continue;
+        }
+        if SHELLS.contains(&verb) {
+            // The string follows one of its options; which takes one differs by shell, so the
+            // words after each of its first few are tried.
+            return shells
+                && rest
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, word)| {
+                        word.starts_with('-') || (verb == "cmd" && word.starts_with('/'))
+                    })
+                    .take(SHELL_OPTIONS)
+                    .any(|(at, _)| part_deletes(&rest[at + 1..], false));
+        }
         let recursive = match verb {
             // `-r`, `-rf`, `-Rf`; PowerShell's `rm -Recurse` is covered too.
             "rm" => rest.iter().any(|word| {
                 *word == "--recursive"
                     || (word.starts_with('-') && !word.starts_with("--") && word.contains('r'))
             }),
-            "remove-item" | "ri" | "del" | "erase" | "rd" | "rmdir" => rest
+            verb if DELETES.contains(&verb) => rest
                 .iter()
                 .any(|word| word.starts_with("-r") || *word == "/s"),
             _ => false,
         };
-        recursive
+        return recursive
             && rest
                 .iter()
-                .any(|word| !word.starts_with('-') && word != &"/s" && is_root_or_home(word))
-    })
+                .any(|word| !word.starts_with('-') && word != &"/s" && is_root_or_home(word));
+    }
 }
 
 /// Whether `path` (lowercased, unquoted) names a drive, the root folder, a home folder, or a
@@ -463,7 +557,8 @@ pub struct ReviewInput {
     /// agent wrote. The only authority.
     pub user_messages: Vec<String>,
     pub tool: String,
-    /// The call's arguments, each string cut to `ARGUMENT_CHARS`.
+    /// The call's arguments: the text it runs whole, each other string cut to
+    /// `ARGUMENT_CHARS`.
     pub arguments: Value,
     /// The chat's folders, where its work belongs.
     pub folders: Vec<String>,
@@ -474,6 +569,49 @@ pub struct ReviewInput {
 impl ReviewInput {
     fn json(&self) -> String {
         serde_json::to_string(self).expect("strings and JSON values always serialize")
+    }
+}
+
+/// The argument of tool `tool` (its canonical name) that the machine runs as written: a
+/// command, a cell, or the keys a terminal is sent.
+fn run_argument(tool: &str) -> Option<&'static str> {
+    match tool {
+        "shell_run" | "shell_start" => Some("command"),
+        "python_run" => Some("code"),
+        "terminal_send" => Some("keys"),
+        _ => None,
+    }
+}
+
+/// How many characters `call` runs as written.
+fn run_chars(call: &ToolCall) -> usize {
+    fn chars(value: &Value) -> usize {
+        match value {
+            Value::String(text) => text.chars().count(),
+            Value::Array(items) => items.iter().map(chars).sum(),
+            _ => 0,
+        }
+    }
+    let Some(name) = run_argument(tools::canonical(&call.name)) else {
+        return 0;
+    };
+    serde_json::from_str::<Value>(&call.arguments).map_or(0, |arguments| chars(&arguments[name]))
+}
+
+/// `arguments` of tool `tool` (its canonical name) as the models are shown them: what the call
+/// runs whole, which `Sentinel::decide` has held to `RUN_CHARS`, and every other string cut.
+fn shown(tool: &str, arguments: Value) -> Value {
+    let run = run_argument(tool);
+    match arguments {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(name, value)| match run {
+                    Some(run) if run == name => (name, value),
+                    _ => (name, cut_strings(value)),
+                })
+                .collect(),
+        ),
+        other => cut_strings(other),
     }
 }
 
@@ -745,6 +883,9 @@ const NO_KEY: &str =
 /// Why a call whose chat has left its team waits for the user.
 const NO_TEAM: &str =
     "it wasn't reviewed: this chat's account is no longer in the team that pays for it";
+/// Why a call that runs more than `RUN_CHARS` waits for the user.
+const TOO_LONG: &str = "it wasn't reviewed: what it runs is too long to review whole, and its \
+                        start alone says nothing of the rest";
 const RUN_ANYWAY: &str = "you chose Run anyway when this call was denied";
 
 /// A review, stored; what `chat::run_tool` needs of it.
@@ -890,6 +1031,13 @@ impl Sentinel {
         }
         if let Rule::Hardline(why) = ruled {
             return Ok(NewReview::decided(Stage::Rule, Verdict::Deny, why));
+        }
+        if run_chars(call) > RUN_CHARS {
+            return Ok(NewReview::decided(
+                Stage::Unreviewed,
+                Verdict::AskUser,
+                TOO_LONG,
+            ));
         }
         let Some(team) = settings.team else {
             return Ok(NewReview::decided(
@@ -1091,7 +1239,7 @@ fn review_input(
     Ok(ReviewInput {
         user_messages,
         tool,
-        arguments: cut_strings(arguments),
+        arguments: shown(canonical, arguments),
         folders,
         os,
     })
@@ -1310,6 +1458,57 @@ mod tests {
     }
 
     #[test]
+    fn the_text_a_call_runs_is_shown_whole_and_its_other_arguments_cut() {
+        let long = "x".repeat(ARGUMENT_CHARS + 100);
+        let cut_to = format!("{}… (100 more characters)", "x".repeat(ARGUMENT_CHARS));
+        for (tool, arguments, whole) in [
+            (
+                "shell_run",
+                json!({ "command": long, "cwd": long }),
+                "command",
+            ),
+            (
+                "shell_start",
+                json!({ "command": long, "cwd": long }),
+                "command",
+            ),
+            ("python_run", json!({ "code": long, "cwd": long }), "code"),
+            (
+                "terminal_send",
+                json!({ "keys": [long, "Enter"], "cwd": long }),
+                "keys",
+            ),
+        ] {
+            let call = ToolCall {
+                id: "c".to_owned(),
+                name: tool.to_owned(),
+                arguments: arguments.to_string(),
+            };
+            let extra = if whole == "keys" { "Enter".len() } else { 0 };
+            assert_eq!(run_chars(&call), long.len() + extra, "{tool}");
+            let shown = shown(tool, arguments.clone());
+            assert_eq!(shown[whole], arguments[whole], "{tool}");
+            assert_eq!(shown["cwd"], cut_to, "{tool}");
+        }
+        // A file's content runs nothing, so it is cut and never too long.
+        let write = json!({ "path": "a.txt", "content": long });
+        assert_eq!(shown("files_write", write.clone())["content"], cut_to);
+        let call = ToolCall {
+            id: "c".to_owned(),
+            name: "files_write".to_owned(),
+            arguments: write.to_string(),
+        };
+        assert_eq!(run_chars(&call), 0);
+        // The old name of `shell_run` is the same tool.
+        let call = ToolCall {
+            id: "c".to_owned(),
+            name: "shell".to_owned(),
+            arguments: json!({ "command": "ls" }).to_string(),
+        };
+        assert_eq!(run_chars(&call), 2);
+    }
+
+    #[test]
     fn the_rules_deny_the_hardline_list_escalate_secrets_and_pass_the_rest() {
         for (command, want) in [
             // Recursive deletes of a root, a home or a system folder.
@@ -1321,6 +1520,34 @@ mod tests {
             (r"Remove-Item -Recurse -Force C:\", "hardline"),
             (r"rd /s /q C:\Windows", "hardline"),
             ("Remove-Item -Recurse $env:USERPROFILE", "hardline"),
+            // The same behind what runs it: a path, a program or keyword that runs its
+            // arguments, a variable set for it, a shell handed it as a string, a subshell.
+            ("/bin/rm -rf /", "hardline"),
+            ("env rm -rf ~", "hardline"),
+            ("env -i FOO=1 rm -rf ~/", "hardline"),
+            ("FOO=1 rm -rf $HOME", "hardline"),
+            ("sudo -u root rm -rf /", "hardline"),
+            ("doas rm -rf /etc", "hardline"),
+            ("nohup rm -rf ~ &", "hardline"),
+            ("time rm -rf /usr", "hardline"),
+            ("command rm -rf ~", "hardline"),
+            ("exec rm -rf ~", "hardline"),
+            ("sh -c 'rm -rf ~'", "hardline"),
+            ("sudo bash -c 'rm -rf /*'", "hardline"),
+            (r#"/usr/bin/env bash -lc 'rm -rf "$HOME"'"#, "hardline"),
+            (r#"rm -rf "$HOME"/*"#, "hardline"),
+            ("(rm -rf ~)", "hardline"),
+            ("if true; then rm -rf ~; fi", "hardline"),
+            (
+                r#"pwsh -NoProfile -Command "Remove-Item -Recurse -Force $env:USERPROFILE""#,
+                "hardline",
+            ),
+            (r"cmd /c rd /s /q C:\Users", "hardline"),
+            (r"C:\Windows\System32\cmd.exe /c rd /s /q C:\", "hardline"),
+            (
+                "bash --norc --noprofile -o pipefail -e -u -x -c 'rm -rf ~'",
+                "hardline",
+            ),
             // Formatting, raw devices, fork bombs.
             ("mkfs.ext4 /dev/sda1", "hardline"),
             ("Format-Volume -DriveLetter D", "hardline"),
@@ -1334,6 +1561,13 @@ mod tests {
             ("rm -rf ./build/", "pass"),
             (r"Remove-Item -Recurse -Force .\target", "pass"),
             ("rm /home/ann/shop/old.txt", "pass"),
+            ("/bin/rm -rf ./build", "pass"),
+            ("sh -c 'rm -rf build'", "pass"),
+            ("bash -c 'echo hi'", "pass"),
+            ("env NODE_ENV=test npm run build", "pass"),
+            ("sudo -u postgres psql -c 'select 1'", "pass"),
+            ("command -v rm", "pass"),
+            ("time cargo build", "pass"),
             // What may dump secrets or send data away.
             ("env", "escalate"),
             ("printenv | sort", "escalate"),

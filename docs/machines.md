@@ -18,6 +18,12 @@ The chat's file tools, its `shell_run`, its Python and its terminal run on that 
   or leaves it to you. With no OpenRouter key, or when a review fails, you decide. Reviews count
   in the chat's spend: about $0.00002 for a command the quick check lets run, $0.002 for one the
   reviewer sees. Set the shell to ask in a chat's tool settings to be asked every time.
+  - **What it can't see:** it reads the command, not the files the command runs. An agent can
+    write a script with the file tools and then run it, and the review sees only the script's
+    name. In a terminal, it reads the keys as a line for the shell: what they do in an editor
+    or another program isn't judged, and keys that run no line aren't reviewed at all. Treat it
+    as a check on plain mistakes and plain attacks, not as a sandbox: run the program as its own
+    user (below) for that.
 - **Autopilot** (the switch in a chat's bottom-right corner, for the chat and every agent it
   hires): a call whose tool is set to ask goes to the reviewer instead of you, past the quick
   check, whatever the tool: files, shell, MCP, the agent's own. It runs what the reviewer allows,

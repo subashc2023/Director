@@ -878,12 +878,18 @@ description that passes it raises the number in the same change, with the reason
 ### The sentinel
 
 - **A shell call is reviewed before it runs** (`sentinel.rs`), and so are a Python cell and a
-  terminal send that presses Enter. Hardline rules deny the worst outright: over a cell, with its
-  quotes read as spaces and each string in it on its own; over the text a send types, as a cell. A
-  send whose keys may edit or recall the line (Tab, the arrows, Up) skips the cheap stage, and one
-  without Enter runs nothing in a shell, so it isn't reviewed. Two models on OpenRouter follow, each
-  shown only the user's messages, the call, the chat's folders and the OS (never tool output or the
-  agent's text). For a hired agent, the user's messages are the ones the user wrote in its chat and
+  terminal send that runs a line: one that presses Enter, or a key that does the same in bash or
+  zsh (C-o, Escape then `a`). Hardline rules deny the worst outright: over a cell, with its
+  quotes read as spaces and each string in it on its own; over the text a send types, as a cell.
+  The rule for a recursive delete of a root or a home looks through what stands before the verb:
+  its path, `sudo`, `env` and their like, a variable set for it, and a shell handed it as a
+  string, one level. A send whose keys may edit or recall the line (Tab, the arrows, Up) skips
+  the cheap stage, and one that runs no line runs nothing in a shell, so it isn't reviewed. Two
+  models on OpenRouter follow, each shown only the user's messages, the call, the chat's folders
+  and the OS (never tool output or the agent's text). Of the call they see all of the text it
+  runs, a command, a cell or a send's keys, and its other strings cut to 4,000 characters; a call
+  that runs more than 32,000 (a long cell, or a command Claude Code or Codex asks about) is left
+  to the user unreviewed. For a hired agent, the user's messages are the ones the user wrote in its chat and
   in every chat above it, never a brief or a report: an agent misled into a harmful brief can't
   grant its worker anything, and the worker's folders are the ones its parent chose. First a cheap
   stage (Jev, on the Decisions API) rates the call; below 0.3 it runs. A call rated at or above
@@ -898,6 +904,21 @@ description that passes it raises the number in the same change, with the reason
   `plans/robust-tools.md`). A write to a protected name (a `.env` file, a key, anything inside
   `.git`) always asks the user. The machine says so when asked to run it, and the reviewer then sees
   it, skipping the cheap stage, so the question carries a summary; a denial stands.
+- **What it doesn't see** (`plans/security-gaps.md`). It judges the text of one call, so these
+  reach the models as ordinary work, or reach no review at all:
+  - A file's contents. An agent may write `build.sh` with the file tools, unreviewed, and then
+    run `sh build.sh`: the review reads those three words.
+  - What the rules can't read as words: `python -c`, a variable, an alias, a second shell inside
+    a shell's string. The rules are a backstop for the plainest cases; the reviewer is the check.
+  - A terminal whose front program isn't a shell. Keys with no Enter go unreviewed, and in an
+    editor, a pager or a prompt that takes one key they act. bash's C-x C-e opens the typed line
+    in an editor and runs what is saved, so a line can be written there and run with no review
+    (seen on bash 3.2 with `EDITOR=vi`).
+  - Keys bound to something else. Which keys run a line, and which clear one (`terminal.rs`:
+    C-u clears text typed at the line's end, C-c anything), are bash's and zsh's own bindings;
+    a `.zshrc` or `.inputrc` that binds others, vi mode and other shells aren't known.
+  Showing the reviewer the terminal's screen, and the files an agent wrote in its turn, would
+  close most of this; neither is built.
 - **Autopilot** (`plans/autopilot.md`, migration 56): a switch on a chat nobody hired, read for its
   whole tree from the root (`chat_sessions.autopilot`, the bottom-right corner). On, a call whose
   policy asks goes to the sentinel instead of waiting: the rules (`sentinel::asked`: a hardline
