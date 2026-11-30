@@ -79,7 +79,9 @@ dependency plus a string type in the UI.
 How accounts work:
 
 - **Passwords** are hashed with Argon2id and are 15 to 256 characters.
-- **Failed sign-ins** are throttled per email, five per 15 minutes.
+- **Failed sign-ins** are throttled per email, five per 15 minutes from one client address (or
+  one login, for a password asked again), and 30 from all of them: a stranger who knows an email
+  can't keep its owner out from their own address, and a guesser spread over many is still held.
 - **Reset links.** The server's owner sees every account (Settings → All accounts, `GET
   /api/accounts`) and makes a reset link for any but their own (`POST
   /api/accounts/:id/reset-link`); nothing is emailed, so they hand it over. It is `/reset#<token>`

@@ -54,7 +54,10 @@ const PASSWORD_MIN_CHARS: usize = 15;
 /// Caps the hashing work one request can ask for.
 const PASSWORD_MAX_CHARS: usize = 256;
 
+/// Failed sign-ins for one email from one place (`Source`) in a window.
 const THROTTLE_MAX_FAILURES: u32 = 5;
+/// Failed sign-ins for one email from everywhere in a window.
+const THROTTLE_MAX_TOTAL: u32 = 30;
 const THROTTLE_WINDOW: Duration = Duration::from_secs(15 * 60);
 /// Argon2 runs in 19 MiB each; this bounds the memory and threads a burst of sign-ins can take.
 const MAX_CONCURRENT_HASHES: usize = 4;
@@ -624,7 +627,8 @@ impl Auth {
     }
 
     /// Counts a failed sign-in against `user`'s email, as a wrong password does: a denied or
-    /// wrongly numbered approval.
+    /// wrongly numbered approval. It isn't from one place, so it counts in the email's total
+    /// alone (`Throttle`).
     pub(crate) async fn record_failure_for(&self, user: UserId) -> Result<(), ApiError> {
         let email: Option<String> = self
             .db
@@ -636,7 +640,7 @@ impl Auth {
             })
             .await?;
         if let Some(email) = email {
-            self.throttle().record_failure(&email, Instant::now());
+            self.throttle().record_failure(&email, None, Instant::now());
         }
         Ok(())
     }
@@ -645,13 +649,16 @@ impl Auth {
         &self.passkeys
     }
 
-    /// 400 unless `password` is `user`'s. A wrong one counts against the account's failures as a
-    /// sign-in's does, so a stolen login can't guess it without limit: 429 once they're used up.
+    /// 400 unless `password` is `user`'s, asked by `caller`'s login. A wrong one counts against
+    /// the account's failures as a sign-in's does, so a stolen login can't guess it without
+    /// limit: 429 once they're used up.
     pub(crate) async fn check_password(
         &self,
+        caller: Caller,
         user: UserId,
         password: String,
     ) -> Result<(), ApiError> {
+        let from = Source::of(caller);
         let (email, hash) = self
             .db
             .call(move |conn| {
@@ -662,18 +669,20 @@ impl Auth {
                 )
             })
             .await?;
-        self.check_throttle(&email)?;
+        self.check_throttle(&email, &from)?;
         if password.chars().count() > PASSWORD_MAX_CHARS || !self.verify(password, hash).await? {
-            self.throttle().record_failure(&email, Instant::now());
+            self.throttle()
+                .record_failure(&email, Some(&from), Instant::now());
             return Err(ApiError::bad_request("the password is wrong"));
         }
-        self.throttle().clear(&email);
+        self.throttle().clear(&email, &from);
         Ok(())
     }
 
-    /// 429 while `email` has used up its failures for the current window.
-    fn check_throttle(&self, email: &str) -> Result<(), ApiError> {
-        match self.throttle().blocked_for(email, Instant::now()) {
+    /// 429 while `email` has used up its failures from `from`, or from everywhere, for the
+    /// current window.
+    fn check_throttle(&self, email: &str, from: &Source) -> Result<(), ApiError> {
+        match self.throttle().blocked_for(email, from, Instant::now()) {
             None => Ok(()),
             Some(wait) => Err(ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -691,14 +700,36 @@ fn internal(err: impl std::fmt::Display) -> ApiError {
     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
 }
 
-/// Failed sign-ins per email, in memory (resets on restart). It limits guesses at one account;
-/// guesses spread over many emails are limited per client address (`public_limit`), and all
-/// together by `MAX_CONCURRENT_HASHES` and `MAX_WAITING_HASHES`. Windows are
-/// pruned as failures are recorded. Each recorded failure cost an Argon2 hash, so the map can't
-/// grow faster than a few entries a second.
+/// Failed sign-ins per email, in memory (resets on restart). It limits guesses at one account:
+/// `THROTTLE_MAX_FAILURES` from one place (`Source`), so a stranger who knows an email can't
+/// keep its owner from signing in from theirs, and `THROTTLE_MAX_TOTAL` from all of them, so a
+/// guesser spread over many addresses is still held. Guesses spread over many emails are
+/// limited per client address (`public_limit`), and all together by `MAX_CONCURRENT_HASHES` and
+/// `MAX_WAITING_HASHES`. Windows are pruned as failures are recorded. Each recorded failure cost
+/// an Argon2 hash, so the maps can't grow faster than a few entries a second.
 #[derive(Default)]
 struct Throttle {
-    windows: HashMap<String, Window>,
+    sources: HashMap<(String, Source), Window>,
+    totals: HashMap<String, Window>,
+}
+
+/// Where a password was tried from, each with its own count in `Throttle`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Source {
+    /// A sign-in, from the client's address (`Auth::client_address`): `None` on loopback, where
+    /// every request is this computer's.
+    Address(Option<String>),
+    /// A signed-in login asking for its account's password again, to change a setting.
+    Login(i64),
+}
+
+impl Source {
+    fn of(caller: Caller) -> Self {
+        match caller.0 {
+            Some(login) => Self::Login(login.id),
+            None => Self::Address(None),
+        }
+    }
 }
 
 struct Window {
@@ -706,28 +737,52 @@ struct Window {
     failures: u32,
 }
 
+impl Window {
+    /// How long it holds, if it is full at `most` failures.
+    fn holds_for(&self, most: u32, now: Instant) -> Option<Duration> {
+        let ends = self.started + THROTTLE_WINDOW;
+        (self.failures >= most && now < ends).then(|| ends - now)
+    }
+
+    fn count(
+        entry: std::collections::hash_map::Entry<'_, impl Eq + std::hash::Hash, Self>,
+        now: Instant,
+    ) {
+        entry.and_modify(|w| w.failures += 1).or_insert(Window {
+            started: now,
+            failures: 1,
+        });
+    }
+}
+
 impl Throttle {
-    /// How long `email` stays blocked, if it is.
-    fn blocked_for(&self, email: &str, now: Instant) -> Option<Duration> {
-        let window = self.windows.get(email)?;
-        let ends = window.started + THROTTLE_WINDOW;
-        (window.failures >= THROTTLE_MAX_FAILURES && now < ends).then(|| ends - now)
+    /// How long `email` stays blocked from `from`, if it is.
+    fn blocked_for(&self, email: &str, from: &Source, now: Instant) -> Option<Duration> {
+        let source = self
+            .sources
+            .get(&(email.to_owned(), from.clone()))
+            .and_then(|w| w.holds_for(THROTTLE_MAX_FAILURES, now));
+        let total = self
+            .totals
+            .get(email)
+            .and_then(|w| w.holds_for(THROTTLE_MAX_TOTAL, now));
+        source.max(total)
     }
 
-    fn record_failure(&mut self, email: &str, now: Instant) {
-        self.windows
-            .retain(|_, w| now < w.started + THROTTLE_WINDOW);
-        self.windows
-            .entry(email.to_owned())
-            .and_modify(|w| w.failures += 1)
-            .or_insert(Window {
-                started: now,
-                failures: 1,
-            });
+    /// Counts a failure for `email`, from `from` when it is from one place.
+    fn record_failure(&mut self, email: &str, from: Option<&Source>, now: Instant) {
+        let live = |w: &mut Window| now < w.started + THROTTLE_WINDOW;
+        self.sources.retain(|_, w| live(w));
+        self.totals.retain(|_, w| live(w));
+        if let Some(from) = from {
+            Window::count(self.sources.entry((email.to_owned(), from.clone())), now);
+        }
+        Window::count(self.totals.entry(email.to_owned()), now);
     }
 
-    fn clear(&mut self, email: &str) {
-        self.windows.remove(email);
+    /// After a right password from `from`: its failures are forgotten, the email's total isn't.
+    fn clear(&mut self, email: &str, from: &Source) {
+        self.sources.remove(&(email.to_owned(), from.clone()));
     }
 }
 
@@ -968,7 +1023,8 @@ async fn sign_in(
     {
         return Err(wrong());
     }
-    auth.check_throttle(&email)?;
+    let from = Source::Address(auth.client_address(&headers));
+    auth.check_throttle(&email, &from)?;
 
     let lookup = email.clone();
     let account = auth
@@ -988,10 +1044,11 @@ async fn sign_in(
     };
     let matches = auth.verify(input.password, hash).await?;
     let Some(user_id) = user_id.filter(|_| matches) else {
-        auth.throttle().record_failure(&email, Instant::now());
+        auth.throttle()
+            .record_failure(&email, Some(&from), Instant::now());
         return Err(wrong());
     };
-    auth.throttle().clear(&email);
+    auth.throttle().clear(&email, &from);
 
     // With passkeys, the password was only the first step.
     let (passkeys, providers, approve, email_on) = auth
@@ -1140,14 +1197,16 @@ async fn change_password(
         })
         .await?;
     // A stolen login must not be able to guess the current password without limit.
-    auth.check_throttle(&email)?;
+    let from = Source::of(Caller(caller));
+    auth.check_throttle(&email, &from)?;
     if input.current_password.chars().count() > PASSWORD_MAX_CHARS
         || !auth.verify(input.current_password, hash).await?
     {
-        auth.throttle().record_failure(&email, Instant::now());
+        auth.throttle()
+            .record_failure(&email, Some(&from), Instant::now());
         return Err(ApiError::bad_request("the current password is wrong"));
     }
-    auth.throttle().clear(&email);
+    auth.throttle().clear(&email, &from);
 
     let new_hash = auth.hash(input.new_password).await?;
     // Every other login may belong to whoever knew the old password.
@@ -1257,14 +1316,16 @@ async fn delete_me(
         ));
     }
     // As for a password change: a stolen login must not guess the password without limit.
-    auth.check_throttle(&email)?;
+    let from = Source::of(caller);
+    auth.check_throttle(&email, &from)?;
     if input.password.chars().count() > PASSWORD_MAX_CHARS
         || !auth.verify(input.password, hash).await?
     {
-        auth.throttle().record_failure(&email, Instant::now());
+        auth.throttle()
+            .record_failure(&email, Some(&from), Instant::now());
         return Err(ApiError::bad_request("the password is wrong"));
     }
-    auth.throttle().clear(&email);
+    auth.throttle().clear(&email, &from);
     auth.db
         .call(move |conn| {
             let tx = conn.transaction()?;
@@ -1807,25 +1868,108 @@ mod tests {
     #[test]
     fn throttle_blocks_the_sixth_attempt_until_the_window_passes() {
         let mut throttle = Throttle::default();
+        let here = Source::Address(None);
         let start = Instant::now();
         for _ in 0..THROTTLE_MAX_FAILURES - 1 {
-            throttle.record_failure("a@b", start);
+            throttle.record_failure("a@b", Some(&here), start);
         }
-        assert!(throttle.blocked_for("a@b", start).is_none());
-        throttle.record_failure("a@b", start);
-        assert!(throttle.blocked_for("a@b", start).is_some());
-        assert!(throttle.blocked_for("other@b", start).is_none());
+        assert!(throttle.blocked_for("a@b", &here, start).is_none());
+        throttle.record_failure("a@b", Some(&here), start);
+        assert!(throttle.blocked_for("a@b", &here, start).is_some());
+        assert!(throttle.blocked_for("other@b", &here, start).is_none());
 
         let almost = start + THROTTLE_WINDOW - Duration::from_secs(1);
-        assert!(throttle.blocked_for("a@b", almost).is_some());
+        assert!(throttle.blocked_for("a@b", &here, almost).is_some());
         let after = start + THROTTLE_WINDOW;
-        assert!(throttle.blocked_for("a@b", after).is_none());
+        assert!(throttle.blocked_for("a@b", &here, after).is_none());
         // A failure after the window starts a new one rather than extending the old.
-        throttle.record_failure("a@b", after);
-        assert!(throttle.blocked_for("a@b", after).is_none());
+        throttle.record_failure("a@b", Some(&here), after);
+        assert!(throttle.blocked_for("a@b", &here, after).is_none());
 
-        throttle.clear("a@b");
-        assert!(throttle.windows.is_empty());
+        throttle.clear("a@b", &here);
+        assert!(throttle.sources.is_empty());
+    }
+
+    /// One address's failures hold that address alone, so a stranger who knows an email can't
+    /// keep its owner from signing in; failures from every address together hold all of them, so
+    /// a guesser spread over many is still held.
+    #[test]
+    fn the_throttle_counts_by_email_and_where_from() {
+        let mut throttle = Throttle::default();
+        let address = |n: u8| Source::Address(Some(format!("203.0.113.{n}")));
+        let start = Instant::now();
+        for _ in 0..THROTTLE_MAX_FAILURES {
+            throttle.record_failure("a@b", Some(&address(1)), start);
+        }
+        assert!(throttle.blocked_for("a@b", &address(1), start).is_some());
+        assert!(throttle.blocked_for("a@b", &address(2), start).is_none());
+        assert!(
+            throttle
+                .blocked_for("a@b", &Source::Login(7), start)
+                .is_none()
+        );
+        // A success from the owner's address clears theirs, not the total.
+        throttle.clear("a@b", &address(2));
+        assert_eq!(throttle.totals["a@b"].failures, THROTTLE_MAX_FAILURES);
+
+        // Four at a time from enough addresses fill the email's total: then every one is held.
+        let mut n = 2;
+        let mut failures = THROTTLE_MAX_FAILURES;
+        while failures < THROTTLE_MAX_TOTAL {
+            for _ in 0..4 {
+                throttle.record_failure("a@b", Some(&address(n)), start);
+            }
+            failures += 4;
+            n += 1;
+        }
+        assert!(throttle.blocked_for("a@b", &address(200), start).is_some());
+        assert!(
+            throttle
+                .blocked_for("other@b", &address(200), start)
+                .is_none()
+        );
+        // A failure from no one place, a denied approval, counts in the total alone.
+        throttle.record_failure("c@d", None, start);
+        assert!(throttle.sources.keys().all(|(email, _)| email != "c@d"));
+        assert_eq!(throttle.totals["c@d"].failures, 1);
+        let after = start + THROTTLE_WINDOW;
+        assert!(throttle.blocked_for("a@b", &address(200), after).is_none());
+    }
+
+    /// Over the proxy, wrong passwords from one address leave the right one working from another.
+    #[tokio::test]
+    async fn wrong_passwords_from_one_address_leave_the_owner_signing_in_from_theirs() {
+        use crate::http::router;
+        use crate::http::test_support::{PUBLIC_HOST, PUBLIC_URL, hosted_state};
+
+        let app = router(hosted_state(), None).unwrap();
+        let sign_in = |from: &'static str, password: &'static str| {
+            let app = app.clone();
+            async move {
+                let headers = [("origin", PUBLIC_URL), ("x-forwarded-for", from)];
+                let body = json!({ "email": EMAIL, "password": password });
+                let uri = "/api/auth/signin";
+                send_with(&app, Method::POST, uri, PUBLIC_HOST, &headers, Some(body)).await
+            }
+        };
+        let (status, _, body) = send_with(
+            &app,
+            Method::POST,
+            "/api/auth/signup",
+            PUBLIC_HOST,
+            &[("origin", PUBLIC_URL), ("x-forwarded-for", "198.51.100.1")],
+            Some(json!({ "name": "Ada", "email": EMAIL, "password": PASSWORD })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        for _ in 0..THROTTLE_MAX_FAILURES {
+            let (status, _, _) = sign_in("203.0.113.9", "a wrong password, guessed").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let (status, _, _) = sign_in("203.0.113.9", PASSWORD).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        let (status, _, body) = sign_in("198.51.100.1", PASSWORD).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
 
     #[test]
