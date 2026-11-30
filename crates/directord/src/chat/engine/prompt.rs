@@ -851,7 +851,7 @@ mod tests {
         assert_eq!(second.last().unwrap()["content"], "second");
         assert!(!kinds(&h.full_transcript_of(SESSION).await).contains(&"context"));
 
-        h.chat.compact(h.user, SESSION, None).await.unwrap();
+        h.chat.compact(h.mine(SESSION).await, None).await.unwrap();
         h.chat.wait_for_turn(SESSION).await;
         let Some(ChatEntry::System { text, snapshot, .. }) =
             h.full_transcript_of(SESSION).await.pop()
@@ -923,7 +923,7 @@ mod tests {
         h.say("second").await;
         assert_eq!(h.request_messages(1)[0]["content"], prompt.as_str());
 
-        h.chat.compact(h.user, SESSION, None).await.unwrap();
+        h.chat.compact(h.mine(SESSION).await, None).await.unwrap();
         h.chat.wait_for_turn(SESSION).await;
         let Some(ChatEntry::System { text, snapshot, .. }) =
             h.full_transcript_of(SESSION).await.pop()
@@ -968,7 +968,7 @@ mod tests {
         h.say("second").await;
         assert_eq!(h.request_messages(1)[0]["content"], prompt.as_str());
 
-        h.chat.compact(h.user, SESSION, None).await.unwrap();
+        h.chat.compact(h.mine(SESSION).await, None).await.unwrap();
         h.chat.wait_for_turn(SESSION).await;
         let Some(ChatEntry::System { text, .. }) = h.full_transcript_of(SESSION).await.pop() else {
             panic!("a fresh system entry follows the compaction");
@@ -1074,7 +1074,7 @@ mod tests {
         let prompt = frozen_prompt(&h, id).await;
         assert!(prompt.contains("Ships Fridays.") && !prompt.contains("Thursdays"));
 
-        h.chat.compact(h.user, id, None).await.unwrap();
+        h.chat.compact(h.mine(id).await, None).await.unwrap();
         h.chat.wait_for_turn(id).await;
         let Some(ChatEntry::System { text, snapshot, .. }) = h.full_transcript_of(id).await.pop()
         else {
@@ -1126,7 +1126,7 @@ mod tests {
         .await
         .unwrap();
 
-        h.chat.compact(h.user, SESSION, None).await.unwrap();
+        h.chat.compact(h.mine(SESSION).await, None).await.unwrap();
         h.chat.wait_for_turn(SESSION).await;
         let Some(ChatEntry::System { text, snapshot, .. }) =
             h.full_transcript_of(SESSION).await.pop()
@@ -1421,7 +1421,7 @@ mod tests {
             call_id: "n1".into(),
             allow: true,
         };
-        h.chat.decide(h.user, id, allow).await.unwrap();
+        h.chat.decide(h.mine(id).await, allow).await.unwrap();
         h.chat.wait_for_turn(id).await;
         assert_eq!(
             note_of(&h, notes::Note::Agents).await.as_deref(),

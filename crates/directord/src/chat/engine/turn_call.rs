@@ -1230,7 +1230,7 @@ mod tests {
         })
         .await
         .expect("the retry notice comes within 10 s");
-        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.chat.stop(h.mine(SESSION).await).await.unwrap();
         h.ended(SESSION).await;
 
         let entries = h.transcript().await;
@@ -1277,7 +1277,7 @@ mod tests {
         assert_eq!((text, thinking, cost), (&None, &None, &None));
         assert!(tool_calls.is_empty());
         assert_eq!(notice_text(&entries[2]), STOPPED_UNPRICED);
-        let spend = h.chat.context(h.user, SESSION).await.unwrap().spend;
+        let spend = h.chat.context(h.mine(SESSION).await).await.unwrap().spend;
         assert_eq!((spend.model_calls, spend.unpriced_calls), (1, 1));
 
         let entries = h.say("hello again").await;
@@ -1307,7 +1307,7 @@ mod tests {
             .await
             .unwrap();
         h.streamed(SESSION, "Hel").await;
-        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.chat.stop(h.mine(SESSION).await).await.unwrap();
         h.ended(SESSION).await;
 
         let entries = h.transcript().await;
@@ -1369,7 +1369,7 @@ mod tests {
             .await
             .unwrap();
         h.streamed(SESSION, "Let me check.").await;
-        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.chat.stop(h.mine(SESSION).await).await.unwrap();
         h.ended(SESSION).await;
 
         let entries = h.transcript().await;
@@ -1471,7 +1471,7 @@ mod tests {
             .await
             .unwrap();
         h.streamed(SESSION, "Hel").await;
-        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.chat.stop(h.mine(SESSION).await).await.unwrap();
         h.ended(SESSION).await;
 
         let entries = h.transcript().await;
@@ -1900,7 +1900,7 @@ mod tests {
             text_reply("Summary."),
         ])
         .await;
-        h.chat.compact(h.user, SESSION, None).await.unwrap();
+        h.chat.compact(h.mine(SESSION).await, None).await.unwrap();
         h.chat.wait_for_turn(SESSION).await;
 
         // `seen` holds the fake's lock, which `request_messages` takes too.
@@ -1988,14 +1988,14 @@ mod tests {
             text_reply("Short."),
         ]);
         let h = long_steps_on_a_small_window(g.replies).await;
-        h.chat.compact(h.user, SESSION, None).await.unwrap();
+        h.chat.compact(h.mine(SESSION).await, None).await.unwrap();
         for i in 0..3 {
             g.arrived.wait(i).await;
         }
         g.gates[0].notify_one();
         // Time for the released reply to land; the others hold until they are cut.
         tokio::time::sleep(Duration::from_millis(500)).await;
-        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.chat.stop(h.mine(SESSION).await).await.unwrap();
         h.ended(SESSION).await;
 
         let entries = h.full_transcript_of(SESSION).await;

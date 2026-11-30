@@ -14,6 +14,7 @@ use crate::chat::engine::turn_call::{
     call_options, callable, read_request, request_messages, with_files,
 };
 use crate::chat::error::SessionError;
+use crate::chat::owned::Mine;
 use crate::chat::{Chat, EXPORT_FORMAT};
 use crate::chat_completions::{Call, ChatError};
 use crate::chat_store::{self, ChatEntry};
@@ -145,14 +146,15 @@ impl Chat {
     /// The session and the entries `page` names (see `chat_store::entries`).
     pub async fn state(
         &self,
-        user: UserId,
-        id: i64,
+        mine: Mine,
         page: chat_store::Page,
     ) -> Result<SessionState, SessionError> {
         // Read before the session and the entries: `running: false` then means the entries are
         // complete and `awaiting_approval`, which a turn sets just before it ends, is final.
+        let (user, id) = (mine.user(), mine.id());
         let running = self.lock().is_busy(id);
-        let mut session = self.owned(user, id).await?;
+        // So the session is read again, after `running`.
+        let mut session = self.owned(user, id).await?.into_session();
         session.running = running;
         let awaiting = session.awaiting_approval.clone();
         let (entries, has_older, awaiting_review, (queued, summaries)) = self
@@ -190,8 +192,9 @@ impl Chat {
     /// The exact body the session's next model call would send, built as the turn builds it
     /// (`read_request`, `Inference::request_body`), before any compaction that call finds it
     /// needs. `NotConfigured` when the team can't make the call, as for a message.
-    pub async fn next_request(&self, user: UserId, id: i64) -> Result<NextRequest, SessionError> {
-        let session = self.owned(user, id).await?;
+    pub async fn next_request(&self, mine: Mine) -> Result<NextRequest, SessionError> {
+        let id = mine.id();
+        let session = mine.into_session();
         on_harness(&session.provider, "a request view")?;
         let inference = Arc::clone(&self.inference);
         let (head, history, settings) = self
@@ -237,8 +240,9 @@ impl Chat {
     /// The session as JSON Lines, to take elsewhere: a header line, then every entry on every
     /// branch, oldest first, each with its `parent_id` (`ExportLine`). Providers' native content
     /// (thinking signatures) is left out: it means nothing outside the provider that made it.
-    pub async fn export(&self, user: UserId, id: i64) -> Result<String, SessionError> {
-        let session = self.owned(user, id).await?;
+    pub async fn export(&self, mine: Mine) -> Result<String, SessionError> {
+        let id = mine.id();
+        let session = mine.into_session();
         let entries = self
             .db
             .call(move |conn| chat_store::all_entries(conn, id))
@@ -329,7 +333,13 @@ impl Chat {
             out.push('\n');
         }
         for id in chats {
-            match self.export(user, id).await {
+            let mine = match self.owned(user, id).await {
+                Ok(mine) => mine,
+                // Deleted since it was listed.
+                Err(SessionError::NotFound) => continue,
+                Err(err) => return Err(err),
+            };
+            match self.export(mine).await {
                 Ok(lines) => out.push_str(&lines),
                 // Deleted since it was listed.
                 Err(SessionError::NotFound) => {}
@@ -340,8 +350,8 @@ impl Chat {
     }
 
     /// What the session's next model call would carry and what its calls have cost so far.
-    pub async fn context(&self, user: UserId, id: i64) -> Result<SessionContext, SessionError> {
-        self.owned(user, id).await?;
+    pub async fn context(&self, mine: Mine) -> Result<SessionContext, SessionError> {
+        let id = mine.id();
         let settings = self
             .db
             .call(move |conn| sessions::settings(conn, id))
@@ -747,7 +757,7 @@ mod tests {
         h.db.call(add(chat_store::PAGE_LIMIT)).await.unwrap();
         let state = h
             .chat
-            .state(h.user, session, chat_store::Page::Newest)
+            .state(h.mine(session).await, chat_store::Page::Newest)
             .await
             .unwrap();
         assert_eq!(
@@ -759,7 +769,7 @@ mod tests {
         h.db.call(add(1)).await.unwrap();
         let state = h
             .chat
-            .state(h.user, session, chat_store::Page::Newest)
+            .state(h.mine(session).await, chat_store::Page::Newest)
             .await
             .unwrap();
         assert_eq!(
@@ -768,7 +778,7 @@ mod tests {
         );
         let after = h
             .chat
-            .state(h.user, session, chat_store::Page::After(0))
+            .state(h.mine(session).await, chat_store::Page::After(0))
             .await
             .unwrap();
         assert!(!after.has_older);
@@ -776,13 +786,13 @@ mod tests {
         let first = state.entries[0].id();
         let above = h
             .chat
-            .state(h.user, session, chat_store::Page::Before(first))
+            .state(h.mine(session).await, chat_store::Page::Before(first))
             .await
             .unwrap();
         let ids: Vec<i64> = above.entries.iter().map(|entry| entry.id()).collect();
         let all = h
             .chat
-            .state(h.user, session, chat_store::Page::After(0))
+            .state(h.mine(session).await, chat_store::Page::After(0))
             .await
             .unwrap();
         assert_eq!(ids, vec![all.entries[0].id()]);

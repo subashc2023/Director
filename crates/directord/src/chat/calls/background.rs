@@ -11,9 +11,9 @@ use tokio::time::Instant;
 
 use super::tool_calls::{CallStep, store_result};
 use crate::agents;
-use crate::auth::UserId;
 use crate::chat::Chat;
 use crate::chat::error::SessionError;
+use crate::chat::owned::Mine;
 use crate::chat_completions::ToolCall;
 use crate::chat_store;
 use crate::jobs;
@@ -193,11 +193,11 @@ impl Chat {
         .await
     }
 
-    /// Stops job `job` of `user`'s session `id`, the Stop beside it above the composer: asks its
+    /// Stops job `job` of chat `mine`, the Stop beside it above the composer: asks its
     /// machine to stop it, and its end then comes as a message, as any job's does. `NoSuchJob`
     /// when it isn't running there, and `Machine` when its machine can't be asked.
-    pub async fn stop_job_for(&self, user: UserId, id: i64, job: i64) -> Result<(), SessionError> {
-        self.owned(user, id).await?;
+    pub async fn stop_job_for(&self, mine: Mine, job: i64) -> Result<(), SessionError> {
+        let id = mine.id();
         let running = self.db.call(move |conn| jobs::running_in(conn, id)).await?;
         let Some(run) = running.into_iter().find(|run| run.job.id == job) else {
             return Err(SessionError::NoSuchJob);
@@ -600,7 +600,7 @@ mod tests {
         assert_eq!(jobs_of(&h, worker).await, [(1, false)]);
         assert!(queued_of(&h, SESSION).await.is_empty(), "no report yet");
 
-        h.chat.stop(h.user, worker).await.unwrap();
+        h.chat.stop(h.mine(worker).await).await.unwrap();
         eventually("the worker reports", async || {
             !queued_of(&h, SESSION).await.is_empty()
         })

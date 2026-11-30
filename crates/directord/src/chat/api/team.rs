@@ -5,9 +5,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::Json;
+use axum::extract::{Query, State};
 use axum::response::sse::Event;
-use axum::{Extension, Json};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,6 +18,7 @@ use super::streams::OpenStream;
 use crate::agents;
 use crate::auth::UserId;
 use crate::chat::error::SessionError;
+use crate::chat::owned::Mine;
 use crate::chat::{Chat, EVENTS_CHECK, SESSIONS_CHECK};
 use crate::money::{UsdNanos, money_from_nanos};
 use crate::sentinel::{Risk, Stage, Verdict};
@@ -270,16 +271,14 @@ pub(super) struct TeamStreamQuery {
 }
 
 impl Chat {
-    /// The tree session `id` of `user`'s is in, from its root (`read`); `NotFound` for another
-    /// account's. `after`: only the events past it.
+    /// The tree chat `mine` is in, from its root (`read`). `after`: only the events past it.
     pub(super) async fn tree_team(
         &self,
-        user: UserId,
-        id: i64,
+        mine: Mine,
         window: Window,
         after: Option<Cursor>,
     ) -> Result<Team, SessionError> {
-        self.owned(user, id).await?;
+        let id = mine.id();
         let running = self.lock().waiting_for_slot();
         Ok(self
             .db
@@ -290,15 +289,13 @@ impl Chat {
             .await?)
     }
 
-    /// A team stream (`TeamFollow`) over the tree session `id` of `user`'s is in; `NotFound`
-    /// before anything is sent.
+    /// A team stream (`TeamFollow`) over the tree chat `mine` is in.
     pub(super) async fn follow_team(
         self: &Arc<Self>,
-        user: UserId,
-        id: i64,
+        mine: Mine,
         window: Window,
     ) -> Result<TeamFollow, SessionError> {
-        self.owned(user, id).await?;
+        let (user, id) = (mine.user(), mine.id());
         Ok(TeamFollow {
             _open: OpenStream::new(&self.streams),
             changed: self.list_changed.subscribe(),
@@ -404,8 +401,7 @@ impl TeamFollow {
 /// `after` that no answer gave.
 pub(super) async fn get_team(
     State(chat): State<Arc<Chat>>,
-    Extension(user): Extension<UserId>,
-    Path(id): Path<i64>,
+    mine: Mine,
     Query(query): Query<TeamQuery>,
 ) -> Result<Json<Team>, SessionError> {
     let after = query
@@ -416,7 +412,7 @@ pub(super) async fn get_team(
                 .ok_or_else(|| SessionError::Invalid("after must be a cursor from a team".into()))
         })
         .transpose()?;
-    Ok(Json(chat.tree_team(user, id, query.window, after).await?))
+    Ok(Json(chat.tree_team(mine, query.window, after).await?))
 }
 
 /// The tree below `root` as `Team` tells it. `running`: the sessions whose turn runs, each with

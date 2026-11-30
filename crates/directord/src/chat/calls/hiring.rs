@@ -594,7 +594,11 @@ impl Chat {
             model_machine_id: model_machine.map(|machine| Some(machine.id)),
             ..Default::default()
         };
-        match self.update(user, id, update).await {
+        let hire = match self.owned(user, id).await {
+            Ok(hire) => hire,
+            Err(err) => return told(err).map(Err),
+        };
+        match self.update(hire, update).await {
             Ok(_) => Ok(Ok(format!("{provider} {model}{place}"))),
             Err(err) => told(err).map(Err),
         }
@@ -1672,7 +1676,7 @@ mod tests {
             call_id: "a".into(),
             allow: true,
         };
-        h.chat.decide(h.user, worker, allow).await.unwrap();
+        h.chat.decide(h.mine(worker).await, allow).await.unwrap();
         until(
             &h,
             SESSION,
@@ -2527,7 +2531,7 @@ mod tests {
         // The session says which type, for the Config tab.
         let shown = h
             .chat
-            .state(h.user, tester, chat_store::Page::Newest)
+            .state(h.mine(tester).await, chat_store::Page::Newest)
             .await
             .unwrap()
             .session;
@@ -2668,7 +2672,10 @@ mod tests {
             call_id: "s1".into(),
             allow: true,
         };
-        h.chat.decide(h.user, committer, decision).await.unwrap();
+        h.chat
+            .decide(h.mine(committer).await, decision)
+            .await
+            .unwrap();
         h.chat.wait_idle().await;
 
         assert_eq!(git(&["log", "-1", "--format=%s"]), "Add notes\n");

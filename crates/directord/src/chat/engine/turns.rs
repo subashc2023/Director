@@ -12,8 +12,8 @@ use tokio::time::Instant;
 
 use super::live::Live;
 use super::turn::{Allowed, run_turn};
-use crate::auth::UserId;
 use crate::chat::error::SessionError;
+use crate::chat::owned::Mine;
 use crate::chat::{Chat, DELETE_WAIT, HIRES_GO_WITH, SHUTDOWN_GRACE};
 use crate::machines;
 use crate::sessions;
@@ -139,8 +139,8 @@ impl Chat {
     /// chat it stops loses its timer (`sessions::stop_tree`), and a hire that waited on one with
     /// no turn running reports now (`settle`). Their background commands are stopped on their
     /// machines; each one's end is queued when its machine says so, and wakes no one.
-    pub async fn stop(self: &Arc<Self>, user: UserId, id: i64) -> Result<(), SessionError> {
-        self.owned(user, id).await?;
+    pub async fn stop(self: &Arc<Self>, mine: Mine) -> Result<(), SessionError> {
+        let id = mine.id();
         // Paused before any turn is told to stop, so each sees it when it ends.
         let stopped = self
             .db
@@ -176,16 +176,17 @@ impl Chat {
         Ok(())
     }
 
-    /// Deletes `user`'s chat `id`, one nobody hired, with the agents it hired (`sessions::delete`,
+    /// Deletes chat `mine`, one nobody hired, with the agents it hired (`sessions::delete`,
     /// which keeps what they spent). Stops its tree as `stop` does, then claims each chat in it as
     /// its turn ends, at most `DELETE_WAIT`, so none starts again before it's gone; nothing is
     /// deleted when one is still running by then (`StillStopping`). A following events stream
     /// ends at its next read, as for any chat it can't read.
-    pub async fn delete(self: &Arc<Self>, user: UserId, id: i64) -> Result<(), SessionError> {
-        if self.owned(user, id).await?.parent_id.is_some() {
+    pub async fn delete(self: &Arc<Self>, mine: Mine) -> Result<(), SessionError> {
+        let (user, id) = (mine.user(), mine.id());
+        if mine.parent_id.is_some() {
             return Err(SessionError::Invalid(HIRES_GO_WITH.into()));
         }
-        self.stop(user, id).await?;
+        self.stop(mine).await?;
         self.end_sessions(id).await?;
         let tree = self.db.call(move |conn| sessions::tree(conn, id)).await?;
         let deadline = Instant::now() + DELETE_WAIT;
@@ -593,7 +594,7 @@ mod tests {
         g.arrived.wait(1).await;
 
         // The stopped session's call is cut while both replies are held back.
-        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.chat.stop(h.mine(SESSION).await).await.unwrap();
         h.ended(SESSION).await;
         for gate in &g.gates {
             gate.notify_one();
@@ -697,7 +698,7 @@ mod tests {
     async fn stop_while_a_turn_starts_reaches_it_and_no_call_is_made() {
         let h = harness(vec![]).await;
         let reservation = h.chat.reserve(SESSION).unwrap();
-        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.chat.stop(h.mine(SESSION).await).await.unwrap();
         h.chat.launch(reservation, SESSION, Start::Message);
         h.ended(SESSION).await;
         let entries = h.transcript().await;
@@ -733,7 +734,7 @@ mod tests {
         brief_by_hand(&h, worker, SESSION).await;
         h.streamed(worker, "Hel").await;
 
-        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.chat.stop(h.mine(SESSION).await).await.unwrap();
         h.ended(worker).await;
         h.chat.wait_idle().await;
         assert_eq!(paused_of(&h, SESSION).await, Some(Paused::Stopped));

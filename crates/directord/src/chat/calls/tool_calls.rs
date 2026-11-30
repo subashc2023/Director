@@ -1468,8 +1468,7 @@ mod tests {
 
         h.chat
             .decide(
-                h.user,
-                SESSION,
+                h.mine(SESSION).await,
                 Decision {
                     call_id: "c6".into(),
                     allow: true,
@@ -1817,7 +1816,7 @@ mod tests {
         })
         .await
         .expect("p3 starts running");
-        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.chat.stop(h.mine(SESSION).await).await.unwrap();
         h.ended(SESSION).await;
         let got = results(&h.transcript().await);
         assert!(
@@ -2014,7 +2013,7 @@ mod tests {
         .await
         .expect("s2 starts running");
         let stopped_at = Instant::now();
-        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.chat.stop(h.mine(SESSION).await).await.unwrap();
         h.chat.wait_for_turn(SESSION).await;
         assert!(stopped_at.elapsed() < Duration::from_secs(20));
         let got = results(&h.transcript().await);
@@ -2125,7 +2124,7 @@ mod tests {
 
         // The reviews count in the chat's spend: 3 chat calls at 12,500, and 2 reviews, each the
         // cheap stage at 20,000 and the reviewer at 250,000.
-        let spend = h.chat.context(h.user, SESSION).await.unwrap().spend;
+        let spend = h.chat.context(h.mine(SESSION).await).await.unwrap().spend;
         assert_eq!(
             (spend.total.nanos(), spend.model_calls, spend.unpriced_calls),
             (577_500, 7, 0)
@@ -2151,7 +2150,7 @@ mod tests {
             .await
             .unwrap();
         review.arrived.wait(0).await;
-        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.chat.stop(h.mine(SESSION).await).await.unwrap();
         review.gates[0].notify_one();
         h.ended(SESSION).await;
         let got = results(&h.transcript().await);
@@ -2273,7 +2272,7 @@ mod tests {
         assert!(!env_file.exists());
         let state = h
             .chat
-            .state(h.user, SESSION, chat_store::Page::Newest)
+            .state(h.mine(SESSION).await, chat_store::Page::Newest)
             .await
             .unwrap();
         let review = state
@@ -2347,7 +2346,7 @@ mod tests {
         assert_eq!(awaiting(&h).await.as_deref(), Some("p4"));
         let state = h
             .chat
-            .state(h.user, SESSION, chat_store::Page::Newest)
+            .state(h.mine(SESSION).await, chat_store::Page::Newest)
             .await
             .unwrap();
         assert_eq!(state.awaiting_review, None);
@@ -2371,7 +2370,7 @@ mod tests {
             .await
             .unwrap();
         review.arrived.wait(0).await;
-        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.chat.stop(h.mine(SESSION).await).await.unwrap();
         review.gates[0].notify_one();
         h.ended(SESSION).await;
         assert_eq!(
@@ -2482,7 +2481,7 @@ mod tests {
         assert_eq!(awaiting(&h).await.as_deref(), Some("u1"));
         let review = h
             .chat
-            .state(h.user, SESSION, chat_store::Page::Newest)
+            .state(h.mine(SESSION).await, chat_store::Page::Newest)
             .await
             .unwrap()
             .awaiting_review
@@ -2516,7 +2515,7 @@ mod tests {
         assert_eq!(awaiting(&h).await.as_deref(), Some("u1"));
         let state = h
             .chat
-            .state(h.user, SESSION, chat_store::Page::Newest)
+            .state(h.mine(SESSION).await, chat_store::Page::Newest)
             .await
             .unwrap();
         let review = state
@@ -2547,7 +2546,7 @@ mod tests {
         assert_eq!(awaiting(&h).await.as_deref(), Some("c1"));
         let state = h
             .chat
-            .state(h.user, SESSION, chat_store::Page::Newest)
+            .state(h.mine(SESSION).await, chat_store::Page::Newest)
             .await
             .unwrap();
         let review = state.awaiting_review.unwrap();
@@ -2563,7 +2562,7 @@ mod tests {
         assert!(results(&h.transcript().await)[1].2);
 
         // The failed review was sent, so it counts: one unpriced call of the seven.
-        let spend = h.chat.context(h.user, SESSION).await.unwrap().spend;
+        let spend = h.chat.context(h.mine(SESSION).await).await.unwrap().spend;
         assert_eq!((spend.model_calls, spend.unpriced_calls), (7, 1));
     }
 
@@ -2606,7 +2605,7 @@ mod tests {
         );
         let state = h
             .chat
-            .state(h.user, SESSION, chat_store::Page::Newest)
+            .state(h.mine(SESSION).await, chat_store::Page::Newest)
             .await
             .unwrap();
         let review = state.awaiting_review.unwrap();
@@ -2739,7 +2738,7 @@ mod tests {
                 (None, 250_000)
             ]
         );
-        let spend = h.chat.context(h.user, SESSION).await.unwrap().spend;
+        let spend = h.chat.context(h.mine(SESSION).await).await.unwrap().spend;
         assert_eq!(
             (spend.total.nanos(), spend.model_calls, spend.unpriced_calls),
             (852_500, 11, 1)
@@ -3274,7 +3273,7 @@ mod tests {
         })
         .await
         .expect("m1 starts running");
-        h.chat.stop(h.user, SESSION).await.unwrap();
+        h.chat.stop(h.mine(SESSION).await).await.unwrap();
         h.ended(SESSION).await;
         let got = results(&h.transcript().await);
         assert!(
