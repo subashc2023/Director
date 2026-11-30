@@ -271,7 +271,15 @@ director-machine harness remove claude|codex
 On a server where your account has a passkey, `join` turns the machine's lock on. Chats then
 can't use the machine until one of your passkeys unlocks it from the web, for 12 hours at a time.
 The machine checks the passkey itself, against public keys it pinned when the lock was turned on
-at the computer, so a stolen login or a compromised server can't open it.
+at the computer, so a stolen login, a copied database or a bug in the server can't open it.
+
+- **What it doesn't hold against: a compromised server.** It can't forge an unlock, but it serves
+  the web app that asks for your passkey, and an unlock is signed for the server's address like a
+  sign-in, saying nothing of which machine. A server someone else controls could show a sign-in
+  and pass your tap on as an unlock, so your next passkey prompt there may open a machine. A
+  prompt you didn't expect is a reason to stop.
+- **A process that leaves its session** (`setsid`, a daemon) isn't stopped by the lock, as it
+  isn't by Stop: the lock ends what it started, not what got away from it.
 
 - **While locked,** it still lists and checks folders, stops shells and answers model calls. It
   runs no tool, MCP tools included, reads no instructions and makes no folder.
