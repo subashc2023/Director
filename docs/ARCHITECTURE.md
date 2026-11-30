@@ -878,10 +878,11 @@ description that passes it raises the number in the same change, with the reason
 ### The sentinel
 
 - **A shell call is reviewed before it runs** (`sentinel.rs`), and so are a Python cell and a
-  terminal send that presses Enter. Hardline rules deny the worst outright: over a cell, with its
+  terminal send that runs a line: one that presses Enter, or a key that does the same in bash or
+  zsh (C-o, Escape then `a`). Hardline rules deny the worst outright: over a cell, with its
   quotes read as spaces and each string in it on its own; over the text a send types, as a cell. A
   send whose keys may edit or recall the line (Tab, the arrows, Up) skips the cheap stage, and one
-  without Enter runs nothing in a shell, so it isn't reviewed. Two models on OpenRouter follow, each
+  that runs no line runs nothing in a shell, so it isn't reviewed. Two models on OpenRouter follow, each
   shown only the user's messages, the call, the chat's folders and the OS (never tool output or the
   agent's text). For a hired agent, the user's messages are the ones the user wrote in its chat and
   in every chat above it, never a brief or a report: an agent misled into a harmful brief can't

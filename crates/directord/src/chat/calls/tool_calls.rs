@@ -625,9 +625,9 @@ async fn machine_tool(
         Tool::Shell(shell) => Some(sentinel::rule(&shell.command)),
         Tool::Start(start) => Some(sentinel::rule(&start.command)),
         Tool::Python(python) => Some(sentinel::python_rule(&python.code)),
-        // Keys that press no Enter run nothing in a shell; in an editor, they edit, as
-        // `files_edit` can.
-        Tool::Terminal(sent) if terminal::presses_enter(&sent.keys) => {
+        // Keys that run no line (Enter, and the keys that do the same) run nothing in a shell;
+        // in an editor, they edit, as `files_edit` can.
+        Tool::Terminal(sent) if terminal::runs_a_line(&sent.keys) => {
             Some(sentinel::terminal_rule(&sent.keys))
         }
         _ => None,
@@ -1926,6 +1926,33 @@ mod tests {
         })
         .await
         .expect("deleting the chat ends its terminal");
+    }
+
+    /// C-o runs the line in bash and zsh, so it is reviewed as an Enter is
+    /// (`plans/security-gaps.md`, gap 1). Its keys may recall a line, so the reviewer sees it.
+    #[tokio::test]
+    async fn a_terminal_send_that_runs_a_line_without_enter_is_reviewed() {
+        let keys = json!({ "keys": ["echo ran-with-c-o", "C-o"] }).to_string();
+        let h = harness(vec![
+            calls_reply(&[("o1", "terminal_send", &keys)]),
+            review_reply("deny", "high"),
+            text_reply("I won't"),
+        ])
+        .await;
+        give_folder(&h).await;
+
+        let got = results(&h.say("Use the terminal.").await);
+        assert!(
+            got[0].2 && got[0].1.starts_with("Denied by the sentinel"),
+            "{got:?}"
+        );
+        let reviewed = h.fake.seen()[1].body.to_string();
+        assert!(
+            reviewed.contains("terminal_send") && reviewed.contains("echo ran-with-c-o"),
+            "{reviewed}"
+        );
+        let machine = h.chat.env.machines.this_computer().unwrap();
+        assert!(machine.terminals.owners().is_empty(), "nothing was typed");
     }
 
     #[tokio::test]

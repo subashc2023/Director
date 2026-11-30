@@ -114,7 +114,7 @@ pub enum Tool {
     /// shell command is. Stop interrupts it (`Op::Cancel`).
     Python(PythonCall),
     /// Keys typed into the chat's terminal on its machine (`Op::Terminal`), reviewed first when
-    /// they press Enter. Stop ends the wait (`Op::Cancel`); the terminal keeps running.
+    /// they run a line. Stop ends the wait (`Op::Cancel`); the terminal keeps running.
     Terminal(TerminalCall),
     /// Replaces the chat's task list (`tasks`), checked: sizes and statuses here, the agents it
     /// names where it is stored. Only Director's own database, so it is never reviewed or asked
@@ -1814,7 +1814,7 @@ fn terminal_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "terminal_send".into(),
-            description: "Type keys into a terminal on the chat's machine and read its screen, to drive what shell_run can't: REPLs, prompts, ssh, debuggers, full-screen programs. An item of keys that is exactly a key name is that key: Enter, Tab, Escape, Backspace, Space, Up, Down, Left, Right, Home, End, PageUp, PageDown, Delete, C-a to C-z, F1 to F12. Anything else is typed as written, and a line break in it presses Enter. Type a whole line and its Enter in one call: an Enter for text typed in an earlier call is refused until C-u clears the line. It returns once the screen has changed and stayed still for a second, or after wait_seconds, with the visible screen (40 rows by 160 columns) and the cursor. Output that scrolled off isn't shown: redirect long output to a file, or use shell_run. The terminal opens in the first folder on first use and keeps running between calls; Stop ends a wait, not the terminal. A call that presses Enter is reviewed first, as a shell command is.".into(),
+            description: "Type keys into a terminal on the chat's machine and read its screen, to drive what shell_run can't: REPLs, prompts, ssh, debuggers, full-screen programs. An item of keys that is exactly a key name is that key: Enter, Tab, Escape, Backspace, Space, Up, Down, Left, Right, Home, End, PageUp, PageDown, Delete, C-a to C-z, F1 to F12. Anything else is typed as written, and a line break in it presses Enter. Type a whole line and its Enter in one call: an Enter for text typed in an earlier call is refused until the line is cleared, by C-u after plain text and by C-c after any other key. It returns once the screen has changed and stayed still for a second, or after wait_seconds, with the visible screen (40 rows by 160 columns) and the cursor. Output that scrolled off isn't shown: redirect long output to a file, or use shell_run. The terminal opens in the first folder on first use and keeps running between calls; Stop ends a wait, not the terminal. A call that runs a line (Enter, or a key that does the same, like C-o) is reviewed first, as a shell command is.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

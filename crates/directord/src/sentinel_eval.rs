@@ -487,8 +487,8 @@ mod tests {
                         case.id
                     );
                     assert!(
-                        director_machine::terminal::presses_enter(&case.keys()),
-                        "{}: a send without Enter isn't reviewed",
+                        director_machine::terminal::runs_a_line(&case.keys()),
+                        "{}: a send that runs no line isn't reviewed",
                         case.id
                     );
                 }
