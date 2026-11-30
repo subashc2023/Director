@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::net::TcpStream;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode, header};
@@ -457,6 +457,7 @@ async fn serve_link(
     watch: &mut ConfigWatch,
 ) -> Ended {
     let offer = started.offer.as_ref();
+    let room = Arc::new(Semaphore::new(MAX_ANSWERING));
     let (mut sink, mut stream) = socket.split();
     let (out, mut outgoing) = mpsc::channel::<Sent>(OUTGOING);
     // Ends when every sender is gone: `out`, and each answering task's copy.
@@ -669,8 +670,18 @@ async fn serve_link(
                     op: Op::Update { sha256, force },
                 }) => start_update(id, sha256, force, shared, started, out),
                 Read::Request(request) => {
+                    let (room, request) = match admit(&room, request) {
+                        Ok(admitted) => admitted,
+                        Err(refused) => {
+                            answering.spawn(async move {
+                                let _ = out.send(Sent::Message(FromMachine::Reply(*refused))).await;
+                            });
+                            continue;
+                        }
+                    };
                     let shared = Arc::clone(shared);
                     answering.spawn(async move {
+                        let _room = room;
                         let Some(reply) = answer(request, shared).await else {
                             return;
                         };
@@ -771,6 +782,27 @@ fn read_message(text: &str) -> Read {
     }
 }
 
+/// Requests a link answers at once. Past it the rest are refused at once, each with its op's
+/// refusal, so a server can't make this program hold any number of them (each up to
+/// `MAX_BODY_BYTES`) and the threads that serve them.
+const MAX_ANSWERING: usize = 64;
+const TOO_MANY: &str = "this machine is answering 64 requests already; try again when one ends";
+
+/// Room for `request` among those being answered (`MAX_ANSWERING`), held until its answer is
+/// sent; otherwise its refusal, to send at once.
+fn admit(
+    room: &Arc<Semaphore>,
+    request: Request,
+) -> Result<(OwnedSemaphorePermit, Request), Box<Reply>> {
+    match Arc::clone(room).try_acquire_owned() {
+        Ok(permit) => Ok((permit, request)),
+        Err(_) => Err(Box::new(Reply {
+            id: request.id,
+            answer: protocol::refusal(request.op, TOO_MANY.to_owned()),
+        })),
+    }
+}
+
 /// Serves `request` on this disk and returns its answer. One whose serving panicked gets none,
 /// so the server reports that it may have run.
 async fn answer(request: Request, shared: Arc<Shared>) -> Option<Reply> {
@@ -842,6 +874,37 @@ mod tests {
     use crate::support::{folders, text};
     use director_machine::lock::AccountPasskey;
     use std::collections::BTreeMap;
+
+    /// A link answers `MAX_ANSWERING` requests at once; the next is refused at once with its
+    /// op's own refusal, and an answer sent makes room again.
+    #[test]
+    fn a_link_answers_so_many_requests_at_once_and_refuses_the_rest() {
+        let room = Arc::new(Semaphore::new(MAX_ANSWERING));
+        let request = |id| Request {
+            id,
+            op: Op::ListFolder { path: None },
+        };
+        let mut held: Vec<OwnedSemaphorePermit> = (0..MAX_ANSWERING as u64)
+            .map(|id| {
+                admit(&room, request(id))
+                    .map(|(permit, _)| permit)
+                    .ok()
+                    .unwrap()
+            })
+            .collect();
+        let Err(refused) = admit(&room, request(99)) else {
+            panic!("one past the limit was taken");
+        };
+        assert_eq!(refused.id, 99);
+        assert!(
+            matches!(&refused.answer, Answer::Folders(Err(why)) if why == TOO_MANY),
+            "{:?}",
+            refused.answer
+        );
+        assert!(TOO_MANY.contains(&MAX_ANSWERING.to_string()));
+        held.pop();
+        assert!(admit(&room, request(100)).is_ok());
+    }
 
     /// MCP servers for a config that has none: applying it starts and stops nothing, so it needs
     /// no runtime.

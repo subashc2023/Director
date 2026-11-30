@@ -266,4 +266,23 @@ a commit for each gap (gap 9 in two). Not merged; machines get it with their nex
 - **Gap 11.** machines.md, ARCHITECTURE and the README's one line say it. The README didn't make
   the claim; its line now says whom the lock holds against.
 
-Step 4: not started.
+**Step 4, the unconfirmed five: built** on branch `security-gaps-unconfirmed` (2026-11-30), on top
+of step 3's. All five held; none was dropped.
+
+- **Update and the lock.** Confirmed by reading. `install` now asks the lock again right before
+  the swap; the test is the install test's own, with a lock that closed meanwhile.
+- **Folders as written.** Both held. `LoadContext` named type files outside a share
+  (`<share>/../x`); a folder with `..`, or that resolves outside, is now refused before anything
+  is read. `ListFolder` and `CheckFolders` told whether any path existed; outside what's shared, a
+  path that can't be resolved is now answered as not shared.
+- **A task per message.** Confirmed by reading. A link answers 64 requests at once and refuses
+  the rest with each op's own refusal; the test is of that admission, since the link's loop has
+  no test of its own.
+- **Nested tags.** Worse than reported: 4,000 `div`s deep overflowed a blocking thread's stack,
+  aborting the server, and html5ever's parse is quadratic in depth (100,000 deep took 14 s in
+  release). A linear scan refuses a page nested past 512 before parsing, and the tree is
+  flattened past depth 256 before htmd walks it.
+- **IPv6 forms.** All three passed the guard. IPv4-compatible addresses are read as the IPv4
+  address they carry; `64:ff9b:1::/48` and Teredo (`2001::/32`) are refused whole.
+
+The plan is built. Each step waits on its pull request; nothing is deployed.

@@ -956,9 +956,9 @@ fn needs_unlock(op: &Op) -> bool {
     }
 }
 
-/// The answer to `op` from a machine that serves nothing now (`Shared::refuse_all`), saying
-/// `why`.
-fn refusal(op: Op, why: String) -> Answer {
+/// The answer to `op` from a machine that serves nothing now (`Shared::refuse_all`), or won't
+/// take it now (too many at once), saying `why`.
+pub fn refusal(op: Op, why: String) -> Answer {
     match op {
         Op::ListFolder { .. } => Answer::Folders(Err(why)),
         Op::CheckFolders { .. } => Answer::Checked(Err(why)),

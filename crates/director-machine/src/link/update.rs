@@ -17,14 +17,15 @@ pub(super) struct Updating {
 }
 
 /// Answers `Op::Update` `id`: refused, `NeedsUnlock` or `Busy` at once (`update::refusal`), or
-/// else the new build is fetched and put in place on a task of its own (`update::install`),
+/// else the new build is fetched and, if the machine wasn't locked meanwhile, put in place on a
+/// task of its own (`update::install`),
 /// which a dropped link doesn't stop. Its answer goes to `out`; once it's in place,
 /// `Updating::installed` tells the program to restart.
 pub(super) fn start_update(
     id: u64,
     sha256: String,
     force: bool,
-    shared: &Shared,
+    shared: &Arc<Shared>,
     started: &Started,
     out: mpsc::Sender<Sent>,
 ) {
@@ -56,10 +57,13 @@ pub(super) fn start_update(
         .get(&started.download)
         .bearer_auth(&started.token);
     let (exe, updating) = (started.exe.clone(), Arc::clone(&started.updating));
+    let shared = Arc::clone(shared);
     // Not on `answering`: a Ctrl+C mid-download shouldn't wait for it, and the runtime's end
     // drops it.
     tokio::spawn(async move {
-        let installed = update::install(download, &exe, &want).await;
+        // Locked while it downloaded: the program stays as it is.
+        let installed =
+            update::install(download, &exe, &want, || update::refusal_to_swap(&shared)).await;
         let answer = match installed {
             Ok(()) => {
                 eprintln!("director-machine: the new program is in place; restarting");
