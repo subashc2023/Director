@@ -157,6 +157,7 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> io::Result<Router> {
         );
     }
     let limit = Arc::new(PublicLimit::default());
+    let hsts = state.public_url.is_some();
     // The last layer added runs first: headers wrap everything, so refusals carry them too.
     Ok(app
         .layer(middleware::from_fn_with_state(state.auth, authenticate))
@@ -172,7 +173,10 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> io::Result<Router> {
             state.public_url,
             require_known_host,
         ))
-        .layer(middleware::from_fn_with_state(csp, security_headers))
+        .layer(middleware::from_fn_with_state(
+            PageHeaders { csp, hsts },
+            security_headers,
+        ))
         .layer(middleware::from_fn_with_state(state.requests, log_request))
         .layer(middleware::from_fn(close_unless_body_read)))
 }
@@ -586,9 +590,10 @@ async fn authenticate(State(auth): State<Arc<Auth>>, mut req: Request, next: Nex
 /// content, so a copy is good for a year. Everything else (`index.html`, the icons) is checked
 /// with the server on each use (a 304 while unchanged), so a deploy shows at the next load.
 /// Non-API responses also get the page policy (when a web UI is served), which only matters for
-/// `index.html`.
+/// `index.html`. A server with a public URL says to reach it over https alone for a year
+/// (`PageHeaders::hsts`).
 async fn security_headers(
-    State(csp): State<Option<HeaderValue>>,
+    State(PageHeaders { csp, hsts }): State<PageHeaders>,
     req: Request,
     next: Next,
 ) -> Response {
@@ -616,7 +621,23 @@ async fn security_headers(
     if !api && let Some(csp) = csp {
         headers.insert(header::CONTENT_SECURITY_POLICY, csp);
     }
+    if hsts {
+        headers.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000"),
+        );
+    }
     res
+}
+
+/// What `security_headers` adds beyond the headers every response gets.
+#[derive(Clone, Default)]
+struct PageHeaders {
+    /// The page policy, when a web UI is served.
+    csp: Option<HeaderValue>,
+    /// `Strict-Transport-Security`, on a server with a public URL, which is https. Without
+    /// `includeSubDomains`: the names beside it aren't Director's to bind.
+    hsts: bool,
 }
 
 /// The Content-Security-Policy for the served UI. React Router's SPA build puts inline
@@ -1187,6 +1208,11 @@ mod tests {
         }
         let (status, headers, body) = sign_up_from(PUBLIC_URL).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(
+            headers[header::STRICT_TRANSPORT_SECURITY],
+            "max-age=31536000",
+            "a browser that reached it once keeps to https"
+        );
         let set = headers[header::SET_COOKIE].to_str().unwrap();
         assert!(set.starts_with("__Host-director_login="), "{set}");
         assert!(
@@ -1358,6 +1384,8 @@ mod tests {
                 !is_api,
                 "{uri} {host}"
             );
+            // Loopback is plain http, where the header means nothing.
+            assert!(!headers.contains_key(header::STRICT_TRANSPORT_SECURITY));
         }
     }
 
@@ -1369,7 +1397,10 @@ mod tests {
                 "/api/file",
                 get(|| async { ([(header::CACHE_CONTROL, "private, max-age=60")], "x") }),
             )
-            .layer(middleware::from_fn_with_state(None, security_headers));
+            .layer(middleware::from_fn_with_state(
+                PageHeaders::default(),
+                security_headers,
+            ));
         for (uri, cache) in [
             ("/api/plain", "no-store"),
             ("/api/file", "private, max-age=60"),

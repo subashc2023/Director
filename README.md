@@ -150,7 +150,7 @@ Daemon settings are environment variables:
 | `DIRECTOR_SIGNUP`           | `closed`                     | `closed`: after the first account, only invites make accounts. `open`: anyone can.      |
 | `DIRECTOR_SMTP_URL`         | unset                        | An SMTP service for sign-in emails, passkey notices and emailed notifications, `smtps://user:password@host:465`. Needs the public URL. |
 | `DIRECTOR_MAIL_FROM`        | unset                        | Who that mail is from, `Director <director@example.com>`. Needed with `DIRECTOR_SMTP_URL`. |
-| `DIRECTOR_DATA_DIR`         | `data`                       | Directory for `director.db` and `secret.key`.                                           |
+| `DIRECTOR_DATA_DIR`         | `data`                       | Directory for `director.db` and `secret.key`; made 0700, and logged if open to others.  |
 | `DIRECTOR_WEB_DIR`          | `apps/web/build/client`      | Built UI to serve; when unset and absent, API only.                                     |
 | `DIRECTOR_MAX_TURNS`        | `16`                         | Chat turns that run at once across all teams (1 to 1,000), four at most per team.       |
 | `DIRECTOR_CHAT_STORAGE_MB`  | `2000`                       | What each account's chats may hold, hires' included, in decimal MB (at least 10). The server owner's aren't limited. |

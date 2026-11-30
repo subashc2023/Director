@@ -14,6 +14,9 @@ It must be `https://`, with nothing after the host and port. With it set:
 - **Login cookies** are `Secure`, so browsers send them over HTTPS only, and `__Host-`
   prefixed, so no other subdomain can set one. A server first deployed with the prefix (after
   2026-11-30) signs everyone out once.
+- **Every response says `Strict-Transport-Security: max-age=31536000`**, so a browser that has
+  reached the server once goes to it over HTTPS only, for a year. Not `includeSubDomains`: the
+  names beside it are yours, not Director's.
 - **"This computer" is off.** The server never offers its own disk, not even to the first account.
   Chats work on machines, which can include the server itself running `director-machine`.
 
