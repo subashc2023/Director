@@ -878,31 +878,66 @@ pub fn insert_tool_result(
 /// screen of this chat or of any chat above it (an agent's hirers), or a `web_search` or
 /// `web_fetch` result on this chat's branch. A brief or a report doesn't count, since an agent
 /// wrote it (`from_session_id`), and neither does another tool's result, which can echo what the
-/// model wrote: a command that prints its input, a file it wrote and read back.
+/// model wrote: a command that prints its input, a file it wrote and read back. A form counts
+/// only at a host name's edges (`url_appears`).
 pub fn url_seen(conn: &Connection, session: i64, forms: &[String]) -> rusqlite::Result<bool> {
     let chats = crate::sessions::ancestors(conn, session)?;
     let mut users = conn.prepare_cached(&format!(
-        "{PATH} SELECT EXISTS (SELECT 1 FROM chat_entries
-                               WHERE id IN path AND kind = 'user' AND from_session_id IS NULL
-                                 AND instr(text, ?2) > 0)"
+        "{PATH} SELECT text FROM chat_entries
+                WHERE id IN path AND kind = 'user' AND from_session_id IS NULL
+                  AND instr(text, ?2) > 0"
     ))?;
     let mut results = conn.prepare_cached(&format!(
-        "{PATH} SELECT EXISTS (SELECT 1 FROM chat_entries
-                               WHERE id IN path AND kind = 'tool_result' AND is_error = 0
-                                 AND tool_name IN ('web_search', 'web_fetch')
-                                 AND instr(text, ?2) > 0)"
+        "{PATH} SELECT text FROM chat_entries
+                WHERE id IN path AND kind = 'tool_result' AND is_error = 0
+                  AND tool_name IN ('web_search', 'web_fetch')
+                  AND instr(text, ?2) > 0"
     ))?;
+    let appears = |query: &mut rusqlite::CachedStatement, chat: i64, form: &str| {
+        let mut rows = query.query(params![chat, form])?;
+        while let Some(row) = rows.next()? {
+            if url_appears(&row.get::<_, String>(0)?, form) {
+                return Ok(true);
+            }
+        }
+        Ok::<_, rusqlite::Error>(false)
+    };
     for form in forms {
-        if results.query_row(params![session, form], |row| row.get::<_, bool>(0))? {
+        if appears(&mut results, session, form)? {
             return Ok(true);
         }
         for &chat in &chats {
-            if users.query_row(params![chat, form], |row| row.get::<_, bool>(0))? {
+            if appears(&mut users, chat, form)? {
                 return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+/// Whether `form`, a URL's (`web::url_forms`), is in `text` where a host name can't go on around
+/// it: the character before isn't one a host name holds (a letter, a digit, `.` or `-`), so
+/// `afe.com/x` isn't in `safe.com/x`; and when the form ends at its host, nor is the one after,
+/// so `evil.co` isn't in `evil.com`. A `.` after it ends a sentence unless a letter or digit
+/// follows.
+fn url_appears(text: &str, form: &str) -> bool {
+    let host_char = |c: char| c.is_alphanumeric() || c == '.' || c == '-';
+    let bare = form
+        .strip_prefix("https://")
+        .or_else(|| form.strip_prefix("http://"))
+        .unwrap_or(form);
+    let ends_at_host = !bare.contains(['/', '?']);
+    text.match_indices(form).any(|(at, _)| {
+        if text[..at].chars().next_back().is_some_and(host_char) {
+            return false;
+        }
+        let mut after = text[at + form.len()..].chars();
+        !ends_at_host
+            || match after.next() {
+                Some('.') => !after.next().is_some_and(host_char),
+                next => !next.is_some_and(host_char),
+            }
+    })
 }
 
 /// The focus of a compaction the model asked for and hasn't had (`tools::Tool::Compact`): the
@@ -2015,6 +2050,9 @@ mod tests {
                 "https://error.example/",
                 "https://other.example/",
                 "https://user.example/x?more",
+                // Inside a longer host name: another host.
+                "ser.example/x",
+                "age.example/b",
             ] {
                 assert!(!seen(form)?, "{form}");
             }
@@ -2024,6 +2062,35 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// A URL's form counts only where a host name can't go on around it: not inside a longer
+    /// host, before or after.
+    #[test]
+    fn a_url_appears_only_at_a_host_names_edges() {
+        for (text, form) in [
+            ("see safe.com/x", "safe.com/x"),
+            ("(https://safe.com/x)", "https://safe.com/x"),
+            ("<safe.com/x>", "safe.com/x"),
+            ("user@safe.com", "safe.com"),
+            ("go to safe.com.", "safe.com"),
+            ("safe.com:8080/a", "safe.com"),
+            ("afe.com/x then safe.com/x", "safe.com/x"),
+            ("safe.com/xyz", "safe.com/x"),
+        ] {
+            assert!(url_appears(text, form), "{form} in {text}");
+        }
+        for (text, form) in [
+            ("safe.com/x", "afe.com/x"),
+            ("my-safe.com/x", "safe.com/x"),
+            ("a.safe.com/x", "safe.com/x"),
+            ("evil.com/x", "evil.co"),
+            ("evil.co-op.org", "evil.co"),
+            ("evil.co.uk", "evil.co"),
+            ("nothing here", "safe.com"),
+        ] {
+            assert!(!url_appears(text, form), "{form} in {text}");
+        }
     }
 
     #[tokio::test]
