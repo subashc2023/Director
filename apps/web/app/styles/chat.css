@@ -502,7 +502,8 @@ dialog.sheet {
   max-width: none;
   max-height: 85dvh;
   margin: 0;
-  padding: 0;
+  /* Its last row clears the home indicator. */
+  padding: 0 0 var(--safe-bottom);
   color: var(--fg);
   background: var(--raised);
   border: 1px solid var(--line);

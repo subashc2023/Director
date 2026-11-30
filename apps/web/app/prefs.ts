@@ -4,7 +4,7 @@ import { readShares } from "./split";
 
 /**
  * Per-device preferences, kept in localStorage: the theme, whether its backgrounds lean toward the
- * accent, how tool calls and the user's own messages show, the chat width, which sidebars are open, how wide, which right-hand tab is
+ * accent, square or round corners, how tool calls and the user's own messages show, the chat width, which sidebars are open, how wide, which right-hand tab is
  * showing, which chat groups are folded, and how the team page's panes share it.
  * Storage can be blocked or hold junk, so every read and write is guarded and falls back to the
  * defaults.
@@ -25,6 +25,9 @@ export type ToolStyle = (typeof TOOL_STYLES)[number];
 /** How the user's own messages show: filled with the accent, or outlined in it. */
 export const USER_STYLES = ["bubble", "outline"] as const;
 export type UserStyle = (typeof USER_STYLES)[number];
+/** Square, the frame's own look, or round boxes on the page (styles/corners.css). */
+export const CORNERS = ["square", "round"] as const;
+export type Corners = (typeof CORNERS)[number];
 
 export interface Prefs {
   theme: Theme;
@@ -36,6 +39,7 @@ export interface Prefs {
   userStyle: UserStyle;
   /** Whether the backgrounds lean toward the accent (`themeTokens`). */
   tinted: boolean;
+  corners: Corners;
   /** In rem. */
   chatWidth: number;
   leftOpen: boolean;
@@ -97,6 +101,7 @@ const DEFAULTS: Prefs = {
   toolStyle: "quiet",
   userStyle: "bubble",
   tinted: true,
+  corners: "square",
   chatWidth: 48,
   leftOpen: true,
   rightOpen: false,
@@ -137,6 +142,10 @@ function isUserStyle(value: unknown): value is UserStyle {
   return USER_STYLES.some((style) => style === value);
 }
 
+function isCorners(value: unknown): value is Corners {
+  return CORNERS.some((corners) => corners === value);
+}
+
 function isKeys(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((key) => typeof key === "string");
 }
@@ -170,6 +179,7 @@ function parse(text: string | null): Prefs {
     toolStyle,
     userStyle,
     tinted,
+    corners,
     chatWidth,
     leftOpen,
     rightOpen,
@@ -191,6 +201,7 @@ function parse(text: string | null): Prefs {
     toolStyle: isToolStyle(toolStyle) ? toolStyle : DEFAULTS.toolStyle,
     userStyle: isUserStyle(userStyle) ? userStyle : DEFAULTS.userStyle,
     tinted: typeof tinted === "boolean" ? tinted : DEFAULTS.tinted,
+    corners: isCorners(corners) ? corners : DEFAULTS.corners,
     chatWidth:
       typeof chatWidth === "number" && chatWidth >= CHAT_WIDTH.min && chatWidth <= CHAT_WIDTH.max
         ? chatWidth
@@ -267,6 +278,7 @@ function apply(prefs: Prefs) {
   }
   root.dataset.toolStyle = prefs.toolStyle;
   root.dataset.userStyle = prefs.userStyle;
+  root.dataset.corners = prefs.corners;
   root.style.setProperty("--chat-width", `${prefs.chatWidth}rem`);
   previewSidebarWidth("left", prefs.leftWidth);
   previewSidebarWidth("right", prefs.rightWidth);

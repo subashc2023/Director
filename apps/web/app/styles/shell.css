@@ -11,6 +11,14 @@
     "left main right"
     "bl bottom br";
   height: 100dvh;
+  /*
+   * Clear of the screen's safe areas (base.css). The strips above and below take the bars'
+   * colour, so a bar looks taller and its buttons sit above a phone's home indicator.
+   */
+  padding: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
+  background:
+    linear-gradient(var(--surface), var(--surface)) top / 100% var(--safe-top) no-repeat,
+    linear-gradient(var(--surface), var(--surface)) bottom / 100% var(--safe-bottom) no-repeat;
   transition: grid-template-columns 0.15s ease;
 }
 
@@ -138,7 +146,7 @@
 
 /* Above the bottom-right corner, as the account menu sits above the bottom-left one. */
 .menu.reach-menu {
-  inset: auto 8px calc(var(--bar) + 4px) auto;
+  inset: auto calc(8px + var(--safe-right)) calc(var(--bar) + 4px + var(--safe-bottom)) auto;
   min-width: 0;
 }
 
@@ -1149,7 +1157,7 @@ main[data-fill] {
 
 .menu {
   position: fixed;
-  inset: auto auto calc(var(--bar) + 4px) 8px;
+  inset: auto auto calc(var(--bar) + 4px + var(--safe-bottom)) calc(8px + var(--safe-left));
   min-width: 12rem;
   margin: 0;
   padding: var(--space-2);

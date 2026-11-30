@@ -1,0 +1,124 @@
+/*
+ * Appearance → Corners → Round (prefs.ts puts data-corners on <html>). Square, the default, is
+ * the rest of the stylesheets: no other rule sets border-radius, so every rounded corner is here.
+ * The frame stays square in both: the bars, the sidebars, their corner squares and tabs are the
+ * window's edges, not boxes on the page. A joined group rounds only its outer ends.
+ *
+ * The lists are in :where(), so each rule weighs the same and the later one wins: the exceptions
+ * come last.
+ */
+
+/* Small: chips, tags, inline code, thin bars. */
+:root[data-corners="round"]
+  :where(
+    .md :not(pre) > code,
+    .file-chip,
+    .file-chip img,
+    .file-thumb img,
+    .tag,
+    .nav-project,
+    .chip,
+    .swatch,
+    .preview,
+    .meter-row,
+    .storage-bar,
+    .card-meter .bar
+  ) {
+  border-radius: var(--radius-sm);
+}
+
+/* The bars' fills stay inside their rounded ends. */
+:root[data-corners="round"] :where(.meter-row, .storage-bar, .card-meter .bar) {
+  overflow: hidden;
+}
+
+/* Medium: controls, and the boxes on a page. */
+:root[data-corners="round"]
+  :where(
+    input:is(:not([type]), [type="text"], [type="email"], [type="password"], [type="search"], [type="number"]),
+    button,
+    .button,
+    select,
+    textarea,
+    .menu :is(a, button),
+    .nav-list a,
+    .segmented label,
+    .accents label,
+    .msg.user,
+    .msg.agent,
+    .thinking,
+    .call,
+    .raw-request,
+    .context-entry,
+    .queued li,
+    .md .code-block,
+    .join-command,
+    .toolset,
+    .team-picks,
+    .wiki-text,
+    .prompt-card,
+    .schedule-row,
+    .schedule-form,
+    .ask-card,
+    .agent-card,
+    .team-card,
+    .rail-peek,
+    .tl-tip
+  ) {
+  border-radius: var(--radius);
+}
+
+/* Large: what floats over the page. */
+:root[data-corners="round"] :where(.card, dialog.settings, dialog.ask, .menu, .menu-panel) {
+  border-radius: var(--radius-lg);
+}
+
+:root[data-corners="round"] select::picker(select) {
+  border-radius: var(--radius-lg);
+}
+
+/* Its transparent border is the gap around it, so the thumb shows a smaller radius. */
+:root[data-corners="round"] ::-webkit-scrollbar-thumb {
+  border-radius: var(--radius-lg);
+}
+
+/* Round marks: the switch, the account's letter, an accent's dot. */
+:root[data-corners="round"] :where(.track, .avatar, .accent-dot, .preview-dot) {
+  border-radius: 50vh;
+}
+
+:root[data-corners="round"] .track::after {
+  border-radius: 50%;
+}
+
+/* The frame's own buttons, and rows that run edge to edge, stay square. */
+:root[data-corners="round"] :where(.square, .user-btn, .tl-label button, .sheet-actions button) {
+  border-radius: 0;
+}
+
+/* A message's sheet rises from the bottom edge, so only its top is round. */
+:root[data-corners="round"] :where(dialog.sheet) {
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+}
+
+/* The docked message box sits on the bottom bar's line. */
+:root[data-corners="round"] :where(.composer.docked textarea) {
+  border-radius: var(--radius) var(--radius) 0 0;
+}
+
+:root[data-corners="round"] :where(.split-button > button:first-child, .segmented.compact label:not(:last-of-type)) {
+  border-start-end-radius: 0;
+  border-end-end-radius: 0;
+}
+
+:root[data-corners="round"] :where(.split-button > button:nth-child(2), .segmented.compact label:not(:first-of-type)) {
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
+}
+
+/* On a phone, Settings' pages are a list of rows. */
+@media (max-width: 719.98px) {
+  :root[data-corners="round"] :where(.settings-nav button) {
+    border-radius: 0;
+  }
+}

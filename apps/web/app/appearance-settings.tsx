@@ -1,4 +1,13 @@
-import { CHAT_WIDTH, setPrefs, shownMode, usePrefs, type Theme, type ToolStyle, type UserStyle } from "./prefs";
+import {
+  CHAT_WIDTH,
+  type Corners,
+  setPrefs,
+  shownMode,
+  type Theme,
+  type ToolStyle,
+  type UserStyle,
+  usePrefs,
+} from "./prefs";
 import { Segmented } from "./segmented";
 import { ACCENTS, PALETTES, type Palette, type ThemeMode } from "./themes";
 
@@ -17,6 +26,11 @@ const TOOL_STYLE_OPTIONS: { id: ToolStyle; label: string }[] = [
 const TINT_OPTIONS: { id: "tinted" | "plain"; label: string }[] = [
   { id: "tinted", label: "Tinted" },
   { id: "plain", label: "Plain" },
+];
+
+const CORNER_OPTIONS: { id: Corners; label: string }[] = [
+  { id: "square", label: "Square" },
+  { id: "round", label: "Round" },
 ];
 
 const USER_STYLE_OPTIONS: { id: UserStyle; label: string }[] = [
@@ -57,6 +71,12 @@ export function AppearanceSettings() {
         options={TINT_OPTIONS}
         value={prefs.tinted ? "tinted" : "plain"}
         onChange={(value) => setPrefs({ tinted: value === "tinted" })}
+      />
+      <Choice
+        legend="Corners"
+        options={CORNER_OPTIONS}
+        value={prefs.corners}
+        onChange={(corners) => setPrefs({ corners })}
       />
       <Choice
         legend="Tool calls that worked"
