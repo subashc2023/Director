@@ -512,16 +512,17 @@ fn no_page(path: &str) -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, format!("there is no page {path}"))
 }
 
-/// Runs `f` on team `team`'s wiki for `user`, a member of it. A team they may not use is told as
-/// one that doesn't exist.
+/// Runs `f` on team `team`'s wiki for `user`, a member of it, with the team the check found: `f`
+/// reads its id from that, not from the path. A team they may not use is told as one that doesn't
+/// exist.
 async fn as_member<T: Send + 'static>(
     db: &Db,
     user: UserId,
     team: i64,
-    f: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
+    f: impl FnOnce(&mut Connection, i64) -> rusqlite::Result<T> + Send + 'static,
 ) -> Result<T, ApiError> {
     db.call(move |conn| match teams::usable(conn, user, team)? {
-        Some(_) => f(conn).map(Some),
+        Some(found) => f(conn, found.id).map(Some),
         None => Ok(None),
     })
     .await?
@@ -536,7 +537,7 @@ async fn list_pages(
     Query(query): Query<PrefixQuery>,
 ) -> Result<Json<WikiPages>, ApiError> {
     let prefix = query.prefix.unwrap_or_default();
-    let pages = as_member(&db, user, team, move |conn| list(conn, team, &prefix)).await?;
+    let pages = as_member(&db, user, team, move |conn, team| list(conn, team, &prefix)).await?;
     let pages = pages
         .into_iter()
         .map(|(path, chars, revision, updated_at)| WikiPageInfo {
@@ -556,7 +557,7 @@ async fn get_page(
     Query(query): Query<PathQuery>,
 ) -> Result<Json<WikiPage>, ApiError> {
     let path = query.path.clone();
-    let page = as_member(&db, user, team, move |conn| read(conn, team, &path)).await?;
+    let page = as_member(&db, user, team, move |conn, team| read(conn, team, &path)).await?;
     Ok(Json(page.ok_or_else(|| no_page(&query.path))?.into()))
 }
 
@@ -570,7 +571,7 @@ async fn put_page(
     Json(input): Json<WikiWrite>,
 ) -> Result<Json<WikiPage>, ApiError> {
     let path = query.path;
-    let written = as_member(&db, user, team, move |conn| {
+    let written = as_member(&db, user, team, move |conn, team| {
         // A new page's change was made from no revision: one that exists now is stale.
         let from = Some(input.revision.unwrap_or(0));
         let tx = conn.transaction()?;
@@ -618,7 +619,7 @@ async fn delete_page(
                     )));
                 }
                 let tx = conn.transaction()?;
-                let purged = purge(&tx, team, &path, from)?;
+                let purged = purge(&tx, found.id, &path, from)?;
                 tx.commit()?;
                 Ok(Ok(purged))
             })
@@ -628,7 +629,7 @@ async fn delete_page(
             Some(purged) => purged.map(|()| StatusCode::NO_CONTENT).map_err(refusal),
         };
     }
-    let done = as_member(&db, user, team, move |conn| {
+    let done = as_member(&db, user, team, move |conn, team| {
         let tx = conn.transaction()?;
         if read(&tx, team, &path)?.is_none() {
             return Ok(None);
@@ -659,7 +660,10 @@ async fn page_revisions(
     Query(query): Query<PathQuery>,
 ) -> Result<Json<WikiRevisions>, ApiError> {
     let path = query.path;
-    let revisions = as_member(&db, user, team, move |conn| revisions(conn, team, &path)).await?;
+    let revisions = as_member(&db, user, team, move |conn, team| {
+        revisions(conn, team, &path)
+    })
+    .await?;
     let revisions = revisions
         .into_iter()
         .map(|done| WikiRevision {
