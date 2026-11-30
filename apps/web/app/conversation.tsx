@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { api, ApiError, json } from "./api";
 import type { ChatEntry } from "./bindings/ChatEntry";
@@ -50,6 +50,12 @@ function append(entries: ChatEntry[], incoming: ChatEntry[]): ChatEntry[] {
   return fresh.length === 0 ? entries : [...entries, ...fresh];
 }
 
+/**
+ * How far above the end of the transcript still counts as being at the end, in pixels. A reply
+ * that grows keeps the end in view only from there: scrolled further up, the reader is reading.
+ */
+const END_SLACK = 32;
+
 /** Every agent below session `id`: those it hired, and theirs. */
 function below(sessions: Session[], id: number): Session[] {
   return sessions.filter((s) => s.parent_id === id).flatMap((child) => [child, ...below(sessions, child.id)]);
@@ -75,7 +81,7 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
   const { defaults, models, teams, director } = useCatalogs();
   const [session, setSession] = useState<Session | null>(initial?.session ?? null);
   const [entries, setEntries] = useState(initial?.entries ?? []);
-  /** Whether the last whole load left older entries out (`SessionState.has_older`). */
+  /** Whether the branch has entries older than the first on screen (`SessionState.has_older`). */
   const [hasOlder, setHasOlder] = useState(initial?.has_older ?? false);
   const [running, setRunning] = useState(initial?.session.running ?? false);
   /** The sentinel's review of the call waiting for approval, when its review left it to the user. */
@@ -100,6 +106,13 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
   const [error, setError] = useState<string | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
   const lastId = useRef(0);
+  /** The id of the oldest entry on screen, which a read of older ones is above. */
+  const firstId = useRef(0);
+  /** Whether the end of the transcript is in view, so new text should keep it there. */
+  const atEnd = useRef(true);
+  /** The scroll position from the bottom to keep while older entries go in above. */
+  const keepFromBottom = useRef<number | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const wasRunning = useRef(running);
   const end = useRef<HTMLDivElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
@@ -132,14 +145,32 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
   // A hire's is its chat's, which the list has fresh when it changes there.
   const autopilot = listedSession?.autopilot ?? session?.autopilot ?? draftAutopilot;
 
+  // Older entries going in above leave what's on screen where it was; anything else new keeps the
+  // end in view if it was.
+  useLayoutEffect(() => {
+    const area = scroller.current;
+    if (keepFromBottom.current === null || area === null) return;
+    area.scrollTop = area.scrollHeight - keepFromBottom.current;
+    keepFromBottom.current = null;
+  }, [entries]);
   useEffect(() => {
     lastId.current = entries.at(-1)?.id ?? 0;
-    end.current?.scrollIntoView({ block: "end" });
+    firstId.current = entries[0]?.id ?? 0;
+    if (atEnd.current) end.current?.scrollIntoView({ block: "end" });
   }, [entries]);
   // When the scroll area changes height (the message box growing as you type, the window
   // resizing), the end of the transcript stays in view if it was. What happens inside the
   // transcript doesn't resize the area, so opening a tool call or thinking never scrolls.
   const hasTranscript = session !== null;
+  useEffect(() => {
+    const area = scroller.current;
+    if (area === null) return;
+    const onScroll = () => {
+      atEnd.current = area.scrollHeight - area.scrollTop - area.clientHeight <= END_SLACK;
+    };
+    area.addEventListener("scroll", onScroll, { passive: true });
+    return () => area.removeEventListener("scroll", onScroll);
+  }, [hasTranscript]);
   useEffect(() => {
     const area = scroller.current;
     const marker = end.current;
@@ -174,7 +205,7 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
     },
   });
   useEffect(() => {
-    if (live !== null) end.current?.scrollIntoView({ block: "end" });
+    if (live !== null && atEnd.current) end.current?.scrollIntoView({ block: "end" });
   }, [live]);
   useEffect(() => {
     if (!running || sessionId === null) setStopping(false);
@@ -420,6 +451,8 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
       if (reply.kind === "queued") {
         setQueued((current) => [...current, reply.message]);
       } else {
+        // Your own message brings the end into view, wherever you were.
+        atEnd.current = true;
         setEntries((current) => append(current, [reply.entry]));
         // Any messages left queued were stored ahead of it: the events stream brings them.
         setQueued([]);
@@ -479,6 +512,7 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
     try {
       const input: ShowBranch = { entry_id: entryId };
       const state = await api<SessionState>(`/sessions/${session.id}/branch`, json("POST", input));
+      atEnd.current = true;
       setEntries(state.entries);
       setHasOlder(state.has_older);
       setSession(state.session);
@@ -507,6 +541,7 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
       await api<SendReply>(`/sessions/${session.id}/messages`, json("POST", input));
       // The transcript now ends on another branch, so it is loaded whole, not appended to.
       const state = await api<SessionState>(`/sessions/${session.id}`);
+      atEnd.current = true;
       setEntries(state.entries);
       setHasOlder(state.has_older);
       setSession(state.session);
@@ -538,6 +573,7 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
       await api<ChatEntry>(`/sessions/${session.id}/run-anyway`, json("POST", input));
       // Loaded whole: the denial's row now shows Run anyway as chosen.
       const state = await api<SessionState>(`/sessions/${session.id}`);
+      atEnd.current = true;
       setEntries(state.entries);
       setHasOlder(state.has_older);
       setSession(state.session);
@@ -551,6 +587,27 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
       if (cause instanceof ApiError && cause.status === 409) setRunning(true);
     } finally {
       setActing(false);
+    }
+  }
+
+  /** Puts the page of entries above the oldest on screen in front of it. */
+  async function showOlder() {
+    const first = firstId.current;
+    if (session === null || loadingOlder || first === 0) return;
+    setLoadingOlder(true);
+    setError(null);
+    try {
+      const state = await api<SessionState>(`/sessions/${session.id}?before=${first}`);
+      // Another branch went on screen meanwhile: these are above something no longer shown.
+      if (firstId.current !== first) return;
+      const area = scroller.current;
+      keepFromBottom.current = area === null ? null : area.scrollHeight - area.scrollTop;
+      setEntries((current) => [...state.entries.filter((entry) => entry.id < first), ...current]);
+      setHasOlder(state.has_older);
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setLoadingOlder(false);
     }
   }
 
@@ -634,7 +691,13 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
         <MessageRail messages={railMessages} scroller={scroller} />
         <div ref={scroller} className="chat-scroll">
           <div className="chat-column transcript" role="log" aria-live="polite" aria-label="Conversation">
-            {hasOlder && <p className="muted small">Older entries aren't shown: this chat has more than 500.</p>}
+            {hasOlder && (
+              <p className="small">
+                <button type="button" className="link" disabled={loadingOlder} onClick={() => void showOlder()}>
+                  {loadingOlder ? "Loading…" : "Show older"}
+                </button>
+              </p>
+            )}
             <Transcript
               sessionId={session.id}
               entries={entries}

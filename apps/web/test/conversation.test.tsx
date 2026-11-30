@@ -1,4 +1,4 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
 import type { LiveUpdate } from "../app/bindings/LiveUpdate";
 import type { SessionState } from "../app/bindings/SessionState";
@@ -6,7 +6,7 @@ import { Conversation } from "../app/conversation";
 import { FakeEventSource, fakeEventSource, latest } from "./support/event-source";
 import { ok, stubFetch } from "./support/fetch";
 import { InShell, reply, session, sessionState, shellState, stubLayout, userEntry } from "./support/shell";
-import { fakeTimers } from "./support/time";
+import { fakeTimers, settle } from "./support/time";
 
 const running = session({ running: true });
 const asked = sessionState(running, [userEntry(1, "Hi")]);
@@ -122,4 +122,49 @@ test("the rail shows a long message's label once it comes, and a short one's own
 
   latest().send("state", sessionState(running, [], { 3: "Nightly backup failure" }));
   expect(lines()).toEqual(["Message 1: Hi", "Message 2: Nightly backup failure"]);
+});
+
+/** Gives the chat's scroll area a layout: jsdom has none. `height` may change as entries go in. */
+function layOut(container: HTMLElement, height: () => number, shown = 500) {
+  const area = container.querySelector<HTMLElement>(".chat-scroll")!;
+  Object.defineProperty(area, "scrollHeight", { configurable: true, get: height });
+  Object.defineProperty(area, "clientHeight", { configurable: true, value: shown });
+  return {
+    area,
+    /** Scrolls to `top`, as the reader would. */
+    scrollTo(top: number) {
+      area.scrollTop = top;
+      fireEvent.scroll(area);
+    },
+  };
+}
+
+test("a streaming reply keeps the end in view only while it is: scrolled up, the page stays put", () => {
+  const scrolled = vi.spyOn(Element.prototype, "scrollIntoView");
+  const { container } = show(asked);
+  const { scrollTo } = layOut(container, () => 2000);
+  scrollTo(400);
+  scrolled.mockClear();
+  latest().send("live", live("Hel"));
+  latest().send("state", sessionState(running, [userEntry(1, "Hi"), reply(2, "Hello")]));
+  expect(scrolled).not.toHaveBeenCalled();
+
+  // Back at the end (within a few pixels), it follows again.
+  scrollTo(1480);
+  latest().send("live", live("More"));
+  expect(scrolled).toHaveBeenCalled();
+});
+
+test("Show older puts the page above in front, keeping the place, until there is none", async () => {
+  const { paths } = stubFetch(() => ok(sessionState(session(), [userEntry(3, "Older"), reply(4, "Older reply")])));
+  const { container } = show({ ...sessionState(session(), [userEntry(5, "Newest")]), has_older: true });
+  const { area, scrollTo } = layOut(container, () => (transcript().textContent!.includes("Older") ? 1600 : 1000));
+  scrollTo(0);
+  fireEvent.click(screen.getByRole("button", { name: "Show older" }));
+  await settle();
+  expect(paths()).toContain("/sessions/7?before=5");
+  expect(transcript().textContent).toMatch(/Older.*Older reply.*Newest/);
+  // What was at the top is where it was: 600 pixels came in above it.
+  expect(area.scrollTop).toBe(600);
+  expect(screen.queryByRole("button", { name: "Show older" })).toBeNull();
 });

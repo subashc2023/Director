@@ -11,7 +11,7 @@ use crate::auth::UserId;
 use crate::chat::engine::live::{Live, LiveSent};
 use crate::chat::error::SessionError;
 use crate::chat::{Chat, EVENTS_CHECK, EVENTS_ENDED_WAIT, LIVE_BATCH, SESSIONS_CHECK};
-use crate::chat_store::ChatEntry;
+use crate::chat_store::{ChatEntry, Page};
 
 /// Held by an events stream while it's open: counted in `Chat::streams_open`.
 pub(super) struct OpenStream(Arc<AtomicUsize>);
@@ -207,7 +207,11 @@ impl Follow {
     /// Reads the session: a `state` event when anything changed since the last one sent, and the
     /// turn to follow (the same one while it runs, else whichever runs now).
     pub(super) async fn state(&mut self) -> Result<Option<Event>, SessionError> {
-        let mut state = self.chat.state(self.user, self.session, self.after).await?;
+        let page = match self.after {
+            Some(after) => Page::After(after),
+            None => Page::Newest,
+        };
+        let mut state = self.chat.state(self.user, self.session, page).await?;
         self.next_check = Instant::now() + EVENTS_CHECK;
         let running = self.chat.live_receiver(self.session);
         let same =

@@ -1009,30 +1009,40 @@ pub fn link_call_review(
     Ok(())
 }
 
-/// The transcript's entries with `id > after`, oldest first, at most `PAGE_LIMIT`. Without
-/// `after`, the newest `PAGE_LIMIT`, still oldest first.
-pub fn entries(
-    conn: &Connection,
-    session: i64,
-    after: Option<i64>,
-) -> rusqlite::Result<Vec<ChatEntry>> {
+/// Which part of the transcript (the branch on screen) a read takes. Each is at most
+/// `PAGE_LIMIT` entries, oldest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    /// The newest entries.
+    Newest,
+    /// The entries with `id > after`, oldest first: what came since a read.
+    After(i64),
+    /// The newest entries with `id < before`: the page above what's on screen.
+    Before(i64),
+}
+
+/// The transcript's entries that `page` names, oldest first, at most `PAGE_LIMIT`.
+pub fn entries(conn: &Connection, session: i64, page: Page) -> rusqlite::Result<Vec<ChatEntry>> {
     let limit = PAGE_LIMIT as i64;
-    match after {
-        Some(after) => conn
+    let newest = |below: i64| {
+        conn.prepare_cached(&format!(
+            "{PATH} SELECT * FROM (SELECT {ENTRY_COLUMNS} FROM chat_entries
+                                   WHERE id IN path AND id < ?2 ORDER BY id DESC LIMIT ?3)
+             ORDER BY id"
+        ))?
+        .query_map(params![session, below, limit], entry_from_row)?
+        .collect()
+    };
+    match page {
+        Page::After(after) => conn
             .prepare_cached(&format!(
                 "{PATH} SELECT {ENTRY_COLUMNS} FROM chat_entries
                  WHERE id IN path AND id > ?2 ORDER BY id LIMIT ?3"
             ))?
             .query_map(params![session, after, limit], entry_from_row)?
             .collect(),
-        None => conn
-            .prepare_cached(&format!(
-                "{PATH} SELECT * FROM (SELECT {ENTRY_COLUMNS} FROM chat_entries
-                                       WHERE id IN path ORDER BY id DESC LIMIT ?2)
-                 ORDER BY id"
-            ))?
-            .query_map(params![session, limit], entry_from_row)?
-            .collect(),
+        Page::Newest => newest(i64::MAX),
+        Page::Before(before) => newest(before),
     }
 }
 
@@ -2109,7 +2119,10 @@ mod tests {
         })
         .await
         .unwrap();
-        let entries = db.call(|conn| entries(conn, S, None)).await.unwrap();
+        let entries = db
+            .call(|conn| entries(conn, S, Page::Newest))
+            .await
+            .unwrap();
         let ChatEntry::Assistant {
             cost,
             prompt_tokens,
@@ -2148,7 +2161,7 @@ mod tests {
         .await
         .unwrap();
         let durations: Vec<Option<u32>> = db
-            .call(|conn| entries(conn, S, None))
+            .call(|conn| entries(conn, S, Page::Newest))
             .await
             .unwrap()
             .into_iter()
@@ -2257,7 +2270,10 @@ mod tests {
         })
         .await
         .unwrap();
-        let newest = db.call(|conn| entries(conn, S, None)).await.unwrap();
+        let newest = db
+            .call(|conn| entries(conn, S, Page::Newest))
+            .await
+            .unwrap();
         assert_eq!(newest.len(), PAGE_LIMIT);
         let ChatEntry::Notice { id, text, .. } = &newest[0] else {
             panic!()
@@ -2265,11 +2281,14 @@ mod tests {
         assert_eq!((*id, text.as_str()), (6, "n5"));
         let last_id = PAGE_LIMIT as i64 + 5;
         let after = db
-            .call(move |conn| entries(conn, S, Some(last_id - 2)))
+            .call(move |conn| entries(conn, S, Page::After(last_id - 2)))
             .await
             .unwrap();
         assert_eq!(after.len(), 2);
-        let all_after_zero = db.call(|conn| entries(conn, S, Some(0))).await.unwrap();
+        let all_after_zero = db
+            .call(|conn| entries(conn, S, Page::After(0)))
+            .await
+            .unwrap();
         assert_eq!(all_after_zero.len(), PAGE_LIMIT);
         let ChatEntry::Notice { id, .. } = &all_after_zero[0] else {
             panic!()
@@ -2334,7 +2353,7 @@ mod tests {
     type Shown = (Vec<i64>, Vec<(i64, Vec<i64>)>);
 
     fn shown(conn: &Connection) -> rusqlite::Result<Shown> {
-        let entries = entries(conn, S, None)?;
+        let entries = entries(conn, S, Page::Newest)?;
         let ids = entries.iter().map(ChatEntry::id).collect();
         let versions = entries
             .into_iter()
@@ -2468,7 +2487,7 @@ mod tests {
             assert_eq!(pending, ["c"]);
             repair(conn, S)?;
             assert_eq!(
-                kinds(&entries(conn, S, None)?),
+                kinds(&entries(conn, S, Page::Newest)?),
                 ["user", "assistant", "tool_result", "notice"]
             );
             Ok(())
@@ -2499,7 +2518,7 @@ mod tests {
         .await
         .unwrap();
         let thinking: Vec<Option<String>> = db
-            .call(|conn| entries(conn, S, None))
+            .call(|conn| entries(conn, S, Page::Newest))
             .await
             .unwrap()
             .into_iter()
@@ -2610,7 +2629,10 @@ mod tests {
         .await
         .unwrap();
         db.call(|conn| repair(conn, S)).await.unwrap();
-        let entries = db.call(|conn| entries(conn, S, None)).await.unwrap();
+        let entries = db
+            .call(|conn| entries(conn, S, Page::Newest))
+            .await
+            .unwrap();
         assert_eq!(
             kinds(&entries),
             [
@@ -2641,7 +2663,7 @@ mod tests {
         // Idempotent: a repaired transcript needs nothing more.
         db.call(|conn| repair(conn, S)).await.unwrap();
         assert_eq!(
-            db.call(|conn| super::entries(conn, S, None))
+            db.call(|conn| super::entries(conn, S, Page::Newest))
                 .await
                 .unwrap()
                 .len(),
@@ -2671,7 +2693,7 @@ mod tests {
                         r.get(0)
                     })?;
                 assert_eq!(running, None);
-                Ok(results(&entries(conn, S, None)?))
+                Ok(results(&entries(conn, S, Page::Newest)?))
             })
             .await
             .unwrap();
@@ -2724,7 +2746,7 @@ mod tests {
                 )?;
                 let repaired = repair_interrupted(conn)?;
                 let kinds_of = (1..=3)
-                    .map(|session| Ok(kinds(&entries(conn, session, None)?)))
+                    .map(|session| Ok(kinds(&entries(conn, session, Page::Newest)?)))
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 let column = |name: &str| {
                     conn.prepare(&format!("SELECT {name} FROM chat_sessions ORDER BY id"))?
@@ -2858,7 +2880,10 @@ mod tests {
         })
         .await
         .unwrap();
-        let entries = db.call(|conn| entries(conn, S, None)).await.unwrap();
+        let entries = db
+            .call(|conn| entries(conn, S, Page::Newest))
+            .await
+            .unwrap();
         // No "interrupted" notice: nothing was interrupted.
         assert_eq!(
             kinds(&entries),
@@ -2901,7 +2926,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            db.call(|conn| entries(conn, S, None)).await.unwrap().len(),
+            db.call(|conn| entries(conn, S, Page::Newest))
+                .await
+                .unwrap()
+                .len(),
             4
         );
         // A user message nobody answered.
@@ -2911,7 +2939,10 @@ mod tests {
         })
         .await
         .unwrap();
-        let entries = db.call(|conn| entries(conn, S, None)).await.unwrap();
+        let entries = db
+            .call(|conn| entries(conn, S, Page::Newest))
+            .await
+            .unwrap();
         assert_eq!(kinds(&entries)[4..], ["user", "notice"]);
     }
 
@@ -2941,7 +2972,7 @@ mod tests {
                 insert_user(conn, S, "q2", None)?;
                 compact(6)?;
                 repair(conn, S)?;
-                entries(conn, S, None)
+                entries(conn, S, Page::Newest)
             })
             .await
             .unwrap();
@@ -2993,9 +3024,15 @@ mod tests {
 
         db.call(|conn| {
             // Entries and paging.
-            assert_eq!(kinds(&entries(conn, S, None)?), ["user", "assistant"]);
-            assert_eq!(kinds(&entries(conn, 2, None)?), ["user", "assistant"]);
-            let all_after_zero = entries(conn, 2, Some(0))?;
+            assert_eq!(
+                kinds(&entries(conn, S, Page::Newest)?),
+                ["user", "assistant"]
+            );
+            assert_eq!(
+                kinds(&entries(conn, 2, Page::Newest)?),
+                ["user", "assistant"]
+            );
+            let all_after_zero = entries(conn, 2, Page::After(0))?;
             assert!(all_after_zero.iter().all(|e| match e {
                 ChatEntry::User { text, .. } => text == "theirs",
                 ChatEntry::Assistant { text, .. } => text.as_deref() == Some("their answer"),
@@ -3013,10 +3050,13 @@ mod tests {
             // Repair answers session 1's dangling call and leaves session 2 alone.
             repair(conn, S)?;
             assert_eq!(
-                kinds(&entries(conn, S, None)?),
+                kinds(&entries(conn, S, Page::Newest)?),
                 ["user", "assistant", "tool_result", "notice"]
             );
-            assert_eq!(kinds(&entries(conn, 2, None)?), ["user", "assistant"]);
+            assert_eq!(
+                kinds(&entries(conn, 2, Page::Newest)?),
+                ["user", "assistant"]
+            );
             // The estimate of each one's size counts only its own entries: each call reported 12
             // tokens, and only session 1 has had a result since.
             assert_eq!(context_estimate(conn, 2, 0)?, 12);
@@ -3036,9 +3076,12 @@ mod tests {
             insert_assistant(conn, 3, None, "openrouter", None, &reply(Some("a"), vec![]))?;
             insert_user(conn, 4, "unanswered", None)?;
             repair(conn, 3)?;
-            assert_eq!(kinds(&entries(conn, 3, None)?), ["user", "assistant"]);
+            assert_eq!(
+                kinds(&entries(conn, 3, Page::Newest)?),
+                ["user", "assistant"]
+            );
             repair(conn, 4)?;
-            assert_eq!(kinds(&entries(conn, 4, None)?), ["user", "notice"]);
+            assert_eq!(kinds(&entries(conn, 4, Page::Newest)?), ["user", "notice"]);
             Ok(())
         })
         .await
@@ -3118,7 +3161,7 @@ mod tests {
                 let off = with_tools(&["/w"], &[]);
                 refresh_context(conn, S, off, Read::Settings)?; // 7: context
                 assert_eq!(
-                    kinds(&entries(conn, S, None)?),
+                    kinds(&entries(conn, S, Page::Newest)?),
                     [
                         "user",
                         "system",
@@ -3163,7 +3206,7 @@ mod tests {
             assert_eq!((id, versions), (3, vec![1, 3]));
             // The new branch has no system entry yet, so it gets one.
             refresh_context(conn, S, chat_context(&["/w"]), ALL)?; // 4
-            assert_eq!(kinds(&entries(conn, S, None)?), ["user", "system"]);
+            assert_eq!(kinds(&entries(conn, S, Page::Newest)?), ["user", "system"]);
             assert_eq!(shown(conn)?.0, [3, 4]);
             Ok(())
         })
@@ -3193,7 +3236,7 @@ mod tests {
                 insert_user(conn, S, "q4", None)?;
                 let moved = chat_context(&["/w", "/y"]);
                 refresh_context(conn, S, moved, Read::Settings)?; // system: settings only
-                entries(conn, S, None)
+                entries(conn, S, Page::Newest)
             })
             .await
             .unwrap();
@@ -3315,7 +3358,7 @@ mod tests {
                     request,
                     history(conn, S)?,
                     estimate,
-                    entries(conn, S, None)?,
+                    entries(conn, S, Page::Newest)?,
                 ))
             })
             .await
@@ -3457,7 +3500,7 @@ mod tests {
                 let both = with_tools(&["/w"], &["calculate", "get_budget"]);
                 refresh_context(conn, S, both, ALL)?; // 8: system
                 insert_assistant(conn, S, None, "anthropic", None, &claude("three"))?; // 9
-                Ok((off, history(conn, S)?, entries(conn, S, None)?))
+                Ok((off, history(conn, S)?, entries(conn, S, Page::Newest)?))
             })
             .await
             .unwrap();
@@ -3530,7 +3573,7 @@ mod tests {
                 insert_user(conn, S, "q2", None)?; // 6
                 let offline = Some("TOWER is offline".to_owned());
                 compact(6, chat_context(&["/w"]), offline)?; // 7, 8
-                entries(conn, S, None)
+                entries(conn, S, Page::Newest)
             })
             .await
             .unwrap();
@@ -3577,7 +3620,7 @@ mod tests {
                 )?; // 5, 6
                 insert_user(conn, S, "q3", None)?; // 7
                 refresh_context(conn, S, chat_context(&["/w"]), ALL)?; // nothing changed
-                Ok((entries(conn, S, None)?, history(conn, S)?))
+                Ok((entries(conn, S, Page::Newest)?, history(conn, S)?))
             })
             .await
             .unwrap();

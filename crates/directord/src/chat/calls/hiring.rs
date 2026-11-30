@@ -2525,7 +2525,12 @@ mod tests {
             "{prompt}"
         );
         // The session says which type, for the Config tab.
-        let shown = h.chat.state(h.user, tester, None).await.unwrap().session;
+        let shown = h
+            .chat
+            .state(h.user, tester, chat_store::Page::Newest)
+            .await
+            .unwrap()
+            .session;
         assert_eq!(shown.agent_type.as_deref(), Some("tester"));
     }
 

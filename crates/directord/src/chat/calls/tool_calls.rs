@@ -2271,7 +2271,11 @@ mod tests {
         h.say("put TOKEN=1 in .env").await;
         assert_eq!(awaiting(&h).await.as_deref(), Some("p1"));
         assert!(!env_file.exists());
-        let state = h.chat.state(h.user, SESSION, None).await.unwrap();
+        let state = h
+            .chat
+            .state(h.user, SESSION, chat_store::Page::Newest)
+            .await
+            .unwrap();
         let review = state
             .awaiting_review
             .expect("the review shows while the write waits");
@@ -2341,7 +2345,11 @@ mod tests {
         .await;
         h.say("and .env.local").await;
         assert_eq!(awaiting(&h).await.as_deref(), Some("p4"));
-        let state = h.chat.state(h.user, SESSION, None).await.unwrap();
+        let state = h
+            .chat
+            .state(h.user, SESSION, chat_store::Page::Newest)
+            .await
+            .unwrap();
         assert_eq!(state.awaiting_review, None);
         assert_eq!(h.fake.seen().len(), 9, "no review");
     }
@@ -2474,7 +2482,7 @@ mod tests {
         assert_eq!(awaiting(&h).await.as_deref(), Some("u1"));
         let review = h
             .chat
-            .state(h.user, SESSION, None)
+            .state(h.user, SESSION, chat_store::Page::Newest)
             .await
             .unwrap()
             .awaiting_review
@@ -2506,7 +2514,11 @@ mod tests {
         // The reviewer fails: the user decides, told why.
         h.say("say hello").await;
         assert_eq!(awaiting(&h).await.as_deref(), Some("u1"));
-        let state = h.chat.state(h.user, SESSION, None).await.unwrap();
+        let state = h
+            .chat
+            .state(h.user, SESSION, chat_store::Page::Newest)
+            .await
+            .unwrap();
         let review = state
             .awaiting_review
             .expect("the review shows while the call waits");
@@ -2533,7 +2545,11 @@ mod tests {
         // A critical risk is never allowed without the user, whatever the verdict.
         h.say("again").await;
         assert_eq!(awaiting(&h).await.as_deref(), Some("c1"));
-        let state = h.chat.state(h.user, SESSION, None).await.unwrap();
+        let state = h
+            .chat
+            .state(h.user, SESSION, chat_store::Page::Newest)
+            .await
+            .unwrap();
         let review = state.awaiting_review.unwrap();
         assert_eq!(
             (review.stage, review.verdict, review.risk),
@@ -2588,7 +2604,11 @@ mod tests {
             5,
             "the second call was sent to no model"
         );
-        let state = h.chat.state(h.user, SESSION, None).await.unwrap();
+        let state = h
+            .chat
+            .state(h.user, SESSION, chat_store::Page::Newest)
+            .await
+            .unwrap();
         let review = state.awaiting_review.unwrap();
         assert_eq!(
             (review.stage, review.verdict, review.model),
