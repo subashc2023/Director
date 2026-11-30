@@ -1,7 +1,8 @@
 # Ownership by type: a checked id is a value only the check makes
 
-Status: proposed 2026-11-30, waiting for approval. The user picked "Ownership by type" from the
-follow-ups `plans/security-gaps.md` left ("Authorization by convention", under Not in this plan).
+Status: approved 2026-11-30 with every pick as written ("Approve all picks"). The user picked
+"Ownership by type" from the follow-ups `plans/security-gaps.md` left ("Authorization by
+convention", under Not in this plan).
 
 ## The problem
 
