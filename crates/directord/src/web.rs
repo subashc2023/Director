@@ -109,9 +109,14 @@ fn public_v6(ip: Ipv6Addr) -> bool {
     if let Some(carried) = carried_v4(ip) {
         return public_v4(carried);
     }
-    let first = ip.segments()[0];
+    let [first, second, third, ..] = ip.segments();
     let reserved = ip.is_unspecified()
         || ip.is_loopback()
+        // NAT64's local-use prefix, 64:ff9b:1::/48, where the network picks where the IPv4
+        // address sits
+        || (first, second, third) == (0x64, 0xff9b, 1)
+        // Teredo, 2001::/32, which tunnels to an address it hides
+        || (first, second) == (0x2001, 0)
         || (first & 0xfe00) == 0xfc00 // unique local, fc00::/7
         || (first & 0xffc0) == 0xfe80 // link local, fe80::/10
         || (first & 0xffc0) == 0xfec0 // site local, fec0::/10, deprecated but routed by some
@@ -119,7 +124,8 @@ fn public_v6(ip: Ipv6Addr) -> bool {
     !reserved
 }
 
-/// The IPv4 address an IPv6 one reaches: mapped (`::ffff:a.b.c.d`), behind NAT64's well-known
+/// The IPv4 address an IPv6 one reaches: mapped (`::ffff:a.b.c.d`), compatible (`::a.b.c.d`,
+/// deprecated, but some stacks still route it; `::` and `::1` aren't), behind NAT64's well-known
 /// prefix (`64:ff9b::/96`), or in 6to4 (`2002::/16`).
 fn carried_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     if let Some(mapped) = ip.to_ipv4_mapped() {
@@ -127,6 +133,8 @@ fn carried_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     }
     let v4 = |high: u16, low: u16| Ipv4Addr::from((u32::from(high) << 16) | u32::from(low));
     match ip.segments() {
+        [0, 0, 0, 0, 0, 0, 0, 0 | 1] => None,
+        [0, 0, 0, 0, 0, 0, high, low] => Some(v4(high, low)),
         [0x64, 0xff9b, 0, 0, 0, 0, high, low] => Some(v4(high, low)),
         [0x2002, high, low, ..] => Some(v4(high, low)),
         _ => None,
@@ -670,6 +678,12 @@ pub(crate) mod tests {
             "::ffff:10.0.0.1",
             "64:ff9b::a01:203",
             "2002:7f00:1::",
+            // IPv4-compatible, the local-use NAT64 prefix, and Teredo.
+            "::127.0.0.1",
+            "::10.0.0.1",
+            "64:ff9b:1::a00:1",
+            "64:ff9b:1:ffff::7f00:1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
         ];
         for ip in refused {
             assert!(!public(ip.parse().unwrap()), "{ip}");
