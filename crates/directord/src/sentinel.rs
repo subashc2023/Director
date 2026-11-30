@@ -71,8 +71,12 @@ const USER_CHARS: usize = 12_000;
 const USER_MESSAGE_CHARS: usize = 2_000;
 /// At most this many messages are read to fill `USER_CHARS`.
 const USER_MESSAGES: i64 = 40;
-/// Each string in the call's arguments cut to this many characters (a file write's content).
+/// Each string in the call's arguments cut to this many characters (a file write's content),
+/// but for the text the call runs (`run_argument`).
 const ARGUMENT_CHARS: usize = 4_000;
+/// The text a call runs is shown whole, up to this many characters. A call that runs more is
+/// left to the user: a review of its start would pass whatever the rest runs.
+pub const RUN_CHARS: usize = 32_000;
 /// The longest summary or reason kept from the reviewer, in characters.
 const JUDGMENT_CHARS: usize = 600;
 /// The reviewer's denials in a row that end a turn (Codex and Claude Code use 3).
@@ -546,7 +550,8 @@ pub struct ReviewInput {
     /// agent wrote. The only authority.
     pub user_messages: Vec<String>,
     pub tool: String,
-    /// The call's arguments, each string cut to `ARGUMENT_CHARS`.
+    /// The call's arguments: the text it runs whole, each other string cut to
+    /// `ARGUMENT_CHARS`.
     pub arguments: Value,
     /// The chat's folders, where its work belongs.
     pub folders: Vec<String>,
@@ -557,6 +562,49 @@ pub struct ReviewInput {
 impl ReviewInput {
     fn json(&self) -> String {
         serde_json::to_string(self).expect("strings and JSON values always serialize")
+    }
+}
+
+/// The argument of tool `tool` (its canonical name) that the machine runs as written: a
+/// command, a cell, or the keys a terminal is sent.
+fn run_argument(tool: &str) -> Option<&'static str> {
+    match tool {
+        "shell_run" | "shell_start" => Some("command"),
+        "python_run" => Some("code"),
+        "terminal_send" => Some("keys"),
+        _ => None,
+    }
+}
+
+/// How many characters `call` runs as written.
+fn run_chars(call: &ToolCall) -> usize {
+    fn chars(value: &Value) -> usize {
+        match value {
+            Value::String(text) => text.chars().count(),
+            Value::Array(items) => items.iter().map(chars).sum(),
+            _ => 0,
+        }
+    }
+    let Some(name) = run_argument(tools::canonical(&call.name)) else {
+        return 0;
+    };
+    serde_json::from_str::<Value>(&call.arguments).map_or(0, |arguments| chars(&arguments[name]))
+}
+
+/// `arguments` of tool `tool` (its canonical name) as the models are shown them: what the call
+/// runs whole, which `Sentinel::decide` has held to `RUN_CHARS`, and every other string cut.
+fn shown(tool: &str, arguments: Value) -> Value {
+    let run = run_argument(tool);
+    match arguments {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(name, value)| match run {
+                    Some(run) if run == name => (name, value),
+                    _ => (name, cut_strings(value)),
+                })
+                .collect(),
+        ),
+        other => cut_strings(other),
     }
 }
 
@@ -828,6 +876,9 @@ const NO_KEY: &str =
 /// Why a call whose chat has left its team waits for the user.
 const NO_TEAM: &str =
     "it wasn't reviewed: this chat's account is no longer in the team that pays for it";
+/// Why a call that runs more than `RUN_CHARS` waits for the user.
+const TOO_LONG: &str = "it wasn't reviewed: what it runs is too long to review whole, and its \
+                        start alone says nothing of the rest";
 const RUN_ANYWAY: &str = "you chose Run anyway when this call was denied";
 
 /// A review, stored; what `chat::run_tool` needs of it.
@@ -973,6 +1024,13 @@ impl Sentinel {
         }
         if let Rule::Hardline(why) = ruled {
             return Ok(NewReview::decided(Stage::Rule, Verdict::Deny, why));
+        }
+        if run_chars(call) > RUN_CHARS {
+            return Ok(NewReview::decided(
+                Stage::Unreviewed,
+                Verdict::AskUser,
+                TOO_LONG,
+            ));
         }
         let Some(team) = settings.team else {
             return Ok(NewReview::decided(
@@ -1174,7 +1232,7 @@ fn review_input(
     Ok(ReviewInput {
         user_messages,
         tool,
-        arguments: cut_strings(arguments),
+        arguments: shown(canonical, arguments),
         folders,
         os,
     })
@@ -1390,6 +1448,57 @@ mod tests {
                 other => panic!("{ruled:?}: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn the_text_a_call_runs_is_shown_whole_and_its_other_arguments_cut() {
+        let long = "x".repeat(ARGUMENT_CHARS + 100);
+        let cut_to = format!("{}… (100 more characters)", "x".repeat(ARGUMENT_CHARS));
+        for (tool, arguments, whole) in [
+            (
+                "shell_run",
+                json!({ "command": long, "cwd": long }),
+                "command",
+            ),
+            (
+                "shell_start",
+                json!({ "command": long, "cwd": long }),
+                "command",
+            ),
+            ("python_run", json!({ "code": long, "cwd": long }), "code"),
+            (
+                "terminal_send",
+                json!({ "keys": [long, "Enter"], "cwd": long }),
+                "keys",
+            ),
+        ] {
+            let call = ToolCall {
+                id: "c".to_owned(),
+                name: tool.to_owned(),
+                arguments: arguments.to_string(),
+            };
+            let extra = if whole == "keys" { "Enter".len() } else { 0 };
+            assert_eq!(run_chars(&call), long.len() + extra, "{tool}");
+            let shown = shown(tool, arguments.clone());
+            assert_eq!(shown[whole], arguments[whole], "{tool}");
+            assert_eq!(shown["cwd"], cut_to, "{tool}");
+        }
+        // A file's content runs nothing, so it is cut and never too long.
+        let write = json!({ "path": "a.txt", "content": long });
+        assert_eq!(shown("files_write", write.clone())["content"], cut_to);
+        let call = ToolCall {
+            id: "c".to_owned(),
+            name: "files_write".to_owned(),
+            arguments: write.to_string(),
+        };
+        assert_eq!(run_chars(&call), 0);
+        // The old name of `shell_run` is the same tool.
+        let call = ToolCall {
+            id: "c".to_owned(),
+            name: "shell".to_owned(),
+            arguments: json!({ "command": "ls" }).to_string(),
+        };
+        assert_eq!(run_chars(&call), 2);
     }
 
     #[test]

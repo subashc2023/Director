@@ -2551,6 +2551,57 @@ mod tests {
         assert_eq!((spend.model_calls, spend.unpriced_calls), (7, 1));
     }
 
+    /// The models are shown all of the text that runs, or the user decides: a command judged by
+    /// its first 4,000 characters could run anything after them (`plans/security-gaps.md`,
+    /// gap 3).
+    #[tokio::test]
+    async fn the_reviewer_reads_the_whole_command_and_one_too_long_is_left_to_the_user() {
+        let long = format!("echo {} && echo the-end-of-it", "x".repeat(6_000));
+        let long = json!({ "command": long }).to_string();
+        // The machine takes a command of at most 20,000 characters, and a cell of 100,000.
+        let cell = "x = 1\n".repeat(sentinel::RUN_CHARS / 6 + 1);
+        let longer = json!({ "code": cell }).to_string();
+        let h = harness(vec![
+            calls_reply(&[("l1", "shell_run", &long)]),
+            flagged(),
+            review_reply("deny", "high"),
+            text_reply("I won't"),
+            calls_reply(&[("l2", "python_run", &longer)]),
+        ])
+        .await;
+        give_folder(&h).await;
+
+        h.say("run it").await;
+        for asked in &h.fake.seen()[1..3] {
+            let asked = asked.body.to_string();
+            assert!(
+                asked.contains("the-end-of-it") && !asked.contains("more characters"),
+                "{asked}"
+            );
+        }
+
+        // Too long to show whole: no model is asked, and the user is.
+        h.say("and this").await;
+        assert_eq!(awaiting(&h).await.as_deref(), Some("l2"));
+        assert_eq!(
+            h.fake.seen().len(),
+            5,
+            "the second call was sent to no model"
+        );
+        let state = h.chat.state(h.user, SESSION, None).await.unwrap();
+        let review = state.awaiting_review.unwrap();
+        assert_eq!(
+            (review.stage, review.verdict, review.model),
+            (Stage::Unreviewed, Verdict::AskUser, None)
+        );
+        assert!(
+            review.reason.contains("too long to review"),
+            "{}",
+            review.reason
+        );
+        decide_call(&h, "l2", false).await;
+    }
+
     #[tokio::test]
     async fn the_cheap_stage_lets_a_call_it_rates_low_run_and_sends_the_rest_on_to_the_reviewer() {
         let hello = shell_args(
