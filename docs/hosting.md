@@ -11,7 +11,9 @@ It must be `https://`, with nothing after the host and port. With it set:
 
 - **Host and origin checks** accept that address as well as loopback. They are what stop other
   sites, and DNS rebinding, from using the API.
-- **Login cookies** are `Secure`, so browsers send them over HTTPS only.
+- **Login cookies** are `Secure`, so browsers send them over HTTPS only, and `__Host-`
+  prefixed, so no other subdomain can set one. A server first deployed with the prefix (after
+  2026-11-30) signs everyone out once.
 - **"This computer" is off.** The server never offers its own disk, not even to the first account.
   Chats work on machines, which can include the server itself running `director-machine`.
 

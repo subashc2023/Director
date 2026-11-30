@@ -883,6 +883,8 @@ mod tests {
         assert_eq!(new_code().await.0, StatusCode::CREATED);
         // Nor from a login made by approval, without a passkey on its device.
         let limited = login_made(&db, EMAIL, crate::auth::LoginHow::Email).await;
+        // Over https the login cookie is `__Host-` prefixed.
+        let limited = format!("__Host-{limited}");
         let headers = [("cookie", limited.as_str())];
         let uri = "/api/machines/join-codes";
         let (status, _, body) = send_with(&app, Method::POST, uri, HOST, &headers, None).await;

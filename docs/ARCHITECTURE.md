@@ -72,8 +72,9 @@ dependency plus a string type in the UI.
 2. **The `Origin` check.** A non-GET request whose `Origin` is neither a loopback origin nor the
    public URL is rejected.
 3. **The login check.** A route that isn't public needs a login: a random token in an HttpOnly,
-   `SameSite=Strict` cookie, also `Secure` on a server with a public URL. Only the token's SHA-256
-   is stored, so a copy of the database can't be replayed as cookies.
+   `SameSite=Strict` cookie. On a server with a public URL it is also `Secure` and named
+   `__Host-director_login`, so a page on another subdomain can't plant a login of its own there.
+   Only the token's SHA-256 is stored, so a copy of the database can't be replayed as cookies.
 
 How accounts work:
 

@@ -184,7 +184,7 @@ pub(crate) const EMAIL: &str = "ada@example.com";
 
 pub(crate) const PASSWORD: &str = "correct horse battery staple";
 
-/// The `director_login=<token>` pair from a response's `Set-Cookie`.
+/// The `director_login=<token>` (or `__Host-` one) pair from a response's `Set-Cookie`.
 pub(crate) fn cookie_pair(headers: &axum::http::HeaderMap) -> String {
     let set = headers[header::SET_COOKIE].to_str().unwrap();
     set.split(';').next().unwrap().to_owned()

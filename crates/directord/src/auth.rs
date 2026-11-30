@@ -36,7 +36,12 @@ use crate::poison::exit_on_poison;
 use crate::storage;
 use crate::teams::{self, Team};
 
+/// The login cookie's name on loopback, where a `__Host-` cookie can't be set: it needs `Secure`.
 const COOKIE_NAME: &str = "director_login";
+/// Its name over https. A browser keeps a `__Host-` cookie only when this host set it, so a page
+/// on a sibling subdomain can't plant a login of its own choosing here. The plain name isn't read
+/// on such a server: that would keep the hole open.
+const COOKIE_NAME_SECURE: &str = "__Host-director_login";
 const COOKIE_MAX_AGE_SECS: u32 = 30 * 24 * 60 * 60;
 const TOKEN_BYTES: usize = 32;
 const USER_AGENT_MAX_CHARS: usize = 300;
@@ -408,7 +413,7 @@ impl Auth {
         headers: &HeaderMap,
         team: Option<i64>,
     ) -> Result<Option<Identified>, ApiError> {
-        let Some(token) = cookie_token(headers) else {
+        let Some(token) = cookie_token(headers, self.cookie_name()) else {
             return Ok(None);
         };
         let token_hash = hash_token(&token);
@@ -547,8 +552,18 @@ impl Auth {
             ""
         };
         format!(
-            "{COOKIE_NAME}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age_secs}{secure}"
+            "{}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age_secs}{secure}",
+            self.cookie_name()
         )
+    }
+
+    /// The login cookie's name: `__Host-` prefixed over https.
+    fn cookie_name(&self) -> &'static str {
+        if self.config.secure_cookies {
+            COOKIE_NAME_SECURE
+        } else {
+            COOKIE_NAME
+        }
     }
 
     /// A turn at hashing, in order. 503 at once when `MAX_WAITING_HASHES` already wait: a longer
@@ -1564,14 +1579,15 @@ pub(crate) fn hash_token(token: &str) -> String {
     format!("{:x}", Sha256::digest(token.as_bytes()))
 }
 
-/// The login token in the request's cookies, if one is present and shaped like a token.
-fn cookie_token(headers: &HeaderMap) -> Option<String> {
+/// The login token in the request's cookie called `name`, if one is present and shaped like a
+/// token.
+fn cookie_token(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
-        .filter_map(|pair| pair.trim().strip_prefix("director_login="))
+        .filter_map(|pair| pair.trim().strip_prefix(name)?.strip_prefix('='))
         .find(|token| is_token_shaped(token))
         .map(str::to_owned)
 }
@@ -1804,24 +1820,29 @@ mod tests {
     #[test]
     fn cookie_token_needs_a_64_hex_value_under_our_name() {
         let token = "ab".repeat(32);
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::COOKIE,
-            format!("theme=dark; director_login={token}; other=1")
-                .parse()
-                .unwrap(),
+        let headers = |cookie: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::COOKIE, cookie.parse().unwrap());
+            headers
+        };
+        let found = headers(&format!("theme=dark; director_login={token}; other=1"));
+        assert_eq!(cookie_token(&found, COOKIE_NAME), Some(token.clone()));
+        assert_eq!(cookie_token(&found, COOKIE_NAME_SECURE), None);
+        let found = headers(&format!("{COOKIE_NAME_SECURE}={token}"));
+        assert_eq!(
+            cookie_token(&found, COOKIE_NAME_SECURE),
+            Some(token.clone())
         );
-        assert_eq!(cookie_token(&headers), Some(token.clone()));
+        assert_eq!(cookie_token(&found, COOKIE_NAME), None);
 
         for bad in [
             format!("director_login={}", &token[..63]),
             format!("director_login={}", "zz".repeat(32)),
             format!("xdirector_login={token}"),
+            format!("director_login_{token}"),
             String::new(),
         ] {
-            let mut headers = HeaderMap::new();
-            headers.insert(header::COOKIE, bad.parse().unwrap());
-            assert_eq!(cookie_token(&headers), None, "{bad}");
+            assert_eq!(cookie_token(&headers(&bad), COOKIE_NAME), None, "{bad}");
         }
     }
 

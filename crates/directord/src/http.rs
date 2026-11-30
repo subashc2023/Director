@@ -1140,8 +1140,8 @@ mod tests {
     }
 
     /// A server with a public URL answers to that name, through its proxy, and to loopback; its
-    /// page may write and other sites may not. The login cookie is Secure, and this computer
-    /// serves the operator no folders.
+    /// page may write and other sites may not. The login cookie is Secure and `__Host-`, and this
+    /// computer serves the operator no folders.
     #[tokio::test]
     async fn a_server_with_a_public_url_answers_to_it_and_keeps_its_own_disk() {
         let app = router(hosted_state(), None).unwrap();
@@ -1188,11 +1188,18 @@ mod tests {
         let (status, headers, body) = sign_up_from(PUBLIC_URL).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         let set = headers[header::SET_COOKIE].to_str().unwrap();
+        assert!(set.starts_with("__Host-director_login="), "{set}");
         assert!(
             set.ends_with("; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000; Secure"),
             "{set}"
         );
         let cookie = cookie_pair(&headers);
+        // The name without the prefix is one another subdomain could have set: not read here.
+        let unprefixed = cookie.trim_start_matches("__Host-").to_owned();
+        let headers = [("cookie", unprefixed.as_str()), ("origin", PUBLIC_URL)];
+        let (status, _, _) =
+            send_with(&app, Method::GET, "/api/me", PUBLIC_HOST, &headers, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
         let as_ada = |method: Method, uri: &'static str, body: Option<Value>| {
             let (app, cookie) = (app.clone(), cookie.clone());
             async move {
@@ -1234,7 +1241,7 @@ mod tests {
         assert_eq!(status, StatusCode::NO_CONTENT);
         assert_eq!(
             headers[header::SET_COOKIE],
-            "director_login=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Secure"
+            "__Host-director_login=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Secure"
         );
     }
 
