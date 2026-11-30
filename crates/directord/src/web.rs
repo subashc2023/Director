@@ -391,11 +391,121 @@ pub fn search_result(query: &Query, hits: &[Hit]) -> String {
 
 /// `html` as Markdown, without what a page runs or draws rather than says.
 fn markdown(html: &str) -> Result<String, WebError> {
-    htmd::HtmlToMarkdown::builder()
+    if nesting(html) > MAX_NESTING {
+        return Err(WebError::Failed(format!(
+            "the page nests its tags over {MAX_NESTING} deep, too deep to read"
+        )));
+    }
+    let converter = htmd::HtmlToMarkdown::builder()
         .skip_tags(vec!["script", "style", "noscript", "template", "svg"])
-        .build()
-        .convert(html)
-        .map_err(|err| WebError::Failed(format!("the HTML couldn't be read: {err}")))
+        .build();
+    let tree = converter
+        .html_to_tree(html)
+        .map_err(|err| WebError::Failed(format!("the HTML couldn't be read: {err}")))?;
+    flatten_past(&tree, MAX_DEPTH);
+    Ok(converter.tree_to_markdown(&tree))
+}
+
+/// The deepest a page may nest its elements, as `nesting` counts them, to be parsed at all.
+/// html5ever looks through the open elements at each tag, so a page n tags deep costs about n²
+/// steps: 100,000 deep took 14 s of a CPU, and a fetch's 5 MB could hold one for half an hour.
+/// Pages nest far less.
+const MAX_NESTING: usize = 512;
+
+/// Elements with no end tag.
+const VOID: &[&str] = &[
+    "area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img", "input",
+    "keygen", "link", "meta", "param", "source", "track", "wbr",
+];
+/// Elements whose end tag may be left out: the next one, or their parent's end, closes them.
+const OPTIONAL_END: &[&str] = &[
+    "body", "caption", "colgroup", "dd", "dt", "head", "html", "li", "optgroup", "option", "p",
+    "rb", "rp", "rt", "rtc", "tbody", "td", "tfoot", "th", "thead", "tr",
+];
+/// Elements whose content is text, not tags.
+const RAW_TEXT: &[&str] = &[
+    "iframe", "noembed", "noframes", "script", "style", "textarea", "title", "xmp",
+];
+
+/// How deep `html` nests its elements, read from its tags alone, in one pass: a start tag adds
+/// one and an end tag takes one away, except for `VOID` and `OPTIONAL_END` elements, tags that
+/// close themselves (`<path/>`), comments, and what `RAW_TEXT` elements hold. Tags left open
+/// count, which only a broken page leaves.
+fn nesting(html: &str) -> usize {
+    let lower = html.to_ascii_lowercase();
+    let (mut at, mut depth, mut deepest) = (0, 0usize, 0);
+    while let Some(found) = lower[at..].find('<') {
+        let start = at + found + 1;
+        let rest = &lower[start..];
+        if let Some(comment) = rest.strip_prefix("!--") {
+            at = start + 3 + comment.find("-->").map_or(comment.len(), |end| end + 3);
+            continue;
+        }
+        let closing = rest.starts_with('/');
+        let name_at = start + usize::from(closing);
+        let name_len = lower[name_at..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == ':'))
+            .unwrap_or(lower.len() - name_at);
+        let Some(end) = lower[name_at..].find('>').map(|end| name_at + end) else {
+            break;
+        };
+        at = end + 1;
+        if name_len == 0 {
+            // `<!doctype>`, `<?xml>`, or a `<` in text.
+            continue;
+        }
+        let name = &lower[name_at..name_at + name_len];
+        if VOID.contains(&name) || OPTIONAL_END.contains(&name) {
+            continue;
+        }
+        if closing {
+            depth = depth.saturating_sub(1);
+        } else if RAW_TEXT.contains(&name) {
+            let close = format!("</{name}");
+            at = lower[at..]
+                .find(&close)
+                .map_or(lower.len(), |found| at + found);
+        } else if !lower[..end].ends_with('/') {
+            depth += 1;
+            deepest = deepest.max(depth);
+        }
+    }
+    deepest
+}
+
+/// The deepest a page's elements are converted as they stand. htmd walks the tree recursively,
+/// and a page a few thousand tags deep overflows a blocking thread's stack, which ends the server
+/// for everyone; real pages are rarely past 50.
+const MAX_DEPTH: usize = 256;
+
+/// Below depth `most`, replaces what each node holds with its leaves (text, images, line breaks),
+/// in order: the words stay, the structure past that depth goes. Iterative, so a tree of any depth
+/// is safe to walk here.
+fn flatten_past(root: &std::rc::Rc<htmd::Node>, most: usize) {
+    use std::rc::Rc;
+
+    let mut stack = vec![(Rc::clone(root), 0)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth < most {
+            for child in node.children.borrow().iter() {
+                stack.push((Rc::clone(child), depth + 1));
+            }
+            continue;
+        }
+        let mut leaves = Vec::new();
+        let mut pending: Vec<Rc<htmd::Node>> = node.children.take();
+        pending.reverse();
+        while let Some(next) = pending.pop() {
+            let children = next.children.take();
+            if children.is_empty() {
+                next.parent.set(Some(Rc::downgrade(&node)));
+                leaves.push(next);
+            } else {
+                pending.extend(children.into_iter().rev());
+            }
+        }
+        *node.children.borrow_mut() = leaves;
+    }
 }
 
 /// Whether media type `media` (lowercase, no parameters) is HTML (`Some(true)`), other text
@@ -655,6 +765,75 @@ pub(crate) mod tests {
 
     fn url(address: SocketAddr, path: &str) -> Url {
         Url::parse(&format!("http://{address}{path}")).unwrap()
+    }
+
+    /// Nesting is read from the tags: what doesn't nest, or isn't a tag, doesn't count.
+    #[test]
+    fn nesting_counts_the_elements_that_hold_others() {
+        for (html, depth) in [
+            ("<div><div><span>x</span></div></div>", 3),
+            ("<div><p>a<p>b<p>c</div>", 1),
+            ("<ul><li>a<li>b<li>c</ul>", 1),
+            ("<div><br><img src=x><hr/><svg><path d='z'/></svg></div>", 2),
+            (
+                "<script>if (a<b) { x = '<div><div><div>'; }</script><b>x</b>",
+                1,
+            ),
+            ("<!-- <div><div> --><!DOCTYPE html><i>x</i>", 1),
+            ("<DIV><Div></div></DIV>", 2),
+            ("1 < 2 and <3", 0),
+        ] {
+            assert_eq!(nesting(html), depth, "{html}");
+        }
+        assert_eq!(nesting(&"<div>".repeat(1_000_000)), 1_000_000);
+    }
+
+    /// A page of nested tags as big as a fetch reads is refused before it is parsed, at once and
+    /// on the stack a blocking task gets (2 MB). 4,000 `div`s deep overflowed that stack before,
+    /// which ends the server for everyone, and a million took half an hour of a CPU to parse.
+    #[test]
+    fn deeply_nested_html_is_refused_before_it_is_parsed() {
+        for tag in [
+            "<div>",
+            "<b>",
+            "<ul><li>",
+            "<blockquote>",
+            "<table><tr><td>",
+        ] {
+            let page = tag.repeat(MAX_PAGE_BYTES / tag.len());
+            let started = std::time::Instant::now();
+            let converted = std::thread::Builder::new()
+                .stack_size(2 << 20)
+                .spawn(move || markdown(&page))
+                .unwrap()
+                .join()
+                .expect("converting didn't panic");
+            let why = converted.unwrap_err().to_string();
+            assert!(why.contains("too deep to read"), "{tag}: {why}");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "{tag}"
+            );
+        }
+        // Under the limit, nothing changes.
+        assert_eq!(
+            markdown("<div><p>One <b>two</b></p><ul><li>three</li></ul></div>").unwrap(),
+            "One **two**\n\n*   three"
+        );
+    }
+
+    /// Past the depth htmd converts as it stands, the words stay and the structure goes.
+    #[test]
+    fn a_tree_past_its_depth_keeps_its_words_in_order() {
+        let converter = htmd::HtmlToMarkdown::new();
+        let tree = converter
+            .html_to_tree("<div><div><div><p>one <b>two</b></p><p>three</p></div></div></div>")
+            .unwrap();
+        flatten_past(&tree, 4);
+        let text = converter.tree_to_markdown(&tree);
+        assert!(text.contains("one two"), "{text}");
+        assert!(text.contains("three"), "{text}");
+        assert!(!text.contains("**"), "{text}");
     }
 
     #[test]
