@@ -69,16 +69,21 @@ dependency plus a string type in the UI.
 
 1. **The `Host` check.** A request whose `Host` is neither a loopback name nor the public URL's
    host (`DIRECTOR_PUBLIC_URL`) is rejected, which blocks DNS rebinding.
-2. **The `Origin` check.** A non-GET request whose `Origin` is neither a loopback origin nor the
-   public URL is rejected.
+2. **The `Origin` check.** A non-GET request whose `Origin` is neither the daemon's own loopback
+   origin (its port, or the dev server's named in `DIRECTOR_DEV_ORIGIN`) nor the public URL is
+   rejected. Cookies aren't held to a port, so a page another program serves on another local
+   port is a stranger here.
 3. **The login check.** A route that isn't public needs a login: a random token in an HttpOnly,
-   `SameSite=Strict` cookie, also `Secure` on a server with a public URL. Only the token's SHA-256
-   is stored, so a copy of the database can't be replayed as cookies.
+   `SameSite=Strict` cookie. On a server with a public URL it is also `Secure` and named
+   `__Host-director_login`, so a page on another subdomain can't plant a login of its own there.
+   Only the token's SHA-256 is stored, so a copy of the database can't be replayed as cookies.
 
 How accounts work:
 
 - **Passwords** are hashed with Argon2id and are 15 to 256 characters.
-- **Failed sign-ins** are throttled per email, five per 15 minutes.
+- **Failed sign-ins** are throttled per email, five per 15 minutes from one client address (or
+  one login, for a password asked again), and 30 from all of them: a stranger who knows an email
+  can't keep its owner out from their own address, and a guesser spread over many is still held.
 - **Reset links.** The server's owner sees every account (Settings → All accounts, `GET
   /api/accounts`) and makes a reset link for any but their own (`POST
   /api/accounts/:id/reset-link`); nothing is emailed, so they hand it over. It is `/reset#<token>`

@@ -11,7 +11,12 @@ It must be `https://`, with nothing after the host and port. With it set:
 
 - **Host and origin checks** accept that address as well as loopback. They are what stop other
   sites, and DNS rebinding, from using the API.
-- **Login cookies** are `Secure`, so browsers send them over HTTPS only.
+- **Login cookies** are `Secure`, so browsers send them over HTTPS only, and `__Host-`
+  prefixed, so no other subdomain can set one. A server first deployed with the prefix (after
+  2026-11-30) signs everyone out once.
+- **Every response says `Strict-Transport-Security: max-age=31536000`**, so a browser that has
+  reached the server once goes to it over HTTPS only, for a year. Not `includeSubDomains`: the
+  names beside it are yours, not Director's.
 - **"This computer" is off.** The server never offers its own disk, not even to the first account.
   Chats work on machines, which can include the server itself running `director-machine`.
 
@@ -30,13 +35,21 @@ director.example.com {
 }
 ```
 
-**nginx** passes a WebSocket on only when told to. Besides its usual `proxy_pass` and
-`Host` lines, give machines' links a location of their own:
+**nginx** passes a WebSocket on only when told to, and passes the client's own
+`X-Forwarded-For` on unless told otherwise, so set it in each location. Machines' links get a
+location of their own:
 
 ```
+location / {
+	proxy_pass http://127.0.0.1:7777;
+	proxy_set_header Host $host;
+	proxy_set_header X-Forwarded-For $remote_addr;
+}
+
 location /api/machine/link {
 	proxy_pass http://127.0.0.1:7777;
 	proxy_set_header Host $host;
+	proxy_set_header X-Forwarded-For $remote_addr;
 	proxy_http_version 1.1;
 	proxy_set_header Upgrade $http_upgrade;
 	proxy_set_header Connection "upgrade";
@@ -61,8 +74,10 @@ in a window of its own, with its icon.
 Sign-up, sign-in (both steps), reset links, invite links, machine joins and downloads of
 `director-machine` share a limit of 10 a minute per client address (then a 429), and failed sign-ins
 are limited per email too. Behind a proxy the address is the last `X-Forwarded-For` entry, which
-Caddy and `tailscale serve` set to the client's; a proxy that doesn't set it puts every client on
-one shared limit. Without `DIRECTOR_PUBLIC_URL`, every request counts as this computer's. With
+Caddy and `tailscale serve` set to the client's, as the nginx lines above do. A proxy that passes
+the client's own header on instead lets each client say what its address is, so it can take a new
+limit with every request: the daemon can't tell the two apart. Without `DIRECTOR_PUBLIC_URL`,
+every request counts as this computer's. With
 `DIRECTOR_SIGNUP=open`, accounts are limited only by that, and emails aren't verified.
 
 For an uptime check, `GET /api/health` needs no login. It answers 200 with the version once the

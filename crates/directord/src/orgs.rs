@@ -268,8 +268,10 @@ async fn list_orgs(
 async fn create_org(
     State(orgs): State<Arc<Orgs>>,
     Extension(user): Extension<UserId>,
+    Extension(caller): Extension<Caller>,
     Json(input): Json<OrgName>,
 ) -> Result<(StatusCode, Json<Org>), ApiError> {
+    caller.require_full()?;
     let name = auth::parse_name(&input.name).map_err(ApiError::bad_request)?;
     let org = in_tx(&orgs.db, move |tx| {
         if owns_most(tx, user)? {
@@ -305,9 +307,11 @@ async fn create_org(
 async fn rename_org(
     State(orgs): State<Arc<Orgs>>,
     Extension(user): Extension<UserId>,
+    Extension(caller): Extension<Caller>,
     Path(id): Path<i64>,
     Json(input): Json<OrgName>,
 ) -> Result<StatusCode, ApiError> {
+    caller.require_full()?;
     let name = auth::parse_name(&input.name).map_err(ApiError::bad_request)?;
     in_tx(&orgs.db, move |tx| {
         let org = require(tx, user, id)?.manage()?;
@@ -442,9 +446,11 @@ async fn remove_member(
 async fn create_team(
     State(orgs): State<Arc<Orgs>>,
     Extension(user): Extension<UserId>,
+    Extension(caller): Extension<Caller>,
     Path(id): Path<i64>,
     Json(input): Json<TeamName>,
 ) -> Result<StatusCode, ApiError> {
+    caller.require_full()?;
     let name = auth::parse_name(&input.name).map_err(ApiError::bad_request)?;
     in_tx(&orgs.db, move |tx| {
         let org = require(tx, user, id)?.manage()?;
@@ -475,9 +481,11 @@ async fn create_team(
 async fn rename_team(
     State(orgs): State<Arc<Orgs>>,
     Extension(user): Extension<UserId>,
+    Extension(caller): Extension<Caller>,
     Path(id): Path<i64>,
     Json(input): Json<TeamName>,
 ) -> Result<StatusCode, ApiError> {
+    caller.require_full()?;
     let name = auth::parse_name(&input.name).map_err(ApiError::bad_request)?;
     in_tx(&orgs.db, move |tx| {
         let org = require_team(tx, user, id)?.manage()?;
@@ -667,8 +675,10 @@ async fn list_invites(
 async fn revoke_invite(
     State(orgs): State<Arc<Orgs>>,
     Extension(user): Extension<UserId>,
+    Extension(caller): Extension<Caller>,
     Path((id, invite)): Path<(i64, i64)>,
 ) -> Result<StatusCode, ApiError> {
+    caller.require_full()?;
     in_tx(&orgs.db, move |tx| {
         let org = require(tx, user, id)?.manage()?;
         let deleted = tx.execute(
@@ -720,8 +730,10 @@ async fn lookup(
 async fn accept(
     State(orgs): State<Arc<Orgs>>,
     Extension(user): Extension<UserId>,
+    Extension(caller): Extension<Caller>,
     Json(input): Json<InviteToken>,
 ) -> Result<Json<Org>, ApiError> {
+    caller.require_full()?;
     let org = in_tx(&orgs.db, move |tx| join(tx, user, &input.token)).await?;
     Ok(Json(org))
 }
@@ -811,7 +823,7 @@ fn team_name_taken(name: &str) -> ApiError {
     )
 }
 
-fn no_such_invite_link() -> ApiError {
+pub(crate) fn no_such_invite_link() -> ApiError {
     ApiError::new(
         StatusCode::NOT_FOUND,
         "this invite was used, revoked or has expired; ask for a new one",
@@ -1039,6 +1051,11 @@ struct FoundInvite {
 }
 
 /// The unexpired invite `token` names, if any.
+/// Whether `token` names an invite that can still be used.
+pub(crate) fn invite_is_live(conn: &Connection, token: &str) -> rusqlite::Result<bool> {
+    Ok(find_invite(conn, token)?.is_some())
+}
+
 fn find_invite(conn: &Connection, token: &str) -> rusqlite::Result<Option<FoundInvite>> {
     if !auth::is_token_shaped(token) {
         return Ok(None);
@@ -2177,6 +2194,152 @@ mod tests {
             let (status, _) =
                 as_account(&app, &ada, Method::POST, &acme_teams, team(format!("A{n}"))).await;
             assert_eq!(status, StatusCode::NO_CONTENT, "A{n}");
+        }
+    }
+
+    /// A limited login may read orgs but change none of them (`Caller::require_full`). Every
+    /// handler `routes` names is in the table, so a route added without a row fails here.
+    #[tokio::test]
+    async fn a_limited_login_may_change_no_org_team_or_invite() {
+        use crate::auth::{LoginHow, NEEDS_FULL_LOGIN};
+        use crate::http::test_support::{app_with_db, login_made};
+
+        let (app, db) = app_with_db();
+        let ada = sign_up_as(&app, EMAIL).await;
+        let (acme, [everyone, _], token) = acme_with_invite(&app, &ada, "member").await;
+        let limited = login_made(&db, EMAIL, LoginHow::Email).await;
+        let name = || Some(json!({ "name": "Renamed" }));
+        let member = format!("/api/orgs/{acme}/members/1");
+        let team_member = format!("/api/teams/{everyone}/members/1");
+        // Each handler, its call, and whether it changes anything: a limited login may only read.
+        let table: Vec<(&str, Method, String, Option<Value>, bool)> = vec![
+            ("list_orgs", Method::GET, "/api/orgs".into(), None, false),
+            ("create_org", Method::POST, "/api/orgs".into(), name(), true),
+            (
+                "rename_org",
+                Method::PATCH,
+                format!("/api/orgs/{acme}"),
+                name(),
+                true,
+            ),
+            (
+                "delete_org",
+                Method::DELETE,
+                format!("/api/orgs/{acme}"),
+                None,
+                true,
+            ),
+            (
+                "set_role",
+                Method::PATCH,
+                member.clone(),
+                Some(json!({ "role": "admin" })),
+                true,
+            ),
+            ("remove_member", Method::DELETE, member, None, true),
+            (
+                "create_team",
+                Method::POST,
+                format!("/api/orgs/{acme}/teams"),
+                name(),
+                true,
+            ),
+            (
+                "list_invites",
+                Method::GET,
+                format!("/api/orgs/{acme}/invites"),
+                None,
+                false,
+            ),
+            (
+                "create_invite",
+                Method::POST,
+                format!("/api/orgs/{acme}/invites"),
+                Some(json!({ "role": "member", "team_ids": [everyone] })),
+                true,
+            ),
+            (
+                "revoke_invite",
+                Method::DELETE,
+                format!("/api/orgs/{acme}/invites/1"),
+                None,
+                true,
+            ),
+            (
+                "rename_team",
+                Method::PATCH,
+                format!("/api/teams/{everyone}"),
+                name(),
+                true,
+            ),
+            (
+                "delete_team",
+                Method::DELETE,
+                format!("/api/teams/{everyone}"),
+                None,
+                true,
+            ),
+            (
+                "team_spend",
+                Method::GET,
+                format!("/api/teams/{everyone}/spend"),
+                None,
+                false,
+            ),
+            (
+                "add_team_member",
+                Method::PUT,
+                team_member.clone(),
+                None,
+                true,
+            ),
+            (
+                "remove_team_member",
+                Method::DELETE,
+                team_member,
+                None,
+                true,
+            ),
+            (
+                "lookup",
+                Method::POST,
+                "/api/invites/lookup".into(),
+                Some(json!({ "token": token })),
+                false,
+            ),
+            (
+                "accept",
+                Method::POST,
+                "/api/invites/accept".into(),
+                Some(json!({ "token": token })),
+                true,
+            ),
+        ];
+
+        let source = include_str!("orgs.rs");
+        let start = source.find("pub fn routes()").unwrap();
+        let routes = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        let mut named: Vec<&str> = ["get(", "post(", "patch(", "put(", "delete("]
+            .iter()
+            .flat_map(|method| routes.match_indices(method))
+            .map(|(at, method)| {
+                let rest = &routes[at + method.len()..];
+                &rest[..rest.find(')').unwrap()]
+            })
+            .collect();
+        let mut listed: Vec<&str> = table.iter().map(|row| row.0).collect();
+        named.sort_unstable();
+        listed.sort_unstable();
+        assert_eq!(named, listed);
+
+        for (handler, method, uri, body, changes) in table {
+            let (status, reply) = as_account(&app, &limited, method, &uri, body).await;
+            if changes {
+                assert_eq!(status, StatusCode::FORBIDDEN, "{handler}: {reply}");
+                assert_eq!(reply["error"], NEEDS_FULL_LOGIN, "{handler}");
+            } else {
+                assert!(status.is_success(), "{handler}: {status} {reply}");
+            }
         }
     }
 }

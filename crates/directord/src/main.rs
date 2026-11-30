@@ -157,6 +157,16 @@ async fn run() -> Result<(), BoxError> {
             http::PublicUrl::parse(raw).map_err(|why| format!("DIRECTOR_PUBLIC_URL {why}"))?,
         )),
     };
+    // Empty is unset. The Vite dev server's origin, whose page may then change state.
+    let dev_origin = match env_or("DIRECTOR_DEV_ORIGIN", "")?.as_str() {
+        "" => None,
+        raw if http::is_loopback_origin(raw) => Some(raw.to_owned()),
+        _ => {
+            return Err(
+                "DIRECTOR_DEV_ORIGIN must be a loopback origin, like http://localhost:7778".into(),
+            );
+        }
+    };
     match &public_url {
         Some(url) => tracing::info!(
             public_url = url.origin(),
@@ -167,8 +177,14 @@ async fn run() -> Result<(), BoxError> {
 
     let data_dir =
         PathBuf::from(env::var_os("DIRECTOR_DATA_DIR").unwrap_or(DEFAULT_DATA_DIR.into()));
-    std::fs::create_dir_all(&data_dir)
-        .map_err(|err| format!("creating data dir {}: {err}", data_dir.display()))?;
+    make_data_dir(&data_dir)?;
+    if open_to_others(&data_dir) {
+        tracing::warn!(
+            data_dir = %data_dir.display(),
+            "the data folder is open to other users of this computer, and holds every chat; \
+             chmod 700 it"
+        );
+    }
     // As the OS resolves it, the form the chats' folders are compared in.
     let data_dir: Arc<Path> = dunce::canonicalize(&data_dir)
         .map_err(|err| format!("resolving data dir {}: {err}", data_dir.display()))?
@@ -360,6 +376,10 @@ async fn run() -> Result<(), BoxError> {
             inference,
             machines: Arc::clone(&machines),
             public_url,
+            loopback: http::LoopbackOrigins {
+                port: addr.port(),
+                dev: dev_origin,
+            },
             requests,
         },
         web_dir.as_deref(),
@@ -746,6 +766,33 @@ fn env_or(name: &str, default: &str) -> Result<String, BoxError> {
     }
 }
 
+/// Makes the data folder, and the folders above it, if missing: readable by its owner only on
+/// Unix, as `secret.key` in it is. One that exists is left as it is.
+fn make_data_dir(path: &Path) -> Result<(), String> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(path)
+        .map_err(|err| format!("creating data dir {}: {err}", path.display()))
+}
+
+/// Whether other users of this computer may open the folder at `path` (Unix; never on Windows,
+/// where it has the permissions of the folder it is in).
+fn open_to_others(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o077 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -768,6 +815,28 @@ mod tests {
             env::var("DIRECTORD_TEST_DOTENV_NEW").unwrap(),
             "quoted value"
         );
+    }
+
+    /// A data folder the daemon makes is its owner's alone; one that exists is kept as it is,
+    /// and said to be open to others when it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_data_folder_the_daemon_makes_is_its_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let made = root.path().join("new").join("data");
+        make_data_dir(&made).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&made), 0o700);
+        assert!(!open_to_others(&made));
+
+        let open = root.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        make_data_dir(&open).unwrap();
+        assert_eq!(mode(&open), 0o755, "an existing folder is left as it is");
+        assert!(open_to_others(&open));
     }
 
     #[test]
@@ -882,6 +951,7 @@ mod tests {
             inference,
             machines: Arc::clone(&machines),
             public_url: None,
+            loopback: http::LoopbackOrigins::default(),
             requests: Arc::default(),
         };
         let app = http::router(state, None).unwrap();

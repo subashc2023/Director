@@ -93,7 +93,9 @@ pnpm daemon
 
 Then pick a client:
 
-- **Web UI with hot reload:** `pnpm web`, then open http://localhost:7778 (Vite proxies `/api`).
+- **Web UI with hot reload:** put `DIRECTOR_DEV_ORIGIN=http://localhost:7778` in `./.env` and
+  restart the daemon, then `pnpm web`, and open http://localhost:7778 (Vite proxies `/api`).
+  Without it the daemon takes writes only from pages on its own port.
 - **Web UI as deployed:** `pnpm --filter @director/web build`, restart the daemon, and open
   http://127.0.0.1:7777. The daemon serves `apps/web/build/client` when it exists, using the
   compressed copies the build writes beside each file. Installed as an app from the browser, it
@@ -150,7 +152,8 @@ Daemon settings are environment variables:
 | `DIRECTOR_SIGNUP`           | `closed`                     | `closed`: after the first account, only invites make accounts. `open`: anyone can.      |
 | `DIRECTOR_SMTP_URL`         | unset                        | An SMTP service for sign-in emails, passkey notices and emailed notifications, `smtps://user:password@host:465`. Needs the public URL. |
 | `DIRECTOR_MAIL_FROM`        | unset                        | Who that mail is from, `Director <director@example.com>`. Needed with `DIRECTOR_SMTP_URL`. |
-| `DIRECTOR_DATA_DIR`         | `data`                       | Directory for `director.db` and `secret.key`.                                           |
+| `DIRECTOR_DEV_ORIGIN`       | unset                        | A loopback origin whose page may also change state: the hot-reload server, `http://localhost:7778`. |
+| `DIRECTOR_DATA_DIR`         | `data`                       | Directory for `director.db` and `secret.key`; made 0700, and logged if open to others.  |
 | `DIRECTOR_WEB_DIR`          | `apps/web/build/client`      | Built UI to serve; when unset and absent, API only.                                     |
 | `DIRECTOR_MAX_TURNS`        | `16`                         | Chat turns that run at once across all teams (1 to 1,000), four at most per team.       |
 | `DIRECTOR_CHAT_STORAGE_MB`  | `2000`                       | What each account's chats may hold, hires' included, in decimal MB (at least 10). The server owner's aren't limited. |

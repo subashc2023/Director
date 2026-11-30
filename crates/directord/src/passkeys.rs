@@ -481,7 +481,7 @@ async fn start_adding(
     Json(input): Json<AddPasskey>,
 ) -> Result<Json<AddingPasskey>, ApiError> {
     match input.password {
-        Some(password) => auth.check_password(user, password).await?,
+        Some(password) => auth.check_password(Caller(caller), user, password).await?,
         // Only a limited login skips it, whose passkey then waits: a full login's would be
         // trusted at once, so a stolen fresh cookie mustn't make one.
         None if caller.is_some_and(|login| login.limited) => {
@@ -666,7 +666,7 @@ async fn remove(
     Json(input): Json<RemovePasskey>,
 ) -> Result<StatusCode, ApiError> {
     caller.require_full()?;
-    auth.check_password(user, input.password).await?;
+    auth.check_password(caller, user, input.password).await?;
     let removed: Option<String> = auth
         .db()
         .call(move |conn| {
