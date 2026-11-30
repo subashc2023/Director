@@ -31,8 +31,8 @@ impl ScopedPath {
     }
 
     /// Whether the tool asks the user even where its policy allows it: the path names a file
-    /// that usually holds secrets (`PROTECTED_NAMES`, `PROTECTED_DIRS`), or, for writing, is
-    /// inside a `.git` directory, whose hooks and config run code.
+    /// that usually holds secrets (`PROTECTED_NAMES`, `PROTECTED_DIRS`, `PROTECTED_PATHS`), or,
+    /// for writing, is inside a `.git` directory, whose hooks and config run code.
     pub fn is_protected(&self) -> bool {
         self.protected
     }
@@ -51,7 +51,18 @@ pub(crate) const PROTECTED_NAMES: &[&str] = &[
     ".git-credentials",
 ];
 /// Directories whose every file is protected, by lowercased name.
-pub(crate) const PROTECTED_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg"];
+pub(crate) const PROTECTED_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg", ".kube", ".azure"];
+/// Files, and directories whose every file is, protected by the names leading to them, where the
+/// folder name alone would take too much: agents read and write `.claude/agents` and
+/// `.claude/skills`. Lowercased; the last name may end in `*`, as in `PROTECTED_NAMES`.
+pub(crate) const PROTECTED_PATHS: &[&str] = &[
+    ".config/gh",
+    ".config/gcloud",
+    ".docker/config.json",
+    ".codex/auth.json",
+    ".claude/.credentials.json",
+    ".cargo/credentials*",
+];
 
 /// Where `requested` (absolute, or relative to the first folder) leads, if it exists and is
 /// inside one of the chat's `folders` (as stored, resolved); otherwise why not, as a message for
@@ -60,8 +71,8 @@ pub(crate) const PROTECTED_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg"];
 pub fn resolve(folders: &[String], data_dir: &Path, requested: &str) -> Result<ScopedPath, String> {
     let joined = joined(folders, requested)?;
     let path = resolve_existing(&joined).map_err(|why| format!("{requested} {why}"))?;
-    let inside = inside_folders(folders, data_dir, requested, &path)?;
-    let protected = is_protected(&inside);
+    inside_folders(folders, data_dir, requested, &path)?;
+    let protected = is_protected(&path);
     Ok(ScopedPath { path, protected })
 }
 
@@ -77,11 +88,32 @@ pub fn resolve_for_writing(
     let joined = joined(folders, requested)?;
     let path = resolve_writable(&joined).map_err(|why| format!("{requested} {why}"))?;
     let inside = inside_folders(folders, data_dir, requested, &path)?;
+    if own_files().contains(&path) {
+        return Err(format!(
+            "{requested} is this program's own file, or the one that starts it at login, which no \
+             tool may write"
+        ));
+    }
     let in_git = inside
         .components()
         .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"));
-    let protected = in_git || is_protected(&inside);
+    let protected = in_git || is_protected(&path);
     Ok(ScopedPath { path, protected })
+}
+
+/// The files that decide what runs as this program, resolved as `resolve_writable` resolves a
+/// path: its own executable, and the systemd unit (Linux) or launch agent (macOS) that `service
+/// install` writes, whether or not it has. On Windows the task's script is beside the config, in
+/// the data folder, refused already.
+fn own_files() -> &'static [PathBuf] {
+    static FILES: std::sync::LazyLock<Vec<PathBuf>> = std::sync::LazyLock::new(|| {
+        std::env::current_exe()
+            .into_iter()
+            .chain(crate::service_files::files())
+            .filter_map(|file| resolve_writable(&file).ok())
+            .collect()
+    });
+    &FILES
 }
 
 /// `requested` as an absolute path, relative ones joined to the first folder; refused if the
@@ -219,10 +251,11 @@ pub(crate) fn is_creatable(name: &OsStr) -> bool {
     !(device || name.ends_with('.') || name.ends_with(' ') || name.contains(':'))
 }
 
-/// Whether `inside` (relative to its root) names a protected file or anything under a
-/// protected directory, or `.git/config`. Case-insensitive: a false match only asks the user.
-pub fn is_protected(inside: &Path) -> bool {
-    let names: Vec<String> = inside
+/// Whether `path` names a protected file or anything under a protected directory, or
+/// `.git/config`. It is judged whole, whatever folder was shared: `credentials` in a shared
+/// `.aws` is still `.aws/credentials`. Case-insensitive: a false match only asks the user.
+pub fn is_protected(path: &Path) -> bool {
+    let names: Vec<String> = path
         .components()
         .filter_map(|part| match part {
             Component::Normal(name) => Some(name.to_string_lossy().to_lowercase()),
@@ -239,6 +272,17 @@ pub fn is_protected(inside: &Path) -> bool {
         || names
             .windows(2)
             .any(|pair| pair[0] == ".git" && pair[1] == "config")
+        || PROTECTED_PATHS.iter().any(|protected| {
+            let parts: Vec<&str> = protected.split('/').collect();
+            names.windows(parts.len()).any(|window| {
+                let (last, leading) = parts.split_last().expect("no protected path is empty");
+                window[..leading.len()]
+                    .iter()
+                    .zip(leading)
+                    .all(|(name, part)| name == part)
+                    && matches(last, &window[leading.len()])
+            })
+        })
 }
 
 /// `pattern` with at most one `*`, at its start or end.
@@ -461,11 +505,28 @@ mod tests {
             ".netrc",
             ".pypirc",
             ".git-credentials",
+            ".config/gh/hosts.yml",
+            ".config/gcloud/application_default_credentials.json",
+            ".kube/config",
+            ".azure/msal_token_cache.json",
+            ".docker/config.json",
+            ".codex/auth.json",
+            ".claude/.credentials.json",
+            ".cargo/credentials.toml",
+            ".cargo/credentials",
         ] {
             make(name);
             let scoped = tree.resolve(name).unwrap();
             assert!(scoped.is_protected(), "{name}");
         }
+        // Whatever folder was shared: the path is judged whole, not from the folder down.
+        let shared = |folder: &str, name: &str| {
+            let root = dunce::canonicalize(tree.root.path().join("one").join(folder)).unwrap();
+            resolve(&[root.to_str().unwrap().to_owned()], &tree.data, name).unwrap()
+        };
+        assert!(shared(".config", "gh/hosts.yml").is_protected());
+        assert!(shared("home/.aws", "credentials").is_protected());
+        assert!(shared(".claude", ".credentials.json").is_protected());
         for name in [
             "src/main.rs",
             "environment.md",
@@ -473,6 +534,13 @@ mod tests {
             "pem/readme",
             ".git/HEAD",
             "config/app.toml",
+            ".claude/agents/reviewer.md",
+            ".claude/skills/deploy/SKILL.md",
+            ".claude/settings.json",
+            ".codex/config.toml",
+            ".docker/daemon.json",
+            ".config/ghostty/config",
+            ".cargo/config.toml",
         ] {
             make(name);
             let scoped = tree.resolve(name).unwrap();
@@ -529,6 +597,21 @@ mod tests {
                 .unwrap_err()
                 .contains("no folders")
         );
+    }
+
+    /// The program's own file is refused for writing, as the data folder is: a chat that
+    /// replaced it would run as this program at its next start.
+    #[test]
+    fn this_programs_own_file_is_never_written() {
+        let tree = Tree::new();
+        let exe = dunce::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        let folders = [exe.parent().unwrap().to_str().unwrap().to_owned()];
+        let name = exe.file_name().unwrap().to_str().unwrap();
+        let why = resolve_for_writing(&folders, &tree.data, name).unwrap_err();
+        assert!(why.contains("this program's own"), "{why}");
+        // Reading it is another matter, and so is a file beside it.
+        assert!(resolve(&folders, &tree.data, name).is_ok());
+        assert!(resolve_for_writing(&folders, &tree.data, "beside-it.txt").is_ok());
     }
 
     #[test]

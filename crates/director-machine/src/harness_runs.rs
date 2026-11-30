@@ -17,7 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, mpsc};
 
 use crate::folders;
-use crate::fs_scope::{self, PROTECTED_DIRS, PROTECTED_NAMES};
+use crate::fs_scope::{self, PROTECTED_DIRS, PROTECTED_NAMES, PROTECTED_PATHS};
 use crate::harness::{self, HarnessKind, Harnesses, Runnable};
 use crate::process::{KillOnDrop, Tree};
 use crate::protocol::{Answer, FromMachine, Reply, SHELL_OFF, Sent, Shared};
@@ -185,6 +185,13 @@ fn claude_settings() -> String {
     for dir in PROTECTED_DIRS {
         ask.push(format!("Read(**/{dir}/**)"));
         ask.push(format!("Edit(**/{dir}/**)"));
+    }
+    // A file, or a directory of them: both forms.
+    for path in PROTECTED_PATHS {
+        for rule in ["Read", "Edit"] {
+            ask.push(format!("{rule}(**/{path})"));
+            ask.push(format!("{rule}(**/{path}/**)"));
+        }
     }
     ask.push("Edit(**/.git/**)".to_owned());
     serde_json::json!({ "permissions": { "ask": ask } }).to_string()
@@ -561,6 +568,10 @@ mod tests {
             "Edit(**/*.pem)",
             "Read(**/.ssh/**)",
             "Edit(**/.git/**)",
+            "Read(**/.kube/**)",
+            "Read(**/.codex/auth.json)",
+            "Read(**/.config/gh/**)",
+            "Edit(**/.claude/.credentials.json)",
         ] {
             assert!(ask.contains(&rule), "{rule}: {ask:?}");
         }

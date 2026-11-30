@@ -33,6 +33,7 @@ mod owned;
 mod process;
 pub mod protocol;
 pub mod pty;
+pub mod service_files;
 pub mod shell;
 pub mod terminal;
 pub mod update;

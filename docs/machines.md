@@ -36,10 +36,14 @@ The chat's file tools, its `shell_run`, its Python and its terminal run on that 
     the sentinel, so real misses will happen: Claude Code's similar reviewer missed 17% of real
     overeager actions. `directord sentinel-eval` measures it again (paid, about $0.35).
 - **Protected names:** reading or changing a file whose name usually holds secrets (`.env` files,
-  keys, `.npmrc`, anything under `.ssh`), and writing inside `.git`, whose hooks run code, always
-  asks you. The reviewer sees such a write first, so you're asked with what it would do, and
-  its denial stands. A shell command whose working folder is like that (inside `.ssh`, say) asks
-  you too. A Python cell or terminal line runs at the chat's folder itself, so this doesn't apply.
+  keys, `.npmrc`, anything under `.ssh`, `.aws`, `.kube` or `.config/gh`, and the sign-ins of
+  Claude Code, Codex, Docker and Cargo), and writing inside `.git`, whose hooks run code, always
+  asks you. The whole path counts, so sharing `.aws` itself doesn't make `credentials` in it
+  ordinary. The reviewer sees such a write first, so you're asked with what it would do, and its
+  denial stands. A shell command whose working folder is like that (inside `.ssh`, say) asks you
+  too. A Python cell or terminal line runs at the chat's folder itself, so this doesn't apply.
+  The program's own file, and the unit or launch agent `service install` writes, are never
+  written by a file tool, as the data folder isn't.
 - **Environment:** a command gets only an allowlisted environment, so the computer's API keys don't
   reach it.
 - **Shell switch:** `director-machine shell off`, run on that computer, refuses every shell call
