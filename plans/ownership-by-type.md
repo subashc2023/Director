@@ -130,4 +130,26 @@ One pull request for each group; one commit for each step, its test first where 
 
 ## Progress
 
-Nothing built yet.
+**Steps 1, 2 and 4: built** on branch `ownership-by-type` (2026-11-30), a commit for each.
+
+- **Step 1.** The every-route test came first and passed on the old code: it found 19 method and
+  path pairs under `/sessions/{id}`, and each answered another account, and a chat that doesn't
+  exist, with 404 "no such session". Then every `Chat` method a route calls took a `Mine`, as
+  planned, with two differences:
+  - **By value, not `&Mine`.** Several methods move the `Session` out (`into_session`), and
+    `Session` isn't `Clone`.
+  - **`state` reads the session again.** It reads whether a turn runs before the session, so a
+    finished turn's `awaiting_approval` is final. `Mine` is read earlier, by the extractor, so
+    `state` checks again after that read.
+
+  Other places that need a `Mine` for a chat get one by running the check: the events stream on
+  each read, the team stream on each tick, the account export for each chat, and a hire's model
+  switch.
+- **Step 2.** The plan's `Below` is named `Readable`: a chat with the Director reads any of its
+  account's agents, not only those below it. `brief` checks with `agents::hire` before it switches
+  the model, then again in the transaction that changes the hire, since the hire may be deleted
+  meanwhile. `who_may_read_whose_history_and_who_hired_whom` tests both checks.
+- **Step 4.** ARCHITECTURE's Security and access has "An id from outside".
+- **Checks.** `cargo test -p directord` (1,143 tests) and clippy pass after each step.
+
+**Step 3, machines and teams:** not started; it is the second pull request.
