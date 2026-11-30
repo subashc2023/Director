@@ -799,9 +799,22 @@ async fn sign_up(
 
     let invite = input.invite;
     let rule = auth.config.sign_up;
-    // Cheap early answer; the transaction below is the check that counts.
-    if invite.is_none() && rule == SignUpRule::Closed && any_user(&auth.db).await? {
-        return Err(sign_up_closed());
+    // Cheap early answers, before the password is hashed; the transaction below is the check
+    // that counts. An invite is looked up before anything is said of the email.
+    match invite.clone() {
+        Some(token) => {
+            if !auth
+                .db
+                .call(move |conn| orgs::invite_is_live(conn, &token))
+                .await?
+            {
+                return Err(orgs::no_such_invite_link());
+            }
+        }
+        None if rule == SignUpRule::Closed && any_user(&auth.db).await? => {
+            return Err(sign_up_closed());
+        }
+        None => {}
     }
     let password_hash = auth.hash(input.password).await?;
     let (token, token_hash) = new_token()?;
@@ -858,8 +871,8 @@ struct Made {
 /// Makes an account, with its personal org. Without `invite`, it must be the first account or
 /// sign-up must be open (`rule`). The first account made without an invite is the operator, and
 /// adopts what nobody owns (the chat from before accounts, and keys and projects from before
-/// teams). With an invite, it joins the invite's org (`orgs::join`). An email that's taken is a
-/// 409. Run it in the sign-up transaction, so a crash can't leave an account without what it
+/// teams). With an invite, it joins the invite's org (`orgs::join`). An invite that can't be used
+/// is a 404, checked first; then an email that's taken is a 409. Run it in the sign-up transaction, so a crash can't leave an account without what it
 /// adopted or joined.
 fn create_account(
     conn: &Connection,
@@ -873,6 +886,13 @@ fn create_account(
         conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM users)", [], |r| r.get(0))?;
     if !first && invite.is_none() && rule == SignUpRule::Closed {
         return Err(sign_up_closed());
+    }
+    // A bad invite is answered before the email is looked up, so it can't be used to ask
+    // whether an email has an account.
+    if let Some(token) = invite
+        && !orgs::invite_is_live(conn, token)?
+    {
+        return Err(orgs::no_such_invite_link());
     }
     let taken: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM users WHERE email = ?1)",
@@ -1815,6 +1835,29 @@ mod tests {
         for raw in ["", "Open", "yes", "true", "invite"] {
             assert!(SignUpRule::parse(raw).is_err(), "{raw}");
         }
+    }
+
+    /// On a closed server, a sign-up with an invite that isn't one is answered as a bad invite
+    /// whether or not the email has an account, so it can't be used to ask. A real invite still
+    /// says the email is taken: its holder was given that link.
+    #[tokio::test]
+    async fn a_made_up_invite_says_nothing_of_the_email() {
+        let app = api_only();
+        sign_up_as(&app, EMAIL).await;
+        let made_up = "ab".repeat(32);
+        let mut answers = Vec::new();
+        for email in [EMAIL, "nobody@example.com"] {
+            for invite in [made_up.as_str(), "not-a-token"] {
+                let (status, reply, cookie) = sign_up_invited(&app, email, invite).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{email} {invite}: {reply}");
+                assert!(cookie.is_empty());
+                answers.push(reply);
+            }
+        }
+        assert!(
+            answers.windows(2).all(|pair| pair[0] == pair[1]),
+            "{answers:?}"
+        );
     }
 
     #[test]

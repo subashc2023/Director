@@ -823,7 +823,7 @@ fn team_name_taken(name: &str) -> ApiError {
     )
 }
 
-fn no_such_invite_link() -> ApiError {
+pub(crate) fn no_such_invite_link() -> ApiError {
     ApiError::new(
         StatusCode::NOT_FOUND,
         "this invite was used, revoked or has expired; ask for a new one",
@@ -1051,6 +1051,11 @@ struct FoundInvite {
 }
 
 /// The unexpired invite `token` names, if any.
+/// Whether `token` names an invite that can still be used.
+pub(crate) fn invite_is_live(conn: &Connection, token: &str) -> rusqlite::Result<bool> {
+    Ok(find_invite(conn, token)?.is_some())
+}
+
 fn find_invite(conn: &Connection, token: &str) -> rusqlite::Result<Option<FoundInvite>> {
     if !auth::is_token_shaped(token) {
         return Ok(None);
