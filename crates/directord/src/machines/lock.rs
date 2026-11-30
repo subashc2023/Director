@@ -20,6 +20,7 @@ use webauthn_rs::prelude::RequestChallengeResponse;
 use super::FOLDER_TIMEOUT;
 use super::Machines;
 use super::OnMachine;
+use super::OwnMachine;
 use super::no_such_machine;
 use super::unavailable;
 use crate::auth::UserId;
@@ -109,7 +110,7 @@ pub(super) async fn lock_machine(
 }
 
 /// `op`'s answer from `machine`; an unreachable machine as for the folder menu.
-async fn ask_lock(machines: &Machines, machine: &OnMachine, op: Op) -> Result<Answer, ApiError> {
+async fn ask_lock(machines: &Machines, machine: &OwnMachine, op: Op) -> Result<Answer, ApiError> {
     machines
         .ask(Some(machine.id), op, FOLDER_TIMEOUT)
         .await
@@ -311,6 +312,9 @@ mod tests {
             "challenge": body["challenge"],
             "credential": soft.sign(&body["options"]),
         });
+        // Someone else's answer is a 404, and leaves the challenge for the owner's.
+        let (status, _) = post_as(other, uri("/unlock/finish"), Some(finish.clone())).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, answer) = post_as(owner, uri("/unlock/finish"), Some(finish.clone())).await;
         assert_eq!(status, StatusCode::OK, "{answer}");
         assert_eq!(answer["state"], "unlocked");

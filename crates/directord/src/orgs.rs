@@ -488,7 +488,8 @@ async fn rename_team(
     caller.require_full()?;
     let name = auth::parse_name(&input.name).map_err(ApiError::bad_request)?;
     in_tx(&orgs.db, move |tx| {
-        let org = require_team(tx, user, id)?.manage()?;
+        let place = require_team(tx, user, id)?.manage()?;
+        let (id, org) = (place.team(), place.org());
         let taken: bool = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM teams WHERE org_id = ?1 AND name = ?2 AND id <> ?3)",
             params![org.id, name, id],
@@ -517,7 +518,7 @@ async fn delete_team(
 ) -> Result<StatusCode, ApiError> {
     caller.require_full()?;
     in_tx(&orgs.db, move |tx| {
-        require_team(tx, user, id)?.manage()?;
+        let id = require_team(tx, user, id)?.manage()?.team();
         teams::move_chats_home(tx, id)?;
         tx.execute("DELETE FROM teams WHERE id = ?1", [id])?;
         Ok(())
@@ -536,7 +537,7 @@ async fn team_spend(
     Path(id): Path<i64>,
 ) -> Result<Json<TeamSpend>, ApiError> {
     let spend = in_tx(&orgs.db, move |tx| {
-        require_team(tx, user, id)?.admin()?;
+        let id = require_team(tx, user, id)?.admin()?.team();
         Ok(spend_of(tx, id)?)
     })
     .await?;
@@ -552,8 +553,9 @@ async fn add_team_member(
 ) -> Result<StatusCode, ApiError> {
     caller.require_full()?;
     in_tx(&orgs.db, move |tx| {
-        let org = require_team(tx, user, id)?.manage()?;
-        role_of(tx, UserId(member), org.id)?;
+        let place = require_team(tx, user, id)?.manage()?;
+        let id = place.team();
+        role_of(tx, UserId(member), place.org().id)?;
         tx.execute(
             "INSERT INTO team_members (team_id, user_id) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
             params![id, member],
@@ -574,9 +576,10 @@ async fn remove_team_member(
 ) -> Result<StatusCode, ApiError> {
     caller.require_full()?;
     in_tx(&orgs.db, move |tx| {
-        let org = require_team(tx, user, id)?.fixed()?;
+        let place = require_team(tx, user, id)?.fixed()?;
+        let id = place.team();
         if member != user.0 {
-            org.manage()?;
+            place.manage()?;
         }
         tx.execute(
             "DELETE FROM team_members WHERE team_id = ?1 AND user_id = ?2",
@@ -854,17 +857,69 @@ fn require(conn: &Connection, user: UserId, org: i64) -> Result<Membership, ApiE
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such organization"))
 }
 
-/// The caller's place in team `team`'s org; 404 when they aren't in that org.
-fn require_team(conn: &Connection, user: UserId, team: i64) -> Result<Membership, ApiError> {
-    let org: Option<i64> = conn
-        .query_row("SELECT org_id FROM teams WHERE id = ?1", [team], |row| {
-            row.get(0)
-        })
-        .optional()?;
-    org.map(|org| membership(conn, user, org))
-        .transpose()?
-        .flatten()
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such team"))
+use self::place::require_team;
+
+/// A team the caller may act on, as a value only its check makes (`plans/ownership-by-type.md`):
+/// the fields are private to this module.
+mod place {
+    use axum::http::StatusCode;
+    use rusqlite::{Connection, OptionalExtension};
+
+    use super::{Membership, membership};
+    use crate::auth::UserId;
+    use crate::http::ApiError;
+
+    /// Team `team()`, with the caller's place in its org (`org()`).
+    pub(super) struct TeamPlace {
+        team: i64,
+        org: Membership,
+    }
+
+    impl TeamPlace {
+        pub(super) fn team(&self) -> i64 {
+            self.team
+        }
+
+        pub(super) fn org(&self) -> &Membership {
+            &self.org
+        }
+
+        /// As `Membership::fixed`.
+        pub(super) fn fixed(self) -> Result<Self, ApiError> {
+            let org = self.org.fixed()?;
+            Ok(Self { org, ..self })
+        }
+
+        /// As `Membership::admin`.
+        pub(super) fn admin(self) -> Result<Self, ApiError> {
+            let org = self.org.admin()?;
+            Ok(Self { org, ..self })
+        }
+
+        /// As `Membership::manage`.
+        pub(super) fn manage(self) -> Result<Self, ApiError> {
+            let org = self.org.manage()?;
+            Ok(Self { org, ..self })
+        }
+    }
+
+    /// Team `team`, with the caller's place in its org; 404 when they aren't in that org.
+    pub(super) fn require_team(
+        conn: &Connection,
+        user: UserId,
+        team: i64,
+    ) -> Result<TeamPlace, ApiError> {
+        let org: Option<i64> = conn
+            .query_row("SELECT org_id FROM teams WHERE id = ?1", [team], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        org.map(|org| membership(conn, user, org))
+            .transpose()?
+            .flatten()
+            .map(|org| TeamPlace { team, org })
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such team"))
+    }
 }
 
 /// `user`'s role in org `org`; 404 when they aren't in it.

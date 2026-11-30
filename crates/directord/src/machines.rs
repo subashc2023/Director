@@ -39,6 +39,7 @@ use crate::teams;
 mod folders;
 mod link;
 mod lock;
+mod own;
 mod sharing;
 #[cfg(test)]
 mod testing;
@@ -49,6 +50,7 @@ use folders::{list_local_folder, list_machine_folder, make_local_folder, make_ma
 pub use link::{harness_ready, harnesses, mcp_servers};
 use link::{link, read_harnesses, read_mcp};
 use lock::{account_passkeys, finish_unlock, lock_machine, start_unlock};
+pub use own::{OwnMachine, find};
 pub use sharing::{ModelAccess, SharedMachine, clear_model_machine, model_access, shared_with};
 use sharing::{model_teams, share_models, team_machines, unshare_models};
 #[cfg(test)]
@@ -382,7 +384,7 @@ impl Machines {
     }
 
     /// `user`'s machine `id`, or `None` if there is none or it is someone else's.
-    pub async fn find(&self, user: UserId, id: i64) -> rusqlite::Result<Option<OnMachine>> {
+    pub async fn find(&self, user: UserId, id: i64) -> rusqlite::Result<Option<OwnMachine>> {
         self.db.call(move |conn| find(conn, user, id)).await
     }
 
@@ -429,22 +431,6 @@ impl Machines {
     ) -> Result<Streamed<'_>, StreamError> {
         self.relay.stream(id, op, timeout).await
     }
-}
-
-/// `user`'s machine `id`, or `None` if there is none or it is someone else's.
-pub fn find(conn: &Connection, user: UserId, id: i64) -> rusqlite::Result<Option<OnMachine>> {
-    conn.query_row(
-        "SELECT name, os FROM machines WHERE id = ?1 AND user_id = ?2",
-        params![id, user.0],
-        |row| {
-            Ok(OnMachine {
-                id,
-                name: row.get(0)?,
-                os: row.get(1)?,
-            })
-        },
-    )
-    .optional()
 }
 
 /// What a folder change or the folder menu says when `machine` gave no answer.
@@ -745,9 +731,10 @@ async fn remove(
         .call(move |conn| {
             let tx = conn.transaction()?;
             // Before any chat is changed: someone else's machine is left as it is.
-            if find(&tx, user, id)?.is_none() {
+            let Some(machine) = find(&tx, user, id)? else {
                 return Ok(None);
-            }
+            };
+            let id = machine.id;
             // Only its owner's chats can have folders on it (`find`).
             tx.execute(
                 "UPDATE chat_sessions SET machine_id = NULL, folders = '[]'

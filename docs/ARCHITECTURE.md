@@ -142,7 +142,10 @@ How accounts work:
   code past the check holds a value only the check makes (`plans/ownership-by-type.md`). A chat
   route takes a `Mine` (`chat/owned.rs`), the account's chat or a 404 "no such session", the same
   for one that doesn't exist, and every `Chat` method a route calls takes it, not an id. The
-  history tools take an `agents::Readable` and a brief an `agents::Hire`. A test reads the routes
+  history tools take an `agents::Readable` and a brief an `agents::Hire`. A machine route acts on
+  the `OwnMachine` that `machines::find` returns (an `OnMachine` isn't proof: a shared machine's
+  models make one), and a team route on the `TeamPlace` that `orgs`'s `require_team` returns. A
+  test reads the routes
   under `/sessions/{id}` from the source and checks each answers another account with that 404.
   Inside, the engine's ids stay plain: they came from the turn, never from a request.
 - **The served UI** gets a strict Content-Security-Policy. The hashes of React Router's inline

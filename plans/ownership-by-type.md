@@ -152,4 +152,17 @@ One pull request for each group; one commit for each step, its test first where 
 - **Step 4.** ARCHITECTURE's Security and access has "An id from outside".
 - **Checks.** `cargo test -p directord` (1,143 tests) and clippy pass after each step.
 
-**Step 3, machines and teams:** not started; it is the second pull request.
+**Step 3, machines and teams: built** on branch `ownership-by-type-machines` (2026-11-30), on top
+of the first pull request's branch, a commit for each.
+
+- **Machines.** `find` moved to `machines/own.rs` and returns an `OwnMachine`, which derefs to the
+  `OnMachine` inside. The lock's ops take one. `remove`, `share_models` and `update_program` use
+  the found machine's id. `unshare_models` keeps the path's: a team's manager may unshare a machine
+  that isn't theirs, so the team is the proof there. Each machine route already had a test for
+  another account's 404 in its own file except `/unlock/finish`, which the lock test now has.
+- **Teams.** `TeamPlace` is made only in `orgs.rs`'s `place` module, and its `fixed`, `admin` and
+  `manage` refuse as `Membership`'s do. Wiki's `as_member` hands its closure the id of the
+  `teams::Team` that `teams::usable` found, not a `TeamPlace`: wiki checks a team's membership, not
+  the org's.
+- **Checks.** `cargo test -p directord` (1,143 tests) and clippy pass. The wildcard-imports test
+  refused the `place` module's `use super::*`, so it names its imports.
