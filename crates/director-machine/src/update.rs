@@ -96,6 +96,20 @@ pub fn running(shared: &Shared) -> Running {
     }
 }
 
+/// Why an update that has its build must not put it in place now: the machine is locked (since
+/// `refusal` let it start), or serves nothing.
+pub fn refusal_to_swap(shared: &Shared) -> Option<String> {
+    match refusal(shared, true) {
+        None => None,
+        Some(Answer::NeedsUnlock) => Some(
+            "the machine was locked while the build downloaded; unlock it and update again"
+                .to_owned(),
+        ),
+        Some(Answer::Refused(why)) => Some(why),
+        Some(_) => Some("the machine can't take the update now".to_owned()),
+    }
+}
+
 /// Why this machine won't update now, as the answer to send; `None`: it may go ahead
 /// (`install`). `force`: even if something is running.
 pub fn refusal(shared: &Shared, force: bool) -> Option<Answer> {
@@ -129,11 +143,13 @@ fn gate(shell: bool, locked: bool, running: Running, force: bool) -> Option<Answ
 /// server's build for this target, with this machine's token): `<exe>.new` is written beside it,
 /// its SHA-256 must be `want`'s, and it must run and say it is `want` (`version`). Only then is
 /// the program kept as `<exe>.old` and `<exe>.new` put in its place. Any failure leaves the
-/// program as it was and removes `<exe>.new`, and says why, for its owner.
+/// program as it was and removes `<exe>.new`, and says why, for its owner. `refused` is asked
+/// right before the swap, so a machine locked while the build downloaded keeps its program.
 pub async fn install(
     download: reqwest::RequestBuilder,
     exe: &Path,
     want: &Build,
+    refused: impl FnOnce() -> Option<String>,
 ) -> Result<(), String> {
     let new = beside(exe, ".new");
     // First, so a folder only an administrator may write to is refused before a download.
@@ -158,6 +174,9 @@ pub async fn install(
             .expect("finishing the new program panicked");
         finished.map_err(|err| format!("writing {}: {err}", new.display()))?;
         check_runs(&new, want).await?;
+        if let Some(why) = refused() {
+            return Err(why);
+        }
         let (exe, new) = (exe.to_owned(), new.clone());
         tokio::task::spawn_blocking(move || swap(&exe, &new))
             .await

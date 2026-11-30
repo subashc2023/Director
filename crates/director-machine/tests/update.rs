@@ -87,7 +87,7 @@ async fn install(
 ) -> Result<(), String> {
     let (url, heads) = serve(status, served);
     let download = reqwest::Client::new().get(url).bearer_auth("the-token");
-    let installed = update::install(download, exe, want).await;
+    let installed = update::install(download, exe, want, || None).await;
     // The machine's token goes with the download.
     let heads = heads.lock().unwrap();
     assert!(
@@ -97,6 +97,30 @@ async fn install(
         "{heads:?}"
     );
     installed
+}
+
+/// A machine locked while the build downloads keeps its program: the lock is asked again
+/// right before the swap.
+#[tokio::test]
+async fn an_update_finished_on_a_locked_machine_is_not_put_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir
+        .path()
+        .join(format!("director-machine{}", std::env::consts::EXE_SUFFIX));
+    let a = std::fs::read(PROGRAM).unwrap();
+    std::fs::write(&exe, &a).unwrap();
+    let b = variant(1);
+    let (url, _) = serve("200 OK", b.clone());
+    let download = reqwest::Client::new().get(url).bearer_auth("the-token");
+    let why = update::install(download, &exe, &build_of(&b), || {
+        Some("the machine was locked".to_owned())
+    })
+    .await
+    .unwrap_err();
+    assert!(why.contains("locked"), "{why}");
+    assert_eq!(std::fs::read(&exe).unwrap(), a);
+    assert!(!beside(&exe, ".new").exists());
+    assert!(!beside(&exe, ".old").exists());
 }
 
 #[tokio::test]
@@ -184,7 +208,7 @@ async fn an_update_is_refused_where_only_an_administrator_can_replace_the_progra
     let b = variant(1);
     let (url, heads) = serve("200 OK", b.clone());
     let download = reqwest::Client::new().get(url).bearer_auth("the-token");
-    let why = update::install(download, &exe, &build_of(&b))
+    let why = update::install(download, &exe, &build_of(&b), || None)
         .await
         .unwrap_err();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
