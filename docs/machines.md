@@ -292,8 +292,9 @@ at the computer, so a stolen login or a compromised server can't open it.
   until it's kept.
 - **It locks again** on a restart (an update's too), on `lock on` (even with nothing changed), when
   its lock settings change, on Lock now, or when the window ends. The window is measured on the
-  machine's own clock. Lock now, `lock on` and a settings change also stop the shells running and
-  end the Python sessions and terminals.
+  machine's own clock. Each of these also stops what runs: shells, background commands, MCP
+  calls, Claude Code and Codex, the Python sessions and the terminals. The window's end is seen
+  within 30 s, at the server's next ping, so a build that runs past hour 12 is stopped too.
 - **It isn't a sandbox.** While unlocked, chats' tools run as they otherwise do. Without
   "Running it as its own user", a shell could also change the config to keep it open.
 - **An older `director-machine` ignores the lock,** so downgrading drops it, and the web then

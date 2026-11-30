@@ -204,6 +204,18 @@ impl Lock {
         Ok(self.report(now))
     }
 
+    /// Whether its window ended by `now` and this wasn't said yet: true once per unlock, after
+    /// which it is locked as `close` leaves it. What runs is then stopped, as a Lock now does
+    /// (`protocol::end_if_locked`).
+    pub fn window_ended(&self, now: Instant) -> bool {
+        let mut state = self.state();
+        let ended = state.open_until.is_some_and(|until| now >= until);
+        if ended {
+            state.open_until = None;
+        }
+        ended
+    }
+
     /// Locks it now.
     pub fn close(&self) {
         self.state().open_until = None;
@@ -263,6 +275,16 @@ mod tests {
             .unwrap();
         lock.close();
         assert!(!lock.is_open(start));
+        // Its window's end is told once, then it is simply locked; a lock closed by hand has
+        // no end to tell.
+        assert!(!lock.window_ended(start + twelve_hours));
+        let challenge = lock.challenge(start).unwrap();
+        lock.unlock(challenge.id, &answer(&mut soft, &challenge), start)
+            .unwrap();
+        assert!(!lock.window_ended(start + twelve_hours - Duration::from_millis(1)));
+        assert!(lock.window_ended(start + twelve_hours));
+        assert!(!lock.window_ended(start + twelve_hours));
+        assert_eq!(lock.report(start), LockState::Locked);
     }
 
     #[test]
