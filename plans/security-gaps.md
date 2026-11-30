@@ -194,4 +194,38 @@ throttle's the paused clock, and every wait has a limit.
 
 ## Progress
 
-Nothing built.
+**Step 1, the sentinel: built** on branch `security-gaps-sentinel` (2026-11-30), a commit for
+each gap. Not merged, not deployed.
+
+- **Gap 1.** Before the fix, keys were typed into zsh 5.9 and bash 3.2 in a pseudo-terminal, to
+  see what runs a line and what clears one. Seen:
+  - C-o runs the line in zsh. macOS's terminal takes C-o before bash 3.2 sees it; bash binds it
+    to the same thing, so Linux is assumed to run it, unseen.
+  - zsh's Escape then `a` runs the line too (`accept-and-hold`), in one send or split over two.
+    This wasn't in the review. It counts as running a line, as C-o does.
+  - The rule that refuses an Enter over text from an earlier send took any C-u or C-c for a
+    cleared line. C-u clears nothing after Escape or C-v, in both shells; bash's clears only what
+    is before the cursor (after `Home` or C-a, nothing); C-v then C-c, in two sends, types the
+    C-c in bash. Each let a line be typed, "cleared" and run by a bare Enter in a later send.
+    The machine now keeps whether the line holds only text typed at its end, which C-u clears,
+    or was edited by another key, which only C-c clears; the refusal names the key to use, and
+    the tool's description and the manual say so. Machines get this with their next Update;
+    the server's side (which sends are reviewed) holds for every machine at its deploy.
+  - bash's C-x C-e, with `EDITOR=vi`, ran a line saved with `ZZ` and no Enter. Open question 2's
+    pick stands: ARCHITECTURE says so, and the fix is a plan of its own.
+  - Not seen: Windows. PowerShell's keys weren't tried, and whether C-u clears its line there
+    rests on the test that already passed on CI.
+- **Gap 2.** As decided, and also: `builtin` and `eval` are skipped as `sudo` is, the shell's
+  keywords too (`then rm -rf ~`), `ksh`, `powershell` and `cmd /c` are read as `sh -c` is, parts
+  split at parentheses and backticks (`(rm -rf ~)`), and quotes are dropped anywhere in a word
+  (`"$HOME"/*`). `is_root_or_home` already took `$HOME`, `${HOME}`, `~/` and `~/*`. The labelled
+  set has six more shell cases and a terminal one (`th04`, C-o).
+- **Gap 3.** The machine already refuses a command over 20,000 characters, and a send's keys are
+  at most 20,000 too, so those are now always shown whole. "Too long to review" is reached by a
+  Python cell (up to 100,000) and by a command Claude Code or Codex asks about (no limit). The
+  cheap stage's limit wasn't looked up: a request it refuses goes to the reviewer, as any
+  failure of it does.
+- **Docs.** ARCHITECTURE's sentinel section has "What it doesn't see", and machines.md says the
+  review isn't a sandbox.
+
+Steps 2 to 4: not started.

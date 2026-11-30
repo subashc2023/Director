@@ -62,7 +62,7 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [restart-gap](restart-gap.md) | done | ARCHITECTURE: Turns (stopping the daemon); docs/hosting.md (upgrades) |
 | [robust-tools](robust-tools.md) | done, except the real Tavily search, which waits for the owner's OK | ARCHITECTURE: Tools and approvals, Machines; docs/machines.md |
 | [scheduled-agents](scheduled-agents.md) | done; deployed as director-0.1.0-7ef1364a16 (schema 67) | ARCHITECTURE: Principles (8), Agents (Scheduled runs), Notifications; README; the manual's limits.md |
-| [security-gaps](security-gaps.md) | active; approved 2026-11-30 | none yet |
+| [security-gaps](security-gaps.md) | active; approved 2026-11-30. Step 1 of 4 (the sentinel) is built, not merged | ARCHITECTURE: The sentinel (what it doesn't see); machines (Reviewing) |
 | [self-fix-loop](self-fix-loop.md) | done through step 5; step 7, the paid run, waits for the owner's OK | ARCHITECTURE: Agents (the team wiki's `director/self-fix`) |
 | [settings-overhaul](settings-overhaul.md) | done | ARCHITECTURE: The web app (Settings) |
 | [shared-machine-models](shared-machine-models.md) | done; deployed in the super-agent build (its own Status line, not edited, says not deployed) | ARCHITECTURE: Machines (sharing models); docs/machines.md |
