@@ -228,4 +228,25 @@ each gap. Not merged, not deployed.
 - **Docs.** ARCHITECTURE's sentinel section has "What it doesn't see", and machines.md says the
   review isn't a sandbox.
 
-Steps 2 to 4: not started.
+**Step 2, the server's edge: built** on branch `security-gaps-edge` (2026-11-30), on top of step
+1's, a commit for each gap. Not merged, not deployed.
+
+- **Gap 4.** As decided. A test that made its own login cookie for a server with a public URL
+  needed the new name, which is all the rename touched beyond `auth.rs`.
+- **Gap 5.** The test reads the handler names out of `routes()` in the source and fails when one
+  has no row, so a route added later without a decision is caught.
+- **Gap 6.** As decided: a made-up invite is a 404 whatever the email, early and in the
+  transaction.
+- **Gap 7.** As decided. The README's `DIRECTOR_DATA_DIR` row says the folder is made 0700.
+- **Gap 13.** Also the end of the match, for a form that ends at its host: `evil.co` isn't seen
+  in `evil.com`, which the plan hadn't named. The rows `instr` finds are checked in Rust.
+- **Gap 16.** "Where from" is the client's address for a sign-in and the login for a password
+  asked again (to change it, delete the account or touch passkeys), so a stolen login doesn't
+  lock its owner out either. A denied or wrongly numbered approval counts in the total alone:
+  where it came from isn't known there.
+- **Gap 14.** As decided, and the rule holds on a server with a public URL too (its loopback
+  side). `DIRECTOR_DEV_ORIGIN` must be a loopback origin, or the daemon doesn't start; the
+  README tells hot-reload users to put it in `.env`.
+- **Gap 12.** hosting.md's nginx lines show both locations with the header set.
+
+Steps 3 and 4: not started.
