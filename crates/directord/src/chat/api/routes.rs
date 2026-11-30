@@ -527,6 +527,36 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 
+    /// Each method and path of `routes()` under `/sessions/{id}`, read from this file's source,
+    /// with its handler: a route added later is in `another_users_session_is_404_everywhere…`
+    /// without anyone listing it.
+    fn session_routes() -> Vec<(Method, String, &'static str)> {
+        let source = include_str!("routes.rs");
+        let start = source.find("pub fn routes()").unwrap();
+        let routes = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        let mut found = Vec::new();
+        for block in routes.split(".route(").skip(1) {
+            let path = block.split('"').nth(1).unwrap();
+            if !path.starts_with("/sessions/{id}") {
+                continue;
+            }
+            for (name, method) in [
+                ("get(", Method::GET),
+                ("post(", Method::POST),
+                ("patch(", Method::PATCH),
+                ("put(", Method::PUT),
+                ("delete(", Method::DELETE),
+            ] {
+                for (at, _) in block.match_indices(name) {
+                    let rest = &block[at + name.len()..];
+                    let handler = &rest[..rest.find(|c: char| c == ')' || c == '.').unwrap()];
+                    found.push((method.clone(), path.to_owned(), handler));
+                }
+            }
+        }
+        found
+    }
+
     #[tokio::test]
     async fn another_users_session_is_404_everywhere_and_nothing_happens() {
         let h = harness(vec![text_reply("never sent")]).await;
@@ -535,25 +565,41 @@ mod tests {
                 .await
                 .unwrap();
         let theirs = app_as(&h, bob);
-        let uri = format!("/sessions/{SESSION}");
+        // A body each handler would take from the owner, so a 404 isn't a 400 or a 422.
+        let body = |handler: &str| match handler {
+            "update" => json!({ "model": "a/b" }),
+            "send" => json!({ "text": "hello" }),
+            "branch" => json!({ "entry_id": 1 }),
+            "decide" => json!({ "call_id": "c", "allow": true }),
+            "run_anyway" => json!({ "call_id": "c" }),
+            _ => json!({}),
+        };
 
-        for (method, path, body) in [
-            (Method::GET, uri.clone(), None),
-            (Method::PATCH, uri.clone(), Some(json!({ "model": "a/b" }))),
-            (
-                Method::POST,
-                messages_uri(SESSION),
-                Some(json!({ "text": "hello" })),
-            ),
-            (Method::POST, format!("{uri}/stop"), Some(json!({}))),
-            (Method::GET, format!("{uri}/context"), None),
-            (Method::GET, format!("{uri}/events"), None),
-            // A session that doesn't exist at all answers the same way.
-            (Method::GET, "/sessions/999".to_owned(), None),
-        ] {
-            let (status, body) = call(&theirs, method.clone(), &path, body).await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
-            assert_eq!(body["error"], "no such session");
+        let routes = session_routes();
+        assert!(routes.len() >= 19, "{routes:?}");
+        for (method, path, handler) in routes {
+            let body = match method {
+                Method::GET | Method::DELETE => None,
+                _ => Some(body(handler)),
+            };
+            for session in [SESSION, 999] {
+                // The chat's id, and 1 for any other part (a file, a job, a queued message).
+                let uri = path
+                    .split('/')
+                    .map(|part| match part {
+                        "{id}" => session.to_string(),
+                        _ if part.starts_with('{') => "1".to_owned(),
+                        _ => part.to_owned(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let (status, reply) = call(&theirs, method.clone(), &uri, body.clone()).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{handler}: {method} {uri}");
+                assert_eq!(
+                    reply["error"], "no such session",
+                    "{handler}: {method} {uri}"
+                );
+            }
         }
         let (status, listed) = call(&theirs, Method::GET, "/sessions", None).await;
         assert_eq!((status, listed), (StatusCode::OK, json!([])));
@@ -561,6 +607,7 @@ mod tests {
         // Nothing started, stored or changed for the owner either.
         assert!(h.fake.seen().is_empty());
         assert!(h.transcript().await.is_empty());
+        let uri = format!("/sessions/{SESSION}");
         let (_, mine) = call(&app(&h), Method::GET, &uri, None).await;
         assert_eq!(mine["session"]["model"], "vendor/model");
         let (_, listed) = call(&app(&h), Method::GET, "/sessions", None).await;
