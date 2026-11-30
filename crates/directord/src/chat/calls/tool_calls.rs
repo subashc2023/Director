@@ -474,9 +474,9 @@ async fn daemon_tool(
             agent,
         } => {
             let started = Instant::now();
-            let outcome = match unreadable(db, session, settings, agent).await? {
-                Some(refusal) => refusal,
-                None => tools::history_search(db, session, &pattern, limit, agent).await?,
+            let outcome = match readable_agent(db, session, settings, agent).await? {
+                Err(refusal) => refusal,
+                Ok(agent) => tools::history_search(db, session, &pattern, limit, agent).await?,
             };
             let ran_for = started.elapsed();
             store_result(db, session, call, outcome, Some(ran_for)).await?;
@@ -484,9 +484,9 @@ async fn daemon_tool(
         }
         Tool::HistoryRead { from, limit, agent } => {
             let started = Instant::now();
-            let outcome = match unreadable(db, session, settings, agent).await? {
-                Some(refusal) => refusal,
-                None => tools::history_read(db, session, from, limit, agent).await?,
+            let outcome = match readable_agent(db, session, settings, agent).await? {
+                Err(refusal) => refusal,
+                Ok(agent) => tools::history_read(db, session, from, limit, agent).await?,
             };
             let ran_for = started.elapsed();
             store_result(db, session, call, outcome, Some(ran_for)).await?;
@@ -916,22 +916,23 @@ pub(super) async fn search(
     .await
 }
 
-/// Why session `session` (whose `settings` these are) may not read `agent`'s conversation with the
-/// history tools, as an error result; `None` when it may, or names no agent (its own).
-async fn unreadable(
+/// The agent session `session` (whose `settings` these are) names for the history tools, checked
+/// (`agents::readable`): `None` for none (its own conversation), else an error result for one it
+/// may not read.
+async fn readable_agent(
     db: &Db,
     session: i64,
     settings: &sessions::Settings,
     agent: Option<i64>,
-) -> rusqlite::Result<Option<Outcome>> {
+) -> rusqlite::Result<Result<Option<agents::Readable>, Outcome>> {
     let Some(agent) = agent else {
-        return Ok(None);
+        return Ok(Ok(None));
     };
     let director = settings.role == Some(Role::Foreman);
     let readable = db
         .call(move |conn| agents::readable(conn, session, director, agent))
         .await?;
-    Ok((!readable).then(|| {
+    Ok(readable.map(Some).ok_or_else(|| {
         Outcome::error(format!(
             "no agent #{agent} works below you; agents_overview lists the ones that do"
         ))

@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use ts_rs::TS;
 
+use crate::agents;
 use crate::arena;
 use crate::chat_completions::ToolSpec;
 use crate::chat_store;
@@ -2218,9 +2219,9 @@ pub async fn history_search(
     session: i64,
     pattern: &Pattern,
     limit: usize,
-    agent: Option<i64>,
+    agent: Option<agents::Readable>,
 ) -> rusqlite::Result<Outcome> {
-    let (session, mut before, what) = match agent {
+    let (session, mut before, what) = match agent.map(agents::Readable::id) {
         Some(agent) => (agent, i64::MAX, format!("agent #{agent}'s conversation")),
         None => {
             let Some(before) = db
@@ -2283,7 +2284,7 @@ pub async fn history_search(
         ));
     }
     if !hits.is_empty() {
-        let and_agent = agent.map_or(String::new(), |agent| format!(" and agent {agent}"));
+        let and_agent = agent.map_or(String::new(), |agent| format!(" and agent {}", agent.id()));
         text.push_str(&format!(
             "\nhistory_read with from set to an id{and_agent} reads on from that entry."
         ));
@@ -2299,8 +2300,9 @@ pub async fn history_read(
     session: i64,
     from: i64,
     limit: usize,
-    agent: Option<i64>,
+    agent: Option<agents::Readable>,
 ) -> rusqlite::Result<Outcome> {
+    let agent = agent.map(agents::Readable::id);
     let read = agent.unwrap_or(session);
     // One more than asked, to know whether there is a next one.
     let entries = db
