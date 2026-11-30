@@ -2,7 +2,8 @@
 
 Status: approved 2026-11-30 with every pick as written ("Approve all picks"). The user picked
 "Ownership by type" from the follow-ups `plans/security-gaps.md` left ("Authorization by
-convention", under Not in this plan).
+convention", under Not in this plan). Done 2026-11-30: merged as #43 and #44 and deployed as
+director-0.1.0-3807e674c2.
 
 ## The problem
 
