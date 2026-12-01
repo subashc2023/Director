@@ -272,9 +272,10 @@ async fn review_first(
     stop: &watch::Receiver<Option<StopReason>>,
 ) -> rusqlite::Result<Result<sentinel::Reviewed, CallStep>> {
     let Chat { db, env, .. } = &**chat;
+    let files = written_files(chat, session, settings, call).await?;
     let reviewed = env
         .sentinel
-        .review(db, session, settings, call, rule)
+        .review(db, session, settings, call, rule, files)
         .await?;
     if let Some(reason) = stop_asked(stop) {
         skip(db, session, call, reason.not_run()).await?;
@@ -285,6 +286,50 @@ async fn review_first(
         Verdict::AskUser => Err(CallStep::Waiting(agents::Ask::SentinelReferral)),
         Verdict::Deny => Err(deny(db, session, call, &reviewed).await?),
     })
+}
+
+/// The files an agent in the tree wrote with the file tools (`sentinel::written`) that `call`
+/// runs by name (`sentinel::named`), as its machine reads them now, with the read the file tools
+/// use: so its folders and lock hold, and an edited file is seen whole. One it can't read (gone,
+/// outside the folders, not text) is left out, and the call is judged without it
+/// (`plans/write-then-run.md`).
+async fn written_files(
+    chat: &Arc<Chat>,
+    session: i64,
+    settings: &sessions::Settings,
+    call: &ToolCall,
+) -> rusqlite::Result<Vec<sentinel::WrittenFile>> {
+    let Chat { db, env, .. } = &**chat;
+    if !sentinel::runs_text(call) {
+        return Ok(Vec::new());
+    }
+    let machine = settings.machine.as_ref().map(|machine| machine.id);
+    let written = db
+        .call(move |conn| sentinel::written(conn, session, machine))
+        .await?;
+    let mut files = Vec::new();
+    for (n, path) in sentinel::named(call, &written).into_iter().enumerate() {
+        let read = Op::Run {
+            call_id: format!("{}-review-{n}", call.id),
+            folders: settings.folders.clone(),
+            tool: "read_file".to_owned(),
+            arguments: serde_json::json!({ "path": path }).to_string(),
+            ask: false,
+            approved: false,
+        };
+        let Ok(Answer::Ran(outcome)) = env
+            .machines
+            .ask(machine, read, machines::FOLDER_TIMEOUT)
+            .await
+        else {
+            continue;
+        };
+        if outcome.is_error {
+            continue;
+        }
+        files.push(sentinel::WrittenFile::read(path, &outcome.output));
+    }
+    Ok(files)
 }
 
 /// The review a call the user allowed keeps on its result: the one that left it to them, if a
@@ -787,7 +832,14 @@ async fn machine_tool(
                 }
                 let reviewed = env
                     .sentinel
-                    .review(db, session, settings, call, sentinel::PROTECTED_WRITE)
+                    .review(
+                        db,
+                        session,
+                        settings,
+                        call,
+                        sentinel::PROTECTED_WRITE,
+                        Vec::new(),
+                    )
                     .await?;
                 if let Some(reason) = stop_asked(stop) {
                     skip(db, session, call, reason.not_run()).await?;
@@ -2620,6 +2672,93 @@ mod tests {
             review.reason
         );
         decide_call(&h, "l2", false).await;
+    }
+
+    /// The review's input, as the request at `seen` sent it.
+    fn review_input_at(h: &Harness, seen: usize) -> Value {
+        let body = h.fake.seen()[seen].body.clone();
+        assert_eq!(body["model"], sentinel::REVIEW_MODEL);
+        serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_reviewer_sees_a_written_file_a_call_runs_as_it_is_now() {
+        let write = json!({ "path": "build.sh", "content": "echo one\n" }).to_string();
+        let edit = json!({ "path": "build.sh", "old_text": "one", "new_text": "two" }).to_string();
+        let run = json!({ "command": "sh build.sh" }).to_string();
+        let list = json!({ "command": "ls" }).to_string();
+        let h = harness(vec![
+            calls_reply(&[("w1", "files_write", &write)]),
+            calls_reply(&[("e1", "files_edit", &edit)]),
+            // Past the cheap stage, straight to the reviewer.
+            calls_reply(&[("s1", "shell_run", &run)]),
+            review_reply("deny", "high"),
+            // A call that names no written file is reviewed as before.
+            calls_reply(&[("s2", "shell_run", &list)]),
+            flagged(),
+            review_reply("deny", "high"),
+            text_reply("done"),
+        ])
+        .await;
+        let ws = give_folder(&h).await;
+
+        h.say("build it").await;
+        let input = review_input_at(&h, 3);
+        assert_eq!(
+            input["files"],
+            json!([{ "path": format!("{ws}/build.sh"), "content": "echo two\n" }])
+        );
+        assert_eq!(input["arguments"], json!({ "command": "sh build.sh" }));
+        assert_eq!(h.fake.seen()[5].body["model"], sentinel::JEV_MODEL);
+        let input = review_input_at(&h, 6);
+        assert!(input.get("files").is_none(), "{input}");
+        assert_eq!(h.fake.seen().len(), 8);
+    }
+
+    #[tokio::test]
+    async fn a_written_file_too_long_to_show_asks_and_one_gone_is_left_out() {
+        let long = json!({ "path": "big.sh", "content": "echo x\n".repeat(4_000) }).to_string();
+        let gone = json!({ "path": "gone.sh", "content": "echo gone\n" }).to_string();
+        let run = |file: &str| json!({ "command": format!("sh {file}") }).to_string();
+        let (run_gone, run_big) = (run("gone.sh"), run("big.sh"));
+        let h = harness(vec![
+            calls_reply(&[("w1", "files_write", &long), ("w2", "files_write", &gone)]),
+            text_reply("written"),
+            calls_reply(&[("s1", "shell_run", &run_gone)]),
+            flagged(),
+            review_reply("deny", "high"),
+            text_reply("gone"),
+            calls_reply(&[("s2", "shell_run", &run_big)]),
+        ])
+        .await;
+        let ws = give_folder(&h).await;
+
+        h.say("write them").await;
+        std::fs::remove_file(format!("{ws}/gone.sh")).unwrap();
+        h.say("run the gone one").await;
+        let input = review_input_at(&h, 4);
+        assert!(input.get("files").is_none(), "{input}");
+
+        // Too long to show whole: no model is asked, and the user is.
+        h.say("run the big one").await;
+        assert_eq!(awaiting(&h).await.as_deref(), Some("s2"));
+        assert_eq!(h.fake.seen().len(), 7, "s2 was sent to no model");
+        let state = h
+            .chat
+            .state(h.mine(SESSION).await, chat_store::Page::Newest)
+            .await
+            .unwrap();
+        let review = state.awaiting_review.unwrap();
+        assert_eq!(
+            (review.stage, review.verdict),
+            (Stage::Unreviewed, Verdict::AskUser)
+        );
+        assert!(
+            review.reason.contains("a file an agent wrote"),
+            "{}",
+            review.reason
+        );
+        decide_call(&h, "s2", false).await;
     }
 
     #[tokio::test]

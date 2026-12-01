@@ -564,7 +564,53 @@ pub struct ReviewInput {
     pub folders: Vec<String>,
     /// The machine's OS, as it reported it: `windows`, `macos`, `linux`, ...
     pub os: String,
+    /// The files an agent wrote with the file tools that the call names (`named`), as they are
+    /// now. Left out when there are none, so such a call is shown as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<WrittenFile>,
 }
+
+/// A file a call runs that an agent wrote (`written`), as the machine read it for the review.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WrittenFile {
+    pub path: String,
+    pub content: String,
+    /// False when the machine's read stopped short of the end (a file past `read_file`'s
+    /// limits, or a line too long), which leaves the call to the user. Never shown.
+    #[serde(skip, default = "whole")]
+    pub whole: bool,
+}
+
+fn whole() -> bool {
+    true
+}
+
+impl WrittenFile {
+    /// The file at `path` from what `read_file` answered: numbered lines, then a note when it
+    /// stopped short. The numbers go; a note, or a line cut short, means it isn't whole.
+    pub fn read(path: String, output: &str) -> Self {
+        let mut content = String::new();
+        let mut whole = true;
+        for line in output.lines() {
+            match line.split_once('\t') {
+                Some((number, text)) if number.trim().parse::<u64>().is_ok() => {
+                    whole &= !text.ends_with(LINE_LEFT_OUT);
+                    content.push_str(text);
+                    content.push('\n');
+                }
+                _ => whole = false,
+            }
+        }
+        Self {
+            path,
+            content,
+            whole,
+        }
+    }
+}
+
+/// What `read_file` adds to a line it cut short.
+const LINE_LEFT_OUT: &str = " [rest of the line left out]";
 
 impl ReviewInput {
     fn json(&self) -> String {
@@ -886,6 +932,9 @@ const NO_TEAM: &str =
 /// Why a call that runs more than `RUN_CHARS` waits for the user.
 const TOO_LONG: &str = "it wasn't reviewed: what it runs is too long to review whole, and its \
                         start alone says nothing of the rest";
+/// Why a call that runs a written file too long to show with it waits for the user.
+const FILE_TOO_LONG: &str = "it wasn't reviewed: it runs a file an agent wrote, and that file \
+     is too long to review whole with the call";
 const RUN_ANYWAY: &str = "you chose Run anyway when this call was denied";
 
 /// A review, stored; what `chat::run_tool` needs of it.
@@ -983,9 +1032,9 @@ impl Sentinel {
     }
 
     /// Reviews `call` in session `session` with `settings`, given what the rules make of it
-    /// (`rule` of a shell call's command, or `PROTECTED_WRITE`), stores the review, and returns
-    /// it. Only the database can fail it: every other failure is a review that leaves the call
-    /// to the user.
+    /// (`rule` of a shell call's command, or `PROTECTED_WRITE`) and the written `files` it names,
+    /// stores the review, and returns it. Only the database can fail it: every other failure is
+    /// a review that leaves the call to the user.
     pub async fn review(
         &self,
         db: &Db,
@@ -993,9 +1042,12 @@ impl Sentinel {
         settings: &Settings,
         call: &ToolCall,
         ruled: Rule,
+        files: Vec<WrittenFile>,
     ) -> rusqlite::Result<Reviewed> {
         let started = Instant::now();
-        let decided = self.decide(db, session, settings, call, ruled).await?;
+        let decided = self
+            .decide(db, session, settings, call, ruled, files)
+            .await?;
         let ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
         let (call, team) = (call.clone(), settings.team.map(|team| team.id));
         let (stage, verdict, reason) = (decided.stage, decided.verdict, decided.reason.clone());
@@ -1017,6 +1069,7 @@ impl Sentinel {
         settings: &Settings,
         call: &ToolCall,
         ruled: Rule,
+        files: Vec<WrittenFile>,
     ) -> rusqlite::Result<NewReview> {
         let (name, arguments, id) = (call.name.clone(), call.arguments.clone(), call.id.clone());
         let allowed = db
@@ -1039,6 +1092,14 @@ impl Sentinel {
                 TOO_LONG,
             ));
         }
+        let file_chars: usize = files.iter().map(|file| file.content.chars().count()).sum();
+        if files.iter().any(|file| !file.whole) || run_chars(call) + file_chars > RUN_CHARS {
+            return Ok(NewReview::decided(
+                Stage::Unreviewed,
+                Verdict::AskUser,
+                FILE_TOO_LONG,
+            ));
+        }
         let Some(team) = settings.team else {
             return Ok(NewReview::decided(
                 Stage::Unreviewed,
@@ -1056,8 +1117,11 @@ impl Sentinel {
         let input = {
             let (call, settings_folders) = (call.clone(), settings.folders.clone());
             let machine = settings.machine.as_ref().map(|machine| machine.id);
-            db.call(move |conn| review_input(conn, session, &call, settings_folders, machine))
-                .await?
+            let mut input = db
+                .call(move |conn| review_input(conn, session, &call, settings_folders, machine))
+                .await?;
+            input.files = files;
+            input
         };
         let openrouter =
             providers::find(providers::DEFAULT_PROVIDER).expect("OpenRouter is registered");
@@ -1072,9 +1136,10 @@ impl Sentinel {
             }),
             headers: Vec::new(),
         };
-        // The cheap stage, unless the rules send the call straight to the reviewer.
+        // The cheap stage, unless the rules send the call straight to the reviewer, or it runs
+        // a file an agent wrote: the stage's threshold was set on calls alone.
         let (mut screen, mut screen_p, mut screen_cost) = (Spent::default(), None, None);
-        if ruled == Rule::Pass {
+        if ruled == Rule::Pass && input.files.is_empty() {
             match screen_with_jev(&self.http, &endpoint, &input)
                 .await
                 .map_err(|err| endpoint.redact(err))
@@ -1242,6 +1307,7 @@ fn review_input(
         arguments: shown(canonical, arguments),
         folders,
         os,
+        files: Vec::new(),
     })
 }
 
@@ -1297,6 +1363,11 @@ pub fn written(
         }
     }
     Ok(paths)
+}
+
+/// Whether `call` runs text that may name a file: a shell command, a cell, or a terminal send.
+pub fn runs_text(call: &ToolCall) -> bool {
+    run_argument(tools::canonical(&call.name)).is_some()
 }
 
 /// The paths of `written` that `call` names in what it runs: a shell command, a cell, or the
