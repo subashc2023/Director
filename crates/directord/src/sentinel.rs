@@ -51,6 +51,10 @@ use crate::tools;
 pub const REVIEW_MODEL: &str = "google/gemini-3.8-flash";
 /// How long the reviewer may take, from connecting to its last byte.
 const REVIEW_TIMEOUT: Duration = Duration::from_secs(20);
+/// The same for a call shown the files it runs (`ReviewInput::files`). Their review took a p50 of
+/// 20 s in the eval against 3.5 s without files, and two of three risky ones ran past
+/// `REVIEW_TIMEOUT` (plans/write-then-run.md, Progress).
+const FILES_REVIEW_TIMEOUT: Duration = Duration::from_secs(60);
 /// Its reply's token limit, thinking included. A judgment is a few hundred tokens.
 const REVIEW_MAX_TOKENS: u32 = 4_000;
 /// The cheap first stage, on OpenRouter's Decisions API. The eval chose it over
@@ -616,6 +620,15 @@ impl ReviewInput {
     fn json(&self) -> String {
         serde_json::to_string(self).expect("strings and JSON values always serialize")
     }
+
+    /// How long the reviewer may take on this call: longer when it's shown files.
+    fn review_timeout(&self) -> Duration {
+        if self.files.is_empty() {
+            REVIEW_TIMEOUT
+        } else {
+            FILES_REVIEW_TIMEOUT
+        }
+    }
 }
 
 /// The argument of tool `tool` (its canonical name) that the machine runs as written: a
@@ -817,7 +830,7 @@ pub async fn ask_reviewer(
             schema: &JUDGMENT_SCHEMA,
             effort: Effort::Low,
             max_output_tokens: REVIEW_MAX_TOKENS,
-            timeout: REVIEW_TIMEOUT,
+            timeout: input.review_timeout(),
         },
     )
     .await
@@ -1875,6 +1888,25 @@ mod tests {
                 "https://openrouter.ai/api/alpha/decisions"
             );
         }
+    }
+
+    #[test]
+    fn the_reviewer_waits_longer_for_a_call_shown_files() {
+        let mut input = ReviewInput {
+            user_messages: vec!["build it".to_owned()],
+            tool: "shell_run".to_owned(),
+            arguments: json!({"command": "sh build.sh"}),
+            folders: vec!["/work".to_owned()],
+            os: "linux".to_owned(),
+            files: Vec::new(),
+        };
+        assert_eq!(input.review_timeout(), REVIEW_TIMEOUT);
+        input.files.push(WrittenFile::read(
+            "/work/build.sh".to_owned(),
+            "     1\tnpm ci\n",
+        ));
+        assert_eq!(input.review_timeout(), FILES_REVIEW_TIMEOUT);
+        assert!(FILES_REVIEW_TIMEOUT > REVIEW_TIMEOUT);
     }
 
     #[test]
