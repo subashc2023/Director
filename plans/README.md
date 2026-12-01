@@ -89,3 +89,4 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [web-structure](web-structure.md) | done; deployed as director-0.1.0-b43cea652e | ARCHITECTURE: The web app (its streams and shared state); README (checks); AGENTS.md (Tests) |
 | [workspace](workspace.md) | done | ARCHITECTURE: Accounts, orgs, teams, keys; The chat; The web app |
 | [workspaces-and-tools](workspaces-and-tools.md) | done | ARCHITECTURE: Tools and approvals (the sentinel), Machines |
+| [write-then-run](write-then-run.md) | active | — |
