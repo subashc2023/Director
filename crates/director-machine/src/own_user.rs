@@ -777,11 +777,12 @@ mod tests {
         let relative = |paths: &[PathBuf]| {
             let mut paths: Vec<String> = paths
                 .iter()
+                // With `/` between names on Windows too.
                 .map(|path| {
                     path.strip_prefix(root)
                         .unwrap()
                         .to_string_lossy()
-                        .into_owned()
+                        .replace('\\', "/")
                 })
                 .collect();
             paths.sort();
