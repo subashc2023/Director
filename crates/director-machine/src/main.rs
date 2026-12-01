@@ -20,11 +20,13 @@
 //!     director-machine status
 //!     director-machine version
 //!     director-machine run
-//!     director-machine install
+//!     director-machine install [--own-user]
 //!     director-machine uninstall
 //!
 //! `install` starts `run` at login through the OS's service manager (Linux, macOS, and Windows
-//! through a per-user scheduled task). `run` exits 0 once the server says the machine was removed, so the service isn't started again.
+//! through a per-user scheduled task). With `--own-user` (Linux, with sudo) it runs as a user of
+//! its own instead, at boot, granted only the shares (`own_user`). `run` exits 0 once the server
+//! says the machine was removed, so the service isn't started again.
 //! Asked from the Machines page, `run` replaces itself with the server's build and restarts in
 //! place (`update`); `version` says which build it is.
 //! `mcp add` sets up an MCP server that `run` runs here, whose tools the owner's chats on this
@@ -41,6 +43,7 @@
 mod account;
 mod config;
 mod link;
+mod own_user;
 mod service;
 mod setup;
 mod share;
@@ -86,7 +89,7 @@ const USAGE: &str = "usage:
   director-machine status
   director-machine version
   director-machine run
-  director-machine install
+  director-machine install [--own-user]
   director-machine uninstall";
 
 fn main() -> ExitCode {
@@ -112,6 +115,7 @@ fn main() -> ExitCode {
         ["version"] => version(),
         ["run"] => run(),
         ["install"] => install(),
+        ["install", "--own-user"] => own_user::install(),
         ["uninstall"] => uninstall(),
         _ => Err(USAGE.to_owned()),
     };

@@ -118,7 +118,8 @@ pub(crate) fn install() -> Result<(), String> {
     }
 }
 
-/// `uninstall`: stops it and undoes `install`.
+/// `uninstall`: stops it and undoes `install`; as root where `install --own-user` ran, undoes that
+/// (`own_user::uninstall`).
 pub(crate) fn uninstall() -> Result<(), String> {
     match std::env::consts::OS {
         "windows" => {
@@ -143,6 +144,7 @@ pub(crate) fn uninstall() -> Result<(), String> {
             }
             Ok(())
         }
+        "linux" if crate::own_user::installed_system_service() => crate::own_user::uninstall(),
         "linux" => {
             let unit = systemd_dir()?.join(UNIT_NAME);
             if !unit.exists() {
@@ -182,7 +184,7 @@ pub(crate) fn uninstall() -> Result<(), String> {
 /// The installing shell's `PATH`, for the service to run with: a service manager starts it with a
 /// bare one, without Homebrew, `npx` or the user's `claude`. None if it is unset, isn't Unicode or
 /// holds a control character (a line break would end a unit file's line).
-fn install_path() -> Option<String> {
+pub(crate) fn install_path() -> Option<String> {
     std::env::var("PATH")
         .ok()
         .filter(|path| !path.is_empty() && !path.chars().any(char::is_control))
@@ -214,7 +216,7 @@ fn systemd_unit(exe: &str, config: &str, path: Option<&str>) -> String {
 }
 
 /// `value` as one quoted word in a unit file: `\` and `"` escaped, `%` (a specifier) doubled.
-fn systemd_quote(value: &str) -> String {
+pub(crate) fn systemd_quote(value: &str) -> String {
     let escaped = value
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
