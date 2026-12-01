@@ -760,7 +760,7 @@ struct Toolset {
     label: &'static str,
     /// Offered only while the session holds a folder.
     needs_folder: bool,
-    /// Offered only to an agent that hires: a foreman or a manager (`agents::hires`).
+    /// Offered only to an agent that hires: the Director or a manager (`agents::hires`).
     hirers_only: bool,
     /// Offered only to a chat with the Director, not to its hires.
     directors_only: bool,
@@ -2195,7 +2195,7 @@ fn limit_of(limit: Option<usize>, default: usize, max: usize) -> Result<usize, S
 
 /// Bytes of what compaction took out that one `history_search` reads at most, about a second's
 /// scan. Past it, it says where it stopped. If chats outgrow it, a full-text index over
-/// `chat_entries` (SQLite's FTS5) is the next step (`plans/superagent.md`, Phase 1).
+/// `chat_entries` (SQLite's FTS5) would be the next step.
 const MAX_SCAN_BYTES: usize = 64 << 20;
 /// Characters of a hit's line `history_search` shows: up to `SNIPPET_BEFORE` before the match,
 /// the rest from it on.
@@ -2212,8 +2212,9 @@ pub const NOTHING_COMPACTED: &str =
 /// The `history_search` tool: the entries of session `session`'s branch before its newest
 /// compaction's kept part (`chat_store::compacted_before`) that match `pattern`, newest first, at
 /// most `limit`; or, for `agent` (one the caller may read: `agents::readable`), every entry of
-/// that agent's branch. It reads them a page at a time (`chat_store::entries_before`), so other
-/// queries get the connection in between, and stops after `MAX_SCAN_BYTES`.
+/// that agent's branch. It reads them a page at a time (`chat_store::entries_before`) on a read
+/// connection (`Db::read`), so it holds neither the writer nor much memory, and stops after
+/// `MAX_SCAN_BYTES`.
 pub async fn history_search(
     db: &Db,
     session: i64,
@@ -2225,7 +2226,7 @@ pub async fn history_search(
         Some(agent) => (agent, i64::MAX, format!("agent #{agent}'s conversation")),
         None => {
             let Some(before) = db
-                .call(move |conn| chat_store::compacted_before(conn, session))
+                .read(move |conn| chat_store::compacted_before(conn, session))
                 .await?
             else {
                 return Ok(Outcome::ok(NOTHING_COMPACTED.to_owned()));
@@ -2237,7 +2238,7 @@ pub async fn history_search(
     let mut stopped_at = None;
     loop {
         let page = db
-            .call(move |conn| chat_store::entries_before(conn, session, before))
+            .read(move |conn| chat_store::entries_before(conn, session, before))
             .await?;
         let Some(oldest) = page.last() else { break };
         before = oldest.id;
@@ -2306,7 +2307,7 @@ pub async fn history_read(
     let read = agent.unwrap_or(session);
     // One more than asked, to know whether there is a next one.
     let entries = db
-        .call(move |conn| chat_store::entries_from(conn, read, from, limit + 1))
+        .read(move |conn| chat_store::entries_from(conn, read, from, limit + 1))
         .await?;
     let Some(entries) = entries else {
         let whose = agent.map_or("this conversation".to_owned(), |agent| {

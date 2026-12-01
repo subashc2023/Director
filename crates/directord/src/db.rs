@@ -1,7 +1,7 @@
 //! The daemon's only store: one SQLite file in WAL mode.
 
 use std::error::Error;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -103,16 +103,52 @@ pub(crate) fn store_json<T: serde::Serialize>(
     Ok(())
 }
 
-/// Shared handle to the database. Clones are cheap and all use the same connection.
+/// Shared handle to the database. Clones are cheap and share its connections.
 ///
-/// One connection serializes every query. That is plenty for one box running a few dozen
-/// agents; move to a pool with separate read connections if the waits for it (`take_waits`, the
-/// minute's `load` line) grow. Phase B's bar: a p99 over 20 ms.
+/// One connection writes, and `call` serializes every query on it, so a read that decides a write
+/// (a budget's check and hold, a claim) sees nothing change in between. Reads that only report run
+/// on read connections beside it (`read`), which in WAL mode neither wait for the writer nor
+/// hold it up (`plans/read-connections.md`). The minute's `load` line shows the waits for both.
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
+    /// The read connections; none for a database in memory, whose `read` runs on the writer.
+    readers: Option<Arc<Readers>>,
     /// How long `call`s waited for the connection, per `WAIT_BUCKETS` bucket.
-    waits: Arc<[AtomicU64; WAIT_BUCKETS.len() + 1]>,
+    waits: Arc<WaitCounts>,
+    /// How long `read`s waited for a read connection.
+    read_waits: Arc<WaitCounts>,
+}
+
+/// Read connections `Db::read` keeps.
+const READERS: usize = 4;
+
+type WaitCounts = [AtomicU64; WAIT_BUCKETS.len() + 1];
+
+/// The read connections that aren't in use, and a permit for each.
+struct Readers {
+    path: PathBuf,
+    free: Mutex<Vec<Connection>>,
+    permits: tokio::sync::Semaphore,
+}
+
+/// A read connection to the file at `path`: it waits for a lock as the writer does, and refuses
+/// to write.
+fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.pragma_update(None, "query_only", true)?;
+    Ok(conn)
+}
+
+/// Counts a wait that began at `asked` in its bucket of `waits`.
+fn count_wait(waits: &WaitCounts, asked: Instant) {
+    let waited = u64::try_from(asked.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let bucket = WAIT_BUCKETS
+        .iter()
+        .position(|&bound| waited <= bound)
+        .unwrap_or(WAIT_BUCKETS.len());
+    waits[bucket].fetch_add(1, Ordering::Relaxed);
 }
 
 /// The upper bounds of the buckets a wait for the connection is counted in, in microseconds,
@@ -166,7 +202,17 @@ impl Db {
         }
         // `synchronous` stays at its FULL default: a committed transaction must survive power
         // loss, because redoing agent work costs money.
-        Self::init(conn)
+        let mut db = Self::init(conn)?;
+        // After the writer has migrated the file, so each reader sees the schema whole.
+        let free = (0..READERS)
+            .map(|_| open_reader(path))
+            .collect::<rusqlite::Result<_>>()?;
+        db.readers = Some(Arc::new(Readers {
+            path: path.to_path_buf(),
+            free: Mutex::new(free),
+            permits: tokio::sync::Semaphore::new(READERS),
+        }));
+        Ok(db)
     }
 
     #[cfg(test)]
@@ -198,7 +244,9 @@ impl Db {
         )?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            readers: None,
             waits: Arc::default(),
+            read_waits: Arc::default(),
         })
     }
 
@@ -218,25 +266,83 @@ impl Db {
             let mut conn = conn
                 .lock()
                 .unwrap_or_else(|_| exit_on_poison("the database connection"));
-            let waited = u64::try_from(asked.elapsed().as_micros()).unwrap_or(u64::MAX);
-            let bucket = WAIT_BUCKETS
-                .iter()
-                .position(|&bound| waited <= bound)
-                .unwrap_or(WAIT_BUCKETS.len());
-            waits[bucket].fetch_add(1, Ordering::Relaxed);
+            count_wait(&waits, asked);
             f(&mut conn)
         })
         .await
         .expect("database task panicked")
     }
 
+    /// Runs `f` on a read connection, on a blocking thread, in one transaction, so all it reads
+    /// is one snapshot: the state as of the last commit before it began. For reads that decide
+    /// nothing written after them; `f` can't write (`query_only`). Counts how long it waited for
+    /// a connection (`take_read_waits`). On a database in memory it runs on the writer.
+    pub async fn read<T, F>(&self, f: F) -> rusqlite::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let Some(readers) = &self.readers else {
+            return self.call(move |conn| f(conn)).await;
+        };
+        let asked = Instant::now();
+        let _permit = readers
+            .permits
+            .acquire()
+            .await
+            .expect("the readers' semaphore is never closed");
+        let free = readers
+            .free
+            .lock()
+            .unwrap_or_else(|_| exit_on_poison("the read connections"))
+            .pop();
+        let (path, waits) = (readers.path.clone(), Arc::clone(&self.read_waits));
+        let (conn, read) = tokio::task::spawn_blocking(move || {
+            count_wait(&waits, asked);
+            // One lost to a panic in an earlier `f` is opened again.
+            let conn = match free {
+                Some(conn) => conn,
+                None => match open_reader(&path) {
+                    Ok(conn) => conn,
+                    Err(err) => return (None, Err(err)),
+                },
+            };
+            let read = conn.unchecked_transaction().and_then(|tx| {
+                let value = f(&tx)?;
+                tx.commit()?;
+                Ok(value)
+            });
+            (Some(conn), read)
+        })
+        .await
+        .expect("database task panicked");
+        if let Some(conn) = conn {
+            readers
+                .free
+                .lock()
+                .unwrap_or_else(|_| exit_on_poison("the read connections"))
+                .push(conn);
+        }
+        read
+    }
+
     /// How long calls waited for the connection since the last `take_waits`, which starts the
     /// count again.
     pub fn take_waits(&self) -> Waits {
-        Waits(std::array::from_fn(|bucket| {
-            self.waits[bucket].swap(0, Ordering::Relaxed)
-        }))
+        take(&self.waits)
     }
+
+    /// How long reads waited for a read connection since the last `take_read_waits`.
+    pub fn take_read_waits(&self) -> Waits {
+        take(&self.read_waits)
+    }
+}
+
+/// The counts in `waits`, which start again from 0.
+fn take(waits: &WaitCounts) -> Waits {
+    Waits(std::array::from_fn(|bucket| {
+        waits[bucket].swap(0, Ordering::Relaxed)
+    }))
 }
 
 /// Brings the database up to date in one transaction: the baseline on a new database (version
@@ -340,6 +446,102 @@ mod tests {
         }
         assert_eq!(db.take_waits().calls(), 3);
         assert_eq!(db.take_waits(), Waits::default());
+    }
+
+    /// `n` rows in `projects`, read on `db`'s read connections.
+    async fn projects(db: &Db) -> i64 {
+        db.read(|conn| conn.query_row("SELECT count(*) FROM projects", [], |row| row.get(0)))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_read_runs_while_the_writer_is_held_and_sees_what_was_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("director.db")).unwrap();
+        db.call(|conn| conn.execute("INSERT INTO projects (name) VALUES ('a')", []))
+            .await
+            .unwrap();
+        // A long write holds the writer until told to let go.
+        let (held, release) = (
+            Arc::new(std::sync::Barrier::new(2)),
+            std::sync::mpsc::channel(),
+        );
+        let (writer, held_too) = (Arc::clone(&db.conn), Arc::clone(&held));
+        let (let_go, wait) = release;
+        let holder = std::thread::spawn(move || {
+            let _conn = writer.lock().unwrap();
+            held_too.wait();
+            wait.recv_timeout(Duration::from_secs(10)).ok();
+        });
+        held.wait();
+        let read = tokio::time::timeout(Duration::from_secs(5), projects(&db)).await;
+        let_go.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(read.expect("a read doesn't wait for the writer"), 1);
+        assert_eq!(db.take_read_waits().calls(), 1);
+        assert_eq!(db.take_waits().calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_read_cant_write_and_sees_one_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("director.db");
+        let db = Db::open(&path).unwrap();
+        let write = db
+            .read(|conn| conn.execute("INSERT INTO projects (name) VALUES ('a')", []))
+            .await;
+        assert!(write.is_err(), "{write:?}");
+        // A commit between two of a read's statements isn't in the second.
+        let (before, after) = db
+            .read(move |conn| {
+                let count = |conn: &Connection| -> rusqlite::Result<i64> {
+                    conn.query_row("SELECT count(*) FROM projects", [], |row| row.get(0))
+                };
+                let before = count(conn)?;
+                Connection::open(&path)?.execute("INSERT INTO projects (name) VALUES ('b')", [])?;
+                Ok((before, count(conn)?))
+            })
+            .await
+            .unwrap();
+        assert_eq!((before, after), (0, 0));
+        assert_eq!(projects(&db).await, 1);
+    }
+
+    #[tokio::test]
+    async fn the_readers_run_at_once_and_one_lost_to_a_panic_is_opened_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("director.db")).unwrap();
+        let panicked = tokio::spawn({
+            let db = db.clone();
+            async move {
+                db.read(|_| -> rusqlite::Result<()> { panic!("a bad read") })
+                    .await
+            }
+        })
+        .await;
+        assert!(panicked.is_err());
+        // Each read waits until all `READERS` run, so they must run at once, one of them on a
+        // connection opened again.
+        let all = Arc::new(std::sync::Barrier::new(READERS));
+        let mut reads = tokio::task::JoinSet::new();
+        for _ in 0..READERS {
+            let (db, all) = (db.clone(), Arc::clone(&all));
+            reads.spawn(async move {
+                db.read(move |conn| {
+                    all.wait();
+                    conn.query_row("SELECT count(*) FROM projects", [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                })
+                .await
+            });
+        }
+        let counts = tokio::time::timeout(Duration::from_secs(10), reads.join_all())
+            .await
+            .expect("the reads run at once");
+        let counts: Vec<i64> = counts.into_iter().map(Result::unwrap).collect();
+        assert_eq!(counts, [0; READERS]);
     }
 
     #[test]

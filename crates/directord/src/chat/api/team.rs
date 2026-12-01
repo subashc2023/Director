@@ -282,7 +282,7 @@ impl Chat {
         let running = self.lock().waiting_for_slot();
         Ok(self
             .db
-            .call(move |conn| {
+            .read(move |conn| {
                 let root = sessions::root(conn, id)?;
                 read(conn, root, window, after, &running)
             })
@@ -321,7 +321,7 @@ impl Chat {
         let running = self.lock().waiting_for_slot();
         Ok(self
             .db
-            .call(move |conn| {
+            .read(move |conn| {
                 let root = sessions::root(conn, id)?;
                 read_next(conn, root, window, sent.as_ref(), &running)
             })

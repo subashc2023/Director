@@ -59,6 +59,7 @@ hosting and machines are [docs/hosting.md](../docs/hosting.md) and
 | [polish-run](polish-run.md) | done | README; ARCHITECTURE: Retired (the desktop app) |
 | [prompt-layers](prompt-layers.md) | done; deployed as director-0.1.0-15a1fd6321 | ARCHITECTURE: The chat (the system entry) |
 | [providers-and-tool-policy](providers-and-tool-policy.md) | done | ARCHITECTURE: Tools and approvals, Accounts, orgs, teams, keys (keys), Providers and models |
+| [read-connections](read-connections.md) | active | architecture/database.md (read connections, indexes for spend); architecture/spend.md (the ledger); hosting (the load line) |
 | [reply-length](reply-length.md) | done | ARCHITECTURE: Providers and models |
 | [repo-cleanup](repo-cleanup.md) | done; open question 9 answered 2026-11-28 (yes), and collapse-migrations used it | AGENTS.md (Landing); README (prerequisites); hosting (releases and tags, rollback); machines (The lock, Running it as its own user, Python and the terminal); `.github/workflows/` |
 | [restart-gap](restart-gap.md) | done | ARCHITECTURE: Turns (stopping the daemon); docs/hosting.md (upgrades) |

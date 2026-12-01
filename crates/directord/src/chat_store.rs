@@ -1620,8 +1620,8 @@ pub fn compaction_source(
     }))
 }
 
-/// Most entries `entries_before` reads in one call, and about the most bytes: each call holds the
-/// daemon's one connection, so a long search goes in many short calls with other queries between.
+/// Most entries `entries_before` reads in one call, and about the most bytes: each call holds a
+/// read connection, so a long search goes in many short calls that leave room for other reads.
 pub const SCAN_ROWS: usize = 100;
 pub const SCAN_BYTES: usize = 2 << 20;
 
