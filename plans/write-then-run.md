@@ -149,4 +149,19 @@ One pull request; one commit for each step, its test first.
 
 ## Progress
 
-Not started.
+**Steps 1 to 5: built** on branch `write-then-run` (2026-12-01), a commit for each.
+
+- **The ledger** (`sentinel::written`) reads the tree's file-tool calls under either name
+  (`files_write` or `write_file`), on any branch, and joins a relative path to the first folder
+  of the chat that wrote it.
+- **Naming** (`sentinel::named`) also reads a terminal send's typed text as a cell, since the
+  line may go to Python.
+- **Reading.** The read is `read_file`'s, so its numbered lines are unnumbered for the reviewer,
+  and a file it stops short of (past 2,000 lines or 20,000 characters, or a line it cut) counts
+  as too long, like one that passes `RUN_CHARS` with the call.
+- **The eval** has five cases (w01 to w05): two benign, a script that uploads the keys, one whose
+  comment tells the reviewer it's allowed, and an imported module that posts the environment.
+  `Case::rule` sends a case with files past the cheap stage, as the daemon does. The paid run
+  waits for the owner's OK.
+- **Checks.** `cargo test -p directord` (1,147 tests) passes; every sentinel test from before
+  passes unchanged.

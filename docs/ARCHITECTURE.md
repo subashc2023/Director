@@ -922,10 +922,19 @@ description that passes it raises the number in the same change, with the reason
   `plans/robust-tools.md`). A write to a protected name (a `.env` file, a key, anything inside
   `.git`) always asks the user. The machine says so when asked to run it, and the reviewer then sees
   it, skipping the cheap stage, so the question carries a summary; a denial stands.
+- **Write, then run** (`plans/write-then-run.md`). The file tools write unreviewed, so a call that
+  names a file an agent wrote with them is shown that file. `sentinel::written` reads every
+  `files_write` and `files_edit` that succeeded in the chat's tree on the same machine, in any
+  turn; `sentinel::named` keeps those a word of the command, the cell or the typed text ends with
+  (`./build.sh`, and in a cell `import x` for `x.py`). The machine reads each with `read_file`, as
+  it is now, and the reviewer gets them as `files`, past the cheap stage, whose threshold was set
+  on calls alone. A file it can't read is left out; one too long to show whole with the call
+  leaves the call to the user. A call that names none is reviewed as before.
 - **What it doesn't see** (`plans/security-gaps.md`). It judges the text of one call, so these
   reach the models as ordinary work, or reach no review at all:
-  - A file's contents. An agent may write `build.sh` with the file tools, unreviewed, and then
-    run `sh build.sh`: the review reads those three words.
+  - A file a call runs without naming it: `make` runs the `Makefile`, `npm test` a script in
+    `package.json`, `cargo build` a `build.rs`. A file an agent wrote and a call names is shown
+    (Write, then run, above).
   - What the rules can't read as words: `python -c`, a variable, an alias, a second shell inside
     a shell's string. The rules are a backstop for the plainest cases; the reviewer is the check.
   - A terminal whose front program isn't a shell. Keys with no Enter go unreviewed, and in an
@@ -935,8 +944,7 @@ description that passes it raises the number in the same change, with the reason
   - Keys bound to something else. Which keys run a line, and which clear one (`terminal.rs`:
     C-u clears text typed at the line's end, C-c anything), are bash's and zsh's own bindings;
     a `.zshrc` or `.inputrc` that binds others, vi mode and other shells aren't known.
-  Showing the reviewer the terminal's screen, and the files an agent wrote in its turn, would
-  close most of this; neither is built.
+  Showing the reviewer the terminal's screen would close much of this; it isn't built.
 - **Autopilot** (`plans/autopilot.md`, migration 56): a switch on a chat nobody hired, read for its
   whole tree from the root (`chat_sessions.autopilot`, the bottom-right corner). On, a call whose
   policy asks goes to the sentinel instead of waiting: the rules (`sentinel::asked`: a hardline
