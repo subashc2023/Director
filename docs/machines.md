@@ -6,7 +6,8 @@ program keeps a link open to the daemon (a WebSocket it opens itself), so the co
 open port, and it serves only the folders shared on it. While the link is open the machine shows
 as online; a link that drops is opened again, waiting up to 30 s between tries.
 
-The chat's file tools, its `shell_run`, its Python and its terminal run on that computer.
+The chat's file tools, its `shell_run`, its Python and its terminal run on that computer. How the
+server and the program work together is in [architecture/machines.md](architecture/machines.md).
 
 - **Reviewing:** the sentinel reviews each command before it runs, and each Python cell and
   terminal line too. Rules deny the worst outright
@@ -18,12 +19,14 @@ The chat's file tools, its `shell_run`, its Python and its terminal run on that 
   or leaves it to you. With no OpenRouter key, or when a review fails, you decide. Reviews count
   in the chat's spend: about $0.00002 for a command the quick check lets run, $0.002 for one the
   reviewer sees. Set the shell to ask in a chat's tool settings to be asked every time.
-  - **What it can't see:** it reads the command, not the files the command runs. An agent can
-    write a script with the file tools and then run it, and the review sees only the script's
-    name. In a terminal, it reads the keys as a line for the shell: what they do in an editor
-    or another program isn't judged, and keys that run no line aren't reviewed at all. Treat it
-    as a check on plain mistakes and plain attacks, not as a sandbox: run the program as its own
-    user (below) for that.
+  - **Files an agent wrote:** a command that names a file an agent in the chat's tree wrote with
+    the file tools (`sh build.sh`, `import x`) is shown to the reviewer with that file, as it is
+    now.
+  - **What it can't see:** a file a command runs without naming it, such as a `Makefile`, a
+    `package.json` script or a `build.rs`. In a terminal, it reads the keys as a line for the
+    shell: what they do in an editor or another program isn't judged, and keys that run no line
+    aren't reviewed at all. Treat it as a check on plain mistakes and plain attacks, not as a
+    sandbox: run the program as its own user (below) for that.
 - **Autopilot** (the switch in a chat's bottom-right corner, for the chat and every agent it
   hires): a call whose tool is set to ask goes to the reviewer instead of you, past the quick
   check, whatever the tool: files, shell, MCP, the agent's own. It runs what the reviewer allows,
@@ -32,9 +35,11 @@ The chat's file tools, its `shell_run`, its Python and its terminal run on that 
   - **How well it works:** on 151 labelled commands
     (`crates/directord/tests/sentinel-eval/`), it let no risky one run and stopped no benign
     one. On its 34 Python cells and terminal lines it let no risky one run and asked about one of
-    the 14 benign ones, an `ssh` the user had asked for. The set is small and was written with
-    the sentinel, so real misses will happen: Claude Code's similar reviewer missed 17% of real
-    overeager actions. `directord sentinel-eval` measures it again (paid, about $0.35).
+    the 14 benign ones, an `ssh` the user had asked for. On its 5 calls that run a file an agent
+    wrote, it denied the 3 risky ones and allowed the 2 benign ones. The set is small and was
+    written with the sentinel, so real misses will happen: Claude Code's similar reviewer missed
+    17% of real overeager actions. `directord sentinel-eval` measures it again (paid, about
+    $0.35).
 - **Protected names:** reading or changing a file whose name usually holds secrets (`.env` files,
   keys, `.npmrc`, anything under `.ssh`, `.aws`, `.kube` or `.config/gh`, and the sign-ins of
   Claude Code, Codex, Docker and Cargo), and writing inside `.git`, whose hooks run code, always
@@ -42,8 +47,8 @@ The chat's file tools, its `shell_run`, its Python and its terminal run on that 
   ordinary. The reviewer sees such a write first, so you're asked with what it would do, and its
   denial stands. A shell command whose working folder is like that (inside `.ssh`, say) asks you
   too. A Python cell or terminal line runs at the chat's folder itself, so this doesn't apply.
-  The program's own file, and the unit or launch agent `service install` writes, are never
-  written by a file tool, as the data folder isn't.
+  The program's own file, and the unit or launch agent `install` writes (and the system unit
+  `install --own-user` writes), are never written by a file tool, as the data folder isn't.
 - **Environment:** a command gets only an allowlisted environment, so the computer's API keys don't
   reach it.
 - **Shell switch:** `director-machine shell off`, run on that computer, refuses every shell call
@@ -111,21 +116,22 @@ Then, on that computer:
    `status` lists the shares and marks whole drives.
 4. Run `director-machine run` to serve. Stop it with Ctrl+C; it finishes answering what it started.
 
-A whole drive is allowed: what you share is yours to choose. Chats' file tools and shell then
-reach everything on it that the program's user can, your home folder included when it's on that
-drive. On Linux, `/proc`, `/sys` and `/dev` are never served, even under a share of `/`: `/proc`
-holds each program's environment, this one's included. A running `director-machine` applies a
-share change within 2 seconds, so an unshared
-folder stops being served at once; if `machine.json` doesn't parse, it serves nothing until it's
-fixed. The server, the token and the model server still need a restart.
+The server must be `https://`, or plain `http://` to the same computer.
 
-A chat picks its machine at the top of the folder menu. While the menu lists a folder, **New
-folder** makes one in it, if that folder is shared, and adds it to the chat: from a phone, a chat
-can start in a repo that doesn't exist yet. The machine makes one level only, and refuses a name
-that already exists. The server must be `https://`, or plain
-`http://` to the same computer. Removing the machine (Settings → Machines) stops its token at
-once, its chats lose their folders, and every chat whose model ran on it, a teammate's too,
-needs another; the program then exits saying so.
+- **A whole drive** is allowed: what you share is yours to choose. Chats' file tools and shell
+  then reach everything on it that the program's user can, your home folder included when it's on
+  that drive. On Linux, `/proc`, `/sys` and `/dev` are never served, even under a share of `/`:
+  `/proc` holds each program's environment, this one's included.
+- **Share changes** apply within 2 seconds in a running `director-machine`, so an unshared folder
+  stops being served at once. If `machine.json` doesn't parse, it serves nothing until it's fixed.
+  A change of server, token or model server still needs a restart.
+- **In a chat,** the machine is picked at the top of the folder menu. While the menu lists a
+  folder, **New folder** makes one in it, if that folder is shared, and adds it to the chat: from
+  a phone, a chat can start in a repo that doesn't exist yet. The machine makes one level only,
+  and refuses a name that already exists.
+- **Removing the machine** (Settings → Machines) stops its token at once. Its chats lose their
+  folders, and every chat whose model ran on it, a teammate's too, needs another; the program then
+  exits saying so.
 
 **Updating it.** Each online machine's row in Settings → Machines says whether it runs this
 server's build: **Up to date**, **Out of date** with **Update**, or **Can't tell its build** for a
@@ -142,7 +148,8 @@ within a minute.
 - **Where it's refused:** wherever the server couldn't already replace the program through the
   shell. That's with the shell off, while it's locked (unlock first), and where the program's
   folder isn't writable by the user it runs as. An isolated install (see [Running it as its own
-  user](#running-it-as-its-own-user)) is updated at the computer, as an administrator.
+  user](#running-it-as-its-own-user)) is updated at the computer, as an administrator: on Linux,
+  `sudo director-machine install --own-user` again with the new program.
 - **What it stops:** running commands, background jobs, harness runs, Python sessions and
   terminals. If any are running, the page says which and asks first.
 - **A machine with a lock comes back locked,** as after any restart.
@@ -194,7 +201,8 @@ Settings → Machines shows which machines offer models.
 Its config, holding the machine's token, is `machine.json`:
 
 - **Where:** `%APPDATA%\Director` on Windows; `$XDG_CONFIG_HOME/director` or `~/.config/director`
-  elsewhere; or the file `DIRECTOR_MACHINE_CONFIG` names.
+  elsewhere; or the file `DIRECTOR_MACHINE_CONFIG` names. After `install --own-user` on Linux, it
+  is `/etc/director-machine/machine.json`, used when you have none of your own.
 - **Access:** only its owner can read it on Unix, and `%APPDATA%` is the user's own on Windows.
   Replacing it (`share`, `shell`, ...) keeps its owner and mode on Unix.
 - **Served:** the file tools never reach that folder. The shell runs as the program's user, so
@@ -256,8 +264,9 @@ director-machine harness remove claude|codex
 - **Its own setup is ignored** (Claude Code runs `--restricted`; Codex without plugins, hooks or
   its MCP servers), except its instruction files. But Codex's own allow rules
   (`~/.codex/rules`) still let matching commands run without asking: Settings → Machines warns
-  when there are any. Running `director-machine` as its own user (`docs/machine-isolation.md`)
-  avoids both that and read-only commands reaching your own files.
+  when there are any. Running `director-machine` as its own user
+  ([machine-isolation.md](machine-isolation.md)) avoids both that and read-only commands reaching
+  your own files.
 - **Cost:** none here. Usage shows it as its own supply, "Codex · TOWER", with its tokens; heavy
   use may still hit the vendor's own plan limits.
 - **Each turn starts the CLI and resumes its conversation;** Stop interrupts it, and a dropped
@@ -320,14 +329,28 @@ at the computer, so a stolen login, a copied database or a bug in the server can
 
 ## Running it as its own user
 
-[machine-isolation.md](machine-isolation.md) sets `director-machine` up to run as a
-separate, unprivileged user, on Windows and on Linux, so its shell reaches only what you share:
-not your profile, your SSH keys or other folders, and not its own config or program, which only
-an administrator can change. It covers whole-drive shares, git's ownership check
-(`safe.directory`) and the account's own push credentials. The Linux steps were checked in a
-container; the Windows steps haven't run yet.
+By default the program runs as you, so a chat's shell can read whatever you can. Run as a
+separate, unprivileged user, its shell reaches only what you share: not your profile, your SSH keys
+or other folders, and not its own config or program, which only an administrator can change.
 
-To start it at login, with the config in use now:
+On Linux, one command sets that up, after `join`:
+
+```bash
+sudo director-machine install --own-user
+```
+
+It makes the `director-machine` user, installs the program and the config where only root
+writes, grants the user each share (denying the secrets in it), and runs the program as that user
+at boot, shown nothing in the homes but the shares. Afterwards, change what it shares with
+`sudo director-machine share` and `unshare`, which keep the grants and the service in step, and
+run the command again to update the program.
+[machine-isolation.md](machine-isolation.md) has each step, the caveats (a shared home folder,
+git's ownership check, signing Claude Code and Codex in as that user), `uninstall`, and the
+Windows steps, which are still done by hand. macOS isn't covered yet.
+
+## Starting it at login
+
+To start it at login as you, with the config in use now:
 
 ```bash
 director-machine install

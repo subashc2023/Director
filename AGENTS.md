@@ -4,8 +4,9 @@ Facts for agents working on this repository; the standing rules are in your glob
 
 - **What it is:** a self-hosted server and web app that pools a team's AI token sources and runs a
   tree of agents on the user's machines.
-- **Map:** docs/ARCHITECTURE.md. `crates/directord`: the server (`chat.rs` + `chat/` the agent
-  loop, `tools.rs` the tools, `machines.rs` + `machines/` the machines, `db.rs` the schema).
+- **Map:** docs/ARCHITECTURE.md, which links to a page per area in docs/architecture/.
+  `crates/directord`: the server (`chat.rs` + `chat/` the agent loop, `tools.rs` the tools,
+  `machines.rs` + `machines/` the machines, `db.rs` the schema).
   `crates/director-machine`: the program each machine runs (`config`, `account`, `share`,
   `setup`, `status`, `link`, `service` the commands; `protocol.rs` the ops; `kernels`,
   `terminal`, `shell` the processes). `apps/web`: the web app. `docs/manual`: the agents' manual,

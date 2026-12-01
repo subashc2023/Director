@@ -2,8 +2,8 @@
 
 A self-hosted chief of staff for a business's AI workforce. One always-on daemon pools every
 token source the business has (API keys, OpenRouter, subscriptions such as Claude Code and Codex,
-local models), and a single Director agent, the only one the human talks to, starts projects,
-staffs them with manager and worker agents, and keeps spending inside budget.
+local models), and a Director agent the human talks to starts projects, staffs them with manager
+and worker agents, and keeps spending inside budget.
 
 This repository is the start of that: the daemon, the web UI and `director-machine`, the program
 that runs on each computer, wired together end to end. They support these features:
@@ -13,40 +13,46 @@ that runs on each computer, wired together end to end. They support these featur
   (Settings → Organizations) has members (owners, admins and members) and teams, and each team has
   its own saved keys and spend. A chat stays private to whoever started it and runs in
   one team, whose keys pay for it.
-- **Chat with the Director:** many sessions, each with its own provider (OpenRouter, Anthropic,
-  OpenAI or the owner's Ollama), model (any the provider lists), thinking level (whichever levels
-  the model has), replies as long as the model allows, context and spend. Each one is an agent loop
-  with tools (allow, ask or deny per tool), a persisted transcript, and the cost of every call.
-  Replies stream in, thinking first. Any message can be copied (a reply's answer, or with its
-  thinking too); editing or retrying a message keeps the earlier versions, with arrows to switch
-  between them. A message can carry images, PDFs and text files (attached, pasted or dropped; 10
-  files, 25 MB), which go to the model in its own API's form, refused before sending when the model
-  can't read them; Claude Code and Codex chats take text only. Every chat is a chat with your one
+- **Chats:** many sessions, each with its own provider (OpenRouter, Anthropic, OpenAI or the
+  owner's Ollama), model (any the provider lists), thinking level (whichever levels the model
+  has), replies as long as the model allows, context and spend. Each one is an agent loop with
+  tools (allow, ask or deny per tool), a persisted transcript, and the cost of every call.
+  - Replies stream in, thinking first. Any message can be copied (a reply's answer, or with its
+    thinking too); editing or retrying a message keeps the earlier versions, with arrows to switch
+    between them.
+  - A message can carry images, PDFs and text files (attached, pasted or dropped; 10 files,
+    25 MB), which go to the model in its own API's form, refused before sending when the model
+    can't read them. Claude Code and Codex chats take text only.
+  - Chats can be starred, renamed, archived and deleted; a deleted chat's spend still counts.
+- **The Director and its agents.** Every chat you start without a folder is a chat with your one
   Director: they share its tool settings, the notes it keeps (your standing instructions, what it
-  knows of you and your setup, what it has learned) and the team wiki. It hires managers and
-  workers that report back to it, and each of your messages
-  lets a chat and its agents spend up to its allowance ($5 by default, Settings → Director) before
-  it pauses for your next one. Managers hire managers and workers, down to six levels below the
-  Director. An agent's tool call that needs a decision goes to the agent that hired it, which allows
-  it, denies it or passes it up; what reaches you waits on the Agents page, beside every agent of
-  yours and what each is doing (Settings → Director can send every ask to you). With a chat's
-  Autopilot on (its bottom-right corner), the sentinel decides its tree's asks instead, leaving
-  you only what it can't settle or a protected name. The count of asks
-  you hold plus paused chats shows on the Agents item in the left strip, in the tab's title ("(2)
-  Director") and, where the browser supports it, on the installed app's icon. **Notifications**
-  (Settings → Notifications, on each device) tell you when an agent waits for your OK or pauses,
-  and when a chat you started is done, only while no tab of yours is in use. Safari on a Mac,
-  Chrome, Edge and Firefox take them in the browser; an iPhone or iPad (iOS 16.4 or later) needs
-  Director on its Home Screen first (Share, Add to Home Screen), then turning them on in that app.
-  With mail set up, they can come by email too, at most one an hour for each chat. **Schedules**
-  (the Agents page) start a chat with the Director from a saved message on the days and at the
-  time you pick, with a budget for each run: a nightly wiki lint, a weekly report. You hear about
-  each run as about any chat, and about one that couldn't start. Agents file what gets
-  in their way as papercuts/ pages in the wiki. Stop on an agent stops and pauses everything below
-  it too. Chats can be starred, renamed, archived and deleted; a deleted chat's spend still counts. Agents
-  can also search and read the web (search with a Tavily key), run one prompt over many items on a
-  cheap model, keep a Python session and drive a terminal on your machines, and compact their own
-  context.
+  knows of you and your setup, what it has learned) and the team wiki. A chat you start with a
+  folder is that project's manager.
+  - It hires managers and workers that report back to it. Managers hire managers and workers,
+    down to six levels below the Director.
+  - Each of your messages lets a chat and its agents spend up to its allowance ($5 by default,
+    Settings → Director) before it pauses for your next one.
+  - Stop on an agent stops and pauses everything below it too.
+  - Agents can also search and read the web (search with a Tavily key), run one prompt over many
+    items on a cheap model, keep a Python session and drive a terminal on your machines, and
+    compact their own context. They file what gets in their way as papercuts/ pages in the wiki.
+- **Asks.** An agent's tool call that needs a decision goes to the agent that hired it, which
+  allows it, denies it or passes it up. What reaches you waits on the Agents page, beside every
+  agent of yours and what each is doing (Settings → Director can send every ask to you).
+  - With a chat's Autopilot on (its bottom-right corner), the sentinel decides its tree's asks
+    instead, leaving you only what it can't settle or a protected name.
+  - The count of asks you hold plus paused chats shows on the Agents item in the left strip, in
+    the tab's title ("(2) Director") and, where the browser supports it, on the installed app's
+    icon.
+- **Notifications** (Settings → Notifications, on each device) tell you when an agent waits for
+  your OK or pauses, and when a chat you started is done, only while no tab of yours is in use.
+  - Safari on a Mac, Chrome, Edge and Firefox take them in the browser. An iPhone or iPad (iOS
+    16.4 or later) needs Director on its Home Screen first (Share, Add to Home Screen), then
+    turning them on in that app.
+  - With mail set up, they can come by email too, at most one an hour for each chat.
+- **Schedules** (the Agents page) start a chat with the Director from a saved message on the days
+  and at the time you pick, with a budget for each run: a nightly wiki lint, a weekly report. You
+  hear about each run as about any chat, and about one that couldn't start.
 - **Usage** (Settings → Usage, or Usage in the account menu): what each team you manage spent,
   then the ledger, your chats' model calls over the last 30 days, by the team that paid and where
   each went (a provider, a machine, the sentinel), then by model (input, cached and output tokens,
@@ -58,7 +64,8 @@ that runs on each computer, wired together end to end. They support these featur
   chats, and a passkey can lock it against a stolen login (not against the server itself, which
   serves the page that asks for the passkey). See [docs/machines.md](docs/machines.md).
 
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has how it fits together and the decisions behind it.
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) is the map of how it fits together and the decisions
+behind it, with a page for each area in [docs/architecture/](docs/architecture/).
 
 ## Layout
 
@@ -70,7 +77,7 @@ that runs on each computer, wired together end to end. They support these featur
 | `apps/web/app/bindings`  | TypeScript types generated from the daemon's Rust API types. Don't edit.     |
 | `deploy/`                | Running the daemon as a service on a Debian server: units, Caddy, backups, install and upgrade (see [docs/hosting.md](docs/hosting.md)). |
 | `scripts/`               | The release that `deploy/upgrade.sh` installs: `release-linux.sh` builds it, in the image `release-image` pins, from the Release workflow or `release-linux.ps1`; `smoke-release.sh` runs it in plain Debian before the workflow drafts it; `build-machine-windows.ps1` builds the Windows machine program for both. `check-plans.mjs`: the plans index check. |
-| `docs/`                  | `ARCHITECTURE.md` (how it works, and why), `hosting.md` (running a server), `machines.md` (linking a computer) and `machine-isolation.md`. |
+| `docs/`                  | `ARCHITECTURE.md` (the map: how it works, and why) and `architecture/` (a page per area), `hosting.md` (running a server), `machines.md` (linking a computer) and `machine-isolation.md` (running it as its own user). |
 | `docs/manual`            | The agents' manual: markdown the daemon compiles in and serves as the wiki's `director/` pages. |
 | `plans/`                 | One plan per significant change, with its progress. `plans/README.md` indexes them. |
 
@@ -106,16 +113,22 @@ Then pick a client:
   data folder (after its first account is made) with a sample team of agents; never run it on a
   real one.
 
-The first time you open the UI it asks you to create the owner account, with a password of 15 to 256
-characters. After that, accounts are made with an invite: in Settings → Organizations, make an
-organization, then an invite link, and send it yourself (nothing is emailed). With
-`DIRECTOR_SIGNUP=open`, anyone can also make an account from the sign-in page, with a personal team
-of its own; it isn't in any organization until invited, and never uses the deployment's keys. It
-works once, for 7 days. When someone loses their password, the owner makes them a reset link in
-Settings → All accounts and hands it over; it works once, for 24 hours, and signs out their other
-devices. In Settings → Profile, anyone can export their account and chats as one file (the files
-attached to chats are named in it, not included), and anyone but the owner can delete their account. If the owner loses theirs, stop the daemon and delete the
-`users` row in `data/director.db`; when no account is left, the next visit offers sign-up again.
+The first time you open the UI it asks you to create the owner account, with a password of 15 to
+256 characters. After that:
+
+- **Invites.** Accounts are made with an invite: in Settings → Organizations, make an
+  organization, then an invite link, and send it yourself (nothing is emailed). It works once, for
+  7 days.
+- **Open sign-up.** With `DIRECTOR_SIGNUP=open`, anyone can also make an account from the sign-in
+  page, with a personal team of its own; it isn't in any organization until invited, and never
+  uses the deployment's keys.
+- **A lost password.** The owner makes a reset link in Settings → All accounts and hands it over;
+  it works once, for 24 hours, and signs out their other devices. If the owner loses theirs, stop
+  the daemon and delete the `users` row in `data/director.db`; when no account is left, the next
+  visit offers sign-up again.
+- **Export and delete.** In Settings → Profile, anyone can export their account and chats as one
+  file (the files attached to chats are named in it, not included), and anyone but the owner can
+  delete their account.
 
 **Passkeys.** In Settings → Security, anyone can add a passkey (Windows Hello, Face ID, a phone, a
 security key), after their password. Signing in then takes the password and then the passkey.
@@ -154,7 +167,7 @@ Daemon settings are environment variables:
 | `DIRECTOR_SMTP_URL`         | unset                        | An SMTP service for sign-in emails, passkey notices and emailed notifications, `smtps://user:password@host:465`. Needs the public URL. |
 | `DIRECTOR_MAIL_FROM`        | unset                        | Who that mail is from, `Director <director@example.com>`. Needed with `DIRECTOR_SMTP_URL`. |
 | `DIRECTOR_DEV_ORIGIN`       | unset                        | A loopback origin whose page may also change state: the hot-reload server, `http://localhost:7778`. |
-| `DIRECTOR_DATA_DIR`         | `data`                       | Directory for `director.db` and `secret.key`; made 0700, and logged if open to others.  |
+| `DIRECTOR_DATA_DIR`         | `data`                       | Directory for `director.db`, `secret.key` and `files/` (files attached to chats); made 0700, and logged if open to others. |
 | `DIRECTOR_WEB_DIR`          | `apps/web/build/client`      | Built UI to serve; when unset and absent, API only.                                     |
 | `DIRECTOR_MAX_TURNS`        | `16`                         | Chat turns that run at once across all teams (1 to 1,000), four at most per team.       |
 | `DIRECTOR_CHAT_STORAGE_MB`  | `2000`                       | What each account's chats may hold, hires' included, in decimal MB (at least 10). The server owner's aren't limited. |
