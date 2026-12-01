@@ -47,6 +47,9 @@ pub const MAX_LINE_BYTES: usize = 16 << 20;
 const MAX_PAGES: usize = 32;
 /// Messages waiting to be written to the server.
 const OUTGOING: usize = 64;
+/// How long a failed write waits for the server's output to close: a server that exited fails
+/// both, whichever is noticed first, and its output closing says so better.
+const OUTPUT_CLOSE_WAIT: Duration = Duration::from_secs(1);
 
 /// Which era a server speaks, as the probe found.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,8 +159,14 @@ impl Client {
     {
         let (out, lines) = mpsc::channel(OUTGOING);
         let state = Arc::new(Mutex::new(State::default()));
-        tokio::spawn(write_lines(writer, lines, Arc::clone(&state)));
-        tokio::spawn(read_lines(reader, Arc::clone(&state), out.downgrade()));
+        let (reading, read_ended) = oneshot::channel();
+        tokio::spawn(write_lines(writer, lines, Arc::clone(&state), read_ended));
+        tokio::spawn(read_lines(
+            reader,
+            Arc::clone(&state),
+            out.downgrade(),
+            reading,
+        ));
         let conn = Conn {
             out,
             state,
@@ -553,11 +562,13 @@ fn not_shown(kind: &str, base64: Option<&str>) -> String {
 }
 
 /// Writes each line given, ending it with a newline. Once every sender is gone (the client was
-/// dropped), it closes the server's input.
+/// dropped), it closes the server's input. A write that fails closes the connection, unless the
+/// reader closes it first (`read_ended`), within `OUTPUT_CLOSE_WAIT`.
 async fn write_lines<W: AsyncWrite + Unpin>(
     mut writer: W,
     mut lines: mpsc::Receiver<String>,
     state: Arc<Mutex<State>>,
+    read_ended: oneshot::Receiver<()>,
 ) {
     while let Some(mut line) = lines.recv().await {
         line.push('\n');
@@ -566,6 +577,7 @@ async fn write_lines<W: AsyncWrite + Unpin>(
             writer.flush().await
         };
         if let Err(err) = written.await {
+            let _ = tokio::time::timeout(OUTPUT_CLOSE_WAIT, read_ended).await;
             close(&state, format!("writing to it failed: {err}"));
             return;
         }
@@ -575,11 +587,13 @@ async fn write_lines<W: AsyncWrite + Unpin>(
 }
 
 /// Reads the server's messages until its output ends: answers to requests go to whoever waits
-/// for them, a legacy server's requests are answered, and its tool list changing is noted.
+/// for them, a legacy server's requests are answered, and its tool list changing is noted. Then
+/// it closes the connection and drops `ended`, which the writer may be waiting for.
 async fn read_lines<R: AsyncRead + Unpin>(
     reader: R,
     state: Arc<Mutex<State>>,
     out: mpsc::WeakSender<String>,
+    ended: oneshot::Sender<()>,
 ) {
     let mut reader = BufReader::new(reader);
     let why = loop {
@@ -645,6 +659,7 @@ async fn read_lines<R: AsyncRead + Unpin>(
         }
     };
     close(&state, why);
+    drop(ended);
 }
 
 #[cfg(test)]
@@ -1034,6 +1049,32 @@ mod tests {
         assert!(client.closed().unwrap().contains("over 16 MB"));
         let again = within(client.list_tools()).await.unwrap_err();
         assert!(again.contains("over 16 MB"), "{again}");
+    }
+
+    /// A server that exited before the probe was written fails the write and closes its output;
+    /// the write is noticed first here, as under load: the reason is still its output closing.
+    /// One that only stopped reading is reported as the write failing.
+    #[tokio::test]
+    async fn a_server_that_exited_before_the_first_write_is_reported_as_its_output_closing() {
+        let (client_end, server_end) = tokio::io::duplex(1 << 16);
+        drop(server_end);
+        let (read, write) = tokio::io::split(client_end);
+        let why = within(Client::connect(read, write, PROBE_WAIT))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(why, "it stopped before it answered (its output closed)");
+        let (input, server_input) = tokio::io::duplex(1 << 16);
+        let (output, _server_output) = tokio::io::duplex(1 << 16);
+        drop(server_input);
+        let why = within(Client::connect(output, input, PROBE_WAIT))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            why,
+            "it stopped before it answered (writing to it failed: broken pipe)"
+        );
     }
 
     /// The server exiting mid-call: the call fails saying whether it ran is unknown.

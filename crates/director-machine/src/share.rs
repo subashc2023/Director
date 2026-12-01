@@ -1,6 +1,7 @@
 //! `share` and `unshare`, and the list and the prompts that choose folders.
 
 use crate::config::{config_path, load, save};
+use crate::own_user;
 use director_machine::folders::{self, SharedFolder};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -46,35 +47,44 @@ pub(crate) fn share(given: &[&str]) -> Result<(), String> {
         resolve_all(given)?
     };
     let added: Vec<PathBuf> = picked
-        .into_iter()
+        .iter()
         .filter(|root| !config.roots.contains(root))
+        .cloned()
         .collect();
     if added.is_empty() {
         println!("Nothing new to share.");
-        return Ok(());
+    } else {
+        config.roots.extend(added.iter().cloned());
+        save(&path, &config)?;
+        println!(
+            "Shared {}; a running director-machine serves {} within 2 seconds.",
+            listed(&added),
+            if added.len() == 1 { "it" } else { "them" }
+        );
     }
-    config.roots.extend(added.iter().cloned());
-    save(&path, &config)?;
-    println!(
-        "Shared {}; a running director-machine serves {} within 2 seconds.",
-        listed(&added),
-        if added.len() == 1 { "it" } else { "them" }
-    );
-    Ok(())
+    // A program that runs as its own user is granted them, shared already or not.
+    own_user::after_share(&path, &config, &picked)
 }
 
 /// `unshare <folder>...`: stops sharing the folders, all or none (`remove_shares`).
 pub(crate) fn unshare(given: &[&str]) -> Result<(), String> {
     let path = config_path()?;
     let mut config = load(&path)?;
-    config.roots = remove_shares(&config.roots, given)?;
+    let kept = remove_shares(&config.roots, given)?;
+    let removed: Vec<PathBuf> = config
+        .roots
+        .iter()
+        .filter(|root| !kept.contains(root))
+        .cloned()
+        .collect();
+    config.roots = kept;
     save(&path, &config)?;
     println!(
         "Unshared {}; a running director-machine stops serving {} within 2 seconds.",
         given.join(", "),
         if given.len() == 1 { "it" } else { "them" }
     );
-    Ok(())
+    own_user::after_unshare(&path, &config, &removed)
 }
 
 /// `roots` without each of `given`, matched as it resolves or as typed (a shared folder may

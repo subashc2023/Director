@@ -38,7 +38,7 @@ const MAX_DESCRIPTION_CHARS: usize = 2_000;
 /// Longest name offered: OpenAI's limit on a tool's name.
 const MAX_NAME_CHARS: usize = 64;
 /// Most bytes of a machine's tools together, serialized. With its problems (`MAX_PROBLEMS` of
-/// `MAX_PROBLEM_CHARS` a server), a report stays under the 2 MB a Director server reads in one
+/// `MAX_PROBLEM_CHARS` a server), a report stays under the 8 MB a Director server reads in one
 /// message.
 const MAX_TOOLS_BYTES: usize = 1_500_000;
 /// Most problems reported for one server, and the longest, in characters.

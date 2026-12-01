@@ -88,7 +88,7 @@ struct TeamLine {
 impl Chat {
     /// `user`'s sessions, most recently updated first.
     pub async fn sessions(&self, user: UserId) -> rusqlite::Result<Vec<Session>> {
-        let mut sessions = self.db.call(move |conn| sessions::list(conn, user)).await?;
+        let mut sessions = self.db.read(move |conn| sessions::list(conn, user)).await?;
         let turns = self.lock();
         for session in &mut sessions {
             session.running = turns.is_busy(session.id);
@@ -102,7 +102,7 @@ impl Chat {
         let busy = self.lock().busy();
         let (mut page, routes) = self
             .db
-            .call(move |conn| {
+            .read(move |conn| {
                 let page = agents::AgentsPage {
                     board: agents::board(conn, agents::Scope::Account(user), &busy)?,
                     asks: agents::held_asks(conn, user)?,
@@ -159,7 +159,7 @@ impl Chat {
         let awaiting = session.awaiting_approval.clone();
         let (entries, has_older, awaiting_review, (queued, summaries)) = self
             .db
-            .call(move |conn| {
+            .read(move |conn| {
                 let review = match &awaiting {
                     Some(call) => sentinel::review_of(conn, id, call)?,
                     None => None,
@@ -245,7 +245,7 @@ impl Chat {
         let session = mine.into_session();
         let entries = self
             .db
-            .call(move |conn| chat_store::all_entries(conn, id))
+            .read(move |conn| chat_store::all_entries(conn, id))
             .await?;
         let header = ExportLine::Session {
             format: EXPORT_FORMAT,
@@ -274,7 +274,7 @@ impl Chat {
     pub async fn export_account(&self, user: UserId) -> Result<String, SessionError> {
         let (head, chats) = self
             .db
-            .call(move |conn| {
+            .read(move |conn| {
                 let mut head = vec![conn.query_row(
                     "SELECT id, name, email, created_at FROM users WHERE id = ?1",
                     [user.0],
@@ -394,7 +394,8 @@ mod tests {
     use super::*;
     use crate::auth::UserId;
     use crate::chat::test_support::{
-        SEARCH, SESSION, app, call, calls_reply, gated, harness, text_reply, text_reply_with_tokens,
+        SEARCH, SESSION, app, call, calls_reply, gated, harness, harness_on_file, make_foreman,
+        text_reply, text_reply_with_tokens,
     };
     use crate::chat_completions::fake::Reply;
     use crate::compaction;
@@ -431,6 +432,42 @@ mod tests {
         assert_eq!(view["body"], h.fake.seen()[1].body);
         g.gates[1].notify_one();
         h.chat.wait_for_turn(SESSION).await;
+    }
+
+    #[tokio::test]
+    async fn the_reads_on_read_connections_see_a_finished_turn() {
+        let h = harness_on_file(vec![]).await;
+        make_foreman(&h, SESSION, 10_000_000).await;
+        h.say("first").await;
+        let session = format!("/sessions/{SESSION}");
+        for uri in [
+            "/sessions",
+            "/agents",
+            session.as_str(),
+            &format!("{session}/export"),
+            &format!("{session}/team?window=all"),
+            "/me/export",
+        ] {
+            let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            let response = app(&h).oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            assert_eq!(status, StatusCode::OK, "{uri}: {text}");
+            let expected = match uri {
+                "/sessions" => "\"title\":\"test\"",
+                "/agents" => "\"board\"",
+                _ => "\"first\"",
+            };
+            assert!(text.contains(expected), "{uri}: {text}");
+        }
+        let user = h.user;
+        let ledger =
+            h.db.read(move |conn| crate::ledger::ledger(conn, user))
+                .await
+                .unwrap();
+        assert_eq!(ledger.since.len(), "2026-12-01".len());
+        assert!(h.db.take_read_waits().calls() >= 7);
     }
 
     #[tokio::test]

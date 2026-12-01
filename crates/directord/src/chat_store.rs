@@ -1,5 +1,5 @@
 //! The Director's persisted transcript: one SQLite table, `chat_entries`, one row per entry.
-//! This module owns the schema's meaning (see migrations 2 and 10 in `db.rs`), what the model is
+//! This module owns the table's meaning (`chat_entries` in `db/baseline.sql`), what the model is
 //! shown of it, and how an interrupted turn is repaired.
 //!
 //! A session's entries form a tree: a user message can have versions (edits and retries), each
@@ -1620,8 +1620,8 @@ pub fn compaction_source(
     }))
 }
 
-/// Most entries `entries_before` reads in one call, and about the most bytes: each call holds the
-/// daemon's one connection, so a long search goes in many short calls with other queries between.
+/// Most entries `entries_before` reads in one call, and about the most bytes: each call holds a
+/// read connection, so a long search goes in many short calls that leave room for other reads.
 pub const SCAN_ROWS: usize = 100;
 pub const SCAN_BYTES: usize = 2 << 20;
 

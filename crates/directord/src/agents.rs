@@ -17,7 +17,7 @@ use crate::money::{UsdNanos, money_from_nanos};
 use crate::sentinel::{Stage, Verdict, cut};
 use crate::sessions::{self, AgentRef, Paused, Role};
 
-/// Most levels of agents below a foreman: managers on the first five, workers on any of the six.
+/// Most levels of agents below the Director: managers on the first five, workers on any of the six.
 /// Budgets roll up the tree and are checked before every call, so depth doesn't widen spend.
 pub const MAX_DEPTH: u32 = 6;
 /// Most levels a manager may be on: its workers need one more.
@@ -27,13 +27,13 @@ pub const MAX_REPORT_CHARS: usize = 20_000;
 /// What `agents_overview` calls the server's own disk, and `agents_delegate` takes for it.
 pub const THIS_COMPUTER: &str = "this computer";
 
-/// Whether an agent of `role` may hire: a foreman or a manager. A worker does its job itself.
+/// Whether an agent of `role` may hire: the Director or a manager. A worker does its job itself.
 pub fn hires(role: Option<Role>) -> bool {
     matches!(role, Some(Role::Foreman | Role::Manager))
 }
 
-/// Whether an agent of `role` may be hired on level `depth` below the foreman (1 for the
-/// foreman's own agents). The error is for the model that asked.
+/// Whether an agent of `role` may be hired on level `depth` below the tree's top (1 for the
+/// Director's own agents). The error is for the model that asked.
 pub fn check_depth(depth: u32, role: Role) -> Result<(), String> {
     if depth > MAX_DEPTH {
         return Err(format!(
@@ -47,7 +47,7 @@ pub fn check_depth(depth: u32, role: Role) -> Result<(), String> {
     Ok(())
 }
 
-/// How many agents are above session `id`: 0 for a foreman or a plain chat.
+/// How many agents are above session `id`: 0 for a chat nobody hired.
 pub fn depth(conn: &Connection, id: i64) -> rusqlite::Result<u32> {
     // `ancestors` counts the session itself.
     let above = sessions::ancestors(conn, id)?.len() - 1;

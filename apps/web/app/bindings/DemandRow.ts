@@ -3,7 +3,7 @@ import type { UsdNanos } from "./UsdNanos";
 
 export type DemandRow = { 
 /**
- * The Director, standing for its whole tree, or the plain chat; `null` for the row of every
+ * The chat at the top of the tree, standing for all of it; `null` for the row of every
  * deleted chat, titled `DELETED_CHATS`.
  */
 session_id: number | null, title: string, 

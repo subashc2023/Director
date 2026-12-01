@@ -71,14 +71,16 @@ so make them from the public one.
 On a phone, open the public address and use Add to Home Screen (or Install): Director then opens
 in a window of its own, with its icon.
 
-Sign-up, sign-in (both steps), reset links, invite links, machine joins and downloads of
-`director-machine` share a limit of 10 a minute per client address (then a 429), and failed sign-ins
-are limited per email too. Behind a proxy the address is the last `X-Forwarded-For` entry, which
-Caddy and `tailscale serve` set to the client's, as the nginx lines above do. A proxy that passes
-the client's own header on instead lets each client say what its address is, so it can take a new
-limit with every request: the daemon can't tell the two apart. Without `DIRECTOR_PUBLIC_URL`,
-every request counts as this computer's. With
-`DIRECTOR_SIGNUP=open`, accounts are limited only by that, and emails aren't verified.
+**Limits on public requests.** Sign-up, sign-in (both steps, and asking another device to
+approve), an emailed sign-in link, reset links, invite links, machine joins and downloads of
+`director-machine` share a limit of 10 a minute per client address (then a 429). Failed sign-ins
+are limited per email too.
+- **The client's address,** behind a proxy, is the last `X-Forwarded-For` entry, which Caddy and
+  `tailscale serve` set to the client's, as the nginx lines above do. A proxy that passes the
+  client's own header on instead lets each client say what its address is, so it can take a new
+  limit with every request: the daemon can't tell the two apart.
+- **Without `DIRECTOR_PUBLIC_URL`,** every request counts as this computer's.
+- **With `DIRECTOR_SIGNUP=open`,** accounts are limited only by that, and emails aren't verified.
 
 For an uptime check, `GET /api/health` needs no login. It answers 200 with the version once the
 database answers a query, and 503 when it doesn't within 1 s.
@@ -88,10 +90,13 @@ The daemon logs a `request` line for each request, with its method, its route's 
 how long it took; the web UI's files log as `web`. Once a minute it logs a `load` line:
 - turns running and waiting for a slot, open event streams and linked machines;
 - requests that minute by status class;
-- calls to the database that minute, with the p50 and p99 of their waits for its one
-  connection, each as its bucket's upper bound in milliseconds.
+- calls to the database's writer that minute, with the p50 and p99 of their waits for it
+  (`db_calls`, `db_wait_p50_ms`, `db_wait_p99_ms`);
+- reads on its read connections that minute, with the same for theirs (`db_read_calls`,
+  `db_read_wait_p50_ms`, `db_read_wait_p99_ms`).
 
-A p99 over 20 ms is the bar for adding read connections to the database.
+Each wait is its bucket's upper bound in milliseconds. Which reads use which connection is in
+[architecture/database.md](architecture/database.md).
 
 To back up by hand, while the daemon runs:
 
@@ -200,9 +205,9 @@ It keeps the last three releases. Stopping sends SIGTERM: turns stop, then the d
 Requests that arrive during the restart wait, about 0.2 s, and are answered by the new daemon.
 
 **Schema versions.** The daemon refuses a database a newer build has migrated, and one from before
-its schema's baseline (version 67, docs/ARCHITECTURE.md, principle 2). director-0.1.0-7ef1364a16,
-the last release from before the baseline, made the same schema at 67, so a rollback to it works
-as before. A database below 67 needs one run of that release first.
+its schema's baseline (version 67, [architecture/database.md](architecture/database.md#the-schema)).
+director-0.1.0-7ef1364a16, the last release from before the baseline, made the same schema at 67,
+so a rollback to it works as before. A database below 67 needs one run of that release first.
 
 **Stopping it by hand** takes both units: `systemctl stop directord.socket directord`. With the
 socket still open, the next connection starts the daemon again.
@@ -235,7 +240,8 @@ and `systemctl restart directord`.
   back the files the snapshot names from the `files` folder beside the snapshot, and refuses,
   before stopping anything, when one is in neither place. Connections are refused while it runs.
   To restore a pulled copy on a new server, copy the snapshot and its `files` folder there side
-  by side.
+  by side, and put `secret.key` in `/var/lib/director` (the `director` user's, 0600) before
+  restoring.
 
 **Mail,** for approving a sign-in by email and for passkey notices. Use a mail service that
 sends from your domain (Postmark, Resend, Amazon SES, Fastmail, or Gmail with an app password),
@@ -266,5 +272,3 @@ there):
 ```bash
 cd / && sudo -u director env DIRECTOR_DATA_DIR=/var/lib/director /opt/director/current/directord passkeys-off you@example.com
 ```
-- On a new server, put `secret.key` in `/var/lib/director` (the `director` user's, 0600) before
-  restoring.

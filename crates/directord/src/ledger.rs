@@ -1,10 +1,10 @@
 //! The ledger (`GET /api/ledger`, `plans/foreman.md`): where the model calls of an account's
 //! chats went over the last 30 days, and which chats made them. Supply is each team that paid and
-//! where its calls went: a provider's API, a machine's model server, or the sentinel's reviews.
-//! Demand is each agent tree, by its foreman, and each plain chat, and one row for every deleted
-//! chat's. Models is each model, by where it ran. All three sum the same calls, so their totals
-//! match. A deleted chat's calls stay, summed by day (`deleted_spend`), as in a team's spend
-//! (`orgs`).
+//! where its calls went: a provider's API, a machine's model server, a harness, a service a tool
+//! paid, or the sentinel's reviews. Demand is each chat's tree, by the chat at its top, and one row
+//! for every deleted chat's. Models is each model, by where it ran. All three sum the same calls,
+//! so their totals match. A deleted chat's calls stay, summed by day (`deleted_spend`), as in a
+//! team's spend (`orgs`). It runs on a read connection (`Db::read`).
 
 use axum::extract::State;
 use axum::routing::get;
@@ -29,7 +29,7 @@ pub struct Ledger {
     pub since: String,
     /// Each team that paid and where its calls went, most cost first.
     pub supply: Vec<SupplyRow>,
-    /// Each agent tree and plain chat that made calls, most cost first.
+    /// Each chat's tree that made calls, by the chat at its top, most cost first.
     pub demand: Vec<DemandRow>,
     /// Each model the calls went to, by where it ran, most cost first.
     pub models: Vec<ModelRow>,
@@ -82,7 +82,7 @@ pub enum SupplySource {
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
 pub struct DemandRow {
-    /// The Director, standing for its whole tree, or the plain chat; `null` for the row of every
+    /// The chat at the top of the tree, standing for all of it; `null` for the row of every
     /// deleted chat, titled `DELETED_CHATS`.
     pub session_id: Option<i64>,
     pub title: String,
@@ -125,7 +125,7 @@ async fn show(
     State(db): State<Db>,
     Extension(user): Extension<UserId>,
 ) -> Result<Json<Ledger>, ApiError> {
-    Ok(Json(db.call(move |conn| ledger(conn, user)).await?))
+    Ok(Json(db.read(move |conn| ledger(conn, user)).await?))
 }
 
 /// The demand row of every deleted chat's calls.
@@ -163,10 +163,10 @@ pub(crate) const SPEND: &str = "spend(session_id, team_id, entry_id, at, review,
 /// per group `sessions::delete` kept, with no root. A harness's replies name no machine
 /// (`chat_store::insert_assistant`): theirs is their chat's, which a harness worker can't move.
 ///
-/// It reads every entry of the account's chats through each table's index by session (`p.session_id
-/// IN (SELECT id FROM mine)` is there so SQLite pushes the account's sessions into `spend`'s
-/// searches, as `EXPLAIN QUERY PLAN` shows; the join alone would scan every account's rows): there
-/// is no index by time. Fine to about a million entries an account; past that, index `created_at`.
+/// It reads only the window's calls, through the indexes by chat and time (`chat_entries_spend`,
+/// `tool_reviews_by_session`). `p.session_id IN (SELECT id FROM mine)` is there so SQLite pushes
+/// the account's chats, and `p.at >= ?2` the window, into `spend`'s arms; the join alone would
+/// scan every account's rows. A test holds it to that plan.
 fn calls_cte() -> String {
     format!(
         "WITH RECURSIVE
@@ -362,6 +362,28 @@ mod tests {
 
     /// A harness worker's replies are supply of their own, on its chat's machine: "Codex · gufo",
     /// with its tokens and no cost.
+    #[test]
+    fn the_ledger_reads_its_windows_calls_by_chat_and_time() {
+        let db = Db::open_in_memory().unwrap();
+        let plan: Vec<String> = db
+            .call_now(|conn| {
+                conn.prepare(&format!(
+                    "EXPLAIN QUERY PLAN {} SELECT count(*) FROM calls",
+                    calls_cte()
+                ))?
+                .query_map(rusqlite::params![1, "2026-11-01"], |row| row.get(3))?
+                .collect()
+            })
+            .unwrap();
+        let plan = plan.join("\n");
+        for index in [
+            "chat_entries_spend (session_id=? AND created_at>?)",
+            "tool_reviews_by_session (session_id=? AND created_at>?)",
+        ] {
+            assert!(plan.contains(index), "{index}:\n{plan}");
+        }
+    }
+
     #[tokio::test]
     async fn a_harness_workers_calls_are_supply_on_its_machine() {
         let db = Db::open_in_memory().unwrap();

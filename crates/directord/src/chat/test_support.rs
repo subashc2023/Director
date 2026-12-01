@@ -73,16 +73,40 @@ pub(super) async fn harness_with(
     limits: TurnLimits,
     max_turns: usize,
 ) -> Harness {
+    harness_at(script, limits, max_turns, false).await
+}
+
+/// `harness`, with its database in a file, as a server's is: `Db::read` then runs on read
+/// connections, which a database in memory doesn't have.
+pub(super) async fn harness_on_file(script: Vec<Reply>) -> Harness {
+    harness_at(
+        script,
+        retrying_after(Duration::ZERO),
+        DEFAULT_MAX_TURNS,
+        true,
+    )
+    .await
+}
+
+async fn harness_at(
+    script: Vec<Reply>,
+    limits: TurnLimits,
+    max_turns: usize,
+    on_file: bool,
+) -> Harness {
     let fake = FakeEndpoint::start(script).await;
     let keys = Keys::detached(&[
         (INFERENCE_KEY_VAR, "sk-test"),
         (crate::anthropic::KEY_VAR, "sk-ant-test"),
     ]);
-    let db = Db::open_in_memory().unwrap();
     let files = tempfile::tempdir().unwrap();
     for dir in ["data", "ws"] {
         std::fs::create_dir(files.path().join(dir)).unwrap();
     }
+    let db = match on_file {
+        true => Db::open(&files.path().join("director.db")).unwrap(),
+        false => Db::open_in_memory().unwrap(),
+    };
     let data_dir = dunce::canonicalize(files.path().join("data")).unwrap();
     let machines = Arc::new(Machines::new(db.clone(), Some(data_dir.into())));
     let chat = Arc::new(

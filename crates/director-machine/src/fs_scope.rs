@@ -102,8 +102,8 @@ pub fn resolve_for_writing(
 }
 
 /// The files that decide what runs as this program, resolved as `resolve_writable` resolves a
-/// path: its own executable, and the systemd unit (Linux) or launch agent (macOS) that `service
-/// install` writes, whether or not it has. On Windows the task's script is beside the config, in
+/// path: its own executable, and the systemd units (Linux) or launch agent (macOS) that `install`
+/// writes, whether or not it has. On Windows the task's script is beside the config, in
 /// the data folder, refused already.
 fn own_files() -> &'static [PathBuf] {
     static FILES: std::sync::LazyLock<Vec<PathBuf>> = std::sync::LazyLock::new(|| {
@@ -255,13 +255,28 @@ pub(crate) fn is_creatable(name: &OsStr) -> bool {
 /// `.git/config`. It is judged whole, whatever folder was shared: `credentials` in a shared
 /// `.aws` is still `.aws/credentials`. Case-insensitive: a false match only asks the user.
 pub fn is_protected(path: &Path) -> bool {
-    let names: Vec<String> = path
-        .components()
+    let names = lowercase_names(path);
+    holds_secrets(path)
+        || names
+            .windows(2)
+            .any(|pair| pair[0] == ".git" && pair[1] == "config")
+}
+
+/// `path`'s names, lowercased.
+fn lowercase_names(path: &Path) -> Vec<String> {
+    path.components()
         .filter_map(|part| match part {
             Component::Normal(name) => Some(name.to_string_lossy().to_lowercase()),
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+/// Whether `path` names a file that usually holds secrets, or is inside a directory of them
+/// (`PROTECTED_NAMES`, `PROTECTED_DIRS`, `PROTECTED_PATHS`): `is_protected` without `.git/config`,
+/// which holds no secret but runs code. What `install --own-user` never grants its user.
+pub fn holds_secrets(path: &Path) -> bool {
+    let names = lowercase_names(path);
     let Some(last) = names.last() else {
         return false;
     };
@@ -269,9 +284,6 @@ pub fn is_protected(path: &Path) -> bool {
         .iter()
         .any(|name| PROTECTED_DIRS.contains(&name.as_str()))
         || PROTECTED_NAMES.iter().any(|pattern| matches(pattern, last))
-        || names
-            .windows(2)
-            .any(|pair| pair[0] == ".git" && pair[1] == "config")
         || PROTECTED_PATHS.iter().any(|protected| {
             let parts: Vec<&str> = protected.split('/').collect();
             names.windows(parts.len()).any(|window| {

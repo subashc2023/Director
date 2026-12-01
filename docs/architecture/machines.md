@@ -1,0 +1,129 @@
+# Machines, inside
+
+A machine is a computer running `director-machine`. This page covers how the server and the
+program work together: the link, what runs on the machine, MCP servers, harness workers, the lock
+and shared models. Part of the [architecture map](../ARCHITECTURE.md). Setting a machine up, what
+it shares, its lock and its updates, as a user sees them, are in [machines.md](../machines.md);
+running it as its own user in [machine-isolation.md](../machine-isolation.md).
+
+Code, in `directord`: `machines.rs` and `machines/` (`link`, `folders`, `lock`, `update`,
+`sharing`, `own`, and `testing`, the tests' helpers), `relay.rs`, `harness.rs` and `harness/`,
+`chat/engine/harness_turn.rs`. In `director-machine`: see [the code](../ARCHITECTURE.md#the-code).
+
+## This computer
+
+A chat's folders can be on the daemon's own disk ("This computer"), for the first account only.
+Such a chat names no machine. A server with a public URL offers that disk to nobody
+([accounts](accounts.md#organizations-and-teams)).
+
+## The link
+
+- **Who opens it.** `director-machine` keeps a link open to the daemon: a WebSocket it opens
+  itself (`/api/machine/link`, on its token), so it needs no inbound port. A link that drops is
+  opened again, waiting up to 30 s between tries.
+- **Liveness.** The daemon pings it every 30 s and closes it after 75 s of silence.
+- **Requests.** A request for a machine waits in the relay (`relay.rs`) until its link takes it to
+  write, and its caller waits for the answer, or for a model call's response as the machine
+  streams it from its model server.
+- **What it serves:** the chats' file tools and shell in the folders shared on it; a model server
+  it reaches, as supply; its owner's MCP servers; and its harnesses (below). Only its owner's
+  chats use its folders.
+- **Its hello** says which build it runs. Update on the Machines page has it fetch the server's
+  build on its token, check it, and restart in place (`Op::Update`,
+  `director-machine/src/link/update.rs`). A program whose hello names no build (one from before
+  updates, or one that can't read its own file) is `Program::Unknown`, and the page says "Can't
+  tell its build".
+- **Its config** (`machine.json`) is read again every 2 s, so a share change, the shell switch and
+  MCP servers apply without a restart; a new server, token or model server needs one
+  ([machines.md](../machines.md)).
+
+## Kernels and terminals
+
+A chat's Python kernel and terminal run on its machine, which keeps them per chat:
+
+- `kernels.rs` with `kernel.py`; `terminal.rs` over `pty.rs` (ConPTY or openpty), its screen read
+  by `vt100`; both in the `owned.rs` table.
+- At most 4 of each on a machine. Each ends after a day unused; with its chat (`Op::EndSessions`
+  on archive and delete, a name kept from before `sessions.rs` became `kernels.rs`); on a lock;
+  when its shell is turned off; and with the program.
+- Stop interrupts a cell; for a send it ends only the wait.
+
+## MCP servers
+
+`mcp__<server>__<tool>`: the tools of an MCP server on the chat's machine.
+
+- **Set up there** by the owner (`director-machine mcp add`). `director-machine` runs each over
+  stdio (`mcp_servers.rs`), with a client for both the 2026-07-28 spec and older, handshake-based
+  servers (`mcp.rs`).
+- **What they offer** the machine reports (`FromMachine::Mcp`), held to its limits again on
+  receipt by `mcp_servers::checked`. The daemon keeps it (`machines.mcp_json`), so a machine
+  offline keeps its tools offered.
+- **Offered** to a chat on that machine after the built-in tools ([tools](tools.md#definitions)).
+- **A call** goes as `Op::McpCall` through the machine-tool path in `run_tool`
+  (`chat/calls/tool_calls.rs`): marked running, cut by Stop, refused while locked. It asks by
+  default ([tools](tools.md#tool-settings)).
+- The daemon's own disk runs none.
+
+## Harness workers
+
+A hire on provider `codex` or `claude-code` runs each turn in that CLI on its machine, signed in
+there by its owner (`chat/engine/harness_turn.rs`, `harness.rs`).
+
+- **Starting it.** The machine starts the CLI (`director-machine`'s `harness_runs`, `Op::Harness`)
+  and passes its JSON lines both ways. One CLI process per turn, resumed by its id
+  (`chat_sessions.harness_session`).
+- **Speaking it.** The server speaks each protocol, purely, tested on recorded runs: Codex's over
+  `codex app-server` JSON-RPC (`harness/codex.rs`), Claude Code's over `claude -p`'s stream-json
+  lines (`harness/claude.rs`).
+- **Storing it.** The turn stores what it streams as entries (cost 0, its tokens on its last
+  reply).
+- **Deciding for it.** Each command it wants to run is decided as `shell_run` (policy, then the
+  sentinel), and each file change as `files_write`. When the user must decide, the CLI is told no
+  and the call waits as any chat's; Allow starts a turn that lets it make that call again, once.
+- **Its own history.** The CLI keeps the conversation, so compact, the request view, edit, retry
+  and branches are 400s in such a chat.
+- **Who.** Workers only, on the account's own machine.
+- **Its prompt.** The notes a hire is told, its type's text and the machines are appended to the
+  CLI's own prompt at each launch ([wiki](wiki.md#the-directors-notes)).
+
+## The lock
+
+On a server where the account has a passkey, joining a machine turns its lock on.
+
+- **Locked,** chats can't use the machine until one of the account's passkeys unlocks it from the
+  web, for 12 hours at a time (1 to 72 with `lock on --hours`).
+- **The machine checks the passkey itself,** against public keys it pinned when the lock was
+  turned on at the computer, so a stolen login, a copied database or a server bug can't open it.
+  A waiting passkey is never pinned ([security](security.md#signing-in-anywhere)).
+- **A compromised server** can't forge an unlock either. But it serves the page that asks for the
+  passkey, and an unlock is signed for the server's address as a sign-in is, so it could ask for a
+  sign-in and use the tap as an unlock.
+- **What ends a window:** its end, like Lock now, stops what runs. The end is seen within 30 s, at
+  the server's next ping.
+
+The rest, from the user's side, is in [machines.md](../machines.md#the-lock).
+
+## Shared models
+
+A machine's owner can share its models with a team of an org they may use
+(`PUT` and `DELETE /api/machines/:id/model-teams/:team`). That team's chats may then run their
+models on it, over its link and free; its folders, shell and lock stay the owner's.
+
+- **One decider.** `machines::model_access` (`machines/sharing.rs`) alone decides who may run a
+  model on a machine, and every model call asks it again (`sessions::settings`). So stopping a
+  share, moving a chat to another team, the owner leaving the team, and deleting the team all
+  apply from the chat's next call. The chat keeps naming the machine, and goes on if the share
+  counts again.
+- **Who stops a share:** the owner and the team's managers.
+- **What members see:** the team's shared machines (`GET /api/teams/:id/machines`: name, owner,
+  online, offers models; never folders, lock, OS or the model server), and one's models for that
+  team (`GET /api/machines/:id/models?team=`). The web app's model menu heads them "On gufo · Ana"
+  (`model-picker.ts`'s `modelMachines`); Settings → Machines shares them, and each team's row in
+  Settings → Organizations stops a share.
+- **Removing the machine,** or deleting its owner's account, clears the model machine of every
+  chat on it, a teammate's too.
+
+Plans: `plans/organizations-and-machines.md`, `plans/machines-as-supply.md`,
+`plans/mcp-on-machines.md`, `plans/subscription-workers.md`, `plans/machine-trust.md`,
+`plans/machine-self-update.md`, `plans/shared-machine-models.md`, `plans/robust-tools.md`,
+`plans/workspaces-and-tools.md`.

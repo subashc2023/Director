@@ -96,11 +96,27 @@ pub(crate) struct ModelsConfig {
     pub(crate) window: Option<u32>,
 }
 
-/// `machine.json`'s path.
+/// `machine.json`'s path: the file `DIRECTOR_MACHINE_CONFIG` names; else this user's own, if it
+/// exists or there is no system config; else the system config, which `install --own-user` made
+/// (`own_user::CONFIG`), so `sudo director-machine share` reaches the program that runs as its own
+/// user.
 pub(crate) fn config_path() -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os("DIRECTOR_MACHINE_CONFIG") {
         return Ok(PathBuf::from(path));
     }
+    let own = user_config_path()?;
+    let system = Path::new(crate::own_user::CONFIG);
+    // The folder, which anyone may see: the file is root's and its user's alone.
+    let installed = cfg!(target_os = "linux") && system.parent().is_some_and(Path::is_dir);
+    Ok(if !installed || own.exists() {
+        own
+    } else {
+        system.to_path_buf()
+    })
+}
+
+/// This user's own `machine.json`, whether or not it exists.
+pub(crate) fn user_config_path() -> Result<PathBuf, String> {
     let dir = if cfg!(windows) {
         std::env::var_os("APPDATA")
             .map(|dir| PathBuf::from(dir).join("Director"))
@@ -124,6 +140,12 @@ pub(crate) fn load(path: &Path) -> Result<Config, String> {
             return Err(format!(
                 "this computer hasn't joined a server ({} doesn't exist); run \
                  `director-machine join <server> <code>` with a code from the Machines page",
+                path.display()
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(format!(
+                "reading {}: {err}; if this machine runs as its own user, run this with sudo",
                 path.display()
             ));
         }

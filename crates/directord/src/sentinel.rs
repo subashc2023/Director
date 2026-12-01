@@ -1,8 +1,10 @@
 //! The sentinel: reviews a tool call whose policy is allow and that the user hasn't already
 //! allowed, before it runs (plans/workspaces-and-tools.md, "The sentinel"; `chat::run_tool`). That
-//! is a `shell_run` call, and a `files_write` or `files_edit` on a protected name. The machine asks
-//! the user about a protected name whatever the review says, so that review gives the question its
-//! summary, and its denial stands.
+//! is a call that runs what it's given (`run_argument`: `shell_run`, `shell_start`, `python_run`,
+//! and a `terminal_send` that runs a line), and a `files_write` or `files_edit` on a protected
+//! name. The machine asks the user about a protected name whatever the review says, so that review
+//! gives the question its summary, and its denial stands. Under Autopilot, any call whose policy
+//! asks is reviewed too, past the cheap stage (`asked`).
 //!
 //! A review goes, in order:
 //! 1. **An allowance.** The user chose Run anyway on a reviewer's denial of the same call (same

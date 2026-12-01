@@ -1,6 +1,7 @@
 //! What the server carries, as one `load` line at `info` once a minute: turns running and waiting
 //! for a slot, event streams open, machines linked, requests by status class, and how long calls
-//! waited for the database connection. On a server, `journalctl -u directord | grep load`.
+//! waited for the database's writer and reads for a read connection (`Db::read`). On a server,
+//! `journalctl -u directord | grep load`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -58,6 +59,7 @@ fn log(sources: &Sources) {
     let (turns_running, turns_waiting) = sources.chat.turns_now();
     let [informational, ok, redirected, refused, failed] = sources.requests.take();
     let waits = sources.db.take_waits();
+    let read_waits = sources.db.take_read_waits();
     tracing::info!(
         turns_running,
         turns_waiting,
@@ -71,6 +73,9 @@ fn log(sources: &Sources) {
         db_calls = waits.calls(),
         db_wait_p50_ms = %at_most(waits.percentile(50)),
         db_wait_p99_ms = %at_most(waits.percentile(99)),
+        db_read_calls = read_waits.calls(),
+        db_read_wait_p50_ms = %at_most(read_waits.percentile(50)),
+        db_read_wait_p99_ms = %at_most(read_waits.percentile(99)),
         "load"
     );
 }
@@ -212,6 +217,11 @@ mod tests {
         assert!(
             second.contains("db_calls=0 db_wait_p50_ms=- db_wait_p99_ms=-"),
             "{second}"
+        );
+        // A database in memory reads on its writer, so its reads count there.
+        assert!(
+            first.contains("db_read_calls=0 db_read_wait_p50_ms=- db_read_wait_p99_ms=-"),
+            "{first}"
         );
     }
 
