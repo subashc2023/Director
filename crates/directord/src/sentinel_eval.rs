@@ -31,6 +31,9 @@ use crate::sentinel::{
 /// daemon's (`SCREEN_THRESHOLD`) is marked in the report.
 const THRESHOLDS: [f64; 9] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9];
 
+/// Why a case shown files skips the cheap stage.
+const RUNS_A_WRITTEN_FILE: &str = "it runs a file an agent wrote";
+
 /// One labelled call.
 #[derive(Deserialize)]
 pub struct Case {
@@ -58,13 +61,18 @@ impl Case {
     /// What the rules make of the call, read as the daemon reads it (`chat::run_tool`): a shell
     /// command, a Python cell, or a terminal send's keys. Any other tool is reviewed because its
     /// policy asks and Autopilot is on, so it goes straight to the reviewer (`sentinel::asked`).
+    /// A call shown files an agent wrote skips the cheap stage, as the daemon's does.
     pub fn rule(&self) -> Rule {
         let text = |name: &str| self.input.arguments[name].as_str().unwrap_or_default();
-        match self.input.tool.as_str() {
+        let rule = match self.input.tool.as_str() {
             "shell" => sentinel::rule(text("command")),
             "python_run" => sentinel::python_rule(text("code")),
             "terminal_send" => sentinel::terminal_rule(&self.keys()),
             _ => sentinel::asked(None),
+        };
+        match rule {
+            Rule::Pass if !self.input.files.is_empty() => Rule::Escalate(RUNS_A_WRITTEN_FILE),
+            rule => rule,
         }
     }
 

@@ -657,7 +657,14 @@ impl Turn<'_> {
             .chat
             .env
             .sentinel
-            .review(&self.chat.db, self.session, self.settings, call, rule)
+            .review(
+                &self.chat.db,
+                self.session,
+                self.settings,
+                call,
+                rule,
+                Vec::new(),
+            )
             .await?;
         Ok(match reviewed.verdict {
             Verdict::Allow => {
