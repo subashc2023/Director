@@ -40,6 +40,12 @@ const MIGRATIONS: &[&str] = &[
         retry_at    TEXT,
         updated_at  TEXT NOT NULL
     ) STRICT;",
+    // 69: spend by chat and time (`plans/read-connections.md`). The two kinds of entry that hold
+    // a cost, so the ledger reads only its window's calls and a budget only a tree's calls, not
+    // every entry; and each chat's reviews by time.
+    "CREATE INDEX chat_entries_spend ON chat_entries (session_id, created_at)
+         WHERE kind IN ('assistant', 'compaction');
+     CREATE INDEX tool_reviews_by_session ON tool_reviews (session_id, created_at);",
 ];
 
 /// The schema version this build writes (`migrate` counts it from the list it's given).
@@ -1227,6 +1233,7 @@ mod tests {
                 "chat_entries_by_sender",
                 "chat_entries_by_session",
                 "chat_entries_by_team",
+                "chat_entries_spend",
                 "chat_entries_stored_delete",
                 "chat_entries_stored_insert",
                 "chat_entries_stored_update"

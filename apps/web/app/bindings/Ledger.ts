@@ -13,7 +13,7 @@ since: string,
  */
 supply: Array<SupplyRow>, 
 /**
- * Each agent tree and plain chat that made calls, most cost first.
+ * Each chat's tree that made calls, by the chat at its top, most cost first.
  */
 demand: Array<DemandRow>, 
 /**
