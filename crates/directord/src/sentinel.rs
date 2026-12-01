@@ -1299,6 +1299,84 @@ pub fn written(
     Ok(paths)
 }
 
+/// The paths of `written` that `call` names in what it runs: a shell command, a cell, or the
+/// text a terminal send types (where a program such as Python may read it).
+pub fn named(call: &ToolCall, written: &[String]) -> Vec<String> {
+    if written.is_empty() {
+        return Vec::new();
+    }
+    let Some(argument) = run_argument(tools::canonical(&call.name)) else {
+        return Vec::new();
+    };
+    let Ok(arguments) = serde_json::from_str::<Value>(&call.arguments) else {
+        return Vec::new();
+    };
+    let (text, python) = match &arguments[argument] {
+        Value::String(text) => (text.clone(), argument == "code"),
+        Value::Array(keys) => {
+            let keys: Vec<String> = keys
+                .iter()
+                .filter_map(|key| key.as_str().map(str::to_owned))
+                .collect();
+            (terminal::typed_text(&keys).0, true)
+        }
+        _ => return Vec::new(),
+    };
+    named_in(&text, python, written)
+}
+
+/// The paths of `written` that a word of `text` names: one the word ends with, after a `/` or
+/// `\` or whole, by its last component (a `cd` in a command moves where a relative path points,
+/// and a match too many only shows the reviewer one more file). With `python`, a word also names
+/// a written `x.py` as `x`, or ending in `.x` (`import x`, `from tools.x import y`).
+fn named_in(text: &str, python: bool, written: &[String]) -> Vec<String> {
+    let words: Vec<&str> = text
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '\'' | '"'
+                        | '`'
+                        | ';'
+                        | '&'
+                        | '|'
+                        | '('
+                        | ')'
+                        | '<'
+                        | '>'
+                        | '='
+                        | ','
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '$'
+                )
+        })
+        .filter(|word| !word.is_empty())
+        .collect();
+    written
+        .iter()
+        .filter(|path| {
+            let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+            let module = name.strip_suffix(".py").filter(|module| !module.is_empty());
+            !name.is_empty()
+                && words.iter().any(|word| {
+                    ends_with_part(word, name, &['/', '\\'])
+                        || (python
+                            && module.is_some_and(|module| ends_with_part(word, module, &['.'])))
+                })
+        })
+        .cloned()
+        .collect()
+}
+
+/// Whether `word` is `part`, or ends with one of `before` and then `part`.
+fn ends_with_part(word: &str, part: &str, before: &[char]) -> bool {
+    word.strip_suffix(part)
+        .is_some_and(|rest| rest.is_empty() || rest.ends_with(before))
+}
+
 /// Whether `path` is absolute on any OS: `/x`, `\x`, `C:\x`, `C:/x`.
 fn is_absolute(path: &str) -> bool {
     let bytes = path.as_bytes();
@@ -1722,6 +1800,65 @@ mod tests {
                 "https://openrouter.ai/api/alpha/decisions"
             );
         }
+    }
+
+    #[test]
+    fn a_call_names_a_written_file_by_its_last_part() {
+        let written: Vec<String> = ["/work/build.sh", "/work/tools/fetch.py", r"C:\w\x.ps1"]
+            .map(str::to_owned)
+            .to_vec();
+        let call = |name: &str, arguments: Value| ToolCall {
+            id: "c".into(),
+            name: name.into(),
+            arguments: arguments.to_string(),
+        };
+        let shell =
+            |command: &str| named(&call("shell_run", json!({ "command": command })), &written);
+        for command in [
+            "sh build.sh",
+            "./build.sh",
+            "cd tools && bash ./build.sh",
+            "bash -c 'sh build.sh'",
+            "/work/build.sh>log",
+            "VAR=1 $(./build.sh)",
+        ] {
+            assert_eq!(shell(command), ["/work/build.sh"], "{command}");
+        }
+        for command in [
+            "ls",
+            "sh build.sh.bak",
+            "sh mybuild.sh",
+            "cargo build",
+            "git diff",
+        ] {
+            assert!(shell(command).is_empty(), "{command}");
+        }
+        assert_eq!(shell(r"powershell -File C:\w\x.ps1"), [r"C:\w\x.ps1"]);
+        assert_eq!(
+            shell("python tools/fetch.py && sh build.sh"),
+            ["/work/build.sh", "/work/tools/fetch.py"]
+        );
+        // Only a cell, or text typed into a terminal, imports a module by its name.
+        assert!(shell("echo fetch").is_empty());
+        for code in [
+            "import fetch",
+            "from tools.fetch import get",
+            "exec(open('tools/fetch.py').read())",
+        ] {
+            let found = named(&call("python_run", json!({ "code": code })), &written);
+            assert_eq!(found, ["/work/tools/fetch.py"], "{code}");
+        }
+        let sent = call(
+            "terminal_send",
+            json!({ "keys": ["python3", "Enter", "import fetch", "Enter"] }),
+        );
+        assert_eq!(named(&sent, &written), ["/work/tools/fetch.py"]);
+        let start = call("shell_start", json!({ "command": "sh build.sh" }));
+        assert_eq!(named(&start, &written), ["/work/build.sh"]);
+        // A file tool runs nothing.
+        let read = call("files_read", json!({ "path": "build.sh" }));
+        assert!(named(&read, &written).is_empty());
+        assert!(named(&start, &[]).is_empty());
     }
 
     #[tokio::test]
