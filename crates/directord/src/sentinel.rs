@@ -1245,6 +1245,70 @@ fn review_input(
     })
 }
 
+/// The files an agent in session `session`'s tree, on `machine` (`None`: this computer), wrote or
+/// edited with the file tools, which nobody reviews (`plans/write-then-run.md`): each path as the
+/// call gave it, joined to its chat's first folder when relative. Every call whose result isn't
+/// an error counts, on any branch and in any turn, since what it wrote stays on the machine.
+pub fn written(
+    conn: &Connection,
+    session: i64,
+    machine: Option<i64>,
+) -> rusqlite::Result<Vec<String>> {
+    let tree = sessions::tree(conn, sessions::root(conn, session)?)?;
+    let tree = serde_json::to_string(&tree).expect("ids always serialize");
+    let mut read = conn.prepare_cached(
+        "SELECT json_extract(c.value, '$.arguments'), s.folders
+         FROM chat_entries a
+         JOIN chat_sessions s ON s.id = a.session_id
+         JOIN json_each(a.tool_calls) c
+         WHERE a.session_id IN (SELECT value FROM json_each(?1))
+           AND s.machine_id IS ?2
+           AND a.kind = 'assistant'
+           AND json_extract(c.value, '$.name')
+               IN ('files_write', 'files_edit', 'write_file', 'edit_file')
+           AND EXISTS (SELECT 1 FROM chat_entries r
+                       WHERE r.session_id = a.session_id AND r.kind = 'tool_result'
+                         AND r.tool_call_id = json_extract(c.value, '$.id') AND r.is_error = 0)
+         ORDER BY a.id",
+    )?;
+    let rows = read.query_map(params![tree, machine], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut paths: Vec<String> = Vec::new();
+    for row in rows {
+        let (arguments, folders) = row?;
+        let Some(path) = serde_json::from_str::<Value>(&arguments)
+            .ok()
+            .and_then(|arguments| arguments["path"].as_str().map(str::to_owned))
+        else {
+            continue;
+        };
+        let first = serde_json::from_str::<Vec<String>>(&folders)
+            .ok()
+            .and_then(|folders| folders.into_iter().next());
+        let path = match first {
+            Some(folder) if !is_absolute(&path) => {
+                format!("{}/{path}", folder.trim_end_matches(['/', '\\']))
+            }
+            _ => path,
+        };
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
+}
+
+/// Whether `path` is absolute on any OS: `/x`, `\x`, `C:\x`, `C:/x`.
+fn is_absolute(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with(['/', '\\'])
+        || (bytes.len() > 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\'))
+}
+
 fn insert(
     conn: &Connection,
     session: i64,
@@ -1658,5 +1722,84 @@ mod tests {
                 "https://openrouter.ai/api/alpha/decisions"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_ledger_holds_what_the_trees_file_tools_wrote_on_this_machine() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let written = db
+            .call(|conn| {
+                let user = crate::sessions::tests::insert_user(conn, "ann@example.com");
+                let team = crate::sessions::tests::owner(conn, user).team.id;
+                for (id, name) in [(1, "mac"), (2, "pc")] {
+                    conn.execute(
+                        "INSERT INTO machines (id, user_id, name, os, token_hash)
+                         VALUES (?1, ?2, ?3, 'linux', ?3)",
+                        params![id, user.0, name],
+                    )?;
+                }
+                // The Director's chat, a worker it hired on the same machine, one on another,
+                // and another chat of the same account.
+                for (id, parent, role, machine, folders) in [
+                    (10, None, "foreman", Some(1), r#"["/work"]"#),
+                    (11, Some(10), "worker", Some(1), r#"["/work/app/"]"#),
+                    (12, Some(10), "worker", Some(2), r#"["/elsewhere"]"#),
+                    (13, None, "foreman", Some(1), r#"["/work"]"#),
+                ] {
+                    conn.execute(
+                        "INSERT INTO chat_sessions (id, user_id, team_id, title, model, role,
+                                                    budget_nanos, parent_id, machine_id, folders)
+                         VALUES (?1, ?2, ?3, 'chat', 'm', ?4, 1000, ?5, ?6, ?7)",
+                        params![id, user.0, team, role, parent, machine, folders],
+                    )?;
+                }
+                let call = |session: i64, id: &str, name: &str, path: &str, failed: bool| {
+                    let calls = json!([{
+                        "id": id,
+                        "name": name,
+                        "arguments": json!({ "path": path, "content": "x" }).to_string(),
+                    }]);
+                    conn.execute(
+                        "INSERT INTO chat_entries (session_id, kind, model, tool_calls)
+                         VALUES (?1, 'assistant', 'm', ?2)",
+                        params![session, calls.to_string()],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO chat_entries (session_id, kind, text, tool_call_id,
+                                                   tool_name, is_error)
+                         VALUES (?1, 'tool_result', 'done', ?2, ?3, ?4)",
+                        params![session, id, name, failed],
+                    )
+                };
+                call(10, "a", "files_write", "build.sh", false)?;
+                call(10, "b", "files_edit", "/work/build.sh", false)?;
+                call(10, "c", "files_write", "never.sh", true)?;
+                call(10, "d", "files_read", "read.sh", false)?;
+                call(11, "a", "write_file", "fetch.py", false)?;
+                call(11, "e", "edit_file", r"C:\tools\x.ps1", false)?;
+                call(12, "a", "files_write", "other.sh", false)?;
+                call(13, "a", "files_write", "unrelated.sh", false)?;
+                let mut seen = Vec::new();
+                for session in [10, 11, 12, 13] {
+                    let machine = if session == 12 { Some(2) } else { Some(1) };
+                    seen.push(written(conn, session, machine)?);
+                }
+                seen.push(written(conn, 10, None)?);
+                Ok::<_, rusqlite::Error>(seen)
+            })
+            .await
+            .unwrap();
+        let tree = vec![
+            "/work/build.sh".to_owned(),
+            "/work/app/fetch.py".to_owned(),
+            r"C:\tools\x.ps1".to_owned(),
+        ];
+        // A worker sees what its hirer wrote, and the hirer what its worker did; a failed write,
+        // a read, another machine and another tree don't count.
+        assert_eq!(written[0], tree);
+        assert_eq!(written[1], tree);
+        assert_eq!(written[2], vec!["/elsewhere/other.sh".to_owned()]);
+        assert_eq!(written[3], vec!["/work/unrelated.sh".to_owned()]);
+        assert!(written[4].is_empty());
     }
 }
