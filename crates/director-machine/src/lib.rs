@@ -4,6 +4,9 @@
 //! reached through one function, `protocol::serve`.
 //!
 //! `jobs` runs the shell's background commands, which outlive the call that starts them.
+//! `kernels` and `terminal` (over `pty`, both kept in `owned`'s table) keep each chat's Python
+//! kernel and terminal between calls. `service_files` names the files `install` writes, which no
+//! tool may.
 //!
 //! `context` reads a chat's instruction files and skills for its system prompt, and `models`
 //! forwards a server's model calls to the model server a machine offers. `lock` keeps a machine

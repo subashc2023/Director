@@ -1,5 +1,5 @@
 //! The Director's persisted transcript: one SQLite table, `chat_entries`, one row per entry.
-//! This module owns the schema's meaning (see migrations 2 and 10 in `db.rs`), what the model is
+//! This module owns the table's meaning (`chat_entries` in `db/baseline.sql`), what the model is
 //! shown of it, and how an interrupted turn is repaired.
 //!
 //! A session's entries form a tree: a user message can have versions (edits and retries), each

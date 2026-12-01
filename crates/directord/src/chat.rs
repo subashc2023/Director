@@ -14,9 +14,10 @@
 //! turn goes on from the error instead); a new message instead answers the waiting calls with "not
 //! run" (`chat_store::repair`).
 //!
-//! A `shell_run` call whose policy is allow is reviewed first (`sentinel`): it runs, waits for the
-//! user as an ask does, or is denied with the reason, which the model sees. Three denials in a
-//! row end the turn. `POST /api/sessions/:id/run-anyway` lets a denied call run once: the model
+//! A call that runs a command, a cell or a terminal line, with its policy allow, is reviewed first
+//! (`sentinel`), and under Autopilot so is any call whose policy asks: it runs, waits for the user
+//! as an ask does, or is denied with the reason, which the model sees. Three denials in a row end
+//! the turn. `POST /api/sessions/:id/run-anyway` lets a denied call run once: the model
 //! is asked to make it again, and the same call then runs without review.
 //!
 //! Sessions are independent: each has its own transcript, model and tool settings, and at most

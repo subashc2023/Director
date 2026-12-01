@@ -902,8 +902,8 @@ pub fn make_hired(
     )
 }
 
-/// The root of session ?1's tree, as a subquery: the foreman, or the session itself for a foreman
-/// or a plain chat.
+/// The root of session ?1's tree, as a subquery: the chat nobody hired at its top, which is the
+/// session itself for that chat.
 const ROOT: &str = "(WITH RECURSIVE up(id, parent_id) AS (
                          SELECT id, parent_id FROM chat_sessions WHERE id = ?1
                          UNION ALL
@@ -1298,8 +1298,8 @@ pub fn update(
     .optional()
 }
 
-/// Moves every agent below session `id` to team `team`, as its foreman moved: a tree runs in one
-/// team. Call it in the transaction that moves the foreman.
+/// Moves every agent below session `id` to team `team`, as the chat at its top moved: a tree runs
+/// in one team. Call it in the transaction that moves that chat.
 pub fn move_agents(conn: &Connection, id: i64, team: i64) -> rusqlite::Result<()> {
     conn.execute(
         "WITH RECURSIVE below(id) AS (
