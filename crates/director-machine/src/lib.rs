@@ -38,6 +38,8 @@ pub mod shell;
 pub mod terminal;
 pub mod update;
 
+/// Whether `path` usually holds secrets: `is_protected_path` without `.git/config`.
+pub use fs_scope::holds_secrets;
 /// Whether `path` names a file that usually holds secrets, or is inside a directory of them:
 /// what Director's own file tools ask before touching, for a harness's file changes too.
 pub use fs_scope::is_protected as is_protected_path;
