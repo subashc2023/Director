@@ -4,10 +4,11 @@
 //! budget, reads the chat past its last run, asks for the facts worth keeping (extract), merges
 //! them into their pages (merge), and records what it spent as the chat's paid work.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
+use director_machine::transcripts::TranscriptFile;
 use tokio::time::Instant;
 
 use crate::budget;
@@ -23,6 +24,8 @@ use crate::notes::{MAX_NOTE_CHARS, Note};
 use crate::sessions;
 use crate::teams;
 use crate::wiki::{self, Author, Refused};
+
+mod import;
 
 /// Reply limits: an extract's dozen facts in JSON, and a whole page.
 const EXTRACT_OUTPUT_TOKENS: u32 = 2_000;
@@ -69,6 +72,8 @@ struct State {
     backoff: Option<Duration>,
     /// Accounts passed over until then: their fast tier can't be called.
     skipped: HashMap<i64, Instant>,
+    /// Each import's transcripts still to look at, the oldest first, as its machine listed them.
+    listed: HashMap<i64, VecDeque<TranscriptFile>>,
 }
 
 /// What `Chat::remember_next` did.
@@ -134,7 +139,10 @@ impl Chat {
                 Step::Stored | Step::Skipped => {}
                 Step::Idle(wait) => tokio::select! {
                     () = tokio::time::sleep(wait) => {}
-                    () = self.memory_wake.notified() => state.skipped.clear(),
+                    () = self.memory_wake.notified() => {
+                        state.skipped.clear();
+                        state.listed.clear();
+                    }
                     _ = closed.wait_for(|closed| *closed) => return,
                 },
                 Step::Backoff(wait) => tokio::select! {
@@ -158,7 +166,7 @@ impl Chat {
             .call(move |conn| memory::next_due(conn, pacing.quiet, &skip))
             .await?;
         let Some(due) = due else {
-            return Ok(Step::Idle(pacing.idle));
+            return self.import_next(pacing, state).await;
         };
         let session = due.session;
         let settings = self
@@ -246,7 +254,11 @@ impl Chat {
                 (Outcome::Waits { why }, Step::Backoff(wait.max(asked)))
             }
         };
-        self.end_run(&run, read.head, &spent, outcome).await?;
+        let call_id = format!("memory-{}", read.head);
+        self.end_run(&run, call_id, &spent, move |conn| {
+            memory::store(conn, session, &outcome)
+        })
+        .await?;
         Ok(step)
     }
 
@@ -493,16 +505,19 @@ impl Chat {
             .await
     }
 
-    /// Ends a run: records what it spent as the chat's paid work (`tool_spend`, call
-    /// `memory-<head>`), lets go of its hold unless a turn has started meanwhile, and stores
-    /// `outcome`. Nothing, for a chat deleted meanwhile.
-    async fn end_run(
+    /// Ends a run: records what it spent as the chat's paid work (`tool_spend`, as call
+    /// `call_id`), lets go of its hold unless a turn has started meanwhile, and stores what it
+    /// came to (`store`). Nothing, for a chat deleted meanwhile.
+    async fn end_run<F>(
         &self,
         run: &Run,
-        head: i64,
+        call_id: String,
         spent: &Spent,
-        outcome: Outcome,
-    ) -> rusqlite::Result<()> {
+        store: F,
+    ) -> rusqlite::Result<()>
+    where
+        F: FnOnce(&rusqlite::Connection) -> rusqlite::Result<()> + Send + 'static,
+    {
         let (session, team) = (run.session, run.route.team.id);
         let provider = run.route.provider.id;
         let machine = run.route.machine.as_ref().map(|machine| machine.id);
@@ -516,7 +531,6 @@ impl Chat {
                     return Ok(());
                 }
                 if calls > 0 {
-                    let call_id = format!("memory-{head}");
                     let spend = budget::ToolSpend {
                         call_id: &call_id,
                         team: Some(team),
@@ -535,7 +549,7 @@ impl Chat {
                     "UPDATE chat_sessions SET reserved_nanos = 0 WHERE id = ?1 AND turn IS NULL",
                     [session],
                 )?;
-                memory::store(&tx, session, &outcome)?;
+                store(&tx)?;
                 tx.commit()
             })
             .await

@@ -4,6 +4,7 @@
 //! `Chat::run_memory`. Here: which chat is due, what each run came to, and the pages there are.
 
 pub mod distil;
+pub mod import;
 pub mod transcript;
 
 use std::time::Duration;
@@ -139,11 +140,12 @@ pub fn pages(conn: &Connection, team: i64) -> rusqlite::Result<Vec<(String, Stri
     .collect()
 }
 
-/// A chat nobody hired that isn't a No memory chat, as SQL on `chat_sessions s`: what memory
-/// reads.
+/// A chat nobody hired that isn't a No memory chat nor an import (`import`), as SQL on
+/// `chat_sessions s`: what memory reads.
 const REMEMBERED: &str = "s.parent_id IS NULL AND s.role IS NOT NULL
      AND (SELECT count(*) FROM json_each(s.hidden_toolsets)
-          WHERE value IN ('history', 'notes', 'wiki')) < 3";
+          WHERE value IN ('history', 'notes', 'wiki')) < 3
+     AND NOT EXISTS (SELECT 1 FROM memory_imports i WHERE i.session_id = s.id)";
 
 /// Whether chat `s` waits for Remember past chats, as SQL with `d` its account's settings: memory
 /// came after it, and the user hasn't written in it since.

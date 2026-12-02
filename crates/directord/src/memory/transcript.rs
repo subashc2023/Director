@@ -7,6 +7,9 @@
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::Value;
 
+use director_machine::transcripts::Said;
+
+use super::distil;
 use crate::chat_completions::ToolCall;
 use crate::chat_store::{NAMED_TEXT, PATH};
 use crate::compaction;
@@ -100,6 +103,28 @@ pub fn read(
         false => Vec::new(),
     };
     Ok(Some(Transcript { title, head, parts }))
+}
+
+/// What a run reads of a Claude Code or Codex session (`director_machine::transcripts`), as a
+/// chat's is read: its messages under a line per day, in parts. Empty when the user said nothing.
+pub fn machine_parts(said: &[Said]) -> Vec<String> {
+    if !said.iter().any(|said| said.user) {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut day = String::new();
+    for said in said {
+        let today: String = said.at.chars().take(10).collect();
+        if distil::is_day(&today) && today != day {
+            lines.push(format!("## {today}"));
+            day = today;
+        }
+        lines.push(match said.user {
+            true => format!("User: {}", cut(said.text.trim(), USER_CHARS)),
+            false => format!("Assistant: {}", cut(said.text.trim(), REPLY_CHARS)),
+        });
+    }
+    parts(&lines)
 }
 
 /// The entries as lines, under a line naming each day.
@@ -349,5 +374,31 @@ mod tests {
             call_line(&call),
             format!("[files_edit {} [cut]]", "p".repeat(ARGUMENT_CHARS))
         );
+    }
+
+    /// A Claude Code or Codex session reads as a chat does, under a line per day; one where the
+    /// user said nothing gives nothing to remember.
+    #[test]
+    fn a_machine_transcript_reads_as_a_chat_does() {
+        let said = |at: &str, user: bool, text: &str| Said {
+            at: at.to_owned(),
+            user,
+            text: text.to_owned(),
+        };
+        let session = [
+            said("2026-11-20T10:00:00Z", true, "Fix the build. "),
+            said("2026-11-20T10:01:00Z", false, "Fixed.\n[Bash cargo build]"),
+            said("", false, "Anything else?"),
+            said("2026-11-21T09:00:00Z", true, &"x".repeat(USER_CHARS + 1)),
+        ];
+        assert_eq!(
+            machine_parts(&session),
+            [format!(
+                "## 2026-11-20\nUser: Fix the build.\nAssistant: Fixed.\n[Bash cargo build]\n\
+                 Assistant: Anything else?\n## 2026-11-21\nUser: {} [cut]",
+                "x".repeat(USER_CHARS)
+            )]
+        );
+        assert!(machine_parts(&session[1..3]).is_empty());
     }
 }

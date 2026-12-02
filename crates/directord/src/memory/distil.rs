@@ -231,7 +231,7 @@ fn bullets(text: &str) -> usize {
 }
 
 /// Whether `text` is `YYYY-MM-DD`.
-fn is_day(text: &str) -> bool {
+pub fn is_day(text: &str) -> bool {
     let bytes = text.as_bytes();
     bytes.len() == 10
         && bytes.iter().enumerate().all(|(i, b)| {
