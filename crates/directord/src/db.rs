@@ -76,6 +76,27 @@ const MIGRATIONS: &[&str] = &[
          VALUES ('delete', OLD.id, 't' || OLD.team_id, OLD.path, OLD.text);
      END;
      INSERT INTO wiki_fts (wiki_fts) VALUES ('rebuild');",
+    // 71: links between wiki pages (`plans/wiki-search-and-links.md`): each live page's
+    // `[[path]]` targets, by path, since a link may lead to a page that doesn't exist yet. Kept by
+    // `wiki::write`; filled by `BACKFILLS`, since SQL can't read links out of a page. Gone with
+    // its page.
+    "CREATE TABLE wiki_links (
+        page_id INTEGER NOT NULL REFERENCES wiki_pages(id) ON DELETE CASCADE,
+        target  TEXT NOT NULL CHECK (length(target) BETWEEN 1 AND 200),
+        PRIMARY KEY (page_id, target)
+    ) STRICT, WITHOUT ROWID;
+     CREATE INDEX wiki_links_to ON wiki_links (target, page_id);",
+];
+
+/// A migration's step that SQL can't do, run right after that migration's SQL, in its
+/// transaction.
+type Backfill = fn(&Connection) -> rusqlite::Result<()>;
+
+/// The migrations of `MIGRATIONS` with a step of their own, by version. Append only, as
+/// `MIGRATIONS` is.
+const BACKFILLS: &[(i64, Backfill)] = &[
+    // 71: the links of the pages there are.
+    (71, crate::wiki::links::fill),
 ];
 
 /// The schema version this build writes (`migrate` counts it from the list it's given).
@@ -268,7 +289,7 @@ impl Db {
 
     fn init(mut conn: Connection) -> Result<Self, Box<dyn Error + Send + Sync>> {
         conn.busy_timeout(Duration::from_secs(5))?;
-        migrate(&mut conn, MIGRATIONS)?;
+        migrate(&mut conn, MIGRATIONS, BACKFILLS)?;
         conn.pragma_update(None, "foreign_keys", true)?;
         // The note each running step's first tool result ends with, and a context note's level
         // (`chat_store::set_step_note`). A temporary table is this connection's own and never on
@@ -382,14 +403,19 @@ fn take(waits: &WaitCounts) -> Waits {
 }
 
 /// Brings the database up to date in one transaction: the baseline on a new database (version
-/// 0), then each of `later`, the migrations after it (68 on), that hasn't run. A database from
-/// before the baseline (1 to 66) or from a newer build is refused, and nothing is changed.
+/// 0), then each of `later`, the migrations after it (68 on), that hasn't run, each with its
+/// step in `backfills` if it has one. A database from before the baseline (1 to 66) or from a
+/// newer build is refused, and nothing is changed.
 ///
 /// Foreign keys are off meanwhile, as SQLite's procedure for rebuilding a table requires: with
 /// them on, dropping a table deletes every row that refers to it. So nothing checks the
 /// references meanwhile, and `PRAGMA foreign_key_check` must find none broken before the commit.
 /// The caller turns foreign keys on after.
-fn migrate(conn: &mut Connection, later: &[&str]) -> Result<(), Box<dyn Error + Send + Sync>> {
+fn migrate(
+    conn: &mut Connection,
+    later: &[&str],
+    backfills: &[(i64, Backfill)],
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     let latest = BASELINE_VERSION + later.len() as i64;
     // A no-op inside a transaction, so before it.
     conn.pragma_update(None, "foreign_keys", false)?;
@@ -420,6 +446,9 @@ fn migrate(conn: &mut Connection, later: &[&str]) -> Result<(), Box<dyn Error + 
     for (version, sql) in (BASELINE_VERSION + 1..).zip(later) {
         if version > applied {
             tx.execute_batch(sql)?;
+            for (_, backfill) in backfills.iter().filter(|(at, _)| *at == version) {
+                backfill(&tx)?;
+            }
             tx.pragma_update(None, "user_version", version)?;
         }
     }
@@ -1901,7 +1930,7 @@ mod tests {
         for path in [&fresh, &at_baseline] {
             for _ in 0..2 {
                 // A second run would fail on the table that's there.
-                migrate(&mut Connection::open(path).unwrap(), &later).unwrap();
+                migrate(&mut Connection::open(path).unwrap(), &later, &[]).unwrap();
             }
             let conn = Connection::open(path).unwrap();
             let version: i64 = conn
@@ -1916,6 +1945,51 @@ mod tests {
                 "SELECT name FROM projects"
             ),
             ["kept"]
+        );
+    }
+
+    /// A migration's step runs once, right after its SQL, in its transaction.
+    #[test]
+    fn a_migrations_step_runs_once_after_its_sql() {
+        let later = ["CREATE TABLE later (id INTEGER PRIMARY KEY);"];
+        let step: Backfill = |conn| {
+            conn.execute("INSERT INTO later DEFAULT VALUES", [])
+                .map(drop)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = database_at(dir.path(), BASELINE_VERSION);
+        for _ in 0..2 {
+            migrate(&mut Connection::open(&path).unwrap(), &later, &[(68, step)]).unwrap();
+        }
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(rows::<i64>(&conn, "SELECT count(*) FROM later"), [1]);
+    }
+
+    /// Migration 71's step fills the links of the live pages there are.
+    #[test]
+    fn the_wiki_links_are_filled_from_the_pages_there_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = database_at(dir.path(), BASELINE_VERSION);
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO orgs (id, name) VALUES (1, 'o');
+                 INSERT INTO teams (id, org_id, name) VALUES (1, 1, 't');
+                 INSERT INTO wiki_pages (team_id, path, text, revision)
+                 VALUES (1, 'index', 'See [[how/release]] and [[ops]].', 1),
+                        (1, 'gone', 'Was [[how/release]].', 2);
+                 UPDATE wiki_pages SET text = NULL WHERE path = 'gone';",
+            )
+            .unwrap();
+        let db = Db::open(&path).unwrap();
+        let conn = db.conn.lock().unwrap();
+        assert_eq!(
+            rows::<String>(
+                &conn,
+                "SELECT p.path || ' > ' || l.target FROM wiki_links l
+                 JOIN wiki_pages p ON p.id = l.page_id ORDER BY l.target"
+            ),
+            ["index > how/release", "index > ops"]
         );
     }
 

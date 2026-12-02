@@ -1,6 +1,6 @@
 -- The schema a new database has. `cargo test` writes this file
 -- (db.rs, `schema_sql_is_what_a_new_database_has`); don't edit it.
--- user_version 70
+-- user_version 71
 
 CREATE TABLE projects (
         id         INTEGER PRIMARY KEY,
@@ -810,3 +810,11 @@ CREATE TRIGGER wiki_fts_delete AFTER DELETE ON wiki_pages WHEN OLD.text IS NOT N
          INSERT INTO wiki_fts (wiki_fts, rowid, team, path, text)
          VALUES ('delete', OLD.id, 't' || OLD.team_id, OLD.path, OLD.text);
      END;
+
+CREATE TABLE wiki_links (
+        page_id INTEGER NOT NULL REFERENCES wiki_pages(id) ON DELETE CASCADE,
+        target  TEXT NOT NULL CHECK (length(target) BETWEEN 1 AND 200),
+        PRIMARY KEY (page_id, target)
+    ) STRICT, WITHOUT ROWID;
+
+CREATE INDEX wiki_links_to ON wiki_links (target, page_id);

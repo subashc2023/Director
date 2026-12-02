@@ -23,6 +23,7 @@ use crate::storage::{self, Limits};
 use crate::teams;
 
 pub mod find;
+pub mod links;
 
 /// Longest page, in characters.
 pub const MAX_PAGE_CHARS: usize = 64_000;
@@ -308,6 +309,7 @@ pub fn write(
         params![team, path, text],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    links::keep(conn, id, path, text)?;
     let (user, agent) = match author {
         Author::Person(user) => (Some(user.0), None),
         Author::Agent(session) => (None, Some(session)),
@@ -432,17 +434,26 @@ pub struct WikiPage {
     pub updated_at: String,
     /// A page of Director's manual (`MANUAL`): it can't be changed, and has no history.
     pub read_only: bool,
+    /// The pages that link to it, by path (`links`).
+    pub linked_from: Vec<String>,
+    /// The pages it links to that don't exist.
+    pub missing: Vec<String>,
 }
 
-impl From<Page> for WikiPage {
-    fn from(page: Page) -> Self {
-        WikiPage {
+impl WikiPage {
+    /// `page` of team `team`, with its links.
+    fn of(conn: &Connection, team: i64, page: Page) -> rusqlite::Result<WikiPage> {
+        let mut targets = links::targets(&page.text);
+        targets.remove(&page.path);
+        Ok(WikiPage {
             read_only: page.path.starts_with(MANUAL),
+            linked_from: links::linked_from(conn, team, &page.path)?,
+            missing: links::missing(conn, team, &targets)?,
             path: page.path,
             text: page.text,
             revision: page.revision,
             updated_at: page.updated_at,
-        }
+        })
     }
 }
 
@@ -598,8 +609,13 @@ async fn get_page(
     Query(query): Query<PathQuery>,
 ) -> Result<Json<WikiPage>, ApiError> {
     let path = query.path.clone();
-    let page = as_member(&db, user, team, move |conn, team| read(conn, team, &path)).await?;
-    Ok(Json(page.ok_or_else(|| no_page(&query.path))?.into()))
+    let page = reading_as_member(&db, user, team, move |conn, team| {
+        read(conn, team, &path)?
+            .map(|page| WikiPage::of(conn, team, page))
+            .transpose()
+    })
+    .await?;
+    Ok(Json(page.ok_or_else(|| no_page(&query.path))?))
 }
 
 /// Writes a page as `user` made it. 400 for a path or text it can't have, 409 when the page is
@@ -625,11 +641,15 @@ async fn put_page(
             Author::Person(user),
             from,
         )?;
+        let written = match written {
+            Ok(page) => Ok(WikiPage::of(&tx, team, page)?),
+            Err(refused) => Err(refused),
+        };
         tx.commit()?;
         Ok(written)
     })
     .await?;
-    Ok(Json(written.map_err(refusal)?.into()))
+    Ok(Json(written.map_err(refusal)?))
 }
 
 /// Deletes a page as of the revision named; its history stays. 404 for none, 409 as `put_page`.
@@ -844,7 +864,14 @@ pub fn run(
             limit,
         } => match read(conn, team, path)? {
             None => Outcome::error(missing(path)),
-            Some(page) => numbered(&page.text, path, *offset, *limit),
+            Some(page) => {
+                let mut read = numbered(&page.text, path, *offset, *limit);
+                if !read.is_error {
+                    let from = links::linked_from(conn, team, path)?;
+                    read.output.push_str(&links::linked_from_line(&from));
+                }
+                read
+            }
         },
         WikiCall::Search { pattern, prefix } => {
             let mut shown = Vec::new();
@@ -901,7 +928,11 @@ pub fn run(
         }
         WikiCall::Write { path, content } => {
             match write(conn, limits, team, path, Some(content), author, None)? {
-                Ok(page) => Outcome::ok(format!("wrote {path}: revision {}", page.revision)),
+                Ok(page) => Outcome::ok(format!(
+                    "wrote {path}: revision {}{}",
+                    page.revision,
+                    links::missing_note(conn, team, path, content)?
+                )),
                 Err(refused) => Outcome::error(refused_text(refused)),
             }
         }
@@ -932,8 +963,9 @@ pub fn run(
                         Some(page.revision),
                     )? {
                         Ok(page) => Outcome::ok(format!(
-                            "edited {path}: {done}; revision {}",
-                            page.revision
+                            "edited {path}: {done}; revision {}{}",
+                            page.revision,
+                            links::missing_note(conn, team, path, &text)?
                         )),
                         Err(refused) => Outcome::error(refused_text(refused)),
                     }
@@ -1202,6 +1234,32 @@ mod tests {
             (status, &body["hits"]),
             (StatusCode::OK, &serde_json::json!([]))
         );
+    }
+
+    #[tokio::test]
+    async fn the_api_shows_a_pages_links() {
+        use axum::http::Method;
+        use serde_json::json;
+        let db = Db::open_in_memory().unwrap();
+        let (team, ann) = db.call(|conn| page(conn)).await.unwrap();
+        let app = routes().layer(Extension(ann)).with_state(Wiki {
+            db: db.clone(),
+            limits: Limits::DEFAULT,
+        });
+        let uri = |path: &str| format!("/teams/{team}/wiki/page?path={path}");
+        let index = json!({ "text": "[[how/release]] and [[ops/rollback]]", "revision": null });
+        let (status, body) = send(&app, Method::PUT, &uri("index"), Some(index)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["missing"], json!(["how/release", "ops/rollback"]));
+        let release = json!({ "text": "Run it.", "revision": null });
+        send(&app, Method::PUT, &uri("how/release"), Some(release)).await;
+        let (_, body) = send(&app, Method::GET, &uri("how/release"), None).await;
+        assert_eq!(
+            (&body["linked_from"], &body["missing"]),
+            (&json!(["index"]), &json!([]))
+        );
+        let (_, body) = send(&app, Method::GET, &uri("index"), None).await;
+        assert_eq!(body["missing"], json!(["ops/rollback"]));
     }
 
     /// The paths of team `team`'s pages the search index has for `word`, after FTS5's integrity

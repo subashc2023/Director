@@ -8,4 +8,12 @@ updated_at: string,
 /**
  * A page of Director's manual (`MANUAL`): it can't be changed, and has no history.
  */
-read_only: boolean, };
+read_only: boolean, 
+/**
+ * The pages that link to it, by path (`links`).
+ */
+linked_from: Array<string>, 
+/**
+ * The pages it links to that don't exist.
+ */
+missing: Array<string>, };

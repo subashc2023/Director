@@ -24,4 +24,5 @@ A model's change to `index`, `agents/` or `skills/`, a delete included, asks the
 - Say how you know: the command that showed it, the file, the date.
 - When a page is wrong, fix it; its history keeps what it said.
 - When a page no longer holds, such as a papercut that is fixed, delete it with wiki_delete; its history keeps every revision.
-- After adding a page, add it to `index`, and take a deleted one out.
+- Link related pages with `[[path]]`, or `[[path|label]]` to show other words. Reading a page ends with the pages that link to it, and a write names its links that lead nowhere, so write those pages or fix the links.
+- After adding a page, link it from `index`, and take a deleted one out.
