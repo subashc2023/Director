@@ -96,6 +96,19 @@ impl Chat {
         Ok(sessions)
     }
 
+    /// The chats shared with `user`, newest first (`sessions::shared_list`).
+    pub async fn shared_sessions(&self, user: UserId) -> rusqlite::Result<Vec<Session>> {
+        let mut sessions = self
+            .db
+            .read(move |conn| sessions::shared_list(conn, user))
+            .await?;
+        let turns = self.lock();
+        for session in &mut sessions {
+            session.running = turns.is_busy(session.id);
+        }
+        Ok(sessions)
+    }
+
     /// Every agent of `user`'s, with what each is doing (`agents::board`) and its model's window,
     /// and the asks `user` holds (`agents::held_asks`).
     pub async fn agents_page(&self, user: UserId) -> rusqlite::Result<agents::AgentsPage> {

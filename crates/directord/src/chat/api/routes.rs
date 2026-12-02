@@ -46,6 +46,7 @@ pub fn routes() -> Router<Arc<Chat>> {
             get(list).post(create.layer(DefaultBodyLimit::max(SEND_BODY_LIMIT))),
         )
         .route("/sessions/events", get(sessions_events))
+        .route("/sessions/shared", get(shared))
         .route("/sessions/defaults", get(defaults))
         .route(
             "/sessions/{id}",
@@ -154,6 +155,15 @@ async fn list(
     Ok(Json(chat.sessions(user).await?))
 }
 
+/// `GET /api/sessions/shared`: the chats shared with the signed-in account, newest first, as it
+/// is shown them; archived ones are left out (`plans/chat-sharing.md`).
+async fn shared(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+) -> Result<Json<Vec<Session>>, ApiError> {
+    Ok(Json(chat.shared_sessions(user).await?))
+}
+
 /// `GET /api/agents`: every agent of the signed-in account's, with what each is doing, and the
 /// asks that wait for the user.
 async fn agents_page(
@@ -163,8 +173,9 @@ async fn agents_page(
     Ok(Json(chat.agents_page(user).await?))
 }
 
-/// Server-sent events: `sessions`, the whole list as `GET /api/sessions` gives it, at once and
-/// then whenever it changes (`SessionsFollow`), until a `renew` ends it (`renewing`).
+/// Server-sent events: `sessions`, the whole list as `GET /api/sessions` gives it, and `shared`,
+/// as `GET /api/sessions/shared` does, each at once and then whenever it changes
+/// (`SessionsFollow`), until a `renew` ends them (`renewing`).
 async fn sessions_events(
     State(chat): State<Arc<Chat>>,
     Extension(user): Extension<UserId>,
@@ -176,11 +187,16 @@ async fn sessions_events(
         chat,
         user,
         sent: None,
+        sent_shared: None,
     };
     let events = stream::unfold(follow, |mut follow| async move {
-        let event = follow.next().await?;
-        Some((Ok::<_, Infallible>(event), follow))
-    });
+        let events = follow.next().await?;
+        Some((
+            stream::iter(events.into_iter().map(Ok::<_, Infallible>)),
+            follow,
+        ))
+    })
+    .flatten();
     Sse::new(renewing(events))
         .keep_alive(KeepAlive::new().interval(EVENTS_KEEPALIVE))
         .into_response()

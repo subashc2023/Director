@@ -1185,6 +1185,26 @@ pub fn shared_with(conn: &Connection, user: UserId, id: i64) -> rusqlite::Result
     Ok(session)
 }
 
+/// The chats shared with `user` (`shared_with`) that aren't archived, as `user` is shown them,
+/// most recently updated first: what "Shared with you" lists.
+pub fn shared_list(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<Session>> {
+    let ids: Vec<i64> = conn
+        .prepare_cached(
+            "SELECT id FROM chat_sessions
+             WHERE shared_at IS NOT NULL AND archived_at IS NULL AND user_id IS NOT ?1
+               AND team_id IN (SELECT t.id FROM teams t
+                               JOIN org_members m ON m.org_id = t.org_id AND m.user_id = ?1)
+             ORDER BY updated_at DESC, id DESC",
+        )?
+        .query_map([user.0], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut list = Vec::new();
+    for id in ids {
+        list.extend(shared_with(conn, user, id)?);
+    }
+    Ok(list)
+}
+
 /// All of `user`'s sessions: starred ones first, then the rest, archived ones last, each most
 /// recently updated first. Unpaginated, like projects: one person's conversations, not a feed.
 pub fn list(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<Session>> {
