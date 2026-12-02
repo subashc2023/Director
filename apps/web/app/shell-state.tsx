@@ -20,7 +20,7 @@ import type { User } from "./bindings/User";
 import type { VisibilityRule } from "./bindings/VisibilityRule";
 import { harnessModels, harnessOf } from "./harnesses";
 import { errorText, LOADING, useLoad, useSaved, type Loadable, type SavedSpec } from "./load";
-import { modelMachines, modelSource, sourceMachine, type ModelMachine } from "./model-picker";
+import { MACHINE_PROVIDER, modelMachines, modelSource, sourceMachine, type ModelMachine } from "./model-picker";
 import { needsYou } from "./needs-you";
 import { usePrefs } from "./prefs";
 import type { SettingsView } from "./settings-dialog";
@@ -306,6 +306,17 @@ export function providerReady(provider: ProviderInfo): boolean {
   if (provider.inference_key === null) return true;
   const key = provider.keys.find((k) => k.name === provider.inference_key);
   return key?.source === "saved" || key?.source === "environment";
+}
+
+/**
+ * Whether a new chat could start on `provider` with the team whose `providers` these are: a listed
+ * one once it's ready. The list leaves out the models on machines, which may run, and Claude Code,
+ * Codex and any provider that is off for the team, which can't. True while the list loads.
+ */
+export function providerRuns(providers: Loadable<ProviderInfo[]>, provider: string): boolean {
+  if (providers.status !== "ready") return true;
+  const listed = providers.data.find((p) => p.id === provider);
+  return listed === undefined ? provider === MACHINE_PROVIDER : providerReady(listed);
 }
 
 /** A tool's policy as it applies: unset is allow, or ask for an MCP tool (tools.rs `default_policy`). */

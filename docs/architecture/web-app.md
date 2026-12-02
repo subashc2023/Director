@@ -33,6 +33,10 @@ tests in `apps/web/test`.
 
 ## A chat
 
+- **Its model** to start with, until one is picked, is the one on the chat you started and used
+  last (a hire's or a schedule's run doesn't count), with its level and limit, while its provider
+  can still run for the draft's team; else the daemon's default, `DIRECTOR_MODEL`
+  (`model-picker.ts`'s `lastChatModel`).
 - **The bottom-right corner** holds the open chat's Memory, Tools and Autopilot switches
   (`right-sidebar.tsx`). A draft's Memory is its own to set, and a chat keeps the one it started
   with; Tools shows or hides every toolset; Autopilot is a draft's or a chat's to set, and a hire
