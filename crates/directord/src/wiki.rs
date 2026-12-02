@@ -521,6 +521,7 @@ pub fn routes() -> Router<Wiki> {
     Router::new()
         .route("/teams/{id}/wiki", get(list_pages))
         .route("/teams/{id}/wiki/find", get(find_pages))
+        .route("/teams/{id}/wiki/graph", get(page_graph))
         .route(
             "/teams/{id}/wiki/page",
             get(get_page).put(put_page).delete(delete_page),
@@ -579,6 +580,17 @@ async fn find_pages(
     })
     .await?;
     Ok(Json(found))
+}
+
+/// The team's pages and the links between them (`links::graph`).
+async fn page_graph(
+    State(Wiki { db, .. }): State<Wiki>,
+    Extension(user): Extension<UserId>,
+    UrlPath(team): UrlPath<i64>,
+) -> Result<Json<links::WikiGraph>, ApiError> {
+    Ok(Json(
+        reading_as_member(&db, user, team, links::graph).await?,
+    ))
 }
 
 /// The team's pages, under `prefix` when one is given.
@@ -1260,6 +1272,27 @@ mod tests {
         );
         let (_, body) = send(&app, Method::GET, &uri("index"), None).await;
         assert_eq!(body["missing"], json!(["ops/rollback"]));
+        let graph = format!("/teams/{team}/wiki/graph");
+        let (status, body) = send(&app, Method::GET, &graph, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body["links"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({ "from": "index", "to": "ops/rollback" }))
+        );
+        let bob = db
+            .call(|conn| Ok(insert_user(conn, "bob@example.com")))
+            .await
+            .unwrap();
+        let as_bob = routes().layer(Extension(bob)).with_state(Wiki {
+            db: db.clone(),
+            limits: Limits::DEFAULT,
+        });
+        assert_eq!(
+            send(&as_bob, Method::GET, &graph, None).await.0,
+            StatusCode::NOT_FOUND
+        );
     }
 
     /// The paths of team `team`'s pages the search index has for `word`, after FTS5's integrity

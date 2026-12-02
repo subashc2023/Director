@@ -15,6 +15,7 @@ export default [
     route("chat/:id", "routes/chat-session.tsx"),
     route("team/:id", "routes/team.tsx"),
     route("wiki", "routes/wiki.tsx"),
+    route("wiki/graph", "routes/wiki-graph.tsx"),
     route("agents", "routes/agents.tsx"),
     route("prompt", "routes/prompt.tsx"),
     route("*", "routes/not-found.tsx"),

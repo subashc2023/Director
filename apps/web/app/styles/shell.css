@@ -358,6 +358,92 @@ main > .wide {
   line-clamp: 2;
 }
 
+/* The wiki page's top line: the team, when there are several, and the graph's button. */
+.wiki-head {
+  justify-content: space-between;
+}
+
+/*
+ * The wiki's graph (routes/wiki-graph.tsx): a line of its own, then the dots and lines, which
+ * scroll when they outgrow the page. A dot is filled with the accent, a manual page's grey, a
+ * missing page's hollow; pointing at one lights its lines and fades the rest.
+ */
+.wiki-graph {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+/* The graph's page draws its own padding, so its loading line takes the page's. */
+.wiki-graph-wait {
+  padding: var(--space-6);
+}
+
+.wiki-graph-head {
+  gap: var(--space-4);
+  align-items: center;
+  padding: var(--space-4) var(--space-6);
+  border-bottom: 1px solid var(--line);
+}
+
+.wiki-graph-canvas {
+  display: flex;
+  flex: 1;
+  overflow: auto;
+}
+
+.wiki-graph-canvas svg {
+  flex: none;
+  margin: auto;
+}
+
+.graph-links line {
+  stroke: var(--line-strong);
+  stroke-width: 1;
+}
+
+.graph-links line.lit {
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
+.graph-links line.faded,
+.graph-node.faded {
+  opacity: 0.25;
+}
+
+.graph-node circle {
+  fill: var(--accent);
+  stroke: var(--surface);
+  stroke-width: 1.5;
+}
+
+.graph-node.index circle {
+  stroke: var(--fg);
+}
+
+.graph-node.manual circle {
+  fill: var(--fg-muted);
+}
+
+.graph-node.missing circle {
+  fill: var(--surface);
+  stroke: var(--fg-muted);
+  stroke-dasharray: 2 2;
+}
+
+.graph-node text {
+  font-size: var(--text-xs);
+  fill: var(--fg-muted);
+  pointer-events: none;
+}
+
+.graph-node:hover text,
+.graph-node:focus text {
+  fill: var(--fg);
+}
+
 /* A `[[path]]` link to a page that doesn't exist yet. */
 .wiki-link.missing {
   color: var(--fg-muted);

@@ -9,8 +9,10 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 use rusqlite::{Connection, params};
+use serde::Serialize;
+use ts_rs::TS;
 
-use super::{MANUAL, MANUAL_PAGES, check_path};
+use super::{MANUAL, MANUAL_PAGES, check_path, list};
 
 /// A link: its path holds no bracket, `|` or line break; its label no bracket or line break.
 static LINK: LazyLock<Regex> = LazyLock::new(|| {
@@ -197,6 +199,78 @@ pub fn missing_note(
     })
 }
 
+/// A page in the graph of a team's wiki.
+#[derive(Debug, PartialEq, Serialize, TS)]
+#[ts(export)]
+pub struct WikiNode {
+    pub path: String,
+    /// Its length, in characters; 0 for a missing page.
+    pub chars: i64,
+    /// No page has the path: only links lead to it.
+    pub missing: bool,
+}
+
+/// A link in the graph of a team's wiki.
+#[derive(Debug, PartialEq, Serialize, TS)]
+#[ts(export)]
+pub struct WikiEdge {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, PartialEq, Serialize, TS)]
+#[ts(export)]
+pub struct WikiGraph {
+    /// Every live page of the team and the manual, by path, then the missing pages links lead
+    /// to.
+    pub nodes: Vec<WikiNode>,
+    pub links: Vec<WikiEdge>,
+}
+
+/// Team `team`'s wiki as a graph: its live pages and the manual's, every link between them, and
+/// the pages links lead to that don't exist.
+pub fn graph(conn: &Connection, team: i64) -> rusqlite::Result<WikiGraph> {
+    let mut nodes: Vec<WikiNode> = list(conn, team, "")?
+        .into_iter()
+        .map(|(path, chars, ..)| WikiNode {
+            path,
+            chars,
+            missing: false,
+        })
+        .collect();
+    let mut links: Vec<WikiEdge> = conn
+        .prepare_cached(
+            "SELECT p.path, l.target FROM wiki_links l JOIN wiki_pages p ON p.id = l.page_id
+             WHERE p.team_id = ?1 AND p.text IS NOT NULL",
+        )?
+        .query_map([team], |row| {
+            Ok(WikiEdge {
+                from: row.get(0)?,
+                to: row.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (from, targets) in MANUAL_LINKS.iter() {
+        links.extend(targets.iter().filter(|to| to != from).map(|to| WikiEdge {
+            from: (*from).to_owned(),
+            to: to.clone(),
+        }));
+    }
+    links.sort_by(|a, b| (&a.from, &a.to).cmp(&(&b.from, &b.to)));
+    let pages: BTreeSet<&str> = nodes.iter().map(|node| node.path.as_str()).collect();
+    let missing: BTreeSet<String> = links
+        .iter()
+        .filter(|link| !pages.contains(link.to.as_str()))
+        .map(|link| link.to.clone())
+        .collect();
+    nodes.extend(missing.into_iter().map(|path| WikiNode {
+        path,
+        chars: 0,
+        missing: true,
+    }));
+    Ok(WikiGraph { nodes, links })
+}
+
 /// The line `wiki_read` ends a page with: the pages that link to it, at most `MAX_LINKED_FROM`;
 /// empty when none does.
 pub fn linked_from_line(from: &[String]) -> String {
@@ -360,6 +434,60 @@ mod tests {
                 }),
                 "     1\tRun [[ops/check]].\n     2\t[[index]]\n[linked from: index]\n"
             );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn the_graph_holds_every_page_every_link_and_the_pages_links_lead_to() {
+        let db = Db::open_in_memory().unwrap();
+        db.call_now(|conn| {
+            let (team, ann) = team(conn);
+            put(
+                conn,
+                team,
+                ann,
+                "index",
+                Some("[[how/release]] [[ops/rollback]]"),
+            );
+            put(
+                conn,
+                team,
+                ann,
+                "how/release",
+                Some("[[index]] [[director/wiki]]"),
+            );
+            put(conn, team, ann, "gone", Some("[[index]]"));
+            put(conn, team, ann, "gone", None);
+            let graph = graph(conn, team)?;
+            let node = |path: &str| graph.nodes.iter().find(|node| node.path == path);
+            assert_eq!(
+                node("index").map(|n| (n.chars, n.missing)),
+                Some((32, false))
+            );
+            assert_eq!(node("ops/rollback").map(|n| n.missing), Some(true));
+            assert!(node("director/wiki").is_some_and(|n| !n.missing));
+            assert_eq!(node("gone"), None);
+            let edge = |from: &str, to: &str| WikiEdge {
+                from: from.to_owned(),
+                to: to.to_owned(),
+            };
+            let team_links: Vec<&WikiEdge> = graph
+                .links
+                .iter()
+                .filter(|link| !link.from.starts_with(MANUAL))
+                .collect();
+            assert_eq!(
+                team_links,
+                [
+                    &edge("how/release", "director/wiki"),
+                    &edge("how/release", "index"),
+                    &edge("index", "how/release"),
+                    &edge("index", "ops/rollback"),
+                ]
+            );
+            assert!(graph.links.iter().any(|link| link.from.starts_with(MANUAL)));
             Ok(())
         })
         .unwrap();

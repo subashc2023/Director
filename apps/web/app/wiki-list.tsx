@@ -11,6 +11,11 @@ export function wikiHref(team: number, page: string | null): string {
   return `/wiki?team=${team}${page === null ? "" : `&page=${encodeURIComponent(page)}`}`;
 }
 
+/** The graph of `team`'s wiki (`routes/wiki-graph.tsx`). */
+export function wikiGraphHref(team: number): string {
+  return `/wiki/graph?team=${team}`;
+}
+
 /**
  * The wiki's team and open page from the URL (`?team=<id>&page=<path>`): without a team, the
  * account's first usable one, which is null while the teams load.
