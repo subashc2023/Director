@@ -1163,8 +1163,9 @@ main[data-fill] {
   font-size: var(--text-xs);
 }
 
-/* A schedule's run: a calendar glyph, so its title keeps the room. */
-.nav-scheduled {
+/* A schedule's run, and a chat shared with its team: a glyph each, so the title keeps the room. */
+.nav-scheduled,
+.nav-shared {
   display: inline-flex;
 }
 

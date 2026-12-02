@@ -130,6 +130,18 @@ const MIGRATIONS: &[&str] = &[
         updated_at TEXT NOT NULL,
         PRIMARY KEY (machine_id, path)
     ) STRICT, WITHOUT ROWID;",
+    // 74: sharing a chat with its team (`plans/chat-sharing.md`). `shared_at` is when its owner
+    // shared it, on a chat nobody hired only: its hires are read through it. A move to another
+    // team ends it, however the chat moved (a setting, or its team deleted). The index is the
+    // shared chats by team, which a viewer's list reads.
+    "ALTER TABLE chat_sessions ADD COLUMN shared_at TEXT
+         CHECK (shared_at IS NULL OR parent_id IS NULL);
+     CREATE INDEX chat_sessions_shared ON chat_sessions (team_id) WHERE shared_at IS NOT NULL;
+     CREATE TRIGGER chat_sessions_unshare AFTER UPDATE OF team_id ON chat_sessions
+         WHEN NEW.shared_at IS NOT NULL AND NEW.team_id IS NOT OLD.team_id
+     BEGIN
+         UPDATE chat_sessions SET shared_at = NULL WHERE id = NEW.id;
+     END;",
 ];
 
 /// A migration's step that SQL can't do, run right after that migration's SQL, in its
@@ -1973,6 +1985,45 @@ mod tests {
         );
         conn.execute("DELETE FROM machines", []).unwrap();
         assert!(rows::<i64>(&conn, "SELECT next_line FROM memory_transcripts").is_empty());
+    }
+
+    /// Migration 74: only a chat nobody hired is shared, and moving it to another team ends it.
+    #[test]
+    fn only_a_chat_nobody_hired_is_shared_and_a_move_ends_it() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        conn.execute_batch(
+            "INSERT INTO orgs (id, name) VALUES (1, 'o');
+             INSERT INTO teams (id, org_id, name) VALUES (1, 1, 'a'), (2, 1, 'b');
+             INSERT INTO chat_sessions (id, title, model, team_id, role, budget_nanos, shared_at)
+             VALUES (1, 'chat', 'a/b', 1, 'foreman', 1, 'then'),
+                    (2, 'other', 'a/b', 1, 'foreman', 1, 'then');
+             INSERT INTO chat_sessions (id, title, model, team_id, role, budget_nanos, parent_id)
+             VALUES (3, 'hire', 'a/b', 1, 'worker', 1, 1);",
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "UPDATE chat_sessions SET shared_at = 'now' WHERE id = 3",
+                []
+            )
+            .is_err()
+        );
+        let shared = |conn: &Connection| {
+            rows::<i64>(
+                conn,
+                "SELECT id FROM chat_sessions WHERE shared_at IS NOT NULL ORDER BY id",
+            )
+        };
+        conn.execute("UPDATE chat_sessions SET team_id = 1, title = 'x'", [])
+            .unwrap();
+        assert_eq!(shared(&conn), [1, 2]);
+        conn.execute(
+            "UPDATE chat_sessions SET team_id = 2 WHERE id IN (1, 3)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(shared(&conn), [2]);
     }
 
     /// Migration 72: the accounts there were wait for Remember past chats, a later one doesn't,

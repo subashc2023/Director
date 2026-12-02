@@ -21,6 +21,8 @@ const session = (fields) => ({
   starred: false,
   archived: false,
   schedule_id: null,
+  shared: false,
+  shared_by: null,
   updated_at: "2026-11-20T09:00:00.000Z",
   ...fields,
 });

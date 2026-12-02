@@ -1,4 +1,4 @@
-import { Archive, Ellipsis, Pencil, Star, StarOff, Trash } from "lucide-react";
+import { Archive, Ellipsis, Pencil, Star, StarOff, Trash, Users } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { api, json } from "./api";
@@ -7,7 +7,7 @@ import type { SessionUpdate } from "./bindings/SessionUpdate";
 import { confirmDialog, textDialog } from "./dialogs";
 import { ICON_SIZE } from "./icons";
 import { errorText } from "./load";
-import { useChatList } from "./shell-state";
+import { useCatalogs, useChatList } from "./shell-state";
 
 /** How long a title can be: `TITLE_MAX_CHARS` in sessions.rs. */
 const TITLE_MAX = 80;
@@ -34,13 +34,21 @@ export function deleteQuestion(chat: Session, all: Session[]): string {
   return `Delete "${chat.title}"${also}? This can't be undone.`;
 }
 
+/** What sharing `chat` with `team` asks first: what its members will see. */
+export function shareQuestion(chat: Session, team: string): string {
+  return `Share "${chat.title}" with ${team}? They'll see it as it runs: every message and tool result, not your notes.`;
+}
+
 /**
  * The menu of a chat or an agent, in the chat list and on the Agents page and team view's cards:
- * Archive or Unarchive for any, which stops it and what is below it; Star, Rename and Delete only
- * for a chat you started, whose hires go with it. Rename asks for the title, Delete asks first.
+ * Archive or Unarchive for any, which stops it and what is below it; Star, Rename, Share and
+ * Delete only for a chat you started, whose hires go with it. Share is for a chat in a team other
+ * than your personal one (`plans/chat-sharing.md`). Rename asks for the title; Share and Delete
+ * ask first.
  */
 export function ChatMenu({ chat, all }: { chat: Session; all: Session[] }) {
   const { refreshSessions } = useChatList();
+  const { teams } = useCatalogs();
   const navigate = useNavigate();
   const { pathname } = useLocation();
   const id = useId();
@@ -48,6 +56,8 @@ export function ChatMenu({ chat, all }: { chat: Session; all: Session[] }) {
   const menu = useRef<HTMLDivElement>(null);
   const [error, setError] = useState<string | null>(null);
   const yours = chat.parent_id === null;
+  const team = teams.status === "ready" ? teams.data.find((team) => team.id === chat.team_id) : undefined;
+  const sharable = yours && team !== undefined && !team.personal;
 
   // The menu opens in the top layer, so it is placed under its button when it opens.
   useEffect(() => {
@@ -75,7 +85,7 @@ export function ChatMenu({ chat, all }: { chat: Session; all: Session[] }) {
       if (menu.current?.matches(":popover-open") === false) menu.current.showPopover();
     }
   }
-  const mark = (fields: Pick<SessionUpdate, "starred" | "archived" | "title">) => {
+  const mark = (fields: Pick<SessionUpdate, "starred" | "archived" | "title" | "shared">) => {
     const update: SessionUpdate = {
       model: null,
       hidden_toolsets: null,
@@ -93,6 +103,12 @@ export function ChatMenu({ chat, all }: { chat: Session; all: Session[] }) {
     // Cancelled, or left as it was.
     if (title === null || title.trim() === chat.title) return;
     await mark({ title });
+  };
+  const share = async () => {
+    if (chat.shared) return mark({ shared: false });
+    menu.current?.hidePopover();
+    if (!(await confirmDialog({ message: shareQuestion(chat, team?.name ?? "its team"), action: "Share" }))) return;
+    await mark({ shared: true });
   };
   const remove = async () => {
     menu.current?.hidePopover();
@@ -124,6 +140,12 @@ export function ChatMenu({ chat, all }: { chat: Session; all: Session[] }) {
           <button type="button" onClick={() => void rename()}>
             <Pencil size={ICON_SIZE.menu} aria-hidden="true" />
             Rename
+          </button>
+        )}
+        {sharable && (
+          <button type="button" onClick={() => void share()}>
+            <Users size={ICON_SIZE.menu} aria-hidden="true" />
+            {chat.shared ? "Stop sharing" : `Share with ${team.name}`}
           </button>
         )}
         <button type="button" onClick={() => void mark({ archived: !chat.archived })}>

@@ -79,4 +79,11 @@ autopilot?: boolean,
  * Left out: unchanged. Renames a chat nobody hired, without moving it in time
  * (`check_title`); 400 for a hire, which keeps the title its hirer gave it.
  */
-title?: string, };
+title?: string, 
+/**
+ * Left out: unchanged. Shares a chat nobody hired with its team, or stops sharing it,
+ * without moving it in time (`Session::shared`); 400 for a hire, and for a chat in a
+ * personal team. With `team_id`, it is shared with the team it moves to; a move alone ends
+ * it.
+ */
+shared?: boolean, };

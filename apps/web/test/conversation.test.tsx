@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
+import { Route, Routes } from "react-router";
 import { beforeEach, expect, test, vi } from "vitest";
 import type { KeySource } from "../app/bindings/KeySource";
 import type { LiveUpdate } from "../app/bindings/LiveUpdate";
@@ -249,4 +250,36 @@ test("a draft starts on the daemon's default when the last chat's provider can't
     "Go",
   );
   expect(body).toMatchObject({ provider: null, model: null, effort: null });
+});
+
+test("a chat shared with you is read only: who shared it in place of the composer, and only Copy", () => {
+  const call = { ...reply(2, "Running it"), tool_calls: [{ id: "c1", name: "shell_run", arguments: "{}" }] };
+  const theirs = session({ shared_by: "Ann", awaiting_approval: "c1" });
+  show(sessionState(theirs, [userEntry(1, "Deploy it"), call]));
+  expect(screen.getByRole("note").textContent).toBe("Shared by Ann");
+  expect(screen.queryByRole("textbox")).toBeNull();
+  for (const name of ["Edit", "Retry", "Allow", "Deny"]) expect(screen.queryByRole("button", { name })).toBeNull();
+  expect(screen.getAllByRole("button", { name: /copy/i }).length).toBeGreaterThan(0);
+});
+
+test("your own chat waiting on a call offers Allow, and Edit and Retry", () => {
+  const call = { ...reply(2, "Running it"), tool_calls: [{ id: "c1", name: "shell_run", arguments: "{}" }] };
+  show(sessionState(session({ awaiting_approval: "c1" }), [userEntry(1, "Deploy it"), call]));
+  for (const name of ["Edit", "Retry", "Allow"]) expect(screen.getByRole("button", { name })).toBeTruthy();
+});
+
+test("Continue in my chat opens a draft of your own with the shared chat attached", async () => {
+  const theirs = session({ shared_by: "Ann", title: "Trip" });
+  const shown = sessionState(theirs, [userEntry(1, "Plan it"), reply(2, "Saturday at 9")]);
+  render(
+    <InShell value={shellState()} at="/chat/7">
+      <Routes>
+        {/* Keyed, as the app's two routes are two components. */}
+        <Route path="/chat/7" element={<Conversation key="shared" initial={shown} inTeam={false} />} />
+        <Route path="/chat" element={<Conversation key="draft" initial={null} inTeam={false} />} />
+      </Routes>
+    </InShell>,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Continue in my chat" }));
+  expect(await screen.findByText("Trip.md")).toBeTruthy();
 });

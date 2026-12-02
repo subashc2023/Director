@@ -345,6 +345,8 @@ export interface OpenChat {
 export interface ChatList {
   sessions: Loadable<Session[]>;
   refreshSessions: () => void;
+  /** The chats others shared with the account, newest first (`plans/chat-sharing.md`). */
+  shared: Loadable<Session[]>;
   /** How many asks and paused agents wait for you: the Agents page's Needs you (`needsYou`). */
   waiting: number;
 }
@@ -448,7 +450,7 @@ export function ShellProvider({ user, limited, children }: { user: User; limited
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [wikiChanged, setWikiChanged] = useState(0);
   const wikiSaved = useCallback(() => setWikiChanged((count) => count + 1), []);
-  const [sessions, refreshSessions] = useSessions();
+  const [sessions, refreshSessions, shared] = useSessions();
   const waiting = useMemo(() => (sessions.status === "ready" ? needsYou(sessions.data) : 0), [sessions]);
   const [defaults] = useLoad<SessionDefaults>("/sessions/defaults");
   const [tools, reloadTools] = useLoad<ToolsetInfo[]>("/tools");
@@ -517,8 +519,8 @@ export function ShellProvider({ user, limited, children }: { user: User; limited
     [view, context, reloadContext, bottomSlot],
   );
   const chatList = useMemo<ChatList>(
-    () => ({ sessions, refreshSessions, waiting }),
-    [sessions, refreshSessions, waiting],
+    () => ({ sessions, refreshSessions, shared, waiting }),
+    [sessions, refreshSessions, shared, waiting],
   );
   const catalogs = useMemo<Catalogs>(
     () => ({

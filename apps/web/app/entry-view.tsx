@@ -86,7 +86,7 @@ export function EntryView({
   thinkingOpen: boolean;
   running: boolean;
   approval: Approval | null;
-  rerun: Rerun;
+  rerun: Rerun | null;
   onHold: (() => void) | null;
 }) {
   const hold = useHold(onHold);

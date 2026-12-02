@@ -22,7 +22,7 @@ use super::team::{TeamStreamQuery, get_team};
 use crate::agents;
 use crate::auth::UserId;
 use crate::chat::error::SessionError;
-use crate::chat::owned::Mine;
+use crate::chat::owned::{Mine, Readable};
 use crate::chat::{Chat, EVENTS_KEEPALIVE, EVENTS_LIFETIME};
 use crate::chat_store::{ChatEntry, Page};
 use crate::files;
@@ -46,6 +46,7 @@ pub fn routes() -> Router<Arc<Chat>> {
             get(list).post(create.layer(DefaultBodyLimit::max(SEND_BODY_LIMIT))),
         )
         .route("/sessions/events", get(sessions_events))
+        .route("/sessions/shared", get(shared))
         .route("/sessions/defaults", get(defaults))
         .route(
             "/sessions/{id}",
@@ -98,10 +99,11 @@ async fn prompt_view(
 /// - `renew`: the stream has lasted `EVENTS_LIFETIME`, and ends; open it again.
 ///
 /// The first event is a `state`, and the stream ends after a `state` whose session isn't running
-/// (at once without a running turn). `Last-Event-ID` takes precedence over `after`.
+/// (at once without a running turn). `Last-Event-ID` takes precedence over `after`. A chat shared
+/// with the account streams as `show` shows it.
 async fn events(
     State(chat): State<Arc<Chat>>,
-    mine: Mine,
+    readable: Readable,
     Query(query): Query<After>,
     headers: HeaderMap,
 ) -> Result<Response, SessionError> {
@@ -115,7 +117,7 @@ async fn events(
         ),
         None => None,
     };
-    let follow = chat.follow(mine, resumed.or(query.after)).await?;
+    let follow = chat.follow(readable, resumed.or(query.after)).await?;
     let events = stream::unfold(follow, |mut follow| async move {
         let events = follow.next().await?;
         Some((
@@ -153,6 +155,15 @@ async fn list(
     Ok(Json(chat.sessions(user).await?))
 }
 
+/// `GET /api/sessions/shared`: the chats shared with the signed-in account, newest first, as it
+/// is shown them; archived ones are left out (`plans/chat-sharing.md`).
+async fn shared(
+    State(chat): State<Arc<Chat>>,
+    Extension(user): Extension<UserId>,
+) -> Result<Json<Vec<Session>>, ApiError> {
+    Ok(Json(chat.shared_sessions(user).await?))
+}
+
 /// `GET /api/agents`: every agent of the signed-in account's, with what each is doing, and the
 /// asks that wait for the user.
 async fn agents_page(
@@ -162,8 +173,9 @@ async fn agents_page(
     Ok(Json(chat.agents_page(user).await?))
 }
 
-/// Server-sent events: `sessions`, the whole list as `GET /api/sessions` gives it, at once and
-/// then whenever it changes (`SessionsFollow`), until a `renew` ends it (`renewing`).
+/// Server-sent events: `sessions`, the whole list as `GET /api/sessions` gives it, and `shared`,
+/// as `GET /api/sessions/shared` does, each at once and then whenever it changes
+/// (`SessionsFollow`), until a `renew` ends them (`renewing`).
 async fn sessions_events(
     State(chat): State<Arc<Chat>>,
     Extension(user): Extension<UserId>,
@@ -175,11 +187,16 @@ async fn sessions_events(
         chat,
         user,
         sent: None,
+        sent_shared: None,
     };
     let events = stream::unfold(follow, |mut follow| async move {
-        let event = follow.next().await?;
-        Some((Ok::<_, Infallible>(event), follow))
-    });
+        let events = follow.next().await?;
+        Some((
+            stream::iter(events.into_iter().map(Ok::<_, Infallible>)),
+            follow,
+        ))
+    })
+    .flatten();
     Sse::new(renewing(events))
         .keep_alive(KeepAlive::new().interval(EVENTS_KEEPALIVE))
         .into_response()
@@ -187,13 +204,14 @@ async fn sessions_events(
 
 /// Server-sent events: `team`, the tree session `id` is in as `GET /api/sessions/:id/team` gives
 /// it, at once and then whenever it changes (`TeamFollow` says what each carries), until a
-/// `renew` ends it (`renewing`). 404 for another account's session.
+/// `renew` ends it (`renewing`). 404 for another account's session, unless it is shared with
+/// this one.
 async fn team_events(
     State(chat): State<Arc<Chat>>,
-    mine: Mine,
+    readable: Readable,
     Query(query): Query<TeamStreamQuery>,
 ) -> Result<Response, SessionError> {
-    let follow = chat.follow_team(mine, query.window).await?;
+    let follow = chat.follow_team(readable, query.window).await?;
     let events = stream::unfold(follow, |mut follow| async move {
         let event = follow.next().await?;
         Some((Ok::<_, Infallible>(event), follow))
@@ -227,10 +245,10 @@ struct Paging {
 
 /// The session with entries with `id > after`, oldest first, at most 500; with `before`, the
 /// newest 500 older than it (the page above what's on screen); without either, the newest 500.
-/// 400 for both.
+/// 400 for both. A chat shared with the account comes as it may read it (`Chat::state`).
 async fn show(
     State(chat): State<Arc<Chat>>,
-    mine: Mine,
+    readable: Readable,
     Query(query): Query<Paging>,
 ) -> Result<Json<SessionState>, SessionError> {
     let page = match (query.after, query.before) {
@@ -243,7 +261,7 @@ async fn show(
             ));
         }
     };
-    Ok(Json(chat.state(mine, page).await?))
+    Ok(Json(chat.state(readable, page).await?))
 }
 
 async fn update(
@@ -284,13 +302,13 @@ async fn send(
 /// File `file` of session `id`, as stored: an image shown inline, a PDF or text file as a
 /// download. Same-origin, so it is sandboxed and never sniffed: its kind came from its bytes,
 /// SVG is refused, and the web app shows images only through `<img>`. 404 for a file that isn't
-/// that chat's, or a chat that isn't the account's.
+/// that chat's, or a chat the account may not read.
 async fn file(
     State(chat): State<Arc<Chat>>,
-    mine: Mine,
+    readable: Readable,
     Path((_, file)): Path<(i64, i64)>,
 ) -> Result<Response, SessionError> {
-    let (info, bytes) = chat.file(mine, file).await?;
+    let (info, bytes) = chat.file(readable, file).await?;
     let disposition = match info.kind.is_image() {
         true => "inline",
         false => "attachment",
@@ -323,10 +341,13 @@ async fn next_request(
     Ok(Json(chat.next_request(mine).await?))
 }
 
-/// The session as a JSON Lines download (`Chat::export`).
-async fn export(State(chat): State<Arc<Chat>>, mine: Mine) -> Result<Response, SessionError> {
-    let id = mine.id();
-    let lines = chat.export(mine).await?;
+/// The session as a JSON Lines download, as its reader is shown it (`Chat::export`).
+async fn export(
+    State(chat): State<Arc<Chat>>,
+    readable: Readable,
+) -> Result<Response, SessionError> {
+    let id = readable.id();
+    let lines = chat.export(readable).await?;
     let headers = [
         (header::CONTENT_TYPE, "application/x-ndjson".to_owned()),
         (
@@ -480,13 +501,14 @@ async fn list_tools() -> Json<Vec<ToolsetInfo>> {
 mod tests {
     use axum::body::Body;
     use axum::http::{Method, Request, header};
+    use http_body_util::BodyExt;
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
     use super::*;
     use crate::chat::test_support::{
-        SESSION, app, app_as, awaiting, call, decision_uri, harness, messages_uri, text_reply,
-        wait_on,
+        EventStream, SESSION, app, app_as, awaiting, call, decision_uri, family, harness,
+        messages_uri, text_reply, wait_on,
     };
     use crate::sessions::tests::insert_user;
 
@@ -542,6 +564,31 @@ mod tests {
         found
     }
 
+    /// A route's path for chat `session`, with 1 for any other part (a file, a job, a queued
+    /// message).
+    fn uri_of(path: &str, session: i64) -> String {
+        path.split('/')
+            .map(|part| match part {
+                "{id}" => session.to_string(),
+                _ if part.starts_with('{') => "1".to_owned(),
+                _ => part.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    /// A body each handler would take from the owner, so a 404 isn't a 400 or a 422.
+    fn body_for(handler: &str) -> Value {
+        match handler {
+            "update" => json!({ "model": "a/b" }),
+            "send" => json!({ "text": "hello" }),
+            "branch" => json!({ "entry_id": 1 }),
+            "decide" => json!({ "call_id": "c", "allow": true }),
+            "run_anyway" => json!({ "call_id": "c" }),
+            _ => json!({}),
+        }
+    }
+
     #[tokio::test]
     async fn another_users_session_is_404_everywhere_and_nothing_happens() {
         let h = harness(vec![text_reply("never sent")]).await;
@@ -550,34 +597,16 @@ mod tests {
                 .await
                 .unwrap();
         let theirs = app_as(&h, bob);
-        // A body each handler would take from the owner, so a 404 isn't a 400 or a 422.
-        let body = |handler: &str| match handler {
-            "update" => json!({ "model": "a/b" }),
-            "send" => json!({ "text": "hello" }),
-            "branch" => json!({ "entry_id": 1 }),
-            "decide" => json!({ "call_id": "c", "allow": true }),
-            "run_anyway" => json!({ "call_id": "c" }),
-            _ => json!({}),
-        };
 
         let routes = session_routes();
         assert!(routes.len() >= 19, "{routes:?}");
         for (method, path, handler) in routes {
             let body = match method {
                 Method::GET | Method::DELETE => None,
-                _ => Some(body(handler)),
+                _ => Some(body_for(handler)),
             };
             for session in [SESSION, 999] {
-                // The chat's id, and 1 for any other part (a file, a job, a queued message).
-                let uri = path
-                    .split('/')
-                    .map(|part| match part {
-                        "{id}" => session.to_string(),
-                        _ if part.starts_with('{') => "1".to_owned(),
-                        _ => part.to_owned(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("/");
+                let uri = uri_of(&path, session);
                 let (status, reply) = call(&theirs, method.clone(), &uri, body.clone()).await;
                 assert_eq!(status, StatusCode::NOT_FOUND, "{handler}: {method} {uri}");
                 assert_eq!(
@@ -597,6 +626,104 @@ mod tests {
         assert_eq!(mine["session"]["model"], "vendor/model");
         let (_, listed) = call(&app(&h), Method::GET, "/sessions", None).await;
         assert_eq!(listed.as_array().unwrap().len(), 1);
+    }
+
+    /// A chat shared with its team: a member reads it, its stream, its team and its export,
+    /// without its system entry, and every other route is a 404 that changes nothing
+    /// (`plans/chat-sharing.md`).
+    #[tokio::test]
+    async fn a_shared_chat_is_read_only_to_its_team_and_hides_the_prompt() {
+        let h = harness(vec![text_reply("Hello!")]).await;
+        let user = h.user;
+        h.chat
+            .send(h.user, SESSION, "hi".into(), None)
+            .await
+            .unwrap();
+        h.ended(SESSION).await;
+        // A chat with the Director, as every chat the user starts is: the team view reads agents.
+        h.db.call(move |conn| crate::sessions::make_director(conn, user, SESSION))
+            .await
+            .unwrap();
+        let (_, cousin) = family(&h).await;
+        h.db.call(|conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET shared_at = 'now' WHERE id = ?1",
+                [SESSION],
+            )
+        })
+        .await
+        .unwrap();
+        let theirs = app_as(&h, cousin);
+
+        for (method, path, handler) in session_routes() {
+            let uri = uri_of(&path, SESSION);
+            let reads = method == Method::GET && !matches!(handler, "next_request" | "context");
+            match (reads, handler) {
+                // The streams don't end: their status is enough.
+                (true, "events" | "team_events") => {
+                    let request = Request::get(&uri).body(Body::empty()).unwrap();
+                    let response = theirs.clone().oneshot(request).await.unwrap();
+                    assert_eq!(response.status(), StatusCode::OK, "{handler}");
+                }
+                (true, _) => {
+                    let (status, reply) = call(&theirs, method, &uri, None).await;
+                    match handler {
+                        "file" => assert_eq!(reply["error"], "no such file in this chat"),
+                        _ => assert_eq!(status, StatusCode::OK, "{handler}: {reply}"),
+                    }
+                }
+                (false, _) => {
+                    let body = (method != Method::GET && method != Method::DELETE)
+                        .then(|| body_for(handler));
+                    let (status, reply) = call(&theirs, method.clone(), &uri, body).await;
+                    assert_eq!(status, StatusCode::NOT_FOUND, "{handler}: {method} {uri}");
+                    assert_eq!(reply["error"], "no such session", "{handler}");
+                }
+            }
+        }
+
+        let kinds = |state: &Value| -> Vec<String> {
+            state["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["kind"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let uri = format!("/sessions/{SESSION}");
+        let (_, owners) = call(&app(&h), Method::GET, &uri, None).await;
+        assert_eq!(kinds(&owners), ["user", "system", "assistant"]);
+        assert_eq!(
+            (
+                &owners["session"]["shared"],
+                &owners["session"]["shared_by"]
+            ),
+            (&json!(true), &Value::Null)
+        );
+        let (_, shown) = call(&theirs, Method::GET, &uri, None).await;
+        assert_eq!(kinds(&shown), ["user", "assistant"]);
+        assert_eq!(shown["session"]["shared_by"], "Test");
+        let mut stream = EventStream::open(&theirs, "", &[]).await;
+        let state = stream.next().await.unwrap();
+        assert_eq!(kinds(&state.data), ["user", "assistant"]);
+        let export = theirs
+            .clone()
+            .oneshot(
+                Request::get(format!("{uri}/export"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let export = export.into_body().collect().await.unwrap().to_bytes();
+        let export = std::str::from_utf8(&export).unwrap();
+        assert_eq!(export.lines().count(), 3, "{export}");
+        assert!(!export.contains(r#""kind":"system""#), "{export}");
+
+        // Nothing started, stored or changed for the owner.
+        assert_eq!(h.fake.seen().len(), 1);
+        let (_, again) = call(&app(&h), Method::GET, &uri, None).await;
+        assert_eq!(again, owners);
     }
 
     #[tokio::test]

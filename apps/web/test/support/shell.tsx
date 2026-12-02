@@ -15,6 +15,7 @@ export function shellState(overrides: Partial<ShellState> = {}): ShellState {
     setView: noop,
     sessions: LOADING,
     refreshSessions: noop,
+    shared: LOADING,
     waiting: 0,
     defaults: LOADING,
     models: LOADING,
@@ -53,12 +54,22 @@ export function shellState(overrides: Partial<ShellState> = {}): ShellState {
  */
 export function InShell({ value, at, children }: { value: ShellState; at?: string; children: ReactNode }) {
   const { view, setView, context, reloadContext, bottomSlot, setBottomSlot, ...rest } = value;
-  const { sessions, refreshSessions, waiting, settings, setSettings, wikiChanged, wikiSaved, limited, ...catalogs } =
-    rest;
+  const {
+    sessions,
+    refreshSessions,
+    shared,
+    waiting,
+    settings,
+    setSettings,
+    wikiChanged,
+    wikiSaved,
+    limited,
+    ...catalogs
+  } = rest;
   return (
     <MemoryRouter initialEntries={at === undefined ? undefined : [at]}>
       <PageContext value={{ settings, setSettings, wikiChanged, wikiSaved, limited }}>
-        <ChatListContext value={{ sessions, refreshSessions, waiting }}>
+        <ChatListContext value={{ sessions, refreshSessions, shared, waiting }}>
           <CatalogsContext value={catalogs}>
             <OpenChatContext value={{ view, setView, context, reloadContext, bottomSlot, setBottomSlot }}>
               {children}
@@ -104,6 +115,8 @@ export function session(overrides: Partial<Session> = {}): Session {
     archived: false,
     autopilot: false,
     schedule_id: null,
+    shared: false,
+    shared_by: null,
     running: false,
     timer: null,
     jobs: [],

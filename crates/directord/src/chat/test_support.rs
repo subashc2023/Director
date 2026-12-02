@@ -1084,6 +1084,41 @@ pub(super) async fn second_team(h: &Harness) -> i64 {
     .unwrap()
 }
 
+/// A family's org, with a team that the user and a cousin are in, the user's chats moved to it:
+/// the team and the cousin (`plans/chat-sharing.md`).
+pub(super) async fn family(h: &Harness) -> (i64, UserId) {
+    let user = h.user;
+    h.db.call(move |conn| {
+        let cousin = insert_user(conn, "cousin@example.com");
+        let org: i64 = conn.query_row(
+            "INSERT INTO orgs (name) VALUES ('Family') RETURNING id",
+            [],
+            |row| row.get(0),
+        )?;
+        let team: i64 = conn.query_row(
+            "INSERT INTO teams (org_id, name) VALUES (?1, 'Everyone') RETURNING id",
+            [org],
+            |row| row.get(0),
+        )?;
+        conn.execute(
+            "INSERT INTO org_members (org_id, user_id, role)
+             VALUES (?1, ?2, 'owner'), (?1, ?3, 'member')",
+            [org, user.0, cousin.0],
+        )?;
+        conn.execute(
+            "INSERT INTO team_members (team_id, user_id) VALUES (?1, ?2), (?1, ?3)",
+            [team, user.0, cousin.0],
+        )?;
+        conn.execute(
+            "UPDATE chat_sessions SET team_id = ?1 WHERE user_id = ?2",
+            [team, user.0],
+        )?;
+        Ok((team, cousin))
+    })
+    .await
+    .unwrap()
+}
+
 /// Waits until `session`'s transcript is `kinds` long and of those kinds, at most 10 s.
 pub(super) async fn until(h: &Harness, session: i64, expected: &[&str]) {
     let deadline = Instant::now() + Duration::from_secs(10);

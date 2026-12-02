@@ -11,8 +11,8 @@ that runs on each computer, wired together end to end. They support these featur
 - **Accounts and organizations.** The first visit creates the owner account; after that you sign
   in, and others join with an invite link. Each account has a personal team. An organization
   (Settings → Organizations) has members (owners, admins and members) and teams, and each team has
-  its own saved keys and spend. A chat stays private to whoever started it and runs in
-  one team, whose keys pay for it.
+  its own saved keys and spend. A chat stays private to whoever started it, until they share it
+  with its team to read, and runs in one team, whose keys pay for it.
 - **Chats:** many sessions, each with its own provider (OpenRouter, Anthropic, OpenAI or the
   owner's Ollama), model (any the provider lists), thinking level (whichever levels the model
   has), replies as long as the model allows, context and spend. Each one is an agent loop with

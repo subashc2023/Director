@@ -14,7 +14,8 @@ in [spend](spend.md).
   Where sign-up is open (`DIRECTOR_SIGNUP=open`), an account can also sign up without one, with a
   personal team of its own.
 - **Deleting an account** (`DELETE /api/me`, with the password) is one transaction:
-  1. its chats everywhere, shared teams' too (chats are private, and their spend goes with them);
+  1. its chats everywhere, shared teams' too (chats are the account's, and their spend goes with
+     them);
   2. the orgs it alone is in, with their teams and keys;
   3. the account, with its logins, machines and memberships.
 
@@ -35,7 +36,7 @@ in [spend](spend.md).
 - **An org made on purpose** has members with a role (owner, admin, member), teams, and invites.
   Owners and admins manage it; only owners delete it or make owners, and one owner always stays.
 - **What belongs to a team:** saved keys and chats. A chat also stays its account's, private to
-  it.
+  it until its owner shares it with its team, which then reads it ([chat](chat.md#sharing)).
 - **Which teams an account may use:** a team it is in, and every team of an org it owns or
   administers. Each query that finds a team for an account holds it to that.
 - **The team a request works in** comes from the login and `?team=<id>`, else the personal team,

@@ -130,6 +130,17 @@ autopilot: boolean,
  */
 schedule_id: number | null, 
 /**
+ * Shared with its team, which reads it and its hires (`plans/chat-sharing.md`): set on a
+ * chat nobody hired only, by its owner (`SessionUpdate::shared`).
+ */
+shared: boolean, 
+/**
+ * The name of the account that shared it, when it is someone else's: the reader may only
+ * read it, and isn't shown its tool settings (`hidden_toolsets` and `tool_policies` are
+ * empty). `null` for the reader's own.
+ */
+shared_by: string | null, 
+/**
  * Whether a turn is running in this session.
  */
 running: boolean, 

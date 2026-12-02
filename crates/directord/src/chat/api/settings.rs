@@ -12,7 +12,8 @@ use crate::chat::engine::turns::Start;
 use crate::chat::error::{SessionError, check_text};
 use crate::chat::owned::Mine;
 use crate::chat::{
-    Chat, HIRE_KEEPS_ITS_TITLE, HIRES_GO_WITH, NEEDS_MODEL_MACHINE, NO_HARNESS_MACHINE, NOT_IN_TEAM,
+    Chat, HIRE_KEEPS_ITS_TITLE, HIRES_GO_WITH, NEEDS_MODEL_MACHINE, NO_HARNESS_MACHINE,
+    NOT_IN_TEAM, NOT_SHARED_FROM_PERSONAL,
 };
 use crate::chat_completions::CallOptions;
 use crate::chat_store::{self, TurnKind};
@@ -427,6 +428,7 @@ impl Chat {
             .transpose()
             .map_err(SessionError::Invalid)?;
         let renamed = title.is_some();
+        let shared = update.shared;
         if let Some(budget) = budget {
             sessions::check_budget(budget).map_err(SessionError::Invalid)?;
         }
@@ -638,6 +640,12 @@ impl Chat {
                     }
                     sessions::mark(&tx, user, id, marks)?;
                 }
+                if shared.is_some() && current.parent_id.is_some() {
+                    return Ok(Err(HIRES_GO_WITH.into()));
+                }
+                if shared == Some(true) && teams::is_personal(&tx, next_team)? {
+                    return Ok(Err(NOT_SHARED_FROM_PERSONAL.into()));
+                }
                 if let Some(title) = &title {
                     if current.parent_id.is_some() {
                         return Ok(Err(HIRE_KEEPS_ITS_TITLE.into()));
@@ -646,12 +654,20 @@ impl Chat {
                 }
                 // Starring, archiving, Autopilot or a title alone leaves `updated_at`, and the
                 // chat's place.
-                let session = match changes == sessions::Changes::default() {
+                let mut session = match changes == sessions::Changes::default() {
                     true => sessions::get(&tx, user, id)?,
                     false => sessions::update(&tx, user, id, &changes)?,
                 };
                 if let Some(team) = team_id {
                     sessions::move_agents(&tx, id, team)?;
+                }
+                // After a move, which ends sharing: so it is shared with the team it moved to.
+                if let Some(shared) = shared {
+                    sessions::share(&tx, user, id, shared)?;
+                }
+                // Read again: a move ends sharing in a trigger, after `RETURNING` read the row.
+                if team_id.is_some() || shared.is_some() {
+                    session = sessions::get(&tx, user, id)?;
                 }
                 tx.commit()?;
                 Ok(Ok(session))
@@ -669,6 +685,7 @@ impl Chat {
             || marks.archived.is_some()
             || marks.autopilot.is_some()
             || renamed
+            || shared.is_some()
         {
             self.list_changed();
         }
@@ -2764,6 +2781,67 @@ mod tests {
             .collect();
         assert!(titles.contains(&(SESSION, "Trip plans")), "{titles:?}");
         assert!(titles.contains(&(worker, "hired")), "{titles:?}");
+    }
+
+    /// The owner shares a chat with its team and stops, without moving it in time; a hire and a
+    /// chat in a personal team can't be shared, and a move ends it unless the same change shares
+    /// it again (`plans/chat-sharing.md`).
+    #[tokio::test]
+    async fn a_chat_is_shared_with_its_team_until_unshared_or_moved() {
+        let h = harness(vec![]).await;
+        let app = app(&h);
+        make_foreman(&h, SESSION, 1).await;
+        let worker = hire(&h, SESSION, "worker", 1).await;
+        let patch = |id: i64, fields: Value| {
+            let app = app.clone();
+            async move {
+                let uri = format!("/sessions/{id}");
+                call(&app, Method::PATCH, &uri, Some(fields)).await
+            }
+        };
+        let (status, body) = patch(SESSION, json!({ "shared": true })).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (StatusCode::BAD_REQUEST, Some(NOT_SHARED_FROM_PERSONAL))
+        );
+
+        let (family, cousin) = crate::chat::test_support::family(&h).await;
+        let theirs = app_as(&h, cousin);
+        let reads = |id: i64| {
+            let theirs = theirs.clone();
+            async move {
+                let uri = format!("/sessions/{id}");
+                call(&theirs, Method::GET, &uri, None).await.0
+            }
+        };
+        assert_eq!(reads(SESSION).await, StatusCode::NOT_FOUND);
+        let (_, before) = call(&app, Method::GET, &format!("/sessions/{SESSION}"), None).await;
+        let (status, body) = patch(SESSION, json!({ "shared": true })).await;
+        assert_eq!((status, &body["shared"]), (StatusCode::OK, &json!(true)));
+        assert_eq!(body["updated_at"], before["session"]["updated_at"]);
+        assert_eq!(reads(SESSION).await, StatusCode::OK);
+        assert_eq!(reads(worker).await, StatusCode::OK);
+        let (status, body) = patch(worker, json!({ "shared": false })).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (StatusCode::BAD_REQUEST, Some(HIRES_GO_WITH))
+        );
+
+        let (_, body) = patch(SESSION, json!({ "shared": false })).await;
+        assert_eq!(body["shared"], false);
+        assert_eq!(reads(SESSION).await, StatusCode::NOT_FOUND);
+        assert_eq!(reads(worker).await, StatusCode::NOT_FOUND);
+
+        patch(SESSION, json!({ "shared": true })).await;
+        let second = second_team(&h).await;
+        let (_, body) = patch(SESSION, json!({ "team_id": second })).await;
+        assert_eq!(body["shared"], false);
+        let (_, body) = patch(SESSION, json!({ "team_id": family, "shared": true })).await;
+        assert_eq!(
+            (&body["team_id"], &body["shared"]),
+            (&json!(family), &json!(true))
+        );
+        assert_eq!(reads(worker).await, StatusCode::OK);
     }
 
     /// Autopilot is chosen when a chat starts and changed on it later, without moving it in

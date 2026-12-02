@@ -10,7 +10,7 @@ use tokio::time::Instant;
 use crate::auth::UserId;
 use crate::chat::engine::live::{Live, LiveSent};
 use crate::chat::error::SessionError;
-use crate::chat::owned::Mine;
+use crate::chat::owned::Readable;
 use crate::chat::{Chat, EVENTS_CHECK, EVENTS_ENDED_WAIT, LIVE_BATCH, SESSIONS_CHECK};
 use crate::chat_store::{ChatEntry, Page};
 
@@ -31,13 +31,14 @@ impl Drop for OpenStream {
 }
 
 impl Chat {
-    /// An events stream over chat `mine`, sending entries after `after`.
+    /// An events stream over `chat`, sending entries after `after`, as its reader is shown them
+    /// (`Chat::state`).
     pub(super) async fn follow(
         self: &Arc<Self>,
-        mine: Mine,
+        chat: Readable,
         after: Option<i64>,
     ) -> Result<Follow, SessionError> {
-        let (user, id) = (mine.user(), mine.id());
+        let (user, id) = (chat.user(), chat.id());
         Ok(Follow {
             _open: OpenStream::new(&self.streams),
             chat: Arc::clone(self),
@@ -76,9 +77,10 @@ pub(super) struct Follow {
 }
 
 /// The session list stream (`GET /api/sessions/events`): `user`'s sessions, as `GET
-/// /api/sessions` lists them, sent at once and then each time they change. It reads the list when
-/// a turn starts or ends anywhere (`Chat::list_changed`) and every `SESSIONS_CHECK`, and sends
-/// nothing while it reads the same.
+/// /api/sessions` lists them, and the chats shared with them, as `GET /api/sessions/shared` does,
+/// each sent at once and then each time it changes. It reads them when a turn starts or ends
+/// anywhere (`Chat::list_changed`) and every `SESSIONS_CHECK`, and sends nothing while it reads
+/// the same.
 pub(super) struct SessionsFollow {
     pub(super) _open: OpenStream,
     pub(super) chat: Arc<Chat>,
@@ -88,13 +90,15 @@ pub(super) struct SessionsFollow {
     pub(super) closed: watch::Receiver<bool>,
     /// The list last sent, as sent.
     pub(super) sent: Option<String>,
+    /// The shared list last sent, as sent.
+    pub(super) sent_shared: Option<String>,
 }
 
 impl SessionsFollow {
-    /// The next `sessions` event; `None` when the list can't be read (a client reconnects), and
-    /// once the server has stopped every turn on its way down (one that opens later still gets
-    /// the list once).
-    pub(super) async fn next(&mut self) -> Option<Event> {
+    /// The next events: `sessions`, the list, and `shared`, the shared list, each when it changed;
+    /// `None` when they can't be read (a client reconnects), and once the server has stopped
+    /// every turn on its way down (one that opens later still gets them once).
+    pub(super) async fn next(&mut self) -> Option<Vec<Event>> {
         loop {
             if self.sent.is_some() {
                 tokio::select! {
@@ -106,17 +110,34 @@ impl SessionsFollow {
             }
             // Marked seen before the read, so a change during it brings another.
             self.changed.borrow_and_update();
-            let sessions = match self.chat.sessions(self.user).await {
-                Ok(sessions) => sessions,
+            let read = match self.chat.sessions(self.user).await {
+                Ok(sessions) => self
+                    .chat
+                    .shared_sessions(self.user)
+                    .await
+                    .map(|shared| (sessions, shared)),
+                Err(err) => Err(err),
+            };
+            let (sessions, shared) = match read {
+                Ok(lists) => lists,
                 Err(err) => {
                     tracing::warn!(error = %err, "a session list stream ended");
                     return None;
                 }
             };
-            let list = serde_json::to_string(&sessions).expect("sessions serialize");
-            if self.sent.as_ref() != Some(&list) {
-                self.sent = Some(list.clone());
-                return Some(Event::default().event("sessions").data(list));
+            let mut events = Vec::new();
+            for (kind, list, sent) in [
+                ("sessions", sessions, &mut self.sent),
+                ("shared", shared, &mut self.sent_shared),
+            ] {
+                let list = serde_json::to_string(&list).expect("sessions serialize");
+                if sent.as_ref() != Some(&list) {
+                    *sent = Some(list.clone());
+                    events.push(Event::default().event(kind).data(list));
+                }
+            }
+            if !events.is_empty() {
+                return Some(events);
             }
         }
     }
@@ -210,8 +231,8 @@ impl Follow {
             Some(after) => Page::After(after),
             None => Page::Newest,
         };
-        let mine = self.chat.owned(self.user, self.session).await?;
-        let mut state = self.chat.state(mine, page).await?;
+        let chat = self.chat.readable(self.user, self.session).await?;
+        let mut state = self.chat.state(chat, page).await?;
         self.next_check = Instant::now() + EVENTS_CHECK;
         let running = self.chat.live_receiver(self.session);
         let same =
@@ -242,8 +263,9 @@ impl Follow {
 mod tests {
     use std::time::Duration;
 
+    use axum::Router;
     use axum::body::Body;
-    use axum::http::{Request, StatusCode};
+    use axum::http::{Method, Request, StatusCode};
     use serde_json::{Value, json};
     use tokio::sync::Notify;
     use tower::ServiceExt;
@@ -252,8 +274,8 @@ mod tests {
     use crate::chat::EVENTS_LIFETIME;
     use crate::chat::api::messages::SendReply;
     use crate::chat::test_support::{
-        EventStream, SEARCH, SESSION, SentEvent, app, app_as, calls_reply, gated, harness,
-        text_reply,
+        EventStream, SEARCH, SESSION, SentEvent, app, app_as, call, calls_reply, family, gated,
+        harness, text_reply,
     };
     use crate::chat_completions::fake::Reply;
     use crate::sessions::tests::insert_user;
@@ -520,8 +542,13 @@ mod tests {
                 .map(|s| (s["id"].as_i64().unwrap(), s["running"].as_bool().unwrap()))
                 .collect()
         }
-        assert_eq!(soon(&mut ours).await, [(SESSION, false)]);
-        assert_eq!(soon(&mut theirs).await, []);
+        // The shared list comes once at first, and stays empty.
+        for (stream, list) in [(&mut ours, json!([SESSION])), (&mut theirs, json!([]))] {
+            let ids: Vec<i64> = soon(stream).await.into_iter().map(|(id, _)| id).collect();
+            assert_eq!(json!(ids), list);
+            let shared = stream.next().await.unwrap();
+            assert_eq!((shared.kind.as_str(), shared.data), ("shared", json!([])));
+        }
 
         h.chat
             .send(h.user, SESSION, "go".into(), None)
@@ -536,6 +563,54 @@ mod tests {
         assert!(more.is_err(), "{more:?}");
     }
 
+    /// A chat shared with a team comes in its members' shared list, by the route and on the list
+    /// stream, once it's shared, and goes when it's unshared or archived; it never comes in the
+    /// owner's (`plans/chat-sharing.md`).
+    #[tokio::test]
+    async fn a_shared_chat_comes_and_goes_in_its_teams_shared_list() {
+        let h = harness(vec![]).await;
+        let (_, cousin) = family(&h).await;
+        let theirs = app_as(&h, cousin);
+        let mut stream = EventStream::open_at(&theirs, "/sessions/events", &[]).await;
+        let mut next = async || {
+            let next = tokio::time::timeout(Duration::from_secs(2), stream.next());
+            let event = next.await.expect("within 2 s").unwrap();
+            let ids: Vec<i64> = event
+                .data
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["id"].as_i64().unwrap())
+                .collect();
+            (event.kind, ids, event.data)
+        };
+        assert_eq!(next().await.0, "sessions");
+        assert_eq!(next().await.1, Vec::<i64>::new());
+        let patch = |fields: Value| {
+            let app = app(&h);
+            async move {
+                let uri = format!("/sessions/{SESSION}");
+                call(&app, Method::PATCH, &uri, Some(fields)).await
+            }
+        };
+        patch(json!({ "shared": true })).await;
+        let (kind, ids, data) = next().await;
+        assert_eq!((kind.as_str(), ids), ("shared", vec![SESSION]));
+        assert_eq!(data[0]["shared_by"], "Test");
+        let listed = |app: Router| async move {
+            let (status, list) = call(&app, Method::GET, "/sessions/shared", None).await;
+            assert_eq!(status, StatusCode::OK);
+            list.as_array().unwrap().len()
+        };
+        assert_eq!(listed(theirs.clone()).await, 1);
+        assert_eq!(listed(app(&h)).await, 0);
+
+        patch(json!({ "shared": false })).await;
+        assert_eq!(next().await.1, Vec::<i64>::new());
+        patch(json!({ "shared": true, "archived": true })).await;
+        assert_eq!(listed(theirs.clone()).await, 0);
+    }
+
     /// An events stream that has lasted `EVENTS_LIFETIME` ends with `renew`: the client opens it
     /// again with its cookie, which a sign-out has made worthless.
     #[tokio::test]
@@ -543,6 +618,7 @@ mod tests {
         let h = harness(vec![]).await;
         let mut stream = EventStream::open_at(&app(&h), "/sessions/events", &[]).await;
         assert_eq!(stream.next().await.unwrap().kind, "sessions");
+        assert_eq!(stream.next().await.unwrap().kind, "shared");
         tokio::time::pause();
         tokio::time::advance(EVENTS_LIFETIME).await;
         let rest: Vec<String> = stream.rest().await.into_iter().map(|e| e.kind).collect();

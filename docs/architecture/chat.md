@@ -13,8 +13,8 @@ app's `/chat`.
 
 - Each user has many sessions. Every chat the user starts is a chat with their Director, or with
   a project's manager when it has folders ([agents](agents.md#roles)).
-- A session belongs to one account, private to it, and runs in one team, whose keys pay
-  ([accounts](accounts.md)).
+- A session belongs to one account, private to it until its owner shares it ([Sharing](#sharing)),
+  and runs in one team, whose keys pay ([accounts](accounts.md)).
 - It has its own provider, model and options ([providers](providers.md)), its own tool settings
   ([tools](tools.md)), and at most one running turn.
 - Its transcript is the `chat_entries` rows that carry its id: user messages, replies, tool
@@ -150,5 +150,30 @@ that money back unseen, and its hirer named it and finds it by that name.
   ([spend](spend.md)). Stop, archive and delete also cancel the tree's timers and stop its
   background commands ([agents](agents.md#waking-later)).
 
+## Sharing
+
+An owner shares a chat nobody hired with its team, which then reads it and its hires, live and
+read only (`plans/chat-sharing.md`).
+
+- **Sharing.** `PATCH /api/sessions/:id` takes `shared` (`chat_sessions.shared_at`), from the
+  owner, without moving `updated_at`. 400 on a hire, and on a chat in a personal team.
+- **Who reads it** (`sessions::shared_with`): every account that may use its team
+  ([accounts](accounts.md#organizations-and-teams)), an org's owners and admins included, while
+  its owner still may. Checked on every read, and the same 404 as a missing chat otherwise.
+- **It ends** when the chat moves to another team (a trigger clears `shared_at`, so deleting a
+  team ends it too, [database](database.md#triggers)), when it is deleted, and on Stop sharing. A
+  change that moves it and shares it shares it with the team it moves to.
+- **What a viewer is sent.** The read routes take a `Readable` ([security](security.md)): the chat
+  and its pages, its events, its files, its team view and stream, and its export. A viewer isn't
+  sent the system and context entries, which hold the owner's notes, machines and memory pages
+  (`chat_store::Reader`), nor the queued messages or the tool settings; `Session::shared_by` names
+  the owner. The next request and the context estimate stay the owner's.
+- **The list.** `GET /api/sessions/shared` lists the chats shared with the account, newest first,
+  archived ones left out; the session list stream sends it as `shared`
+  ([turns](turns.md#event-streams)).
+- **Tool results** show what the owner's machines read, as they are. The share asks first and
+  says so.
+
 Plans: `plans/director-chat.md`, `plans/message-actions.md`, `plans/chat-attachments.md`,
-`plans/summaries.md`, `plans/director-chats.md`, `plans/team-view.md`, `plans/workspace.md`.
+`plans/summaries.md`, `plans/director-chats.md`, `plans/team-view.md`, `plans/workspace.md`,
+`plans/chat-sharing.md`.

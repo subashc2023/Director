@@ -15,6 +15,8 @@ const session = (fields) => ({
   running: false,
   archived: false,
   schedule_id: null,
+  shared: false,
+  shared_by: null,
   ...fields,
 });
 

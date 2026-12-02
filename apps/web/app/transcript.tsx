@@ -26,6 +26,7 @@ function groupTurns(entries: ChatEntry[]): Turn[] {
  * A chat's turns: each user message, or an agent's, and the reply under it, with the streamed
  * copy of the reply in flight (`live`) until the reply itself is among the entries. `running`: the
  * last turn is still being answered. `approval` is the call waiting for the user, if one is.
+ * Without `rerun` and `actions` (a chat shared with you), it is read only.
  */
 export function Transcript({
   sessionId,
@@ -41,8 +42,8 @@ export function Transcript({
   running: boolean;
   live: LiveCall | null;
   approval: Approval | null;
-  rerun: Rerun;
-  actions: MessageActions;
+  rerun: Rerun | null;
+  actions: MessageActions | null;
 }) {
   /** The finished turn whose reply's actions are open in a sheet: its first entry's id. */
   const [replySheet, setReplySheet] = useState<number | null>(null);

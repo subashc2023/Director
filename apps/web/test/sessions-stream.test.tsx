@@ -31,7 +31,7 @@ test("a refused stream reads the list, and a new stream opens a second later", a
   const { paths } = stubFetch(() => ok([chat(2, "Two")]));
   const { result } = renderHook(() => useSessions());
   await latest().refuse();
-  expect(paths()).toEqual(["/sessions"]);
+  expect(paths()).toEqual(["/sessions", "/sessions/shared"]);
   expect(result.current[0]).toEqual({ status: "ready", data: [chat(2, "Two")] });
   act(() => vi.advanceTimersByTime(999));
   expect(FakeEventSource.instances).toHaveLength(1);
@@ -82,4 +82,12 @@ test("unmounting closes the stream and stops the retry", async () => {
   const again = renderHook(() => useSessions());
   again.unmount();
   expect(latest().closed).toBe(true);
+});
+
+test("a shared event shows the chats shared with you", () => {
+  const { result } = renderHook(() => useSessions());
+  expect(result.current[2]).toEqual({ status: "loading" });
+  latest().send("shared", [chat(9, "Theirs")]);
+  expect(result.current[2]).toEqual({ status: "ready", data: [chat(9, "Theirs")] });
+  expect(result.current[0]).toEqual({ status: "loading" });
 });

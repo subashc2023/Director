@@ -86,12 +86,13 @@ export function RightSidebar() {
 
 /**
  * The open chat's view; none on the Agents page, whose schedule editor sets a draft for its pickers
- * alone, nor on the team view, which shows its tasks itself. Without one, the shell leaves out the
- * right bar.
+ * alone, nor on the team view, which shows its tasks itself, nor for a chat someone shared with
+ * you, whose settings are theirs. Without one, the shell leaves out the right bar.
  */
 export function useChatView(): ChatView | null {
   const { view } = useOpenChat();
   const { pathname } = useLocation();
+  if (view?.session?.shared_by != null) return null;
   return pathname.startsWith("/agents") || pathname.startsWith("/team/") ? null : view;
 }
 
