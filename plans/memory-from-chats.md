@@ -118,19 +118,20 @@ find the page a new fact belongs on, and links to tie the pages together.
     - **Extract**, once per part.
       - **It's sent** the transcript, the memory pages' list, and the `user` and `environment`
         notes, so it doesn't file what they already say.
-      - **It answers in JSON:** facts, each with its text and the page it belongs on (an existing
-        path or a new one), and the facts the chat shows no longer hold. "Nothing worth keeping"
-        is a valid answer, and the usual one.
+      - **It answers in JSON:** facts, each with its text, the page it belongs on (an existing
+        path or a new one) and the day the chat said it. "Nothing worth keeping" is a valid
+        answer, and the usual one.
       - **The rules:**
         - only what the chat shows, with the user's words over the agent's guesses;
         - only what will matter in another chat;
         - never a key, password or token;
         - at most 12 facts per part.
-    - **Merge**, once for each page the facts touch (at most 8 per run).
-      - **It's sent** the page as it is (or nothing, for a new page), the new facts, and the ones
-        that no longer hold.
-      - **It answers** with the page's whole new text, in the shape above and under the limit. It
-        drops what no longer holds and condenses the oldest facts first when the page is full.
+    - **Merge**, once for each page the facts touch (at most 8 per run, the pages with the most
+      facts first).
+      - **It's sent** the page as it is (or that it's new) and the new facts with their days.
+      - **It answers** with the page's whole new text, in the shape above and under the limit. A
+        new fact that says what a bullet says is one bullet; one that contradicts a bullet
+        replaces it. It condenses the oldest facts first when the page is full.
 12. **Checks in code**, before a write:
     - the path is a valid `notes/memory/` path, and the page and the account's count fit their
       limits;
