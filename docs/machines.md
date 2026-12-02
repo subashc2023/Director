@@ -361,7 +361,10 @@ director-machine install
   director-machine`. On a computer nobody signs in to, also run `loginctl enable-linger $USER`
   once (it may need an admin).
 - **macOS:** a launchd agent, `~/Library/LaunchAgents/com.director.machine.plist`, started now and
-  at each login, and again after a failure. Its log: `~/Library/Logs/director-machine.log`.
+  at each login, and again after a failure. Its log: `~/Library/Logs/director-machine.log`. It
+  runs at an app's priority (`ProcessType` `Interactive`): by default launchd holds an agent, and
+  every command it starts, below your apps, and on a busy Mac those commands crawl. An update
+  doesn't rewrite the agent, so one installed before 2026-12-02 needs `install` again for this.
 - On both, it runs with the PATH of the shell `install` ran in, so it finds the `claude`, `codex`,
   `python3` and `npx` you do. A service manager's own PATH has none of Homebrew's. Run `install`
   again after changing PATH.
@@ -372,8 +375,10 @@ director-machine install
   `director-machine.log` beside the config, starts the program again a minute after a failure,
   and starts the new one after an update. Ending the task (a new `install`, `uninstall`, or End in
   Task Scheduler) stops the program and all it started. A copy you started by hand isn't the
-  task's: stop it before `install`, or two copies run on one token. The start at logon hasn't
-  been checked with a real sign-in yet.
+  task's: stop it before `install`, or two copies run on one token. It runs at normal priority
+  (Task Scheduler's default is below normal, for it and all it starts); a task installed before
+  2026-12-02 needs `install` again for this. The start at logon hasn't been checked with a real
+  sign-in yet.
 
 `director-machine uninstall` stops it and removes the unit, agent or task (on Windows, also the
 task's script). A removed machine's program exits without an error (0), so no service manager

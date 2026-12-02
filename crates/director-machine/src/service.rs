@@ -225,7 +225,9 @@ pub(crate) fn systemd_quote(value: &str) -> String {
 }
 
 /// The agent `install` writes on macOS: `run` with the config at `config` and `path` as its PATH
-/// (if any), its output in `log`, started again only after an exit that isn't 0.
+/// (if any), its output in `log`, started again only after an exit that isn't 0. `Interactive`: it
+/// and all it starts run as an app's processes do. Without a `ProcessType`, launchd holds an agent
+/// below apps (priority 20 to an app's 31), and a busy computer starves its commands.
 fn launchd_plist(exe: &str, config: &str, log: &str, path: Option<&str>) -> String {
     let [exe, config, log] = [exe, config, log].map(xml_escape);
     let path = path
@@ -255,6 +257,8 @@ fn launchd_plist(exe: &str, config: &str, log: &str, path: Option<&str>) -> Stri
 {path}	</dict>
 	<key>RunAtLoad</key>
 	<true/>
+	<key>ProcessType</key>
+	<string>Interactive</string>
 	<key>KeepAlive</key>
 	<dict>
 		<key>SuccessfulExit</key>
@@ -297,7 +301,9 @@ fn task_script(exe: &str, config: &str, log: &str) -> String {
 /// (`task_script`), with no console window: `conhost --headless` keeps it from showing. `call`:
 /// without it, `cmd /c` takes the quotes off a path with a space and an `@` in it. The task has
 /// no time limit (the default, 72 hours, would end it), runs on battery, and is never started
-/// twice. `script` is checked by `cmd_path`.
+/// twice. Priority 4: it and all it starts run at normal priority, CPU, I/O and memory alike; the
+/// default, 7, is below normal and low for I/O and memory, which every process it starts
+/// inherits. `script` is checked by `cmd_path`.
 fn task_xml(script: &str, user: &str) -> String {
     let user = xml_escape(user);
     let arguments = xml_escape(&format!(r#"--headless cmd.exe /d /c call "{script}""#));
@@ -325,6 +331,7 @@ fn task_xml(script: &str, user: &str) -> String {
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <StartWhenAvailable>true</StartWhenAvailable>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>4</Priority>
   </Settings>
   <Actions Context="Author">
     <Exec>
@@ -677,6 +684,7 @@ mod tests {
             "<string>/Users/ann/bin/director-machine</string>\n\t\t<string>run</string>",
             "<key>DIRECTOR_MACHINE_CONFIG</key>\n\t\t<string>/Users/ann/.config/director/machine.json</string>",
             "<key>RunAtLoad</key>\n\t<true/>",
+            "<key>ProcessType</key>\n\t<string>Interactive</string>",
             "<key>SuccessfulExit</key>\n\t\t<false/>",
             "<key>StandardErrorPath</key>\n\t<string>/Users/ann/Library/Logs/director-machine.log</string>",
         ] {
@@ -761,6 +769,7 @@ mod tests {
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <StartWhenAvailable>true</StartWhenAvailable>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>4</Priority>
   </Settings>
   <Actions Context="Author">
     <Exec>
