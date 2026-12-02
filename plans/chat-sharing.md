@@ -135,11 +135,27 @@ Approved as written, 2026-12-02:
 
 ## Progress
 
-- [ ] Migration 74: `shared_at` and its index
-- [ ] `Readable`, the read routes on it, and entries filtered for a viewer
-- [ ] Sharing and unsharing, and moving a chat ends it
-- [ ] `GET /sessions/shared` and the list stream
-- [ ] Web: share from a chat's menu, and its mark
-- [ ] Web: "Shared with you", and a chat read only
-- [ ] Docs: chat, accounts, security, web app, README
-- [ ] Phase 2: Continue in my chat
+- [x] Migration 74: `shared_at` and its index, and a trigger that ends it on a move
+- [x] `Readable`, the read routes on it, and entries filtered for a viewer
+- [x] Sharing and unsharing, and moving a chat ends it
+- [x] `GET /sessions/shared` and the list stream
+- [x] Web: share from a chat's menu, and its mark
+- [x] Web: "Shared with you", and a chat read only
+- [x] Phase 2: Continue in my chat
+- [x] Docs: chat, accounts, security, database, turns, web app, README
+- [ ] A live try on the server, with the cousin's account
+
+### As built
+
+- **A move ends sharing in a trigger** (`chat_sessions_unshare`), so a team's deletion, which moves
+  its chats home, ends it too.
+- **Its owner must still be able to use the team**, as well as the reader: a chat stops showing
+  once its owner leaves.
+- **A viewer isn't sent the queued messages** either, which are the owner's until a turn takes
+  them.
+- **"Shared with you" is one group**, newest first, each chat with its owner's name, rather than a
+  group per owner: a family shares a few.
+- **A viewer gets no right bar** rather than some of its tabs: Config and Tools are the owner's
+  settings, and the team view shows the tasks.
+- **Continue in my chat is in the web app alone:** it builds the file from the pages it reads and
+  opens a draft with it attached, so nothing is sent until the viewer sends it.

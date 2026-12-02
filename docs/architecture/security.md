@@ -116,6 +116,11 @@ check holds a value only the check makes:
   the same as for a chat that doesn't exist. Every `Chat` method a route calls takes it, not an
   id. A test reads the routes under `/sessions/{id}` from the source and checks each answers
   another account with that 404.
+- The routes that only read a chat (the chat, its events, its files, its team view and stream,
+  its export) take a `Readable` instead: the account's chat, or one shared with a team it may use
+  ([chat](chat.md#sharing)). A `Mine` becomes a `Readable`, never the other way, so a route that
+  writes can't be reached through sharing; a test calls every other route as a member of that team
+  and expects the 404.
 - The history tools take an `agents::Readable`, and a brief an `agents::Hire`.
 - A machine route acts on the `OwnMachine` that `machines::find` returns (`machines/own.rs`). An
   `OnMachine` isn't proof: a shared machine's models make one.

@@ -21,18 +21,27 @@ tests in `apps/web/test`.
 
 ## The chat list
 
-- It comes from the session list stream and holds only the chats you started, in groups that
-  fold: Starred, the Director's (no folder), a group for each machine with one for each project in
-  it, and Archived (`chat-groups.ts`). Hires aren't listed.
+- It comes from the session list stream and holds the chats you started, in groups that fold:
+  Starred, the Director's (no folder), a group for each machine with one for each project in it,
+  Shared with you, and Archived (`chat-groups.ts`). Hires aren't listed.
+- **Shared with you** lists the chats others shared with you, newest first, each with its
+  owner's name and no menu ([chat](chat.md#sharing)).
 - **A chat's dot** stands for its whole tree: working, asking, paused or waiting (a timer or a
   background command), in the words the Agents page uses (`status.ts`). An archived agent adds
   nothing to it.
-- **Its menu** stars, renames, archives or deletes it (`chat-menu.tsx`, the same menu as the
-  Agents page's cards).
+- **Its menu** stars, renames, shares, archives or deletes it (`chat-menu.tsx`, the same menu as
+  the Agents page's cards). Share with {team} is for a chat in a team other than your personal
+  one, and asks first, saying what the team will see; a shared chat has a mark in the list.
 - **A project tag.** A chat you started with a folder is tagged with its project in the chat list
   and its top bar (`labels.ts`'s `projectName`).
 
 ## A chat
+
+- **A chat shared with you** opens read only: Shared by {name} where the composer would be, Copy
+  without Edit, Retry or other versions, no Allow, Deny or Run anyway, and no right bar. Its team
+  view opens too. Continue in my chat opens a new chat of yours with the shared one attached as a
+  Markdown file, its messages and replies without tool calls, results or thinking
+  (`continue-chat.ts`).
 
 - **Its model** to start with, until one is picked, is the one on the chat you started and used
   last (a hire's or a schedule's run doesn't count), with its level and limit, while its provider

@@ -70,9 +70,10 @@ turn runs:
 
 **The session list.** `GET /api/sessions/events` streams the list the same way, for agents that
 start and stop with nobody on their page: a `sessions` event (the whole list, as
-`GET /api/sessions`) at once, and again only when it changes. It reads the list as soon as any
-turn starts or ends, or a chat pauses without one, and every 5 s for the rest (chats made or
-renamed elsewhere).
+`GET /api/sessions`) at once, and again only when it changes; and a `shared` event, the chats
+shared with the account (`GET /api/sessions/shared`, [chat](chat.md#sharing)), the same way. It
+reads them as soon as any turn starts or ends, a chat pauses without one, or a chat is shared or
+unshared, and every 5 s for the rest (chats made or renamed elsewhere).
 
 **Both** end with a `renew` event after 15 minutes, and the client opens them again. A stream
 checks the login only when it opens, so one outlives a sign-out or a revoked login by at most

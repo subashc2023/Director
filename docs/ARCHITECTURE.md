@@ -121,7 +121,8 @@ three areas, each a folder with one file per job:
   run anyway, compact, branch), `settings.rs` (readiness, team, machine, create, update),
   `export.rs` and `prompt_view.rs` (the request view, the exports, the Prompt tab), `team.rs` (the
   team view and its stream), `schedules.rs` and `streams.rs` (the event streams).
-- Shared: `owned.rs` (`Mine`), `error.rs` (`SessionError` and its texts) and `test_support.rs`.
+- Shared: `owned.rs` (`Mine`, `Readable`), `error.rs` (`SessionError` and its texts) and
+  `test_support.rs`.
 
 How the areas are held apart:
 

@@ -130,7 +130,9 @@ team. An update of a page's `revision_bytes` leaves it be.
 - a new entry becomes its chat's `head_id` (`chat_entries_become_head`);
 - a hired agent is in the account of the agent that hired it;
 - a chat with an account has a team, at creation and after;
-- a stored file's row never changes (`chat_files_immutable`).
+- a stored file's row never changes (`chat_files_immutable`);
+- a chat that moves to another team, however it moved, is no longer shared
+  (`chat_sessions_unshare`, [chat](chat.md#sharing)).
 
 Plans: `plans/collapse-migrations.md`, `plans/read-connections.md`, `plans/storage-limits.md`,
 `plans/host-load-and-tenancy.md`.
