@@ -16,6 +16,7 @@ use crate::context::{self, ChatContext, MAX_INDEX_CHARS};
 use crate::director;
 use crate::http::ApiError;
 use crate::machines;
+use crate::memory;
 use crate::notes::{self, MAX_NOTE_CHARS, Note};
 use crate::sessions::Role;
 use crate::teams;
@@ -183,7 +184,8 @@ impl Chat {
                 let offered = offered(&settings, (true, Some(role)), None, &[], false);
                 let tool_chars = tool_chars(&offered);
                 let has = |name: &str| offered.iter().any(|tool| tool.name == name);
-                let told = notes::told(Some(role), has("notes_read"));
+                let keeps = has("notes_read");
+                let told = notes::told(Some(role), keeps);
                 let kept = notes::load(conn, personal.id, told)?;
                 let written: Vec<(Note, String)> = kept
                     .iter()
@@ -202,6 +204,9 @@ impl Chat {
                     offered,
                 );
                 context.set_notes(kept);
+                if keeps {
+                    context.set_memory_pages(&memory::pages(conn, personal.id)?);
+                }
                 context.set_machines(&owned);
                 let parts = context::system_parts(&context);
                 let type_file = kind

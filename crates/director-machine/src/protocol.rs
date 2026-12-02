@@ -22,8 +22,10 @@ use crate::jobs::{Job, Jobs, StartCall};
 use crate::kernels::{self, Kernels};
 use crate::lock::{Challenge, Lock, LockState};
 use crate::mcp_servers::Calls;
+use crate::service_files;
 use crate::shell::{self, ShellCall, Shells};
 use crate::terminal::{self, Terminals};
+use crate::transcripts::{self, TranscriptFile, TranscriptPart};
 use crate::{Outcome, fs_scope};
 
 /// `POST /api/machines/join`: a machine joins its owner's account with a code from the web app's
@@ -334,6 +336,12 @@ pub enum Op {
     /// writable, or the download or its check failed. Only the `director-machine` program
     /// updates itself: `serve` refuses it.
     Update { sha256: String, force: bool },
+    /// Claude Code's and Codex's transcripts of sessions that ran in a shared folder, the most
+    /// recently changed first (`transcripts::list`). Answered `Transcripts`.
+    Transcripts,
+    /// Transcript `path`, as `Transcripts` lists it, from its line `from`, cut down to what was
+    /// said and at most `transcripts::MAX_PART_BYTES` (`transcripts::read`). Answered `Transcript`.
+    ReadTranscript { path: String, from: u64 },
 }
 
 /// What an update would stop on a machine (`Answer::Busy`).
@@ -394,6 +402,10 @@ pub enum Answer {
     Updated,
     /// To `Update` without `force`: nothing was replaced, because an update would stop this.
     Busy(Running),
+    /// To `Transcripts`: the list, or why not.
+    Transcripts(Result<Vec<TranscriptFile>, String>),
+    /// To `ReadTranscript`: the part, or why not.
+    Transcript(Result<TranscriptPart, String>),
 }
 
 /// What a machine's owner set on it, which no server can change.
@@ -752,6 +764,12 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
         }
         // Answered above.
         Op::EndSessions { .. } => Answer::Forgot,
+        Op::Transcripts => {
+            Answer::Transcripts(service_files::home().map(|home| transcripts::list(&home, roots)))
+        }
+        Op::ReadTranscript { path, from } => Answer::Transcript(
+            service_files::home().and_then(|home| transcripts::read(&home, roots, &path, from)),
+        ),
         Op::ReadText { folders, path } => {
             if let Some(folder) = folders
                 .iter()
@@ -938,6 +956,8 @@ fn needs_unlock(op: &Op) -> bool {
         | Op::ReadText { .. }
         | Op::Python { .. }
         | Op::Terminal { .. }
+        | Op::Transcripts
+        | Op::ReadTranscript { .. }
         | Op::Harness { .. } => true,
         // The lock stops a running harness, at Lock now or its window's end; one that got past
         // that still can't be steered.
@@ -965,6 +985,8 @@ pub fn refusal(op: Op, why: String) -> Answer {
         Op::LoadContext { .. } => Answer::Context(Err(why)),
         Op::MakeFolder { .. } => Answer::Made(Err(why)),
         Op::UnlockStart => Answer::Challenge(Err(why)),
+        Op::Transcripts => Answer::Transcripts(Err(why)),
+        Op::ReadTranscript { .. } => Answer::Transcript(Err(why)),
         // A refused write leaves the harness as it was: it isn't served.
         Op::HarnessWrite { .. } => Answer::Written(false),
         // Answered before serving is looked at.

@@ -77,6 +77,7 @@ pub fn routes() -> Router<Arc<Chat>> {
         .route("/tools", get(list_tools))
         .route("/agents", get(agents_page))
         .route("/prompt", get(prompt_view))
+        .merge(super::memory::routes())
         .merge(super::schedules::routes())
 }
 
@@ -697,6 +698,7 @@ mod tests {
                 ("wiki_edit", true),
                 ("wiki_delete", true),
                 ("notes_read", false),
+                ("notes_find", false),
                 ("notes_write", true),
                 ("notes_edit", true),
                 ("files_list", false),

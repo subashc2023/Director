@@ -11,6 +11,7 @@ pub(super) mod finished;
 pub(super) mod folders;
 pub(super) mod harness_turn;
 pub(super) mod live;
+pub(super) mod memory;
 pub(super) mod prompt;
 pub(super) mod slots;
 pub(super) mod summaries;

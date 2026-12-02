@@ -11,6 +11,7 @@ use crate::chat_store;
 use crate::context::{self, ChatContext, ContextSnapshot};
 use crate::keys::Keys;
 use crate::machines::{self, OnMachine};
+use crate::memory;
 use crate::notes;
 use crate::providers;
 use crate::sessions::{self, Role};
@@ -62,6 +63,7 @@ pub(in crate::chat) fn chat_context(
         index: None,
         note_texts: Vec::new(),
         machines_text: None,
+        memory_text: None,
         manager_notes_text: None,
         tasks_text: None,
         breaks: Vec::new(),
@@ -187,9 +189,10 @@ impl Chat {
         let manager = who.0 == Some(Role::Manager);
         let hires = agents::hires(who.0);
         let wiki = offered.iter().any(|tool| tool.name == "wiki_read");
-        let told = notes::told(who.0, offered.iter().any(|tool| tool.name == "notes_read"));
+        let keeps = offered.iter().any(|tool| tool.name == "notes_read");
+        let told = notes::told(who.0, keeps);
         let mut context = chat_context(who, machine, folders, offered);
-        let (index, types, skills, (kept, owned)) = self
+        let (index, types, skills, (kept, pages, owned)) = self
             .db
             .call(move |conn| {
                 let (index, types, skills) = match team {
@@ -213,21 +216,30 @@ impl Chat {
                     Some(user) => teams::personal(conn, user)?,
                     None => None,
                 };
-                let kept = match personal {
-                    Some(personal) => notes::load(conn, personal.id, told)?,
-                    None => Vec::new(),
+                let (kept, pages) = match personal {
+                    Some(personal) => (
+                        notes::load(conn, personal.id, told)?,
+                        match keeps {
+                            true => Some(memory::pages(conn, personal.id)?),
+                            false => None,
+                        },
+                    ),
+                    None => (Vec::new(), None),
                 };
                 let owned = match user {
                     Some(user) => machines::prompt_facts(conn, user)?,
                     None => Vec::new(),
                 };
-                Ok((index, types, skills, (kept, owned)))
+                Ok((index, types, skills, (kept, pages, owned)))
             })
             .await?;
         if let Some(index) = index {
             context.set_wiki_index(index.revision, &index.text);
         }
         context.set_notes(kept);
+        if let Some(pages) = pages {
+            context.set_memory_pages(&pages);
+        }
         context.set_machines(&owned);
         context
             .snapshot
@@ -1032,8 +1044,8 @@ mod tests {
         assert!(!context::system_parts(&hired).concat().contains("pnpm test"));
     }
 
-    /// A compaction reloads the notes, the wiki's index and the machines' About lines, which
-    /// waited since the chat's last checkpoint, and names each.
+    /// A compaction reloads the notes, the memory pages, the wiki's index and the machines' About
+    /// lines, which waited since the chat's last checkpoint, and names each.
     #[tokio::test]
     async fn a_compaction_reloads_the_notes_the_wiki_index_and_the_machines() {
         let long = "a".repeat(100_000);
@@ -1051,6 +1063,10 @@ mod tests {
                 let memory_path = notes::Note::Memory.path();
                 wiki::write(conn, limits, personal, &memory_path, Some(memory), by, None)?
                     .expect("the note is written");
+                let page = format!("# Director: {memory}");
+                let page_path = "notes/memory/projects/director";
+                wiki::write(conn, limits, personal, page_path, Some(&page), by, None)?
+                    .expect("the memory page is written");
                 wiki::write(conn, limits, team, wiki::INDEX, Some(index), by, None)?
                     .expect("the index is written");
                 conn.execute(
@@ -1077,6 +1093,7 @@ mod tests {
         h.say_in(id, "and now?").await;
         let prompt = frozen_prompt(&h, id).await;
         assert!(prompt.contains("Ships Fridays.") && !prompt.contains("Thursdays"));
+        assert!(prompt.contains("\n- memory/projects/director: Director: Ships Fridays."));
 
         h.chat.compact(h.mine(id).await, None).await.unwrap();
         h.chat.wait_for_turn(id).await;
@@ -1086,6 +1103,7 @@ mod tests {
         };
         for now in [
             "Ships Thursdays.",
+            "- memory/projects/director: Director: Ships Thursdays.",
             "- how/release",
             "- TOWER (windows): GPU work.",
         ] {
@@ -1093,7 +1111,12 @@ mod tests {
         }
         assert_eq!(
             snapshot.reloaded,
-            ["the memory note", "the machines", "the wiki's index"]
+            [
+                "the memory note",
+                "the machines",
+                "the memory pages",
+                "the wiki's index"
+            ]
         );
     }
 
@@ -1351,8 +1374,8 @@ mod tests {
         assert!(!kinds(&h.full_transcript_of(id).await).contains(&"context"));
     }
 
-    /// A chat that keeps the notes is told all five; a No memory chat, the user's own; a hire,
-    /// the user's rules and setup.
+    /// A chat that keeps the notes is told all five and the memory pages; a No memory chat, the
+    /// user's own; a hire, the user's rules and setup.
     #[tokio::test]
     async fn each_chat_is_told_the_notes_its_kind_is_told() {
         let h = priced_harness(
@@ -1397,6 +1420,11 @@ mod tests {
             told(frozen_prompt(&h, worker).await),
             ["agents", "environment"]
         );
+        let pages = "Memory pages, kept for you";
+        assert!(frozen_prompt(&h, chats[0]).await.contains(pages));
+        for chat in [chats[1], worker] {
+            assert!(!frozen_prompt(&h, chat).await.contains(pages));
+        }
     }
 
     /// The Director's change to the user's own notes waits for the user, whatever its policy. A

@@ -29,6 +29,7 @@ mod ledger;
 mod load;
 mod machines;
 mod mail;
+mod memory;
 mod money;
 mod notes;
 mod notifications;
@@ -396,6 +397,7 @@ async fn run() -> Result<(), BoxError> {
     tokio::spawn(Arc::clone(&chat).run_timers());
     tokio::spawn(Arc::clone(&chat).run_schedules());
     tokio::spawn(Arc::clone(&chat).run_woken());
+    tokio::spawn(Arc::clone(&chat).run_memory());
     if let Some(models) = summary_models {
         let summarizer = chat::Summarizer::new(models, openrouter);
         tokio::spawn(Arc::clone(&chat).run_summaries(summarizer));

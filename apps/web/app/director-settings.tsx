@@ -1,12 +1,18 @@
 import { useId, useState, type ReactNode } from "react";
-import { Link } from "react-router";
+import { Link, useNavigate } from "react-router";
 import type { AsksGoTo } from "./bindings/AsksGoTo";
 import type { Compactor } from "./bindings/Compactor";
+import type { MachineSessions } from "./bindings/MachineSessions";
+import type { MemoryStatus } from "./bindings/MemoryStatus";
 import type { ModelTiers } from "./bindings/ModelTiers";
+import { api, json } from "./api";
 import { useCatalogs, usePage } from "./shell-state";
-import { Loaded, useLoad } from "./load";
+import { errorText, Loaded, useLoad } from "./load";
+import { formatCost, formatUsd } from "./money";
 import { openRight } from "./prefs";
 import { promptHref } from "./prompt-view";
+import { Switch } from "./switch";
+import { wikiHref } from "./wiki-list";
 
 /** Who answers a hired agent's ask first, as the menu names them. */
 const ASKS_GO_TO: { to: AsksGoTo; label: string }[] = [
@@ -230,6 +236,7 @@ export function DirectorSettings() {
           </select>
         </Row>
       </section>
+      <Memory on={settings.data.memory} save={(memory) => director.save({ memory })} />
       <section>
         <h3>Elsewhere</h3>
         <Row label="Notes">
@@ -251,5 +258,179 @@ export function DirectorSettings() {
         </Row>
       </section>
     </>
+  );
+}
+
+/**
+ * Settings → Director → Memory (`/api/memory`): whether chats are remembered, the fast tier that
+ * runs it, the pages kept, this month's cost, and Remember for the chats from before memory.
+ */
+function Memory({ on, save }: { on: boolean; save: (on: boolean) => void }) {
+  const { setSettings } = usePage();
+  const [loaded, reload] = useLoad<MemoryStatus>("/memory");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const status = loaded.status === "ready" ? loaded.data : null;
+  const rememberPast = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api<MemoryStatus>("/memory/past", { method: "POST" });
+      reload();
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <section>
+      <h3>Memory</h3>
+      <Row label="Remember chats" hint="Kept as pages in your wiki">
+        <Switch checked={on} onChange={save}>
+          {on ? "On" : "Off"}
+        </Switch>
+      </Row>
+      {loaded.status === "error" && <Loaded what="memory" state={loaded} retry={reload} />}
+      {status && (
+        <>
+          <Row label="Runs on" hint={status.problem === null ? "Your fast tier" : sentence(status.problem)}>
+            {status.model ?? (
+              <button type="button" className="link" onClick={() => setSettings("models")}>
+                Models
+              </button>
+            )}
+          </Row>
+          <Row label="Pages">
+            <span>
+              {status.pages} of {status.max_pages}{" "}
+              <Link to={wikiHref(status.team, null)} onClick={() => setSettings(null)}>
+                Wiki
+              </Link>
+            </span>
+          </Row>
+          <Row label="This month">
+            <span>{formatCost(status.month_cost)}</span>
+          </Row>
+          {status.past > 0 && (
+            <Row label="Older chats" hint={`${status.past} from before memory`}>
+              <button type="button" disabled={busy} onClick={() => void rememberPast()}>
+                Remember
+              </button>
+            </Row>
+          )}
+          <Imports />
+          {status.error && (
+            <Row label="Last run" hint={status.error}>
+              {null}
+            </Row>
+          )}
+        </>
+      )}
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+    </section>
+  );
+}
+
+/** `text` with its first letter capitalized, as a hint shows the daemon's reason. */
+function sentence(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+/**
+ * Memory's imports: each machine's Claude Code and Codex sessions (`/api/memory/machines`), with
+ * an Import that starts a chat of its own reading the new ones, with the budget typed.
+ */
+function Imports() {
+  const [loaded, reload] = useLoad<MachineSessions[]>("/memory/machines");
+  if (loaded.status === "error") return <Loaded what="your machines' sessions" state={loaded} retry={reload} />;
+  if (loaded.status !== "ready" || loaded.data.length === 0) return null;
+  return (
+    <>
+      <p className="muted small">Imports send Claude Code and Codex sessions to your fast tier.</p>
+      {loaded.data.map((machine) => (
+        <ImportRow key={machine.machine} machine={machine} started={reload} />
+      ))}
+    </>
+  );
+}
+
+/** One machine's sessions: why they can't be listed, the import going, or Import for the new ones. */
+function ImportRow({ machine, started }: { machine: MachineSessions; started: () => void }) {
+  const id = useId();
+  const navigate = useNavigate();
+  const { setSettings } = usePage();
+  /** The budget being typed, in dollars. */
+  const [budget, setBudget] = useState("1");
+  const [error, setError] = useState<string | null>(null);
+  const nanos = Math.round(Number(budget) * 1e9);
+  const valid = Number.isFinite(nanos) && nanos > 0;
+  const open = (session: number) => {
+    setSettings(null);
+    void navigate(`/chat/${session}`);
+  };
+  if (machine.problem !== null && machine.import === null) {
+    return (
+      <Row label={machine.name} hint={sentence(machine.problem)}>
+        {null}
+      </Row>
+    );
+  }
+  if (machine.import !== null) {
+    const going = machine.import;
+    return (
+      <Row label={machine.name} hint="Importing">
+        <button type="button" className="link" onClick={() => open(going)}>
+          Open
+        </button>
+      </Row>
+    );
+  }
+  const plural = (n: number) => (n === 1 ? "session" : "sessions");
+  if (machine.new === 0) {
+    return (
+      <Row label={machine.name} hint={`${machine.sessions} ${plural(machine.sessions)}, all read`}>
+        {null}
+      </Row>
+    );
+  }
+  const about = machine.estimate === null ? "" : ` · up to ${formatUsd(machine.estimate)}`;
+  return (
+    <Row id={id} label={machine.name} hint={error ?? `${machine.new} new ${plural(machine.new)}${about}`}>
+      <form
+        className="budget-form"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (!valid) return;
+          setError(null);
+          api<{ session: number }>("/memory/imports", json("POST", { machine: machine.machine, budget: nanos })).then(
+            (made) => {
+              started();
+              open(made.session);
+            },
+            (cause: unknown) => setError(errorText(cause)),
+          );
+        }}
+      >
+        <span className="muted">$</span>
+        <input
+          id={id}
+          type="number"
+          min={0.01}
+          step={0.01}
+          inputMode="decimal"
+          aria-label="Budget"
+          value={budget}
+          onChange={(event) => setBudget(event.target.value)}
+        />
+        <button type="submit" disabled={!valid}>
+          Import
+        </button>
+      </form>
+    </Row>
   );
 }

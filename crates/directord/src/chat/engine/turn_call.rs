@@ -34,6 +34,7 @@ use crate::money::UsdNanos;
 use crate::providers::{self, Base, ProviderDef};
 use crate::sessions::{self, Paused};
 use crate::storage;
+use crate::teams::Team;
 use crate::tiers::{self, Tier};
 use crate::tools;
 
@@ -549,33 +550,14 @@ impl Turn<'_> {
         let (Some(team), Some(user)) = (settings.team, settings.user) else {
             return Ok(Err(NOT_IN_TEAM.to_owned()));
         };
-        let tiers = self.db.call(move |conn| tiers::load(conn, user)).await?;
-        let Some(choice) = tiers.get(Tier::Fast).cloned() else {
-            return Ok(Err("no fast tier is set".to_owned()));
+        let (route, model) = match self.chat.fast_route(user, team).await? {
+            Ok(fast) => fast,
+            Err(why) => return Ok(Err(why)),
         };
-        let named = format!("the fast tier, {},", choice.model);
-        let resolved = match self.chat.resolve_choice(user, team.id, choice).await? {
-            Ok(resolved) => resolved,
-            Err(why) => return Ok(Err(format!("{named} can't be used: {why}"))),
-        };
-        if let Base::Harness(_) = resolved.provider.base {
-            return Ok(Err(format!(
-                "{named} runs only as a hired worker, on {}",
-                resolved.provider.label
-            )));
-        }
-        let route = Route {
-            team,
-            provider: resolved.provider,
-            machine: resolved.machine,
-        };
-        if let Err(why) = self.inference.ready(&route) {
-            return Ok(Err(format!("{named} can't be called now: {why}")));
-        }
-        let window = window_of(self.inference, &route, &resolved.model).await;
+        let window = window_of(self.inference, &route, &model).await;
         Ok(Ok(Summarizer {
             route,
-            model: resolved.model,
+            model,
             window,
             options: CallOptions {
                 conversation: Some(self.session),
@@ -917,6 +899,40 @@ pub(in crate::chat) struct Resolved {
 }
 
 impl Chat {
+    /// Where `user`'s fast tier is called on `team`'s keys, and its model: for summaries made
+    /// apart from a chat's own model (compaction's, memory's). `Err` with why it can't be: none is
+    /// set, its model can't be used or called now, or it runs only as a hired worker.
+    pub(in crate::chat) async fn fast_route(
+        &self,
+        user: UserId,
+        team: Team,
+    ) -> rusqlite::Result<Result<(Route, String), String>> {
+        let tiers = self.db.call(move |conn| tiers::load(conn, user)).await?;
+        let Some(choice) = tiers.get(Tier::Fast).cloned() else {
+            return Ok(Err("no fast tier is set".to_owned()));
+        };
+        let named = format!("the fast tier, {},", choice.model);
+        let resolved = match self.resolve_choice(user, team.id, choice).await? {
+            Ok(resolved) => resolved,
+            Err(why) => return Ok(Err(format!("{named} can't be used: {why}"))),
+        };
+        if let Base::Harness(_) = resolved.provider.base {
+            return Ok(Err(format!(
+                "{named} runs only as a hired worker, on {}",
+                resolved.provider.label
+            )));
+        }
+        let route = Route {
+            team,
+            provider: resolved.provider,
+            machine: resolved.machine,
+        };
+        if let Err(why) = self.inference.ready(&route) {
+            return Ok(Err(format!("{named} can't be called now: {why}")));
+        }
+        Ok(Ok((route, resolved.model)))
+    }
+
     /// What model `choice` (as `agents_overview` lists models) names for `user`'s chats in team
     /// `team`: its provider, its model, and for a machine's model the machine; for a harness, its
     /// `on` as given, which only the hire's machine can check. `Err` with why, for the model.

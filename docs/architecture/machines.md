@@ -86,6 +86,18 @@ there by its owner (`chat/engine/harness_turn.rs`, `harness.rs`).
 - **Its prompt.** The notes a hire is told, its type's text and the machines are appended to the
   CLI's own prompt at each launch ([wiki](wiki.md#the-directors-notes)).
 
+## Claude Code and Codex transcripts
+
+For memory's imports ([wiki](wiki.md#memory)), `transcripts.rs` in `director-machine`:
+
+- `Op::Transcripts` lists the transcripts under `~/.claude/projects` and `~/.codex/sessions` of
+  sessions that ran in a folder the machine shares, by the folder each names.
+- `Op::ReadTranscript` reads one of those from a line on, cut down to what was said (the user's
+  words without what the program added, the replies, a line a tool call), at most 1 MB an
+  answer: one machine's 281 MB of Claude Code sessions read as 1.4 MB. A line still being
+  written waits for the next read.
+- Both read files, so both wait while the machine is locked. Nothing there writes.
+
 ## The lock
 
 On a server where the account has a passkey, joining a machine turns its lock on.

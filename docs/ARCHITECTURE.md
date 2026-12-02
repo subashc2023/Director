@@ -94,7 +94,7 @@ outlast HTTP timeouts.
 | The chat | `chat.rs` and `chat/` (below), `sessions.rs`, `chat_store.rs`, `context.rs`, `compaction.rs`, `files.rs`, `summaries.rs` |
 | Tools | `tools.rs`, `web.rs`, `fanout.rs`, `picking.rs`, `arena.rs`, `tasks.rs`, `timers.rs`, `jobs.rs`, `capped.rs` |
 | The sentinel | `sentinel.rs`, `sentinel_eval.rs` |
-| Agents | `agents.rs`, `agent_types.rs` and `agent_types/*.md`, `director.rs`, `schedules.rs`, `wiki.rs` and `wiki/` (search and links), `notes.rs` |
+| Agents | `agents.rs`, `agent_types.rs` and `agent_types/*.md`, `director.rs`, `schedules.rs`, `wiki.rs` and `wiki/` (search and links), `notes.rs`, `memory.rs` and `memory/` |
 | Spend | `money.rs`, `budget.rs`, `ledger.rs` |
 | Machines | `machines.rs` and `machines/`, `relay.rs`, `harness.rs` and `harness/` |
 | Notifications | `notifications.rs` and `notifications/`, `push.rs` |

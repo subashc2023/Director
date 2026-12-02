@@ -148,6 +148,9 @@ pub struct ChatContext {
     /// The account's machines as sent (`machines_block`, `snapshot.machines`).
     #[serde(default)]
     pub machines_text: Option<String>,
+    /// The list of memory pages as sent (`memory_block`, `snapshot.memory_pages`).
+    #[serde(default)]
+    pub memory_text: Option<String>,
     /// A manager's notes as sent (`snapshot.manager_notes`), cut at `notes::MAX_NOTE_CHARS`;
     /// `None` when they weren't read.
     #[serde(default)]
@@ -255,6 +258,14 @@ impl ChatContext {
         self.tasks_text = tasks::told(list).filter(|_| keeps);
     }
 
+    /// Tells a chat that keeps the notes the account's memory pages (`memory::pages`), even when
+    /// there are none yet (`memory_block`).
+    pub fn set_memory_pages(&mut self, pages: &[(String, String)]) {
+        let (text, told) = memory_block(pages);
+        self.snapshot.memory_pages = Some(told);
+        self.memory_text = Some(text);
+    }
+
     /// Tells the chat the account's machines (`machines_block`); none, nothing.
     pub fn set_machines(&mut self, machines: &[MachineFacts]) {
         if machines.is_empty() {
@@ -294,8 +305,8 @@ impl ChatContext {
     }
 
     /// Takes `earlier`'s prompt data in place of this one's, which wasn't read: its instruction
-    /// files, notes, a manager's notes, the wiki's index, the machines, skills, agent types and
-    /// what of them couldn't be read. Between checkpoints (`chat_store::is_checkpoint`) only the
+    /// files, notes, the memory pages, a manager's notes, the wiki's index, the machines, skills,
+    /// agent types and what of them couldn't be read. Between checkpoints (`chat_store::is_checkpoint`) only the
     /// settings this one was made from reach the model.
     pub fn carry_from(&mut self, earlier: ChatContext) {
         let ChatContext {
@@ -304,6 +315,7 @@ impl ChatContext {
             index,
             note_texts,
             machines_text,
+            memory_text,
             manager_notes_text,
             tasks_text,
             ..
@@ -317,11 +329,13 @@ impl ChatContext {
         self.snapshot.wiki_index = snapshot.wiki_index;
         self.snapshot.notes = snapshot.notes;
         self.snapshot.machines = snapshot.machines;
+        self.snapshot.memory_pages = snapshot.memory_pages;
         self.snapshot.problems = snapshot.problems;
         self.texts = texts;
         self.index = index;
         self.note_texts = note_texts;
         self.machines_text = machines_text;
+        self.memory_text = memory_text;
     }
 
     /// The text of a system entry for this context, with where its parts begin recorded here
@@ -453,6 +467,7 @@ fn yours_blocks(context: &ChatContext) -> Vec<String> {
     if keeps || !kept.is_empty() {
         blocks.push(notes_block(keeps, &kept));
     }
+    blocks.extend(context.memory_text.clone());
     blocks
 }
 
@@ -507,6 +522,52 @@ pub fn machines_block(machines: &[MachineFacts]) -> (String, MachinesRef) {
     }
     let told = MachinesRef {
         count: u32::try_from(machines.len()).unwrap_or(u32::MAX),
+        chars: u32::try_from(text.chars().count()).unwrap_or(u32::MAX),
+        sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
+        cut: more > 0,
+    };
+    (text, told)
+}
+
+/// Longest the list of memory pages is told, in characters; past it, a marker says how many more.
+pub const MAX_MEMORY_LIST_CHARS: usize = 4_000;
+/// Longest a memory page's first line is listed, in characters.
+const MAX_MEMORY_LINE_CHARS: usize = 200;
+
+/// The block that lists the account's memory pages (`memory::pages`: each one's topic under
+/// `notes/memory/` and its first line, the most recently changed first), with how to use them,
+/// cut at `MAX_MEMORY_LIST_CHARS`; and what it says, for the snapshot.
+pub fn memory_block(pages: &[(String, String)]) -> (String, MemoryRef) {
+    let mut text = "Memory pages, kept for you from past chats: what the user and your agents \
+                    said, one topic a page, the most recently changed first. Before you ask the \
+                    user something they may have said, read the page that would hold it \
+                    (notes_read, named memory/<topic>) or look with notes_find. When the user says \
+                    a memory is wrong, fix its page."
+        .to_owned();
+    if pages.is_empty() {
+        text.push_str(" There are none yet.");
+    }
+    let (mut listed, mut chars) = (0, 0);
+    for (topic, first) in pages {
+        let first = first.trim_start_matches('#').trim();
+        let first: String = match first.char_indices().nth(MAX_MEMORY_LINE_CHARS) {
+            Some((end, _)) => format!("{}…", &first[..end]),
+            None => first.to_owned(),
+        };
+        let line = format!("\n- memory/{topic}: {first}");
+        chars += line.chars().count();
+        if chars > MAX_MEMORY_LIST_CHARS {
+            break;
+        }
+        text.push_str(&line);
+        listed += 1;
+    }
+    let more = pages.len() - listed;
+    if more > 0 {
+        text.push_str(&format!("\n[cut: {more} more; notes_find finds them]"));
+    }
+    let told = MemoryRef {
+        count: u32::try_from(pages.len()).unwrap_or(u32::MAX),
         chars: u32::try_from(text.chars().count()).unwrap_or(u32::MAX),
         sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
         cut: more > 0,
@@ -590,8 +651,8 @@ pub fn change_text(before: &ContextSnapshot, now: &ContextSnapshot) -> Option<St
 
 /// What `now`'s prompt data has that `before`'s didn't, by name, for the transcript
 /// (`ContextSnapshot::reloaded`): each instruction file that is new, changed or gone, each note
-/// written or emptied, a manager's notes, the machines, the wiki's index, the skills and the agent
-/// types.
+/// written or emptied, a manager's notes, the machines, the memory pages, the wiki's index, the
+/// skills and the agent types.
 pub fn reloaded(before: &ContextSnapshot, now: &ContextSnapshot) -> Vec<String> {
     let mut names = Vec::new();
     for file in &now.instructions {
@@ -623,6 +684,10 @@ pub fn reloaded(before: &ContextSnapshot, now: &ContextSnapshot) -> Vec<String> 
     let sha = |machines: &Option<MachinesRef>| machines.as_ref().map(|told| told.sha256.clone());
     if sha(&before.machines) != sha(&now.machines) {
         names.push("the machines".to_owned());
+    }
+    let sha = |pages: &Option<MemoryRef>| pages.as_ref().map(|told| told.sha256.clone());
+    if sha(&before.memory_pages) != sha(&now.memory_pages) {
+        names.push("the memory pages".to_owned());
     }
     let sha = |index: &Option<WikiIndex>| index.as_ref().map(|index| index.sha256.clone());
     if sha(&before.wiki_index) != sha(&now.wiki_index) {
@@ -829,6 +894,10 @@ pub struct ContextSnapshot {
     /// account without any, and on entries from before they were told.
     #[serde(default)]
     pub machines: Option<MachinesRef>,
+    /// The account's memory pages as a chat that keeps the notes was told them (`memory_block`);
+    /// `null` for any other chat, and on entries from before memory.
+    #[serde(default)]
+    pub memory_pages: Option<MemoryRef>,
     /// A manager's notes as it was told them (`ChatContext::set_manager_notes`); `null` for any
     /// other chat, and on entries from before managers were told them.
     #[serde(default)]
@@ -878,6 +947,20 @@ pub struct WikiIndex {
 #[ts(export)]
 pub struct MachinesRef {
     /// How many the account has; past `MAX_PROMPT_MACHINES`, the rest weren't listed (`cut`).
+    pub count: u32,
+    /// The block's length, in characters.
+    pub chars: u32,
+    /// The hex SHA-256 of the block, which tells a change.
+    pub sha256: String,
+    pub cut: bool,
+}
+
+/// The account's memory pages as a chat was told them (`memory_block`), without the text (the
+/// entry has it).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MemoryRef {
+    /// How many there are; past `MAX_MEMORY_LIST_CHARS`, the rest weren't listed (`cut`).
     pub count: u32,
     /// The block's length, in characters.
     pub chars: u32,
@@ -1374,6 +1457,61 @@ mod tests {
         gone.snapshot.machines = None;
         gone.machines_text = None;
         assert_eq!(reloaded(&chat.snapshot, &gone.snapshot), ["the machines"]);
+    }
+
+    /// A chat that keeps the notes is told its memory pages after them, by topic and first line,
+    /// with how to use them, cut at `MAX_MEMORY_LIST_CHARS`; a changed list is named reloaded.
+    #[test]
+    fn memory_pages_are_listed_after_the_notes_and_cut_to_fit() {
+        let pages = |n: usize| -> Vec<(String, String)> {
+            (0..n)
+                .map(|n| {
+                    (
+                        format!("topics/t{n}"),
+                        format!("# T{n}: {}", "w".repeat(80)),
+                    )
+                })
+                .collect()
+        };
+        let (text, told) = memory_block(&[
+            ("people/ana".into(), "# Ana: who reviews the UI".into()),
+            ("projects/director".into(), "Director, untitled".into()),
+        ]);
+        assert!(text.starts_with("Memory pages, kept for you from past chats"));
+        assert!(text.ends_with(
+            "\n- memory/people/ana: Ana: who reviews the UI\
+             \n- memory/projects/director: Director, untitled"
+        ));
+        assert_eq!((told.count, told.cut), (2, false));
+        assert!(memory_block(&[]).0.ends_with(" There are none yet."));
+        let (text, told) = memory_block(&pages(100));
+        assert!(
+            text.ends_with("\n[cut: 63 more; notes_find finds them]"),
+            "{text}"
+        );
+        assert!(text.contains("- memory/topics/t36:") && !text.contains("- memory/topics/t37:"));
+        assert_eq!((told.count, told.cut), (100, true));
+        let (text, _) = memory_block(&[("long".into(), "x".repeat(300))]);
+        assert!(text.ends_with(&format!("- memory/long: {}…", "x".repeat(200))));
+
+        let mut chat = keeping_notes(context(&["C:\\w"], true));
+        chat.snapshot.role = Some(Role::Foreman);
+        chat.set_notes(vec![(Note::Memory, page("Ships Fridays.", 2))]);
+        chat.set_memory_pages(&pages(2));
+        let before = chat.clone();
+        let yours = system_parts(&chat).yours;
+        let at = |part: &str| yours.find(part).expect(part);
+        assert!(at("<note name=\"memory\"") < at("Memory pages, kept"));
+        // Carried between checkpoints; a changed list is named.
+        let mut carried = context(&["C:\\w"], true);
+        carried.carry_from(chat.clone());
+        assert_eq!(carried.memory_text, chat.memory_text);
+        assert!(reloaded(&chat.snapshot, &carried.snapshot).is_empty());
+        chat.set_memory_pages(&pages(3));
+        assert_eq!(
+            reloaded(&before.snapshot, &chat.snapshot),
+            ["the memory pages"]
+        );
     }
 
     #[test]

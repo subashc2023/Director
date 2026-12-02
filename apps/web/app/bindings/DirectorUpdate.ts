@@ -50,4 +50,9 @@ context_compact_percent?: number,
 /**
  * Applies from each chat's next compaction.
  */
-compaction?: Compactor, };
+compaction?: Compactor, 
+/**
+ * Off: no chat is read for memory from now on; the pages stay. Back on, what was said
+ * meanwhile is never read (`memory::skip_to_now`).
+ */
+memory?: boolean, };

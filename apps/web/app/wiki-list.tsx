@@ -6,14 +6,34 @@ import type { WikiPages } from "./bindings/WikiPages";
 import { useCatalogs, usePage } from "./shell-state";
 import { Loaded, useLoad } from "./load";
 
-/** The wiki of `team`, with `page` open (`null`: none). */
+/** The wiki of `team` with `page` open; with no page, its graph, the wiki's first view. */
 export function wikiHref(team: number, page: string | null): string {
-  return `/wiki?team=${team}${page === null ? "" : `&page=${encodeURIComponent(page)}`}`;
+  return page === null ? wikiGraphHref(team) : `/wiki?team=${team}&page=${encodeURIComponent(page)}`;
 }
 
 /** The graph of `team`'s wiki (`routes/wiki-graph.tsx`). */
 export function wikiGraphHref(team: number): string {
   return `/wiki/graph?team=${team}`;
+}
+
+/** Which team's wiki is open, when the account has several; a pick opens that team's graph. */
+export function WikiTeamSelect({ team }: { team: number }) {
+  const { teams } = useCatalogs();
+  const navigate = useNavigate();
+  const usable = teams.status === "ready" ? teams.data : [];
+  if (usable.length < 2) return null;
+  return (
+    <label className="team-select">
+      Team
+      <select value={team} onChange={(event) => void navigate(wikiHref(Number(event.target.value), null))}>
+        {usable.map((choice) => (
+          <option key={choice.id} value={choice.id}>
+            {choice.label}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
 }
 
 /**

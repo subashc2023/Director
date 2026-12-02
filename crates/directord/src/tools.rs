@@ -944,6 +944,7 @@ const TOOLS: &[ToolFacts] = &[
     tool("wiki_edit", "wiki", "Replace text in a wiki page", WRITES, None),
     tool("wiki_delete", "wiki", "Delete a wiki page", WRITES, None),
     tool("notes_read", "notes", "Read a note", READS, None),
+    tool("notes_find", "notes", "Find notes by words", READS, None),
     tool("notes_write", "notes", "Replace a note", WRITES, None),
     tool("notes_edit", "notes", "Replace text in a note", WRITES, None),
     tool("files_list", "files", "List folder contents", READS, Some("list_dir")),
@@ -1278,27 +1279,38 @@ fn wiki_specs() -> Vec<ToolSpec> {
 
 /// The `notes` toolset's tools, in the order `TOOLSETS` lists them.
 fn notes_specs() -> Vec<ToolSpec> {
+    let name = json!({ "type": "string", "description": "agents, soul, user, environment, memory, or memory/<topic>" });
     vec![
         ToolSpec {
             name: "notes_read".into(),
-            description: "Read one of your notes, which every chat with you is told at its start: agents (the user's standing instructions), soul (who you are), user (what you know of the user), environment (their machines, folders, accounts and conventions) or memory (decisions and lessons worth keeping).".into(),
+            description: "Read one of your notes, which every chat with you is told at its start: agents (the user's standing instructions), soul (who you are), user (what you know of the user), environment (their machines, folders, accounts and conventions) or memory (decisions and lessons worth keeping). Or a memory page, memory/<topic>: facts kept from past chats.".into(),
             parameters: json!({
                 "type": "object",
-                "properties": {
-                    "name": { "type": "string", "enum": ["agents", "soul", "user", "environment", "memory"] }
-                },
+                "properties": { "name": name },
                 "required": ["name"],
                 "additionalProperties": false,
             }),
         },
         ToolSpec {
-            name: "notes_write".into(),
-            description: format!("Replace one of your notes whole. A note is at most {} characters: keep it short, merging and dropping older lines. A change to agents or soul, the user's own, waits for the user's OK. To change part of a note, use notes_edit.", notes::MAX_NOTE_CHARS),
+            name: "notes_find".into(),
+            description: "Find your notes and memory pages about some words, best first, as wiki_find finds wiki pages. Look here before asking the user what they may have told you before.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "enum": ["agents", "soul", "user", "environment", "memory"] },
-                    "text": { "type": "string", "description": "The note's whole new text." }
+                    "query": { "type": "string", "description": "The words to look for." }
+                },
+                "required": ["query"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
+            name: "notes_write".into(),
+            description: format!("Replace one of your notes or memory pages whole. A memory page is a line '# <Name>: <what it holds>', then one fact a bullet, each ending with its date. Each is at most {} characters: keep it short, merging and dropping older lines. A change to agents or soul, the user's own, waits for the user's OK. To change part of one, use notes_edit.", notes::MAX_NOTE_CHARS),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": name,
+                    "text": { "type": "string", "description": "Its whole new text." }
                 },
                 "required": ["name", "text"],
                 "additionalProperties": false,
@@ -1306,12 +1318,12 @@ fn notes_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "notes_edit".into(),
-            description: "Replace exact text in one of your notes: old_text must match it exactly, whitespace included, once. A change to agents or soul waits for the user's OK.".into(),
+            description: "Replace exact text in one of your notes or memory pages: old_text must match it exactly, whitespace included, once. A change to agents or soul waits for the user's OK.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "enum": ["agents", "soul", "user", "environment", "memory"] },
-                    "old_text": { "type": "string", "description": "The text to replace, as it is in the note." },
+                    "name": name,
+                    "old_text": { "type": "string", "description": "The text to replace, as it is now." },
                     "new_text": { "type": "string", "description": "The text to put in its place." }
                 },
                 "required": ["name", "old_text", "new_text"],
@@ -2114,7 +2126,7 @@ impl Tool {
                 let args: WikiArguments = serde_json::from_str(arguments).map_err(invalid)?;
                 Ok(Tool::Wiki(args.check(name)?))
             }
-            "notes_read" | "notes_write" | "notes_edit" => {
+            "notes_read" | "notes_find" | "notes_write" | "notes_edit" => {
                 Ok(Tool::Notes(NotesCall::parse(name, arguments)?))
             }
             "wake_after" => {
@@ -2572,6 +2584,7 @@ mod tests {
                 "wiki_edit",
                 "wiki_delete",
                 "notes_read",
+                "notes_find",
                 "notes_write",
                 "notes_edit",
                 "files_list",
@@ -3012,6 +3025,7 @@ mod tests {
                 ("wiki_edit".to_owned(), Policy::Allow),
                 ("wiki_delete".to_owned(), Policy::Allow),
                 ("notes_read".to_owned(), Policy::Allow),
+                ("notes_find".to_owned(), Policy::Allow),
                 ("notes_write".to_owned(), Policy::Allow),
                 ("notes_edit".to_owned(), Policy::Allow),
                 ("files_list".to_owned(), Policy::Allow),
@@ -3134,6 +3148,7 @@ mod tests {
             "wiki_write" => r#"{"path":"index","content":""}"#,
             "wiki_edit" => r#"{"path":"index","old_text":"x","new_text":"y"}"#,
             "notes_read" => r#"{"name":"memory"}"#,
+            "notes_find" => r#"{"query":"x"}"#,
             "notes_write" => r#"{"name":"memory","text":""}"#,
             "notes_edit" => r#"{"name":"memory","old_text":"x","new_text":"y"}"#,
             "history_read" => r#"{"from":1}"#,

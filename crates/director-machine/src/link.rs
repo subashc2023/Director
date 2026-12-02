@@ -856,6 +856,8 @@ fn describe(op: &Op) -> String {
         Op::EndSessions { .. } => "ended a chat's sessions".to_owned(),
         Op::Terminal { .. } => "typed into a terminal".to_owned(),
         Op::Update { .. } => "updated".to_owned(),
+        Op::Transcripts => "listed transcripts".to_owned(),
+        Op::ReadTranscript { .. } => "read a transcript".to_owned(),
     }
 }
 

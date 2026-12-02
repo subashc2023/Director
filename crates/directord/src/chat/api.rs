@@ -6,6 +6,7 @@
 //! see a method call.
 
 pub(super) mod export;
+pub(super) mod memory;
 pub(super) mod messages;
 pub(super) mod prompt_view;
 pub(super) mod routes;

@@ -1,59 +1,29 @@
-import { Link, useNavigate } from "react-router";
+import { Link, Navigate, useNavigate } from "react-router";
 import { PageEditor } from "../page-editor";
-import { openLeft, usePrefs } from "../prefs";
 import { useCatalogs } from "../shell-state";
-import { useWikiPlace, wikiGraphHref, wikiHref } from "../wiki-list";
+import { useWikiPlace, WikiTeamSelect, wikiGraphHref, wikiHref } from "../wiki-list";
 
 /**
  * The team wiki (`/api/teams/:id/wiki`), `?team=<id>` or the personal team, and `&page=<path>`:
  * one page rendered as markdown (`Markdown`, never as HTML) with an editor, and that page's
  * history, an agent's change linking to its chat. A past revision shows as written, for comparing.
- * The pages are listed in the left sidebar (`WikiList`).
+ * The pages are listed in the left sidebar (`WikiList`). With no page, the wiki opens on its graph.
  */
 export const handle = { title: "Wiki" };
 
 export default function Wiki() {
-  const { teams } = useCatalogs();
-  const { leftOpen } = usePrefs();
-  const navigate = useNavigate();
   const { team, page } = useWikiPlace();
-  const usable = teams.status === "ready" ? teams.data : [];
   if (team === null) return <p className="muted">Loading…</p>;
+  if (page === null) return <Navigate replace to={wikiGraphHref(team)} />;
   return (
     <div className="wide">
       <div className="row wiki-head">
-        {usable.length > 1 && (
-          <label className="team-select">
-            Team
-            <select value={team} onChange={(event) => void navigate(wikiHref(Number(event.target.value), null))}>
-              {usable.map((choice) => (
-                <option key={choice.id} value={choice.id}>
-                  {choice.label}
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
+        <WikiTeamSelect team={team} />
         <Link className="button" to={wikiGraphHref(team)}>
           Graph
         </Link>
       </div>
-      {page === null ? (
-        <p className="muted">
-          {leftOpen ? (
-            "Pick a page, or make one."
-          ) : (
-            <>
-              <button type="button" className="link" onClick={openLeft}>
-                Show the pages
-              </button>{" "}
-              to pick one or make one.
-            </>
-          )}
-        </p>
-      ) : (
-        <PageView key={`${team}:${page}`} team={team} path={page} />
-      )}
+      <PageView key={`${team}:${page}`} team={team} path={page} />
     </div>
   );
 }
