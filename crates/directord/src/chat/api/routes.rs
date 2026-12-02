@@ -77,6 +77,7 @@ pub fn routes() -> Router<Arc<Chat>> {
         .route("/tools", get(list_tools))
         .route("/agents", get(agents_page))
         .route("/prompt", get(prompt_view))
+        .merge(super::memory::routes())
         .merge(super::schedules::routes())
 }
 

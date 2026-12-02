@@ -18,6 +18,7 @@ use crate::auth::UserId;
 use crate::compaction::{self, Compactor, ContextLimits};
 use crate::db::Db;
 use crate::http::ApiError;
+use crate::memory;
 use crate::money::{UsdNanos, money_from_nanos};
 use crate::sessions;
 use crate::tools::{self, Policy, ToolSettings};
@@ -206,7 +207,8 @@ pub struct DirectorUpdate {
     /// Applies from each chat's next compaction.
     #[ts(optional)]
     pub compaction: Option<Compactor>,
-    /// Off: no chat is read for memory from now on; the pages stay.
+    /// Off: no chat is read for memory from now on; the pages stay. Back on, what was said
+    /// meanwhile is never read (`memory::skip_to_now`).
     #[ts(optional)]
     pub memory: Option<bool>,
 }
@@ -297,6 +299,9 @@ async fn update(
                 "INSERT INTO director_settings (user_id) VALUES (?1) ON CONFLICT DO NOTHING",
                 [user.0],
             )?;
+            if memory == Some(true) && !memory_on(&tx, user)? {
+                memory::skip_to_now(&tx, user)?;
+            }
             tx.execute(
                 "UPDATE director_settings
                  SET allowance_nanos = COALESCE(?2, allowance_nanos),
@@ -758,5 +763,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stored, (false, true));
+
+        // Back on, what Ada said meanwhile is never read; on already, nothing moves.
+        let said = |text: &'static str| {
+            db.call(move |conn| {
+                let team = crate::teams::personal(conn, ada)?.unwrap().id;
+                conn.execute(
+                    "INSERT INTO chat_sessions (id, user_id, team_id, title, model, role,
+                                                budget_nanos)
+                     VALUES (9, ?1, ?2, 'c', 'a/b', 'foreman', 10) ON CONFLICT DO NOTHING",
+                    rusqlite::params![ada.0, team],
+                )?;
+                conn.execute(
+                    "INSERT INTO chat_entries (session_id, kind, text) VALUES (9, 'user', ?1)",
+                    [text],
+                )?;
+                conn.query_row(
+                    "SELECT head_id, (SELECT through_id FROM memory_runs WHERE session_id = 9)
+                     FROM chat_sessions WHERE id = 9",
+                    [],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?)),
+                )
+            })
+        };
+        let (head, through) = said("A secret.").await.unwrap();
+        assert_eq!(through, None);
+        send(&app, Method::PATCH, Some(json!({ "memory": true }))).await;
+        let (_, through) = said("Back on.").await.unwrap();
+        assert_eq!(through, Some(head));
+        send(&app, Method::PATCH, Some(json!({ "memory": true }))).await;
+        let (_, through) = said("Still on.").await.unwrap();
+        assert_eq!(through, Some(head));
     }
 }

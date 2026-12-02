@@ -113,6 +113,11 @@ struct Run {
 }
 
 impl Chat {
+    /// Wakes the memory worker to look for a chat that is due now: Remember past chats.
+    pub(in crate::chat) fn memory_due(&self) {
+        self.memory_wake.notify_one();
+    }
+
     /// Remembers chats as they go quiet, from startup until the server has shut down.
     pub async fn run_memory(self: Arc<Self>) {
         let mut closed = self.closed.subscribe();
@@ -588,8 +593,10 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use axum::http::{Method, StatusCode};
+
     use crate::chat::test_support::{
-        Harness, SESSION, gated, make_foreman, priced_harness, prices_of, text_reply,
+        Harness, SESSION, app, call, gated, make_foreman, priced_harness, prices_of, text_reply,
     };
 
     /// No waiting: a chat is due as soon as it has something new.
@@ -791,6 +798,45 @@ mod tests {
         assert_eq!(remember(&h).await, Step::Stored);
         assert_eq!(after(&h, "x").run.0, Some(head(&h)));
         assert_eq!(fast_calls(&h).len(), 1);
+    }
+
+    /// Settings shows the fast tier memory runs on, or why it can't; Remember past chats lets
+    /// the older chats be read, and wakes the worker.
+    #[tokio::test]
+    async fn settings_show_the_fast_tier_and_remember_past_chats() {
+        let h = chatted(vec![text_reply("Noted.")]).await;
+        let app = app(&h);
+        let (status, body) = call(&app, Method::GET, "/memory", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            (&body["on"], &body["model"], &body["problem"], &body["past"]),
+            (&json!(true), &json!("vendor/fast"), &Value::Null, &json!(0))
+        );
+        let user = h.user;
+        h.db.call_now(move |conn| {
+            conn.execute(
+                "INSERT INTO director_settings (user_id, memory_from)
+                 VALUES (?1, '2100-01-01T00:00:00.000Z')
+                 ON CONFLICT (user_id) DO UPDATE SET memory_from = excluded.memory_from",
+                [user.0],
+            )
+            .map(drop)
+        })
+        .unwrap();
+        let (_, body) = call(&app, Method::GET, "/memory", None).await;
+        assert_eq!(body["past"], 1, "older than memory");
+        let (status, body) = call(&app, Method::POST, "/memory/past", None).await;
+        assert_eq!((status, &body["past"]), (StatusCode::OK, &json!(0)));
+        let woken = tokio::time::timeout(Duration::from_secs(5), h.chat.memory_wake.notified());
+        assert!(woken.await.is_ok(), "the worker is woken");
+
+        h.db.call_now(|conn| conn.execute("DELETE FROM model_tiers", []).map(drop))
+            .unwrap();
+        let (_, body) = call(&app, Method::GET, "/memory", None).await;
+        assert_eq!(
+            (&body["model"], &body["problem"]),
+            (&Value::Null, &json!("no fast tier is set"))
+        );
     }
 
     #[tokio::test]

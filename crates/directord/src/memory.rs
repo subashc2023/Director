@@ -9,8 +9,11 @@ pub mod transcript;
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use ts_rs::TS;
 
 use crate::auth::UserId;
+use crate::money::UsdNanos;
 use distil::PREFIX;
 
 /// How long a chat is quiet before it's remembered: what it decided is often settled at its end.
@@ -37,29 +40,26 @@ pub struct Due {
 pub fn next_due(conn: &Connection, quiet: Duration, skip: &[i64]) -> rusqlite::Result<Option<Due>> {
     let skip = serde_json::to_string(skip).expect("ids serialize");
     conn.query_row(
-        "SELECT s.id, s.user_id, m.through_id
-         FROM chat_sessions s
-         JOIN chat_entries h ON h.id = s.head_id
-         LEFT JOIN memory_runs m ON m.session_id = s.id
-         LEFT JOIN director_settings d ON d.user_id = s.user_id
-         WHERE s.parent_id IS NULL AND s.role IS NOT NULL AND s.user_id IS NOT NULL
-           AND s.user_id NOT IN (SELECT value FROM json_each(?2))
-           AND s.turn IS NULL
-           AND NOT EXISTS (SELECT 1 FROM chat_queue q WHERE q.session_id = s.id)
-           AND COALESCE(d.memory, 1) = 1
-           AND (SELECT count(*) FROM json_each(s.hidden_toolsets)
-                WHERE value IN ('history', 'notes', 'wiki')) < 3
-           AND s.head_id > COALESCE(m.through_id, 0)
-           AND (s.archived_at IS NOT NULL
-                OR h.created_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1))
-           AND (m.session_id IS NULL
-                OR m.retry_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                OR (m.retry_at IS NULL AND (m.error IS NULL OR h.created_at > m.updated_at)))
-           AND (d.memory_from IS NULL
-                OR EXISTS (SELECT 1 FROM chat_entries u
-                           WHERE u.session_id = s.id AND u.kind = 'user'
-                             AND u.from_session_id IS NULL AND u.created_at >= d.memory_from))
-         ORDER BY h.created_at DESC, s.id DESC LIMIT 1",
+        &format!(
+            "SELECT s.id, s.user_id, m.through_id
+             FROM chat_sessions s
+             JOIN chat_entries h ON h.id = s.head_id
+             LEFT JOIN memory_runs m ON m.session_id = s.id
+             LEFT JOIN director_settings d ON d.user_id = s.user_id
+             WHERE {REMEMBERED} AND s.user_id IS NOT NULL
+               AND s.user_id NOT IN (SELECT value FROM json_each(?2))
+               AND s.turn IS NULL
+               AND NOT EXISTS (SELECT 1 FROM chat_queue q WHERE q.session_id = s.id)
+               AND COALESCE(d.memory, 1) = 1
+               AND s.head_id > COALESCE(m.through_id, 0)
+               AND (s.archived_at IS NOT NULL
+                    OR h.created_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1))
+               AND (m.session_id IS NULL
+                    OR m.retry_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    OR (m.retry_at IS NULL AND (m.error IS NULL OR h.created_at > m.updated_at)))
+               AND NOT ({PAST})
+             ORDER BY h.created_at DESC, s.id DESC LIMIT 1"
+        ),
         params![format!("-{} seconds", quiet.as_secs()), skip],
         |row| {
             Ok(Due {
@@ -137,6 +137,115 @@ pub fn pages(conn: &Connection, team: i64) -> rusqlite::Result<Vec<(String, Stri
     )?
     .query_map(params![team, PREFIX], |row| Ok((row.get(0)?, row.get(1)?)))?
     .collect()
+}
+
+/// A chat nobody hired that isn't a No memory chat, as SQL on `chat_sessions s`: what memory
+/// reads.
+const REMEMBERED: &str = "s.parent_id IS NULL AND s.role IS NOT NULL
+     AND (SELECT count(*) FROM json_each(s.hidden_toolsets)
+          WHERE value IN ('history', 'notes', 'wiki')) < 3";
+
+/// Whether chat `s` waits for Remember past chats, as SQL with `d` its account's settings: memory
+/// came after it, and the user hasn't written in it since.
+const PAST: &str = "d.memory_from IS NOT NULL
+     AND NOT EXISTS (SELECT 1 FROM chat_entries u
+                     WHERE u.session_id = s.id AND u.kind = 'user'
+                       AND u.from_session_id IS NULL AND u.created_at >= d.memory_from)";
+
+/// Memory as Settings shows it for one account.
+#[derive(Debug, PartialEq, Serialize, TS)]
+#[ts(export)]
+pub struct MemoryStatus {
+    /// Whether its chats are read (`director::memory_on`).
+    pub on: bool,
+    /// Its personal team, whose wiki holds the pages.
+    pub team: i64,
+    /// The fast tier's model, which memory runs on; `null` when it can't run, and `problem` says
+    /// why.
+    pub model: Option<String>,
+    pub problem: Option<String>,
+    /// How many memory pages it keeps, of at most `max_pages`.
+    pub pages: u32,
+    pub max_pages: u32,
+    /// Chats from before memory that wait for Remember past chats.
+    pub past: u32,
+    /// What memory's calls cost this month (UTC).
+    pub month_cost: UsdNanos,
+    /// Why the newest run failed or waits, if it did.
+    pub error: Option<String>,
+}
+
+/// `user`'s memory as the database has it, their personal team `team` holding the pages; the
+/// fast tier's part (`model`, `problem`) is left for the caller.
+pub fn status(conn: &Connection, user: UserId, team: i64) -> rusqlite::Result<MemoryStatus> {
+    let past: u32 = conn.query_row(
+        &format!(
+            "SELECT count(*) FROM chat_sessions s
+             JOIN director_settings d ON d.user_id = s.user_id
+             LEFT JOIN memory_runs m ON m.session_id = s.id
+             WHERE s.user_id = ?1 AND s.head_id IS NOT NULL AND m.through_id IS NULL
+               AND {REMEMBERED} AND {PAST}"
+        ),
+        [user.0],
+        |row| row.get(0),
+    )?;
+    let cost: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(t.cost_nanos), 0) FROM tool_spend t
+         JOIN chat_sessions s ON s.id = t.session_id
+         WHERE s.user_id = ?1 AND t.call_id LIKE 'memory-%'
+           AND t.created_at >= strftime('%Y-%m-01T00:00:00Z', 'now')",
+        [user.0],
+        |row| row.get(0),
+    )?;
+    let error = conn
+        .query_row(
+            "SELECT m.error FROM memory_runs m JOIN chat_sessions s ON s.id = m.session_id
+             WHERE s.user_id = ?1 ORDER BY m.updated_at DESC, m.session_id DESC LIMIT 1",
+            [user.0],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(MemoryStatus {
+        on: crate::director::memory_on(conn, user)?,
+        team,
+        model: None,
+        problem: None,
+        pages: u32::try_from(pages(conn, team)?.len()).unwrap_or(u32::MAX),
+        max_pages: MAX_PAGES as u32,
+        past,
+        month_cost: UsdNanos::from_nanos(cost).unwrap_or(UsdNanos::ZERO),
+        error,
+    })
+}
+
+/// Lets `user`'s chats from before memory be read (Remember past chats).
+pub fn remember_past(conn: &Connection, user: UserId) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE director_settings SET memory_from = NULL WHERE user_id = ?1",
+        [user.0],
+    )?;
+    Ok(())
+}
+
+/// Moves each of `user`'s chats read for memory past what it holds now, as memory comes back on,
+/// so nothing said while it was off is read. Chats that wait for Remember past chats keep
+/// waiting, whole.
+pub fn skip_to_now(conn: &Connection, user: UserId) -> rusqlite::Result<()> {
+    conn.execute(
+        &format!(
+            "INSERT INTO memory_runs (session_id, through_id, updated_at)
+             SELECT s.id, s.head_id, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             FROM chat_sessions s LEFT JOIN director_settings d ON d.user_id = s.user_id
+             WHERE s.user_id = ?1 AND s.head_id IS NOT NULL AND {REMEMBERED}
+               AND NOT ({PAST})
+             ON CONFLICT (session_id) DO UPDATE
+             SET through_id = excluded.through_id, attempts = 0, error = NULL, retry_at = NULL,
+                 updated_at = excluded.updated_at"
+        ),
+        [user.0],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -249,6 +358,97 @@ mod tests {
                  VALUES (2, 'user', 'Brief.', '2026-11-05T10:00:00.000Z');",
             )?;
             assert_eq!(due(conn, QUIET), Some(1), "never the hire");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn the_status_counts_pages_past_chats_this_months_cost_and_the_newest_problem() {
+        let db = Db::open_in_memory().unwrap();
+        db.call_now(|conn| {
+            account(conn);
+            conn.execute(
+                "INSERT INTO director_settings (user_id, memory_from)
+                 VALUES (1, '2026-11-15T00:00:00.000Z')",
+                [],
+            )?;
+            chat(conn, 1, "2026-11-01", true);
+            chat(conn, 2, "2026-11-02", true);
+            chat(conn, 3, "2026-11-20", true);
+            conn.execute_batch(
+                "INSERT INTO wiki_pages (team_id, path, text, revision, updated_at) VALUES
+                   (1, 'notes/memory/a', '# A', 1, '2026-11-02'),
+                   (1, 'notes/user', 'U', 1, '2026-11-02');
+                 INSERT INTO tool_spend (session_id, call_id, provider, calls, cost_nanos)
+                 VALUES (3, 'memory-3', 'openrouter', 2, 1500), (3, 'call_1', 'openrouter', 1, 9000);
+                 INSERT INTO tool_spend (session_id, call_id, provider, calls, cost_nanos, created_at)
+                 VALUES (3, 'memory-2', 'openrouter', 1, 700, '2020-01-01T00:00:00.000Z');",
+            )?;
+            let refused = Outcome::Failed {
+                error: "the model refused".into(),
+                retry_in: Duration::from_secs(600),
+            };
+            store(conn, 3, &refused)?;
+            assert_eq!(
+                status(conn, UserId(1), 1)?,
+                MemoryStatus {
+                    on: true,
+                    team: 1,
+                    model: None,
+                    problem: None,
+                    pages: 1,
+                    max_pages: MAX_PAGES as u32,
+                    past: 2,
+                    month_cost: UsdNanos::from_nanos(1500).unwrap(),
+                    error: Some("the model refused".into()),
+                }
+            );
+            conn.execute(
+                "UPDATE memory_runs SET updated_at = '2000-01-01T00:00:00.000Z'",
+                [],
+            )?;
+            store(conn, 1, &Outcome::Done { head: 1 })?;
+            let now = status(conn, UserId(1), 1)?;
+            assert_eq!((now.past, now.error), (1, None), "the newest run went well");
+            remember_past(conn, UserId(1))?;
+            assert_eq!(status(conn, UserId(1), 1)?.past, 0);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn memory_back_on_skips_what_was_said_while_off_but_past_chats_still_wait() {
+        let db = Db::open_in_memory().unwrap();
+        db.call_now(|conn| {
+            account(conn);
+            conn.execute(
+                "INSERT INTO director_settings (user_id, memory_from)
+                 VALUES (1, '2026-11-15T00:00:00.000Z')",
+                [],
+            )?;
+            chat(conn, 1, "2026-11-01", true);
+            chat(conn, 2, "2026-11-20", true);
+            chat(conn, 3, "2026-11-21", true);
+            store(conn, 3, &Outcome::Done { head: 3 })?;
+            conn.execute(
+                "INSERT INTO chat_entries (session_id, kind, text, parent_id, created_at)
+                 VALUES (3, 'user', 'Said while off.', 3, '2026-11-22T00:00:00.000Z')",
+                [],
+            )?;
+            skip_to_now(conn, UserId(1))?;
+            let through: Vec<(i64, Option<i64>)> = conn
+                .prepare(
+                    "SELECT s.id, m.through_id FROM chat_sessions s
+                     LEFT JOIN memory_runs m ON m.session_id = s.id ORDER BY s.id",
+                )?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert_eq!(through, [(1, None), (2, Some(2)), (3, Some(4))]);
+            assert_eq!(due(conn, Duration::ZERO), None);
+            remember_past(conn, UserId(1))?;
+            assert_eq!(due(conn, Duration::ZERO), Some(1), "read whole when asked");
             Ok(())
         })
         .unwrap();
