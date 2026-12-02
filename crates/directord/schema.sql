@@ -1,6 +1,6 @@
 -- The schema a new database has. `cargo test` writes this file
 -- (db.rs, `schema_sql_is_what_a_new_database_has`); don't edit it.
--- user_version 73
+-- user_version 74
 
 CREATE TABLE projects (
         id         INTEGER PRIMARY KEY,
@@ -601,7 +601,8 @@ CREATE TABLE "chat_sessions" (
             CHECK (autopilot IN (0, 1) AND (autopilot = 0 OR parent_id IS NULL))
     , tasks TEXT
         CHECK (tasks IS NULL OR (json_valid(tasks) AND json_type(tasks) = 'array')), notified TEXT, schedule_id INTEGER
-        REFERENCES schedules(id) ON DELETE SET NULL) STRICT;
+        REFERENCES schedules(id) ON DELETE SET NULL, shared_at TEXT
+         CHECK (shared_at IS NULL OR parent_id IS NULL)) STRICT;
 
 CREATE INDEX chat_sessions_by_awaiting ON chat_sessions (awaiting_with)
         WHERE awaiting_with IS NOT NULL;
@@ -848,3 +849,11 @@ CREATE TABLE memory_transcripts (
         updated_at TEXT NOT NULL,
         PRIMARY KEY (machine_id, path)
     ) STRICT, WITHOUT ROWID;
+
+CREATE INDEX chat_sessions_shared ON chat_sessions (team_id) WHERE shared_at IS NOT NULL;
+
+CREATE TRIGGER chat_sessions_unshare AFTER UPDATE OF team_id ON chat_sessions
+         WHEN NEW.shared_at IS NOT NULL AND NEW.team_id IS NOT OLD.team_id
+     BEGIN
+         UPDATE chat_sessions SET shared_at = NULL WHERE id = NEW.id;
+     END;
