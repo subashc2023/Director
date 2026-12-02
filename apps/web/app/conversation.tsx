@@ -23,20 +23,17 @@ import { useSessionEvents } from "./session-events";
 import { pausedNote } from "./status";
 import { lastChatModel } from "./model-picker";
 import {
-  providerReady,
   providerRuns,
   useOpenChat,
   useChatList,
   useCatalogs,
-  usePage,
   type ChatView,
   type ConfigPatch,
   type ToolPolicies,
 } from "./shell-state";
-import { firstRunSteps, type FirstRunStep } from "./first-run";
+import { OnboardingBanner } from "./onboarding-banner";
 import { PasskeyNotes } from "./passkey-notes";
 import { PhoneNudge } from "./phone-nudge";
-import type { SettingsTab } from "./settings-dialog";
 import { HARNESS_LABELS, harnessOf } from "./harnesses";
 import type { Approval, Rerun } from "./entry-view";
 import type { MessageActions, UserEntry } from "./message-actions";
@@ -729,13 +726,13 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
       />
     );
 
-  // A draft has no transcript yet: the composer floats in the middle of the page, with the first
-  // run's checklist under it. Its Memory switch is in the bottom-right corner (RightBottomCorner).
+  // A draft has no transcript yet: the composer floats in the middle of the page, with what's left
+  // to set up over it. Its Memory switch is in the bottom-right corner (RightBottomCorner).
   if (session === null) {
     return (
       <div className="chat chat-draft">
+        <OnboardingBanner view={view} />
         {composer}
-        <FirstRun />
         <PasskeyNotes />
         <PhoneNudge />
       </div>
@@ -776,36 +773,6 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
       </div>
       {composer}
     </div>
-  );
-}
-
-const FIRST_RUN: Record<FirstRunStep, { label: string; tab: SettingsTab }> = {
-  key: { label: "Add a key", tab: "providers" },
-  machine: { label: "Add a machine (optional)", tab: "machines" },
-};
-
-/** Under an empty draft, while the account has no chats: what's left to set up, each opening its Settings tab. */
-function FirstRun() {
-  const { sessions } = useChatList();
-  const { providers, machines } = useCatalogs();
-  const { setSettings } = usePage();
-  if (sessions.status !== "ready" || providers.status !== "ready" || machines.status !== "ready") return null;
-  const steps = firstRunSteps({
-    chats: sessions.data.length,
-    providerReady: providers.data.some(providerReady),
-    machines: machines.data.machines.length,
-  });
-  if (steps.length === 0) return null;
-  return (
-    <ul className="first-run" aria-label="Set up">
-      {steps.map((step) => (
-        <li key={step}>
-          <button type="button" className="link" onClick={() => setSettings(FIRST_RUN[step].tab)}>
-            {FIRST_RUN[step].label}
-          </button>
-        </li>
-      ))}
-    </ul>
   );
 }
 

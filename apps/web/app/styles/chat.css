@@ -934,7 +934,52 @@ a.file-chip:hover {
   overflow: auto;
 }
 
-/* Under an empty draft, while the account has no chats: what's left to set up (first-run.ts). */
+/* Over an empty draft: what's missing to start, or worth adding (onboarding-banner.tsx). */
+.onboarding {
+  display: flex;
+  align-items: center;
+  gap: var(--space-6) var(--space-7);
+  width: min(var(--chat-width), 100%);
+  margin: 0 0 var(--space-7);
+  padding: var(--space-6) var(--space-7);
+  background: var(--accent-tint);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+}
+
+.onboarding-icon {
+  flex: none;
+  color: var(--accent);
+}
+
+.onboarding-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.onboarding-actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4) var(--space-6);
+}
+
+/* On a phone the actions go on a line of their own, under the words. */
+@media (max-width: 560px) {
+  .onboarding {
+    flex-wrap: wrap;
+  }
+
+  .onboarding-actions {
+    width: 100%;
+  }
+}
+
+/* Under an empty draft: a line of notes and links (passkey-notes.tsx, phone-nudge.tsx). */
 .first-run {
   display: flex;
   flex-wrap: wrap;

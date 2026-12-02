@@ -43,6 +43,12 @@ tests in `apps/web/test`.
   Markdown file, its messages and replies without tool calls, results or thinking
   (`continue-chat.ts`).
 
+- **A new chat's banner,** over the empty draft, says what's left to set up, one thing at a time
+  (`onboarding.ts`, `onboarding-banner.tsx`). No models yet, while nothing can run a model for the
+  draft's team (no ready key, no machine serving models): Add a key (or ask an owner or admin, for
+  a member) and Add a machine. Then, while the account has no machine, Bring your own machines,
+  with Not now kept on that device.
+
 - **Its model** to start with, until one is picked, is the one on the chat you started and used
   last (a hire's or a schedule's run doesn't count), with its level and limit, while its provider
   can still run for the draft's team; else the daemon's default, `DIRECTOR_MODEL`
