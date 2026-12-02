@@ -3,6 +3,7 @@
 Status: approved 2026-12-01 ("Yes, build it"), as written: `d3-force` for the graph and `[[path]]`
 the only link syntax. The user asked for it ("Yes, plan it") after choosing the wiki as a knowledge
 graph with fuzzy queries, ahead of memory from past chats and without importing Wikipedia.
+Done 2026-12-02: merged as #51 and deployed as director-0.1.0-a54dd0a8f0 (schema 71).
 
 ## The problem
 
