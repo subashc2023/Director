@@ -115,6 +115,14 @@ export function teamRootOf(sessions: readonly Session[], id: number): Session | 
   return root !== undefined && sessions.some((session) => session.parent_id === root.id) ? root : undefined;
 }
 
+/**
+ * Where the chat list opens chat `id`: from the team view (`onTeam`), its team view while its tree
+ * has a hire, so moving between chats keeps the view; else its chat.
+ */
+export function chatPath(sessions: readonly Session[], id: number, onTeam: boolean): string {
+  return onTeam && teamRootOf(sessions, id) !== undefined ? `/team/${id}` : `/chat/${id}`;
+}
+
 /** The account's sessions as the sidebar groups them; `machines` names `Session.machine_id`. */
 export function chatGroups(
   sessions: readonly Session[],
