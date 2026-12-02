@@ -2452,7 +2452,8 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
-            // Then where to file papercuts, then its notes, empty so far, and how to keep them.
+            // Then where to file papercuts, then its notes, empty so far, and how to keep them,
+            // then its memory pages, none yet.
             assert!(
                 frozen.system.starts_with(&format!(
                     "{}\n\n{}\n\n{}\n\nYour notes, which every chat with you is told at its start.",
@@ -2466,7 +2467,12 @@ mod tests {
             assert!(
                 frozen
                     .system
-                    .contains("They're empty so far.\n\nThis chat:"),
+                    .contains("They're empty so far.\n\nMemory pages, kept for you"),
+                "{}",
+                frozen.system
+            );
+            assert!(
+                frozen.system.contains("There are none yet.\n\nThis chat:"),
                 "{}",
                 frozen.system
             );

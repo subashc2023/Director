@@ -18,6 +18,8 @@ A page is at most 6,000 characters, and an account keeps at most 200 of them. A 
 
 ## Using them
 
+After the notes, a chat that keeps them is told the list of memory pages: each one's topic and first line, the most recently changed first, up to 4,000 characters. As with the notes, a change reaches you at your chat's next checkpoint ([[director/compaction-and-recall]]).
+
 - **notes_read**, named `memory/<topic>`, reads a page.
 - **notes_find** ranks the notes and memory pages about some words, as wiki_find ranks the wiki's.
 - **notes_write and notes_edit** change one, without asking anyone first.

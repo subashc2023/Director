@@ -4,6 +4,7 @@ import type { HiredAs } from "./HiredAs";
 import type { InstructionFile } from "./InstructionFile";
 import type { MachinesRef } from "./MachinesRef";
 import type { ManagerNotes } from "./ManagerNotes";
+import type { MemoryRef } from "./MemoryRef";
 import type { NoteRef } from "./NoteRef";
 import type { Skill } from "./Skill";
 import type { TypeRef } from "./TypeRef";
@@ -51,6 +52,11 @@ notes: Array<NoteRef>,
  * account without any, and on entries from before they were told.
  */
 machines: MachinesRef | null, 
+/**
+ * The account's memory pages as a chat that keeps the notes was told them (`memory_block`);
+ * `null` for any other chat, and on entries from before memory.
+ */
+memory_pages: MemoryRef | null, 
 /**
  * A manager's notes as it was told them (`ChatContext::set_manager_notes`); `null` for any
  * other chat, and on entries from before managers were told them.
