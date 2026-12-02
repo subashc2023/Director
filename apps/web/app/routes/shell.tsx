@@ -143,7 +143,7 @@ function Grid({
   const onTeam = pathname.startsWith("/team/");
   // The schedule form shows its pickers by being the open draft, but isn't a new chat.
   const onAgents = pathname.startsWith("/agents");
-  // The right bar is the open chat's, so a page without one has none.
+  // The right bar is the open chat's, so a page without one, and the team view, have none.
   const chatOpen = useChatView() !== null;
   const hasTeam =
     sessions.status === "ready" && view?.session != null && teamRootOf(sessions.data, view.session.id) !== undefined;
