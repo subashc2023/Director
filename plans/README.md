@@ -24,6 +24,7 @@ deploy is a tag and a GitHub release (docs/hosting.md), not a commit to the plan
 | [append-only-requests](append-only-requests.md) | done | architecture/context.md (the system entry); architecture/providers.md (prompt caching, thinking) |
 | [autopilot](autopilot.md) | done; deployed as director-0.1.0-97df016dff | architecture/sentinel.md (Autopilot) |
 | [chat-attachments](chat-attachments.md) | done; deployed as director-0.1.0-7386cdb7fd | architecture/chat.md (files); architecture/providers.md (files in a call); architecture/security.md (what the server serves); architecture/web-app.md (a chat); README; hosting (backups) |
+| [chat-sharing](chat-sharing.md) | active | To come: architecture/chat.md (sessions); architecture/accounts.md (teams); architecture/security.md; architecture/web-app.md |
 | [chat-split](chat-split.md) | done; deployed as director-0.1.0-f57a9146b1 | the map (the code); `chat.rs`'s first comment and its shape test |
 | [cheap-compaction](cheap-compaction.md) | done; deployed as director-0.1.0-be1a138f13 | architecture/context.md (compaction) |
 | [ci-releases](ci-releases.md) | done; deployed as director-0.1.0-021b1c3950. Three checks wait: reusing machine builds, a Mac's download, release-linux.ps1 on the Windows PC | hosting (On a Linux server); machines (Getting the program) |
