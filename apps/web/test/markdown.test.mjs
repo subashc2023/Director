@@ -2,7 +2,7 @@
 // markdown: every construct, unsafe links and raw HTML kept as text, and random input.
 import assert from "node:assert/strict";
 import { test } from "vitest";
-import { parseMarkdown, safeUrl, sameBlock } from "../app/markdown.ts";
+import { parseMarkdown, safeUrl, sameBlock, wikiPath } from "../app/markdown.ts";
 
 const text = (value) => ({ kind: "text", text: value });
 const paragraph = (...children) => ({ kind: "paragraph", children });
@@ -328,3 +328,72 @@ const tests = {
 };
 
 for (const [name, run] of Object.entries(tests)) test(name, run);
+
+/** The wiki links `text` holds, as the wiki's page view parses it: their paths, sorted, once each. */
+function wikiTargets(text) {
+  const paths = new Set();
+  const inline = (node) => {
+    if (node.kind === "wikilink") paths.add(node.path);
+    if ("children" in node) node.children.forEach(inline);
+  };
+  const block = (node) => {
+    if (node.kind === "quote") node.children.forEach(block);
+    else if (node.kind === "list") for (const entry of node.items) entry.children.forEach(block);
+    else if (node.kind === "table") [node.header, ...node.rows].flat(2).forEach(inline);
+    else if ("children" in node) node.children.forEach(inline);
+  };
+  parseMarkdown(text, { wikiLinks: true }).forEach(block);
+  return [...paths].sort();
+}
+
+// The cases the server's link parser has too (crates/directord/src/wiki/links.rs).
+test("a wiki link is a path in double brackets outside code", () => {
+  const text = [
+    "See [[how/release]] and [[ops/keys|the keys]], twice: [[how/release]].",
+    "Not `[[in/code]]`, nor ``a ` [[in/double]]``, nor [[Bad Path]] or [[]].",
+    "[[a|b|c]], [[ spaced/path ]] and [[x/y]]trailing; ```inline [[in/span]]```",
+    "```rust",
+    "[[in/fence]]",
+    "```",
+    "~~~~",
+    "[[in/tilde]]",
+    "~~~",
+    "~~~~",
+    "`unclosed [[after/tick]]",
+    "```x``` [[after/span]]",
+  ].join("\n");
+  assert.deepEqual(wikiTargets(text), [
+    "a",
+    "after/span",
+    "after/tick",
+    "how/release",
+    "ops/keys",
+    "spaced/path",
+    "x/y",
+  ]);
+});
+
+test("a wiki link shows its label, or its path, and only when asked for", () => {
+  assert.deepEqual(parseMarkdown("Go to [[ops/keys|the keys]] or [[index]].", { wikiLinks: true }), [
+    paragraph(
+      text("Go to "),
+      { kind: "wikilink", path: "ops/keys", children: [text("the keys")] },
+      text(" or "),
+      { kind: "wikilink", path: "index", children: [text("index")] },
+      text("."),
+    ),
+  ]);
+  assert.deepEqual(parseMarkdown("Go to [[index]]."), [paragraph(text("Go to [[index]]."))]);
+  // Inside a link's label it stays text: a link can't hold a link.
+  assert.deepEqual(parseMarkdown("[see [[index]]](https://example.com/)", { wikiLinks: true }), [
+    paragraph(link("https://example.com/", text("see [[index]]"))),
+  ]);
+});
+
+test("a wiki path is what the server's check_path takes", () => {
+  assert.equal(wikiPath(" how/release "), "how/release");
+  assert.equal(wikiPath("a.b_c-d/0"), "a.b_c-d/0");
+  for (const bad of ["", "How", "a//b", "/a", "a/", "a/./b", "a/../b", "a b", "a".repeat(201)]) {
+    assert.equal(wikiPath(bad), null, bad);
+  }
+});

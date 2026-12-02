@@ -3,15 +3,15 @@
 Pages a team's people and agents share, kept by Director, so every chat in the team reaches them whatever machine it is on. Look in it before working something out again, and file what the team will want again: decisions and their reasons, how-tos, gotchas, and where things are.
 
 - A path is lowercase letters, digits, . _ and -, in segments joined by /, at most 200 characters, such as how/release or repos/app/build.
-- A page is at most 64,000 characters, and a team keeps at most 2,000 pages. An org's teams share one limit on what their wikis hold, history included (director/limits).
+- A page is at most 64,000 characters, and a team keeps at most 2,000 pages. An org's teams share one limit on what their wikis hold, history included ([[director/limits]]).
 - Every change is a revision that names who made it: a person, or an agent's chat. A page keeps its newest 200 revisions.
 
 ## Pages with a role
 
-- `index`: every chat offered the wiki is told it in its system prompt, at most 8,000 characters of it, and a newer revision when its system prompt is next written (director/compaction-and-recall). Keep it a short list of the pages that matter, each with a line on what it holds.
-- `agents/<name>`: the team's agent types (director/agent-types).
-- `skills/<name>`: the team's skills (director/skills).
-- `papercuts/<name>`: what got in an agent's way, for whoever fixes Director (director/papercuts).
+- `index`: every chat offered the wiki is told it in its system prompt, at most 8,000 characters of it, and a newer revision when its system prompt is next written ([[director/compaction-and-recall]]). Keep it a short list of the pages that matter, each with a line on what it holds.
+- `agents/<name>`: the team's agent types ([[director/agent-types]]).
+- `skills/<name>`: the team's skills ([[director/skills]]).
+- `papercuts/<name>`: what got in an agent's way, for whoever fixes Director ([[director/papercuts]]).
 - `director/`: this manual, built into Director. It can't be changed.
 
 A model's change to `index`, `agents/` or `skills/`, a delete included, asks the user first, whatever the tool's policy: those pages change what every agent in the team is told. People change any page freely in the app's Wiki page.

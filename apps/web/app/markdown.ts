@@ -11,12 +11,16 @@ export type SafeUrl = string & { readonly [checked]: true };
 
 export type Align = "left" | "center" | "right" | null;
 
-/** Text inside a block. A link's target is always a SafeUrl; there is no image or HTML node. */
+/**
+ * Text inside a block. A link's target is always a SafeUrl; there is no image or HTML node. A wiki
+ * link names a page of the wiki the text is in, by a path `wikiPath` checked.
+ */
 export type Inline =
   | { kind: "text"; text: string }
   | { kind: "strong" | "em" | "del"; children: Inline[] }
   | { kind: "code"; text: string }
   | { kind: "link"; href: SafeUrl; children: Inline[] }
+  | { kind: "wikilink"; path: string; children: Inline[] }
   | { kind: "break" };
 
 export type Block =
@@ -45,9 +49,80 @@ export interface ListItem {
  * - Character references show as written (`&amp;` stays `&amp;`), as in plain text; marked
  *   itself turns numeric ones (`&#65;`) into their characters.
  */
-export function parseMarkdown(text: string): Block[] {
+export function parseMarkdown(text: string, options: { wikiLinks?: boolean } = {}): Block[] {
   // A new options object each time: the lexer stores its tokenizer on the one it's given.
-  return blocks(lexer(text, { gfm: true, breaks: true }));
+  const parsed = blocks(lexer(text, { gfm: true, breaks: true }));
+  return options.wikiLinks ? parsed.map(linkBlock) : parsed;
+}
+
+/**
+ * A wiki link, as the server reads one (`wiki/links.rs`): `[[path]]`, or `[[path|label]]` to show
+ * the label. Its path holds no bracket, `|` or line break; its label no bracket or line break.
+ */
+const WIKI_LINK = /\[\[([^[\]\n|]+)(?:\|([^[\]\n]*))?\]\]/g;
+
+/** Longest path a page can have, in characters (`wiki.rs`'s `MAX_PATH_CHARS`). */
+const MAX_PATH_CHARS = 200;
+
+/**
+ * `path` trimmed, when it can name a page, as the server's `check_path` decides: lowercase
+ * letters, digits, `.`, `_` and `-`, in segments joined by `/`, none empty, `.` or `..`.
+ */
+export function wikiPath(path: string): string | null {
+  const trimmed = path.trim();
+  if (trimmed === "" || [...trimmed].length > MAX_PATH_CHARS) return null;
+  const segments = trimmed.split("/");
+  const ok = segments.every((segment) => /^[a-z0-9._-]+$/.test(segment) && segment !== "." && segment !== "..");
+  return ok ? trimmed : null;
+}
+
+/** `block` with the wiki links in its text: never in code, and never inside a link's label. */
+function linkBlock(block: Block): Block {
+  switch (block.kind) {
+    case "paragraph":
+    case "heading":
+      return { ...block, children: linkInlines(block.children) };
+    case "quote":
+      return { ...block, children: block.children.map(linkBlock) };
+    case "list":
+      return { ...block, items: block.items.map((item) => ({ ...item, children: item.children.map(linkBlock) })) };
+    case "table":
+      return {
+        ...block,
+        header: block.header.map(linkInlines),
+        rows: block.rows.map((row) => row.map(linkInlines)),
+      };
+    case "code":
+    case "rule":
+      return block;
+  }
+}
+
+function linkInlines(inlines: Inline[]): Inline[] {
+  return inlines.flatMap((inline): Inline[] => {
+    if (inline.kind === "text") return linkText(inline.text);
+    if (inline.kind === "strong" || inline.kind === "em" || inline.kind === "del") {
+      return [{ ...inline, children: linkInlines(inline.children) }];
+    }
+    // Code shows as written, and a link can't hold a link.
+    return [inline];
+  });
+}
+
+/** `text` split at its wiki links; one whose path can't name a page stays text. */
+function linkText(text: string): Inline[] {
+  const out: Inline[] = [];
+  let from = 0;
+  for (const match of text.matchAll(WIKI_LINK)) {
+    const path = wikiPath(match[1] ?? "");
+    if (path === null) continue;
+    if (match.index > from) out.push({ kind: "text", text: text.slice(from, match.index) });
+    const label = match[2] === undefined ? path : match[2];
+    out.push({ kind: "wikilink", path, children: [{ kind: "text", text: label === "" ? path : label }] });
+    from = match.index + match[0].length;
+  }
+  if (from < text.length) out.push({ kind: "text", text: text.slice(from) });
+  return out;
 }
 
 /**

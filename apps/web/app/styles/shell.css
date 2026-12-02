@@ -358,6 +358,12 @@ main > .wide {
   line-clamp: 2;
 }
 
+/* A `[[path]]` link to a page that doesn't exist yet. */
+.wiki-link.missing {
+  color: var(--fg-muted);
+  text-decoration-style: dashed;
+}
+
 .wiki-snippet mark {
   color: var(--fg);
   background: var(--accent-tint);

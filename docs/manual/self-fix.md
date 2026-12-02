@@ -1,6 +1,6 @@
 # The self-fix loop
 
-Papercuts (director/papercuts) become pull requests to Director's own source. A papercut-fixer agent takes one papercut at a time: the source changes in a git worktree, made by a worker on Claude Code, a worker on a model, or the fixer itself; the fixer runs the checks, a reviewer reviews the change, and the fixer pushes a branch and opens a draft pull request. The user's merge is the go-ahead: nothing merges, deploys or updates a machine without them.
+Papercuts ([[director/papercuts]]) become pull requests to Director's own source. A papercut-fixer agent takes one papercut at a time: the source changes in a git worktree, made by a worker on Claude Code, a worker on a model, or the fixer itself; the fixer runs the checks, a reviewer reviews the change, and the fixer pushes a branch and opens a draft pull request. The user's merge is the go-ahead: nothing merges, deploys or updates a machine without them.
 
 It is for a user who keeps a clone of Director's source on one of their machines, with git, pnpm, Rust and the GitHub CLI (gh), and gh logged in to an account that can push to the repository.
 
@@ -13,9 +13,9 @@ Once, on that machine, the user picks a folder outside their own clone, such as 
 
 `pnpm install` then `pnpm check` in `fix` should pass before the first fix. On a recent desktop the first check builds everything in about 5 minutes; later ones take about 2.
 
-For workers on Claude Code, which spend no budget, the user offers it on that machine once: `director-machine harness add claude` (director/roles-and-hiring). Without it, the fixer makes the change itself, or hires a worker on a model.
+For workers on Claude Code, which spend no budget, the user offers it on that machine once: `director-machine harness add claude` ([[director/roles-and-hiring]]). Without it, the fixer makes the change itself, or hires a worker on a model.
 
-Then install the type below as the wiki page agents/papercut-fixer, with the machine's name for `<machine>`, the folder's full path for `<folder>`, and a size in GB for `<cap>`: the build folder may grow to it before a fix cleans it, and 20 is about four fresh builds. A model's write to agents/ asks the user (director/agent-types), and so will any later change to the type.
+Then install the type below as the wiki page agents/papercut-fixer, with the machine's name for `<machine>`, the folder's full path for `<folder>`, and a size in GB for `<cap>`: the build folder may grow to it before a fix cleans it, and 20 is about four fresh builds. A model's write to agents/ asks the user ([[director/agent-types]]), and so will any later change to the type.
 
 ## Running a pass
 
@@ -24,7 +24,7 @@ When the user asks you to fix the open papercuts, or one by name:
 - Their message must say that fix branches may be pushed and draft pull requests opened: the sentinel takes that from the user's own words, never from a brief. If it doesn't, ask.
 - Hire one papercut-fixer per papercut, one after another, on `<machine>` with the one folder `<folder>`, at a budget of $2 each, and tell the user what each reports.
 - If the user says who should make the change (a worker on Claude Code, a worker on a model, or the fixer itself), say so in each brief.
-- A papercut's last line says where its fix stands (director/papercuts). A fixer stops at a "Fixing" line; when agents_overview shows no papercut-fixer working any more, say so in the next fixer's brief, and it takes the fix over.
+- A papercut's last line says where its fix stands ([[director/papercuts]]). A fixer stops at a "Fixing" line; when agents_overview shows no papercut-fixer working any more, say so in the next fixer's brief, and it takes the fix over.
 
 After the user merges a pull request, or comments on it, the next pass deletes the merged papercut's page, or makes the changes the comments ask for on the same branch. Shipping a merged fix stays the user's: they deploy it, then update their machines.
 

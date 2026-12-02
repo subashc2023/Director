@@ -1,15 +1,28 @@
-import { memo, type ReactNode } from "react";
+import { createContext, memo, type ReactNode, useContext } from "react";
+import { Link } from "react-router";
 import { CopyButton } from "./copy";
 import { parseMarkdown, sameBlock, type Align, type Block, type Inline, type ListItem } from "./markdown";
+
+/** Where a wiki page's `[[path]]` links lead, and which of them lead to no page yet. */
+export interface WikiLinks {
+  href: (path: string) => string;
+  missing: ReadonlySet<string>;
+}
+
+/** The wiki links of the text being shown; null outside the wiki, where `[[path]]` is text. */
+const WikiLinksContext = createContext<WikiLinks | null>(null);
 
 /**
  * `text` rendered as markdown (`parseMarkdown`): never as HTML. Memoized on `text`, so a stored
  * reply doesn't re-parse while another streams. Links open in a new tab, with `noopener
- * noreferrer`, and show their URL on hover. Goes inside an element with the `md` class, which
- * app.css spaces the blocks in.
+ * noreferrer`, and show their URL on hover. With `wiki`, a wiki page's `[[path]]` links open its
+ * pages in place. Goes inside an element with the `md` class, which app.css spaces the blocks in.
  */
-export const Markdown = memo(function Markdown({ text }: { text: string }): ReactNode {
-  return parseMarkdown(text).map((block, index) => <TopBlock key={index} block={block} />);
+export const Markdown = memo(function Markdown({ text, wiki }: { text: string; wiki?: WikiLinks }): ReactNode {
+  const blocks = parseMarkdown(text, { wikiLinks: wiki !== undefined }).map((block, index) => (
+    <TopBlock key={index} block={block} />
+  ));
+  return wiki === undefined ? blocks : <WikiLinksContext value={wiki}>{blocks}</WikiLinksContext>;
 });
 
 /**
@@ -171,9 +184,31 @@ function renderInline(inline: Inline, key: number): ReactNode {
           {renderInlines(inline.children)}
         </a>
       );
+    case "wikilink":
+      return (
+        <WikiLink key={key} path={inline.path}>
+          {renderInlines(inline.children)}
+        </WikiLink>
+      );
     case "break":
       return <br key={key} />;
   }
+}
+
+/** A `[[path]]` link: page `path` in place, marked when there is no such page yet. */
+function WikiLink({ path, children }: { path: string; children: ReactNode }) {
+  const wiki = useContext(WikiLinksContext);
+  if (wiki === null) return children;
+  const missing = wiki.missing.has(path);
+  return (
+    <Link
+      to={wiki.href(path)}
+      className={missing ? "wiki-link missing" : "wiki-link"}
+      title={missing ? `${path}: no page yet` : path}
+    >
+      {children}
+    </Link>
+  );
 }
 
 /** A code block: its language and a Copy button on its top line, then the code, which scrolls sideways. */

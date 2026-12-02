@@ -16,7 +16,7 @@ One page a thing, at a path named for it, such as papercuts/build-needs-node-ver
 
 ## Where a fix stands
 
-The agent fixing a papercut (director/self-fix) keeps the page's last line saying where its fix stands, as one of:
+The agent fixing a papercut ([[director/self-fix]]) keeps the page's last line saying where its fix stands, as one of:
 
 - `Fixing: branch fix/<name>, since <date>`: a fixer is on it.
 - `Fix proposed: <pull request URL>`: the fix waits for the user's review.
