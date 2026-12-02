@@ -161,13 +161,21 @@ fn cut(text: &str, max: usize) -> String {
     }
 }
 
-/// `lines` joined into parts of at most `PART_TOKENS`, never parting a line.
+/// `lines` joined into parts of at most `PART_TOKENS`, never parting a line; a part that starts
+/// within a day starts with its day's line.
 fn parts(lines: &[String]) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     let mut part = String::new();
+    let mut day = "";
     for line in lines {
         if !part.is_empty() && compaction::tokens(part.len() + line.len() + 1) > PART_TOKENS {
             parts.push(std::mem::take(&mut part));
+            if !line.starts_with("## ") && !day.is_empty() {
+                part.push_str(day);
+            }
+        }
+        if line.starts_with("## ") {
+            day = line;
         }
         if !part.is_empty() {
             part.push('\n');
@@ -310,9 +318,8 @@ mod tests {
     #[test]
     fn long_messages_are_cut_and_a_long_chat_goes_in_parts() {
         let long = "x".repeat(USER_CHARS + 10);
-        let lines: Vec<String> = (0..40)
-            .map(|n| format!("User: {n} {}", "y".repeat(8_000)))
-            .collect();
+        let mut lines = vec!["## 2026-12-01".to_owned()];
+        lines.extend((0..40).map(|n| format!("User: {n} {}", "y".repeat(8_000))));
         let split = parts(&lines);
         assert_eq!(split.len(), 2);
         assert!(
@@ -320,7 +327,14 @@ mod tests {
                 .iter()
                 .all(|part| compaction::tokens(part.len()) <= PART_TOKENS)
         );
-        assert_eq!(split.join("\n"), lines.join("\n"), "nothing lost or parted");
+        let second = split[1]
+            .strip_prefix("## 2026-12-01\n")
+            .expect("it starts with its day");
+        assert_eq!(
+            format!("{}\n{second}", split[0]),
+            lines.join("\n"),
+            "nothing lost or parted"
+        );
         assert_eq!(
             cut(&long, USER_CHARS),
             format!("{} [cut]", "x".repeat(USER_CHARS))
