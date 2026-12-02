@@ -49,7 +49,7 @@ deploy is a tag and a GitHub release (docs/hosting.md), not a commit to the plan
 | [managed-deployment](managed-deployment.md) | done, except deploy day's item 10 (the first invite), which waits for the owner | hosting (On a Linux server, backups); architecture/turns.md (stopping the daemon) |
 | [markdown-rendering](markdown-rendering.md) | done | architecture/web-app.md (a chat) |
 | [mcp-on-machines](mcp-on-machines.md) | done | architecture/machines.md (MCP servers); architecture/tools.md (definitions, tool settings); machines (MCP servers) |
-| [memory-from-chats](memory-from-chats.md) | active | To come: architecture/wiki.md (the Director's notes); architecture/context.md; the manual's memory.md |
+| [memory-from-chats](memory-from-chats.md) | active | architecture/wiki.md (memory); architecture/context.md; architecture/machines.md (transcripts); the manual's memory.md and tools.md; README |
 | [message-actions](message-actions.md) | done | architecture/chat.md (versions and branches); architecture/web-app.md; README |
 | [model-picker](model-picker.md) | done | architecture/providers.md (the account's model settings); architecture/web-app.md |
 | [model-picking](model-picking.md) | done | architecture/tools.md (toolsets: `models_pick`) |

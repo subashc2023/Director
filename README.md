@@ -28,6 +28,9 @@ that runs on each computer, wired together end to end. They support these featur
   Director: they share its tool settings, the notes it keeps (your standing instructions, what it
   knows of you and your setup, what it has learned) and the team wiki. A chat you start with a
   folder is that project's manager.
+  - Once a chat goes quiet, what it taught is kept as memory pages in your wiki; later chats are
+    told the pages and search them. Memory can also read your Claude Code and Codex sessions on
+    a machine (Settings → Director → Memory).
   - It hires managers and workers that report back to it. Managers hire managers and workers,
     down to six levels below the Director.
   - Each of your messages lets a chat and its agents spend up to its allowance ($5 by default,

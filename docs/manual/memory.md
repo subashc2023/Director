@@ -26,6 +26,10 @@ After the notes, a chat that keeps them is told the list of memory pages: each o
 
 Before you ask the user something they may have said in an earlier chat, look. When they ask you to remember something, write it to its page now, rather than wait for the worker.
 
+## Claude Code and Codex sessions
+
+The user can also have memory read their Claude Code and Codex sessions on a machine, in Settings under Director. Only sessions that ran in a folder the machine shares are listed. An import is a chat of its own, named "Memory from" the machine, with a budget the user sets: its spend and its notices are there, Stop stops it, and each session it reads is remembered as a chat is, its pages' revisions naming the import's chat. A later import reads only what is new. The sessions' text goes to the fast tier's provider.
+
 ## Correcting a memory
 
 When the user says a memory is wrong, fix or remove its line with notes_edit. Every change is a revision of its page, and the page's history names the chat that made it. The user edits any page in the Wiki.

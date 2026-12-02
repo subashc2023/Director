@@ -194,7 +194,8 @@ find the page a new fact belongs on, and links to tie the pages together.
 
 ### Phase 2: Claude Code and Codex transcripts
 
-24. **On the machine:** two new read-only ops, which work only within the machine's shares.
+24. **On the machine:** two new read-only ops, which list and read only the transcripts of
+    sessions that ran in a folder the machine shares.
     - **`Op::Transcripts`** lists Claude Code's (`~/.claude/projects/*/*.jsonl`) and Codex's
       (`~/.codex/sessions/**/*.jsonl`) transcripts, each with:
       - its path, size and last change;
@@ -226,7 +227,11 @@ find the page a new fact belongs on, and links to tie the pages together.
       `retry_at` and `updated_at`. A row is deleted with its chat.
     - **`director_settings`:** `memory` (`on` or `off`) and `memory_from`.
 
-    Phase 2's migration adds `memory_imports`.
+28. **Migration 73**, Phase 2's, adds two tables.
+    - **`memory_imports`:** an import: its chat (the primary key, deleted with it), its machine,
+      `error` and `retry_at` while it waits, and `ended_at`.
+    - **`memory_transcripts`:** how far each transcript on a machine was read: `next_line`, and
+      the file's last change once it was read to its end. Deleted with its machine.
 
 ## Options that lost
 
@@ -285,19 +290,29 @@ find the page a new fact belongs on, and links to tie the pages together.
 
 ## Progress
 
-- [ ] Migration 72, with a test that a run's row goes with its chat.
-- [ ] The transcript a run reads (step 10). Tests: tool results, thinking and system entries left
+- [x] Migration 72, with a test that a run's row goes with its chat.
+- [x] The transcript a run reads (step 10). Tests: tool results, thinking and system entries left
   out; parts; the watermark; branches.
-- [ ] Extract and merge: the prompts, the parsing and the checks in step 12, against a fake model.
-- [ ] The worker. Tests:
+- [x] Extract and merge: the prompts, the parsing and the checks in step 12, against a fake model.
+- [x] The worker. Tests:
   - which chats are due;
   - the hold and `tool_spend`;
   - the write, with the chat's revision;
   - a page changed meanwhile;
   - pacing and failures.
-- [ ] `notes_find`, memory pages through the notes tools, and the list in the system entry.
-- [ ] Settings → Director → Memory, and Remember past chats.
-- [ ] The manual's `director/memory`, the architecture docs and the README.
+- [x] `notes_find`, memory pages through the notes tools, and the list in the system entry. The
+  new tool's definition took the Director's tools past their 29,000-character test, so the notes
+  tools' descriptions were cut back to fit.
+- [x] Settings → Director → Memory, and Remember past chats, tried on a local server: the switch,
+  the fast tier's problem, the pages, this month's cost, and Remember. Turned back on, memory
+  skips what was said while it was off (`memory::skip_to_now`), which the design hadn't said.
+- [x] The manual's `director/memory`, the architecture docs and the README.
 - [ ] A live run on the server's past chats: what it kept and what it cost, then fixes to the
   prompts.
-- [ ] Phase 2, if chosen: the ops and their parsers, the import chat, and its screen.
+- [x] Phase 2: the ops and their parsers, the import chat, and its screen.
+  - Tried on one machine's own Claude Code sessions: 14 transcripts, 281 MB, listed in 4 ms and
+    read in 0.4 s as 1.4 MB said, a two-hundredth. Settings' figure assumes a fiftieth, so it
+    shows "up to". No Codex sessions were on hand: its parser follows Codex's rollout format,
+    wrapped and older, on recorded-style lines.
+  - An import's Stop is its chat's Stop, which pauses it; the user's next word there resumes it.
+  - An import's own chat is never remembered.

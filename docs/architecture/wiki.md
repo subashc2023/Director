@@ -1,13 +1,16 @@
-# The team wiki, the Director's notes and the manual
+# The team wiki, the Director's notes, memory and the manual
 
 What agents and people share in the database rather than on a machine: a team's wiki pages, the
-Director's notes (which are wiki pages too), and Director's own manual. Part of the
+Director's notes and memory pages (which are wiki pages too), and Director's own manual. Part of the
 [architecture map](../ARCHITECTURE.md). How agents are told to use them is in the manual itself,
 `docs/manual/wiki.md` and `docs/manual/tools.md`.
 
-Code: `wiki.rs` with `wiki/find.rs` (search) and `wiki/links.rs` (links), `notes.rs`, `context.rs`
-(what a chat is told), `docs/manual/*.md`; the web app's `routes/wiki.tsx`, `routes/wiki-graph.tsx`,
-`wiki-list.tsx` and `routes/prompt.tsx`.
+Code: `wiki.rs` with `wiki/find.rs` (search) and `wiki/links.rs` (links), `notes.rs`, `memory.rs`
+and `memory/` (what's due, the transcript a run reads, its calls' prompts and checks, imports),
+`chat/engine/memory.rs` and `memory/import.rs` (the worker), `chat/api/memory.rs`, `context.rs`
+(what a chat is told), `docs/manual/*.md`; in `director-machine`, `transcripts.rs`; the web app's
+`routes/wiki.tsx`, `routes/wiki-graph.tsx`, `wiki-list.tsx`, `routes/prompt.tsx` and
+`director-settings.tsx` (Memory).
 
 ## The team wiki
 
@@ -137,6 +140,49 @@ which may not exist yet.
 - **The Prompt tab.** `GET /api/prompt?kind=&team=` shows what every new chat of a kind is told,
   built as its prompt is. There the notes, the types' pages and the machines' About lines are
   edited; the project's part and the chat's are named by their pieces, as each chat fills them in.
+
+## Memory
+
+`plans/memory-from-chats.md`. What each chat nobody hired taught, kept as memory pages once it
+goes quiet: `notes/memory/<topic>` in the account's personal team's wiki, one topic a page.
+
+- **A page** starts `# <Name>: <what it holds>`, then a fact a bullet, each ending with its date;
+  related pages link as `[[notes/memory/…]]`. At most 6,000 characters, and 200 pages an account
+  (`memory::MAX_PAGES`).
+- **Which chats** (`memory::next_due`): a chat nobody hired (the Director's, a root manager's, a
+  scheduled run), not a No memory chat nor an import, quiet for 30 minutes or archived, with no
+  turn running and nothing queued. Accounts have it on until they turn it off
+  (`director_settings.memory`); turned back on, what was said meanwhile is skipped
+  (`memory::skip_to_now`). The chats from before memory wait for Remember past chats
+  (`memory_from`).
+- **A run** (`Chat::run_memory`, one task for the server) reads the chat past its last run
+  (`memory_runs.through_id`): the user's messages, agents' reports, the replies and a line a tool
+  call, never tool results or thinking (`memory::transcript`), in parts of at most 60,000 tokens.
+  On the account's fast tier, at its weakest thinking level, an extract call a part answers with
+  facts and their pages, then a merge call a page (at most 8 a run) writes the page whole.
+- **Checks in code** (`memory::distil::check_page`): a `# ` title, the size, at most half the
+  bullets lost, and lines that look like secrets dropped. A page changed meanwhile is merged once
+  more from its new text.
+- **Paid as the chat's work.** A run holds its worst case against the chat's budget
+  (`budget::reserve`) and records what it spent in `tool_spend` (call `memory-<head>`). A failed
+  run is tried again in 10 minutes, three times; a run without budget waits for the chat's next
+  entry.
+- **Provenance** is the revision: its `session_id` is the chat it came from.
+- **What chats are told.** After the notes, a chat with the `notes` tools is told the pages'
+  list, each one's path and first line, the most recently changed first, at most 4,000
+  characters (`context::memory_block`); a changed list comes with the next checkpoint.
+  `notes_read`, `notes_write` and `notes_edit` take `memory/<topic>`, and `notes_find` ranks the
+  notes and memory pages by words (`wiki/find.rs`, under `notes/`).
+- **Settings → Director → Memory** (`GET /api/memory`): on or off, the fast tier it runs on, the
+  pages, this month's cost, Remember past chats (`POST /api/memory/past`), and the imports.
+- **Imports** (`memory::import`). A machine lists the Claude Code and Codex transcripts of
+  sessions that ran in a folder it shares (`Op::Transcripts`) and reads one already cut down to
+  what was said (`Op::ReadTranscript`, at most 1 MB an answer). Settings lists each machine's
+  sessions with an upper bound of what reading the new ones costs (`GET /api/memory/machines`).
+  `POST /api/memory/imports` starts one: a chat of its own ("Memory from" the machine) with the
+  budget the user set, whose Stop, spend and notices are a chat's. When no chat is due, the worker
+  reads the next part of the oldest import's next transcript with something new and remembers it
+  as a chat (`Chat::import_next`); `memory_transcripts` holds how far each was read.
 
 ## The manual
 
