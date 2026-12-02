@@ -39,6 +39,7 @@ pub mod pty;
 pub mod service_files;
 pub mod shell;
 pub mod terminal;
+pub mod transcripts;
 pub mod update;
 
 /// Whether `path` usually holds secrets: `is_protected_path` without `.git/config`.

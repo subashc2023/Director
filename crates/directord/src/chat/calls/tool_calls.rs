@@ -883,7 +883,9 @@ async fn machine_tool(
                 | Answer::Forgot
                 | Answer::Written(_)
                 | Answer::Updated
-                | Answer::Busy(_),
+                | Answer::Busy(_)
+                | Answer::Transcripts(_)
+                | Answer::Transcript(_),
             ) => (
                 Outcome::error("the machine's answer isn't a tool's result"),
                 None,
