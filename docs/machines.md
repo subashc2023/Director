@@ -361,7 +361,10 @@ director-machine install
   director-machine`. On a computer nobody signs in to, also run `loginctl enable-linger $USER`
   once (it may need an admin).
 - **macOS:** a launchd agent, `~/Library/LaunchAgents/com.director.machine.plist`, started now and
-  at each login, and again after a failure. Its log: `~/Library/Logs/director-machine.log`.
+  at each login, and again after a failure. Its log: `~/Library/Logs/director-machine.log`. It
+  runs at an app's priority (`ProcessType` `Interactive`): by default launchd holds an agent, and
+  every command it starts, below your apps, and on a busy Mac those commands crawl. An update
+  doesn't rewrite the agent, so one installed before 2026-12-02 needs `install` again for this.
 - On both, it runs with the PATH of the shell `install` ran in, so it finds the `claude`, `codex`,
   `python3` and `npx` you do. A service manager's own PATH has none of Homebrew's. Run `install`
   again after changing PATH.
