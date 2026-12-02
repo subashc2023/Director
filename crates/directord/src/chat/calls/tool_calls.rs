@@ -543,10 +543,20 @@ async fn daemon_tool(
                 return Ok(CallStep::Answered);
             };
             let limits = chat.storage;
-            store_run(db, session, call, move |tx| {
-                wiki::run(tx, limits, team.id, session, &wiki)
-            })
-            .await?;
+            if wiki.reads() {
+                // It decides nothing written after it, so it runs beside the writer: a search of
+                // a large wiki holds no turn up.
+                let started = Instant::now();
+                let outcome = db
+                    .read(move |conn| wiki::run(conn, limits, team.id, session, &wiki))
+                    .await?;
+                store_result(db, session, call, outcome, Some(started.elapsed())).await?;
+            } else {
+                store_run(db, session, call, move |tx| {
+                    wiki::run(tx, limits, team.id, session, &wiki)
+                })
+                .await?;
+            }
             Ok(CallStep::Answered)
         }
         // The notes are in the account's personal team's wiki, whatever team the chat is in.
@@ -1109,9 +1119,9 @@ mod tests {
     use crate::chat::api::messages::Decision;
     use crate::chat::test_support::{
         Harness, SEARCH, SESSION, app, assert_valid, awaiting, call, calls_reply, decide_call,
-        flagged, gated, give_folder, harness, hire, kinds, make_foreman, notice_text, on_machine,
-        patch_tools, read_prices_from_the_fake, results, retrying_after, review_reply, running,
-        screen_reply, team_of, text_reply, timed, vendor_model_prices,
+        flagged, gated, give_folder, harness, harness_on_file, hire, kinds, make_foreman,
+        notice_text, on_machine, patch_tools, read_prices_from_the_fake, results, retrying_after,
+        review_reply, running, screen_reply, team_of, text_reply, timed, vendor_model_prices,
     };
     use crate::chat_completions::CallOptions;
     use crate::chat_completions::fake::Reply;
@@ -1650,6 +1660,43 @@ mod tests {
                 .iter()
                 .all(|r| r.author == Some(wiki::Author::Agent(SESSION)))
         );
+    }
+
+    /// The wiki's reads run on the read connections, and see the write the chat made before them.
+    #[tokio::test]
+    async fn a_chats_wiki_reads_run_beside_the_writer() {
+        let write = json!({ "path": "how/release", "content": "Deploying a release.\n" });
+        let h = harness_on_file(vec![
+            calls_reply(&[
+                ("w", "wiki_write", &write.to_string()),
+                ("l", "wiki_list", r#"{"prefix":"how/"}"#),
+                ("r", "wiki_read", r#"{"path":"how/release"}"#),
+                (
+                    "s",
+                    "wiki_search",
+                    r#"{"pattern":"release","prefix":"how/"}"#,
+                ),
+                ("f", "wiki_find", r#"{"query":"deploy","prefix":"how/"}"#),
+            ]),
+            text_reply("Filed."),
+        ])
+        .await;
+        h.db.take_read_waits();
+        let got = results(&h.say("File how to release.").await);
+
+        assert!(got.iter().all(|(_, _, error)| !error), "{got:?}");
+        assert_eq!(got[0].1, "wrote how/release: revision 1");
+        assert!(
+            got[1]
+                .1
+                .starts_with("how/release (21 characters, revision 1, "),
+            "{got:?}"
+        );
+        assert_eq!(got[2].1, "     1\tDeploying a release.\n");
+        assert_eq!(got[3].1, "how/release\n1: Deploying a release.");
+        assert!(got[4].1.starts_with("how/release (revision 1, "), "{got:?}");
+        assert!(got[4].1.contains("**Deploying**"), "{got:?}");
+        assert!(h.db.take_read_waits().calls() >= 4);
     }
 
     /// A chat under way offers the names its system entry froze, older ones included: a call by

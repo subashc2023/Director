@@ -729,6 +729,18 @@ pub enum WikiCall {
 }
 
 impl WikiCall {
+    /// Whether it only reads, so it decides nothing written after it and runs on a read
+    /// connection (`Db::read`).
+    pub fn reads(&self) -> bool {
+        matches!(
+            self,
+            WikiCall::List { .. }
+                | WikiCall::Read { .. }
+                | WikiCall::Search { .. }
+                | WikiCall::Find { .. }
+        )
+    }
+
     /// Whether it changes a page that shapes every agent in the team: the index every chat is
     /// told, or the team's agent types and skills (`TYPES`, `SKILLS`); or one of the user's own
     /// notes, which shape every chat with their Director (`notes::is_the_users`). A model's change
@@ -798,12 +810,9 @@ pub fn run(
         WikiCall::Search { pattern, prefix } => {
             let mut shown = Vec::new();
             let mut found = 0;
-            for (path, ..) in list(conn, team, prefix)? {
-                let Some(page) = read(conn, team, &path)? else {
-                    continue;
-                };
+            let mut search = |path: &str, text: &str| {
                 let mut lines = Vec::new();
-                for (n, line) in page.text.lines().enumerate() {
+                for (n, line) in text.lines().enumerate() {
                     if pattern.regex().is_match(line.as_bytes()) {
                         found += 1;
                         if found <= MAX_MATCHES {
@@ -812,9 +821,30 @@ pub fn run(
                     }
                 }
                 if !lines.is_empty() {
-                    shown.push(format!("{path}\n{}", lines.join("\n")));
+                    shown.push((path.to_owned(), lines.join("\n")));
                 }
+            };
+            // One query, its rows read one at a time, so only the matching lines are kept.
+            let mut pages = conn.prepare_cached(
+                "SELECT path, text FROM wiki_pages
+                 WHERE team_id = ?1 AND text IS NOT NULL AND substr(path, 1, length(?2)) = ?2",
+            )?;
+            let mut rows = pages.query(params![team, prefix])?;
+            while let Some(row) = rows.next()? {
+                search(row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?);
             }
+            for (path, text) in MANUAL_PAGES
+                .iter()
+                .filter(|(path, _)| path.starts_with(prefix))
+            {
+                search(path, text);
+            }
+            // By path, as `list` sorts them.
+            shown.sort();
+            let shown: Vec<String> = shown
+                .into_iter()
+                .map(|(path, lines)| format!("{path}\n{lines}"))
+                .collect();
             if found == 0 {
                 Outcome::ok("No page matches.".to_owned())
             } else {
