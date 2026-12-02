@@ -12,6 +12,8 @@ tests in `apps/web/test`.
 - **The left strip** is Chat, Agents, Prompt and Wiki.
 - **The right bar** is the open chat's: its Config, Tools and Tasks tabs and its switches. A page
   with no chat open (the Agents page, Prompt, Wiki) has none, and takes its width.
+- **The bottom bar** holds a docked composer's controls. On a phone, a page without them gives the
+  bar's row to the page.
 - **A curved screen.** The page covers the whole screen (`viewport-fit=cover`) and the shell pads
   by its safe areas (`--safe-*` in `base.css`), so in the home-screen app on a phone the bars'
   buttons stay clear of the screen's corners and its home indicator.
