@@ -98,8 +98,9 @@ it, as the installed app's badge (`navigator.setAppBadge`).
 `routes/agents.tsx`, `projects.ts`. What needs you, then the board as cards in a grid the page's
 width (one column on a phone), those that need you first. Schedules are set up here too.
 
-- **A card** is a chat with the Director or a manager, yours or hired, with the agents it hired as
-  rows (a worker whose hirer isn't listed gets its own card). It shows its project and machine,
+- **A card** is a manager, yours or hired, or a chat with the Director once it has hired anyone,
+  with the agents it hired as rows (a worker whose hirer isn't listed gets its own card). Until
+  then a chat with the Director is only in the chat list. It shows its project and machine,
   state, title (two lines at most), kind, model and who started it; spend against its budget or
   allowance; context against its model's window, and the cache share; the asks it holds; its last
   report (three lines, as markdown); and when it was last active.
