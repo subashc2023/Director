@@ -5,6 +5,8 @@ export interface UsableTeam {
   id: number;
   /** "Personal" for the account's own team, else "Org · Team". */
   label: string;
+  /** "Personal" for the account's own team, else the team's own name. */
+  name: string;
   /** The account owns or administers its org: it may change the team's keys and see its spend. */
   manages: boolean;
   personal: boolean;
@@ -22,6 +24,7 @@ export function usableTeams(orgs: Org[], me: number): UsableTeam[] {
       .map((team) => ({
         id: team.id,
         label: org.personal ? "Personal" : `${org.name} · ${team.name}`,
+        name: org.personal ? "Personal" : team.name,
         manages,
         personal: org.personal,
       }));

@@ -12,6 +12,7 @@ import {
   Plus,
   ScrollText,
   Settings,
+  Users,
 } from "lucide-react";
 import { useId, useRef, useState, type ReactNode } from "react";
 import { Link, NavLink, useLocation, useNavigate } from "react-router";
@@ -238,6 +239,11 @@ function ChatRow({
           {session.schedule_id !== null && (
             <span className="nav-scheduled" title="Scheduled" role="img" aria-label="Scheduled">
               <CalendarClock size={ICON_SIZE.inline} aria-hidden="true" />
+            </span>
+          )}
+          {session.shared && (
+            <span className="nav-shared" title="Shared with its team" role="img" aria-label="Shared">
+              <Users size={ICON_SIZE.inline} aria-hidden="true" />
             </span>
           )}
           {dot !== null && <StatusDot dot={dot} />}
