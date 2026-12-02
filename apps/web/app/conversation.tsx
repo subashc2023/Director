@@ -688,7 +688,8 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
   return (
     <div className="chat">
       <div className="chat-main">
-        <MessageRail messages={railMessages} scroller={scroller} />
+        {/* One line has nowhere to jump to, and reads as a stray mark. */}
+        {railMessages.length > 1 && <MessageRail messages={railMessages} scroller={scroller} />}
         <div ref={scroller} className="chat-scroll">
           <div className="chat-column transcript" role="log" aria-live="polite" aria-label="Conversation">
             {hasOlder && (

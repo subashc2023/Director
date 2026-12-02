@@ -124,6 +124,14 @@ test("the rail shows a long message's label once it comes, and a short one's own
   expect(lines()).toEqual(["Message 1: Hi", "Message 2: Nightly backup failure"]);
 });
 
+test("the rail waits for a second message of yours", () => {
+  show(sessionState(running, [userEntry(1, "Hi"), reply(2, "Hello")]));
+  expect(screen.queryAllByRole("button", { name: /^Message \d/ })).toEqual([]);
+
+  latest().send("state", sessionState(running, [userEntry(3, "And then?")]));
+  expect(screen.getAllByRole("button", { name: /^Message \d/ })).toHaveLength(2);
+});
+
 /** Gives the chat's scroll area a layout: jsdom has none. `height` may change as entries go in. */
 function layOut(container: HTMLElement, height: () => number, shown = 500) {
   const area = container.querySelector<HTMLElement>(".chat-scroll")!;

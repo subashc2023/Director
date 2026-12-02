@@ -37,6 +37,8 @@ tests in `apps/web/test`.
   (`right-sidebar.tsx`). A draft's Memory is its own to set, and a chat keeps the one it started
   with; Tools shows or hides every toolset; Autopilot is a draft's or a chat's to set, and a hire
   has its chat's ([sentinel](sentinel.md#autopilot)).
+- **The rail** on the transcript's left has a line per message of yours, which jumps to it
+  (`message-rail.tsx`). It shows from the second.
 - **Markdown.** Replies, stored and streaming, and what a brief or a report says, render as
   markdown. `markdown.ts` parses with marked's lexer into a closed tree of its own, where raw HTML
   stays text, an image becomes a link, and a link goes only to an `https:`, `http:` or `mailto:`
