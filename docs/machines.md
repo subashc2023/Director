@@ -375,8 +375,10 @@ director-machine install
   `director-machine.log` beside the config, starts the program again a minute after a failure,
   and starts the new one after an update. Ending the task (a new `install`, `uninstall`, or End in
   Task Scheduler) stops the program and all it started. A copy you started by hand isn't the
-  task's: stop it before `install`, or two copies run on one token. The start at logon hasn't
-  been checked with a real sign-in yet.
+  task's: stop it before `install`, or two copies run on one token. It runs at normal priority
+  (Task Scheduler's default is below normal, for it and all it starts); a task installed before
+  2026-12-02 needs `install` again for this. The start at logon hasn't been checked with a real
+  sign-in yet.
 
 `director-machine uninstall` stops it and removes the unit, agent or task (on Windows, also the
 task's script). A removed machine's program exits without an error (0), so no service manager

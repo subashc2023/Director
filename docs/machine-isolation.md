@@ -231,7 +231,8 @@ SYSTEM, `*S-1-5-32-545` is Users), so the commands work in any Windows language.
    path, keeps a log, starts the program again a minute after a failure, and doesn't after a
    removed machine's exit (0). `conhost --headless` holds what the script runs, so ending the task
    (`Stop-ScheduledTask`, or End in Task Scheduler) ends the program and all it started. Task
-   Scheduler's own restart can't be used: `conhost` exits 0 whatever the program did.
+   Scheduler's own restart can't be used: `conhost` exits 0 whatever the program did. `-Priority 4`
+   runs it at normal priority; the default, 7, is below normal, and so is everything it starts.
 
    ```powershell
    Set-Content 'C:\Program Files\Director\director-machine-run.cmd' -Encoding ascii -Value @'
@@ -248,7 +249,7 @@ SYSTEM, `*S-1-5-32-545` is Users), so the commands work in any Windows language.
    $action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument `
        '--headless cmd.exe /d /c call "C:\Program Files\Director\director-machine-run.cmd"'
    $trigger = New-ScheduledTaskTrigger -AtStartup
-   $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero)
+   $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 4
    $credential = Get-Credential director-machine
    Register-ScheduledTask -TaskName 'Director machine' -Action $action -Trigger $trigger `
        -Settings $settings -User director-machine `

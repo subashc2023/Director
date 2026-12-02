@@ -301,7 +301,9 @@ fn task_script(exe: &str, config: &str, log: &str) -> String {
 /// (`task_script`), with no console window: `conhost --headless` keeps it from showing. `call`:
 /// without it, `cmd /c` takes the quotes off a path with a space and an `@` in it. The task has
 /// no time limit (the default, 72 hours, would end it), runs on battery, and is never started
-/// twice. `script` is checked by `cmd_path`.
+/// twice. Priority 4: it and all it starts run at normal priority, CPU, I/O and memory alike; the
+/// default, 7, is below normal and low for I/O and memory, which every process it starts
+/// inherits. `script` is checked by `cmd_path`.
 fn task_xml(script: &str, user: &str) -> String {
     let user = xml_escape(user);
     let arguments = xml_escape(&format!(r#"--headless cmd.exe /d /c call "{script}""#));
@@ -329,6 +331,7 @@ fn task_xml(script: &str, user: &str) -> String {
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <StartWhenAvailable>true</StartWhenAvailable>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>4</Priority>
   </Settings>
   <Actions Context="Author">
     <Exec>
@@ -766,6 +769,7 @@ mod tests {
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <StartWhenAvailable>true</StartWhenAvailable>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>4</Priority>
   </Settings>
   <Actions Context="Author">
     <Exec>
