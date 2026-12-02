@@ -106,6 +106,30 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE director_settings ADD COLUMN memory_from TEXT;
      INSERT INTO director_settings (user_id) SELECT id FROM users WHERE true ON CONFLICT DO NOTHING;
      UPDATE director_settings SET memory_from = strftime('%Y-%m-%dT%H:%M:%fZ', 'now');",
+    // 73: memory from Claude Code's and Codex's transcripts on a machine (the same plan's Phase
+    // 2). `memory_imports` is an import: its chat, which holds its spend, budget and notices and
+    // which it goes with; the machine it reads; `error` and `retry_at` while it waits; and
+    // `ended_at` once every transcript was read. `memory_transcripts` is how far each transcript
+    // on a machine was read: `next_line`, and `modified`, the file's last change (seconds since
+    // 1970) once it was read to its end, so a later import reads only what's new. Gone with its
+    // machine.
+    "CREATE TABLE memory_imports (
+        session_id INTEGER PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,
+        machine_id INTEGER NOT NULL REFERENCES machines(id) ON DELETE CASCADE,
+        error      TEXT,
+        retry_at   TEXT,
+        ended_at   TEXT,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    ) STRICT;
+     CREATE INDEX memory_imports_by_machine ON memory_imports (machine_id);
+     CREATE TABLE memory_transcripts (
+        machine_id INTEGER NOT NULL REFERENCES machines(id) ON DELETE CASCADE,
+        path       TEXT NOT NULL,
+        next_line  INTEGER NOT NULL CHECK (next_line >= 0),
+        modified   INTEGER CHECK (modified IS NULL OR modified >= 0),
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (machine_id, path)
+    ) STRICT, WITHOUT ROWID;",
 ];
 
 /// A migration's step that SQL can't do, run right after that migration's SQL, in its
@@ -1921,6 +1945,34 @@ mod tests {
             ),
             ["how/release"]
         );
+    }
+
+    /// Migration 73: an import goes with its chat, and how far a transcript was read with its
+    /// machine.
+    #[test]
+    fn an_import_goes_with_its_chat_and_a_read_transcript_with_its_machine() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn.lock().unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (id, email, name, password_hash) VALUES (1, 'a@x', 'A', 'h');
+             INSERT INTO machines (id, user_id, name, os, token_hash) VALUES (1, 1, 'm', 'linux', 'h');
+             INSERT INTO chat_sessions (id, title, model) VALUES (1, 't', 'a/b');
+             INSERT INTO memory_imports (session_id, machine_id) VALUES (1, 1);
+             INSERT INTO memory_transcripts (machine_id, path, next_line, updated_at)
+             VALUES (1, '/a.jsonl', 3, 'now');",
+        )
+        .unwrap();
+        let bad = "INSERT INTO memory_transcripts (machine_id, path, next_line, updated_at)
+                   VALUES (1, '/b.jsonl', -1, 'now')";
+        assert!(conn.execute(bad, []).is_err());
+        conn.execute("DELETE FROM chat_sessions", []).unwrap();
+        assert!(rows::<i64>(&conn, "SELECT session_id FROM memory_imports").is_empty());
+        assert_eq!(
+            rows::<i64>(&conn, "SELECT next_line FROM memory_transcripts"),
+            [3]
+        );
+        conn.execute("DELETE FROM machines", []).unwrap();
+        assert!(rows::<i64>(&conn, "SELECT next_line FROM memory_transcripts").is_empty());
     }
 
     /// Migration 72: the accounts there were wait for Remember past chats, a later one doesn't,

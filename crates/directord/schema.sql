@@ -1,6 +1,6 @@
 -- The schema a new database has. `cargo test` writes this file
 -- (db.rs, `schema_sql_is_what_a_new_database_has`); don't edit it.
--- user_version 72
+-- user_version 73
 
 CREATE TABLE projects (
         id         INTEGER PRIMARY KEY,
@@ -828,3 +828,23 @@ CREATE TABLE memory_runs (
         retry_at   TEXT,
         updated_at TEXT NOT NULL
     ) STRICT;
+
+CREATE TABLE memory_imports (
+        session_id INTEGER PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,
+        machine_id INTEGER NOT NULL REFERENCES machines(id) ON DELETE CASCADE,
+        error      TEXT,
+        retry_at   TEXT,
+        ended_at   TEXT,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    ) STRICT;
+
+CREATE INDEX memory_imports_by_machine ON memory_imports (machine_id);
+
+CREATE TABLE memory_transcripts (
+        machine_id INTEGER NOT NULL REFERENCES machines(id) ON DELETE CASCADE,
+        path       TEXT NOT NULL,
+        next_line  INTEGER NOT NULL CHECK (next_line >= 0),
+        modified   INTEGER CHECK (modified IS NULL OR modified >= 0),
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (machine_id, path)
+    ) STRICT, WITHOUT ROWID;
