@@ -423,6 +423,12 @@ pub struct SessionUpdate {
     /// (`check_title`); 400 for a hire, which keeps the title its hirer gave it.
     #[ts(optional)]
     pub title: Option<String>,
+    /// Left out: unchanged. Shares a chat nobody hired with its team, or stops sharing it,
+    /// without moving it in time (`Session::shared`); 400 for a hire, and for a chat in a
+    /// personal team. With `team_id`, it is shared with the team it moves to; a move alone ends
+    /// it.
+    #[ts(optional)]
+    pub shared: Option<bool>,
 }
 
 /// A field whose `null` isn't the same as leaving it out: `Some(None)` for `null`, `None` (by
@@ -1145,7 +1151,8 @@ pub fn get(conn: &Connection, user: UserId, id: i64) -> rusqlite::Result<Option<
 
 /// Session `id`, when it is someone else's in a chat shared with a team `user` may use
 /// (`teams::usable`) that isn't a personal one, as `user` is shown it (`Session::shared_by`).
-/// `None` otherwise, the same as a missing one (`plans/chat-sharing.md`).
+/// `None` otherwise, the same as a missing one, and once its owner may no longer use that team
+/// (`plans/chat-sharing.md`).
 pub fn shared_with(conn: &Connection, user: UserId, id: i64) -> rusqlite::Result<Option<Session>> {
     let root: Option<(i64, i64, String)> = conn
         .query_row(
@@ -1163,7 +1170,10 @@ pub fn shared_with(conn: &Connection, user: UserId, id: i64) -> rusqlite::Result
     let Some((team, owner, name)) = root else {
         return Ok(None);
     };
-    if teams::is_personal(conn, team)? || teams::usable(conn, user, team)?.is_none() {
+    if teams::is_personal(conn, team)?
+        || teams::usable(conn, user, team)?.is_none()
+        || teams::usable(conn, UserId(owner), team)?.is_none()
+    {
         return Ok(None);
     }
     let session = get(conn, UserId(owner), id)?.map(|mut session| {
@@ -1212,6 +1222,20 @@ pub fn mark(conn: &Connection, user: UserId, id: i64, marks: Marks) -> rusqlite:
              WHERE id = ?1 AND user_id = ?2"
         ),
         params![id, user.0, marks.starred, marks.archived, marks.autopilot],
+    )?;
+    Ok(())
+}
+
+/// Shares `user`'s session `id` with its team, or stops sharing it, leaving `updated_at`. The
+/// table's CHECK refuses it on a hire.
+pub fn share(conn: &Connection, user: UserId, id: i64, shared: bool) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE chat_sessions
+         SET shared_at = CASE WHEN ?3
+                              THEN COALESCE(shared_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                         END
+         WHERE id = ?1 AND user_id = ?2",
+        params![id, user.0, shared],
     )?;
     Ok(())
 }
@@ -1765,6 +1789,14 @@ pub mod tests {
             };
             assert_eq!(readers(1), [false, true, true, false]);
             assert_eq!(readers(3), [false; 4]);
+            // Its owner left the org.
+            conn.execute("DELETE FROM org_members WHERE user_id = ?1", [ann.0])?;
+            assert_eq!(readers(1), [false; 4]);
+            conn.execute(
+                "INSERT INTO org_members (org_id, user_id, role) VALUES (?1, ?2, 'owner')",
+                params![org, ann.0],
+            )?;
+            assert_eq!(readers(1), [false, true, true, false]);
             conn.execute("UPDATE chat_sessions SET shared_at = NULL", [])
                 .unwrap();
             assert_eq!(readers(1), [false; 4]);

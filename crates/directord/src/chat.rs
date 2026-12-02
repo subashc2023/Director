@@ -109,6 +109,8 @@ const NO_HARNESS_MACHINE: &str = "a harness worker runs in its folders on one of
 const HIRES_GO_WITH: &str = "a hired agent goes with the chat that hired it";
 /// Why a hire can't be renamed: its hirer named it, and finds it by that name.
 const HIRE_KEEPS_ITS_TITLE: &str = "a hired agent keeps the title its hirer gave it";
+/// Why a chat in a personal team can't be shared: nobody else may use that team.
+const NOT_SHARED_FROM_PERSONAL: &str = "share a chat from a team, not your personal one";
 /// How long `Chat::delete` waits for the turns of a chat's tree to end once it stops them.
 const DELETE_WAIT: Duration = Duration::from_secs(10);
 /// Tool calls run from one model reply; the rest get a "not run" result.

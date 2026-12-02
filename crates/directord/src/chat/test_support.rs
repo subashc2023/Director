@@ -1084,8 +1084,8 @@ pub(super) async fn second_team(h: &Harness) -> i64 {
     .unwrap()
 }
 
-/// A family's org, with a team that the user and a cousin are in, `SESSION` moved to it: the
-/// team and the cousin (`plans/chat-sharing.md`).
+/// A family's org, with a team that the user and a cousin are in, the user's chats moved to it:
+/// the team and the cousin (`plans/chat-sharing.md`).
 pub(super) async fn family(h: &Harness) -> (i64, UserId) {
     let user = h.user;
     h.db.call(move |conn| {
@@ -1110,8 +1110,8 @@ pub(super) async fn family(h: &Harness) -> (i64, UserId) {
             [team, user.0, cousin.0],
         )?;
         conn.execute(
-            "UPDATE chat_sessions SET team_id = ?1 WHERE id = ?2",
-            [team, SESSION],
+            "UPDATE chat_sessions SET team_id = ?1 WHERE user_id = ?2",
+            [team, user.0],
         )?;
         Ok((team, cousin))
     })
