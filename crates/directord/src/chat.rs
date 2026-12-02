@@ -180,6 +180,8 @@ pub struct Chat {
     starting: Mutex<HashSet<i64>>,
     /// Told when a user message is stored, so the summarizer (`run_summaries`) looks again.
     summaries_wake: Notify,
+    /// Told when memory's settings change, so its worker (`run_memory`) looks again.
+    memory_wake: Notify,
 }
 
 /// What the tools and the turn loop need besides the database and the model.
@@ -236,6 +238,7 @@ impl Chat {
             schedules_changed: Notify::new(),
             starting: Mutex::default(),
             summaries_wake: Notify::new(),
+            memory_wake: Notify::new(),
         }
     }
 

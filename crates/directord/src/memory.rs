@@ -17,6 +17,8 @@ use distil::PREFIX;
 pub const QUIET: Duration = Duration::from_secs(30 * 60);
 /// Failed runs in a row after which a chat waits for its next entry.
 pub const MAX_ATTEMPTS: i64 = 3;
+/// Most memory pages an account keeps; a fact for a new page past it waits.
+pub const MAX_PAGES: usize = 200;
 
 /// A chat whose run is due.
 #[derive(Debug, PartialEq)]
