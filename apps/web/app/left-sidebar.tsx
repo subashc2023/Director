@@ -19,7 +19,7 @@ import { api, json } from "./api";
 import type { Session } from "./bindings/Session";
 import type { Use } from "./bindings/Use";
 import type { User } from "./bindings/User";
-import { type Chat, chatGroups, rootOf } from "./chat-groups";
+import { type Chat, chatGroups, chatPath, rootOf } from "./chat-groups";
 import { ChatMenu } from "./chat-menu";
 import { projectName } from "./labels";
 import { errorText, Loaded } from "./load";
@@ -125,11 +125,19 @@ function ChatList() {
     const all = sessions.data;
     const groups = chatGroups(all, machines.status === "ready" ? machines.data.machines : []);
     const open = rootOf(all, Number(/^\/(?:chat|team)\/(\d+)/.exec(pathname)?.[1]))?.id;
+    const onTeam = pathname.startsWith("/team/");
     // In a flat list (starred, archived) a manager's project is named, as nothing else says it.
     const list = (chats: Chat[], flat: boolean) => (
       <ul className="nav-list">
         {chats.map((chat) => (
-          <ChatRow key={chat.session.id} chat={chat} all={all} flat={flat} open={chat.session.id === open} />
+          <ChatRow
+            key={chat.session.id}
+            chat={chat}
+            all={all}
+            flat={flat}
+            open={chat.session.id === open}
+            to={chatPath(all, chat.session.id, onTeam)}
+          />
         ))}
       </ul>
     );
@@ -199,22 +207,27 @@ function Group({
   );
 }
 
-/** One chat you started: its dot sums up its tree, then its model; its menu is beside it. `open`: it, or an agent under it, is open. */
+/**
+ * One chat you started: its dot sums up its tree, then its model; its menu is beside it. `open`:
+ * it, or an agent under it, is open. `to`: its chat or its team view (`chatPath`).
+ */
 function ChatRow({
   chat: { session, dot },
   all,
   flat,
   open,
+  to,
 }: {
   chat: Chat;
   all: Session[];
   flat: boolean;
   open: boolean;
+  to: string;
 }) {
   const project = flat ? projectName(session) : null;
   return (
     <li className="nav-row">
-      <NavLink to={`/chat/${session.id}`} className={({ isActive }) => (isActive || open ? "active" : "")}>
+      <NavLink to={to} className={({ isActive }) => (isActive || open ? "active" : "")}>
         <span className="nav-title">{session.title}</span>
         <span className="nav-meta muted">
           {project !== null && (

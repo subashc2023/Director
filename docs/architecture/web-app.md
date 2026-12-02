@@ -11,7 +11,8 @@ tests in `apps/web/test`.
 
 - **The left strip** is Chat, Agents, Prompt and Wiki.
 - **The right bar** is the open chat's: its Config, Tools and Tasks tabs and its switches. A page
-  with no chat open (the Agents page, Prompt, Wiki) has none, and takes its width.
+  with no chat open (the Agents page, Prompt, Wiki) and the team view have none, and take its
+  width.
 - **The bottom bar** holds a docked composer's controls. On a phone, a page without them gives the
   bar's row to the page.
 - **A curved screen.** The page covers the whole screen (`viewport-fit=cover`) and the shell pads
@@ -122,7 +123,8 @@ width (one column on a phone), those that need you first. Schedules are set up h
 showing the tree agent `:id` is in from its root, with `:id` chosen.
 
 - **Reaching it.** The Agents page's cards open it. A chat whose tree has a hire links to it from
-  the top bar ("Team"), and it links back to the chosen agent's chat ("Chat").
+  the top bar ("Team"), and it links back to the chosen agent's chat ("Chat"). From it, the chat
+  list opens another chat's team view while that chat has a hire (`chat-groups.ts`'s `chatPath`).
 - **Its data.** It follows the tree's team stream ([agents](agents.md#the-team-view)), the whole
   window first and then only new events.
 - **The timeline,** at the top: a row per agent, depth first, the archived folded into one, with
