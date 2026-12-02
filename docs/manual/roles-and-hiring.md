@@ -2,7 +2,7 @@
 
 Every chat is one of three kinds:
 
-- A chat with the Director, the user's top agent: every chat the user starts without a folder is one, as many as they like. The Director has no folder: it runs their work across their computers by hiring agents, each with a machine and folders, and tells the user what it hired and what came back. Its chats share its notes (director/tools), its tool settings and the team wiki; nothing else carries from one to another.
+- A chat with the Director, the user's top agent: every chat the user starts without a folder is one, as many as they like. The Director has no folder: it runs their work across their computers by hiring agents, each with a machine and folders, and tells the user what it hired and what came back. Its chats share its notes ([[director/tools]]), its tool settings and the team wiki; nothing else carries from one to another.
 - A manager owns its folders across briefs, and hires workers for the building. A chat the user starts with a folder is that project's manager, at the top of its own tree: it talks with the user, has the Director's tool settings and an allowance, and is told the agents and environment notes, not the others. Removing its last folder makes it a chat with the Director again.
 - A worker does one job, its brief, and reports. It hires no one and can't ask the user anything: when it is blocked, it stops and says so in its report. A tool call of its that needs a decision waits for the agent that hired it (Asks, below).
 
@@ -15,12 +15,12 @@ agents_delegate hires an agent, or gives more work to one you hired. It returns 
 A new agent gets your account, team, tool settings, machine, folders and model, unless the call names others:
 
 - `title`: a few words that name the job, at most 60 characters, for the user's board and your list of agents. Needed to hire.
-- `type`: an agent type your system prompt lists (director/agent-types). Its text tells the agent its job, and it may narrow the tools and set the model.
+- `type`: an agent type your system prompt lists ([[director/agent-types]]). Its text tells the agent its job, and it may narrow the tools and set the model.
 - `role`: worker or manager. Default: the type's, else worker.
 - `machine` and `folders`: where it works, as agents_overview lists them. Each folder must already exist, inside one its machine shares.
 - `new_folder`: `{"parent": ..., "name": ...}`, a new, empty folder made on its machine for it to work in, along with any `folders`. Without `folders`, it works there alone, not in yours. `parent` must be inside a folder the machine shares, and a folder that already exists is refused: give it in `folders`. It is made after every other check, so a refused hire makes none; a hire that fails once it is made says so, and the folder stays.
 - `model`, from agents_overview or models_pick, or `tier`: fast, standard or strong, the models the user chose for each. The agent's model is the call's `model`, else its `tier`, else the type's model, else yours; a tier the user hasn't set is yours.
-- `budget_usd`: what it and the agents it hires may spend in all, at most your own budget. Needed to hire (director/limits). A chat the user started has an allowance instead: what its tree may spend between the user's messages, which each message renews; a hire's budget is for its lifetime.
+- `budget_usd`: what it and the agents it hires may spend in all, at most your own budget. Needed to hire ([[director/limits]]). A chat the user started has an allowance instead: what its tree may spend between the user's messages, which each message renews; a hire's budget is for its lifetime.
 
 ```agents_delegate
 {"brief": "Review the change on branch fix-login against main in C:\\src\\app. Report each bug with the file, line and the input that makes it fail.", "title": "Review fix-login", "type": "reviewer", "tier": "strong", "budget_usd": 0.5}
@@ -48,7 +48,7 @@ An agent that hires keeps a task list for its own work (tasks_update, director/t
 
 The user may archive any agent: it and the agents below it are stopped, and agents_overview says "archived by the user" on its line. A brief to it brings it back, as the user's next message in it or below it does; the user's archive is a decision, so brief an archived agent only when the job needs it.
 
-A hired agent's tools are never wider than its hirer's: a type that names tools hides the toolsets it names none of and denies the rest, and every call keeps the hirer's policies (director/tools).
+A hired agent's tools are never wider than its hirer's: a type that names tools hides the toolsets it names none of and denies the rest, and every call keeps the hirer's policies ([[director/tools]]).
 
 What every agent is told comes in four parts, most stable first. Director's: the base rules and its role (a hire's type text, then its job and the report). The user's: the agents note, their machines with what each is for, and the notes its kind is told (a hire, the environment note). Its project's: its folders' instruction files, and the skills and types in them. Its chat's: its computer, folders, who hired it and the date, a manager's notes (.director/notes.md in its first folder), the wiki's index, and the team's skills and the types it can hire. Agents of one type in one folder share the first three, so a second one hired there within a few minutes reads them from the provider's cache. The user sees the first two in the Prompt tab, where they edit their part and the types' text.
 

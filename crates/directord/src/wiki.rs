@@ -2,8 +2,8 @@
 //! keep current, in the database so every member reaches them whatever machine they use. A page
 //! is a path (lowercase segments of `a-z0-9._-` joined by `/`) and its text, with every revision
 //! and who made it: a person, or an agent (its chat). It is Karpathy's "LLM wiki": an `index`
-//! page, pages it links to, and the model keeping them up to date; agents find things in it with a
-//! regex, as in code.
+//! page, pages it links to, and the model keeping them up to date; agents find things in it by
+//! words, best first (`find`), or with a regex, as in code.
 
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
@@ -21,6 +21,9 @@ use crate::http::ApiError;
 use crate::notes;
 use crate::storage::{self, Limits};
 use crate::teams;
+
+pub mod find;
+pub mod links;
 
 /// Longest page, in characters.
 pub const MAX_PAGE_CHARS: usize = 64_000;
@@ -306,6 +309,7 @@ pub fn write(
         params![team, path, text],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    links::keep(conn, id, path, text)?;
     let (user, agent) = match author {
         Author::Person(user) => (Some(user.0), None),
         Author::Agent(session) => (None, Some(session)),
@@ -430,17 +434,26 @@ pub struct WikiPage {
     pub updated_at: String,
     /// A page of Director's manual (`MANUAL`): it can't be changed, and has no history.
     pub read_only: bool,
+    /// The pages that link to it, by path (`links`).
+    pub linked_from: Vec<String>,
+    /// The pages it links to that don't exist.
+    pub missing: Vec<String>,
 }
 
-impl From<Page> for WikiPage {
-    fn from(page: Page) -> Self {
-        WikiPage {
+impl WikiPage {
+    /// `page` of team `team`, with its links.
+    fn of(conn: &Connection, team: i64, page: Page) -> rusqlite::Result<WikiPage> {
+        let mut targets = links::targets(&page.text);
+        targets.remove(&page.path);
+        Ok(WikiPage {
             read_only: page.path.starts_with(MANUAL),
+            linked_from: links::linked_from(conn, team, &page.path)?,
+            missing: links::missing(conn, team, &targets)?,
             path: page.path,
             text: page.text,
             revision: page.revision,
             updated_at: page.updated_at,
-        }
+        })
     }
 }
 
@@ -482,6 +495,12 @@ struct PrefixQuery {
 }
 
 #[derive(Deserialize)]
+struct FindQuery {
+    q: String,
+    prefix: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct PathQuery {
     path: String,
     /// For a delete: the revision it was made from.
@@ -501,6 +520,8 @@ pub struct Wiki {
 pub fn routes() -> Router<Wiki> {
     Router::new()
         .route("/teams/{id}/wiki", get(list_pages))
+        .route("/teams/{id}/wiki/find", get(find_pages))
+        .route("/teams/{id}/wiki/graph", get(page_graph))
         .route(
             "/teams/{id}/wiki/page",
             get(get_page).put(put_page).delete(delete_page),
@@ -527,6 +548,49 @@ async fn as_member<T: Send + 'static>(
     })
     .await?
     .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such team"))
+}
+
+/// `as_member` for a read that decides nothing written after it, on a read connection.
+async fn reading_as_member<T: Send + 'static>(
+    db: &Db,
+    user: UserId,
+    team: i64,
+    f: impl FnOnce(&Connection, i64) -> rusqlite::Result<T> + Send + 'static,
+) -> Result<T, ApiError> {
+    db.read(move |conn| match teams::usable(conn, user, team)? {
+        Some(found) => f(conn, found.id).map(Some),
+        None => Ok(None),
+    })
+    .await?
+    .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such team"))
+}
+
+/// The team's pages about the words of `q`, best first, under `prefix` when one is given
+/// (`find`). A query without words finds nothing.
+async fn find_pages(
+    State(Wiki { db, .. }): State<Wiki>,
+    Extension(user): Extension<UserId>,
+    UrlPath(team): UrlPath<i64>,
+    Query(query): Query<FindQuery>,
+) -> Result<Json<find::WikiFound>, ApiError> {
+    let terms = find::terms(&query.q);
+    let prefix = query.prefix.unwrap_or_default();
+    let found = reading_as_member(&db, user, team, move |conn, team| {
+        find::find(conn, team, &terms, &prefix)
+    })
+    .await?;
+    Ok(Json(found))
+}
+
+/// The team's pages and the links between them (`links::graph`).
+async fn page_graph(
+    State(Wiki { db, .. }): State<Wiki>,
+    Extension(user): Extension<UserId>,
+    UrlPath(team): UrlPath<i64>,
+) -> Result<Json<links::WikiGraph>, ApiError> {
+    Ok(Json(
+        reading_as_member(&db, user, team, links::graph).await?,
+    ))
 }
 
 /// The team's pages, under `prefix` when one is given.
@@ -557,8 +621,13 @@ async fn get_page(
     Query(query): Query<PathQuery>,
 ) -> Result<Json<WikiPage>, ApiError> {
     let path = query.path.clone();
-    let page = as_member(&db, user, team, move |conn, team| read(conn, team, &path)).await?;
-    Ok(Json(page.ok_or_else(|| no_page(&query.path))?.into()))
+    let page = reading_as_member(&db, user, team, move |conn, team| {
+        read(conn, team, &path)?
+            .map(|page| WikiPage::of(conn, team, page))
+            .transpose()
+    })
+    .await?;
+    Ok(Json(page.ok_or_else(|| no_page(&query.path))?))
 }
 
 /// Writes a page as `user` made it. 400 for a path or text it can't have, 409 when the page is
@@ -584,11 +653,15 @@ async fn put_page(
             Author::Person(user),
             from,
         )?;
+        let written = match written {
+            Ok(page) => Ok(WikiPage::of(&tx, team, page)?),
+            Err(refused) => Err(refused),
+        };
         tx.commit()?;
         Ok(written)
     })
     .await?;
-    Ok(Json(written.map_err(refusal)?.into()))
+    Ok(Json(written.map_err(refusal)?))
 }
 
 /// Deletes a page as of the revision named; its history stays. 404 for none, 409 as `put_page`.
@@ -705,6 +778,11 @@ pub enum WikiCall {
         pattern: Pattern,
         prefix: String,
     },
+    /// The pages about some words, best first (`find`).
+    Find {
+        terms: Vec<find::Term>,
+        prefix: String,
+    },
     Write {
         path: String,
         content: String,
@@ -722,6 +800,18 @@ pub enum WikiCall {
 }
 
 impl WikiCall {
+    /// Whether it only reads, so it decides nothing written after it and runs on a read
+    /// connection (`Db::read`).
+    pub fn reads(&self) -> bool {
+        matches!(
+            self,
+            WikiCall::List { .. }
+                | WikiCall::Read { .. }
+                | WikiCall::Search { .. }
+                | WikiCall::Find { .. }
+        )
+    }
+
     /// Whether it changes a page that shapes every agent in the team: the index every chat is
     /// told, or the team's agent types and skills (`TYPES`, `SKILLS`); or one of the user's own
     /// notes, which shape every chat with their Director (`notes::is_the_users`). A model's change
@@ -786,17 +876,21 @@ pub fn run(
             limit,
         } => match read(conn, team, path)? {
             None => Outcome::error(missing(path)),
-            Some(page) => numbered(&page.text, path, *offset, *limit),
+            Some(page) => {
+                let mut read = numbered(&page.text, path, *offset, *limit);
+                if !read.is_error {
+                    let from = links::linked_from(conn, team, path)?;
+                    read.output.push_str(&links::linked_from_line(&from));
+                }
+                read
+            }
         },
         WikiCall::Search { pattern, prefix } => {
             let mut shown = Vec::new();
             let mut found = 0;
-            for (path, ..) in list(conn, team, prefix)? {
-                let Some(page) = read(conn, team, &path)? else {
-                    continue;
-                };
+            let mut search = |path: &str, text: &str| {
                 let mut lines = Vec::new();
-                for (n, line) in page.text.lines().enumerate() {
+                for (n, line) in text.lines().enumerate() {
                     if pattern.regex().is_match(line.as_bytes()) {
                         found += 1;
                         if found <= MAX_MATCHES {
@@ -805,9 +899,30 @@ pub fn run(
                     }
                 }
                 if !lines.is_empty() {
-                    shown.push(format!("{path}\n{}", lines.join("\n")));
+                    shown.push((path.to_owned(), lines.join("\n")));
                 }
+            };
+            // One query, its rows read one at a time, so only the matching lines are kept.
+            let mut pages = conn.prepare_cached(
+                "SELECT path, text FROM wiki_pages
+                 WHERE team_id = ?1 AND text IS NOT NULL AND substr(path, 1, length(?2)) = ?2",
+            )?;
+            let mut rows = pages.query(params![team, prefix])?;
+            while let Some(row) = rows.next()? {
+                search(row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?);
             }
+            for (path, text) in MANUAL_PAGES
+                .iter()
+                .filter(|(path, _)| path.starts_with(prefix))
+            {
+                search(path, text);
+            }
+            // By path, as `list` sorts them.
+            shown.sort();
+            let shown: Vec<String> = shown
+                .into_iter()
+                .map(|(path, lines)| format!("{path}\n{lines}"))
+                .collect();
             if found == 0 {
                 Outcome::ok("No page matches.".to_owned())
             } else {
@@ -820,9 +935,16 @@ pub fn run(
                 Outcome::ok(text)
             }
         }
+        WikiCall::Find { terms, prefix } => {
+            Outcome::ok(find::text(&find::find(conn, team, terms, prefix)?))
+        }
         WikiCall::Write { path, content } => {
             match write(conn, limits, team, path, Some(content), author, None)? {
-                Ok(page) => Outcome::ok(format!("wrote {path}: revision {}", page.revision)),
+                Ok(page) => Outcome::ok(format!(
+                    "wrote {path}: revision {}{}",
+                    page.revision,
+                    links::missing_note(conn, team, path, content)?
+                )),
                 Err(refused) => Outcome::error(refused_text(refused)),
             }
         }
@@ -853,8 +975,9 @@ pub fn run(
                         Some(page.revision),
                     )? {
                         Ok(page) => Outcome::ok(format!(
-                            "edited {path}: {done}; revision {}",
-                            page.revision
+                            "edited {path}: {done}; revision {}{}",
+                            page.revision,
+                            links::missing_note(conn, team, path, &text)?
                         )),
                         Err(refused) => Outcome::error(refused_text(refused)),
                     }
@@ -1068,6 +1191,186 @@ mod tests {
                 StatusCode::NOT_FOUND
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_api_finds_a_teams_pages_for_its_members_only() {
+        use axum::http::Method;
+        let db = Db::open_in_memory().unwrap();
+        let (team, ann, bob) = db
+            .call(|conn| {
+                let (team, ann) = page(conn)?;
+                write(
+                    conn,
+                    Limits::DEFAULT,
+                    team,
+                    "how/release",
+                    Some("Deploying a release."),
+                    Author::Person(ann),
+                    None,
+                )?
+                .unwrap();
+                Ok((team, ann, insert_user(conn, "bob@example.com")))
+            })
+            .await
+            .unwrap();
+        let app = |user: UserId| {
+            routes().layer(Extension(user)).with_state(Wiki {
+                db: db.clone(),
+                limits: Limits::DEFAULT,
+            })
+        };
+        let uri = format!("/teams/{team}/wiki/find?q=deploy%20relase&prefix=how/");
+        let (status, body) = send(&app(ann), Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["hits"][0]["path"], "how/release");
+        assert_eq!(body["close_to"], serde_json::json!(["relase"]));
+        let marked: Vec<&str> = body["hits"][0]["snippet"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|part| part["marked"] == true)
+            .map(|part| part["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(marked, ["Deploying", "release"]);
+        let (status, _) = send(&app(bob), Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, body) = send(
+            &app(ann),
+            Method::GET,
+            &format!("/teams/{team}/wiki/find?q=%20-%20"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            (status, &body["hits"]),
+            (StatusCode::OK, &serde_json::json!([]))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_api_shows_a_pages_links() {
+        use axum::http::Method;
+        use serde_json::json;
+        let db = Db::open_in_memory().unwrap();
+        let (team, ann) = db.call(|conn| page(conn)).await.unwrap();
+        let app = routes().layer(Extension(ann)).with_state(Wiki {
+            db: db.clone(),
+            limits: Limits::DEFAULT,
+        });
+        let uri = |path: &str| format!("/teams/{team}/wiki/page?path={path}");
+        let index = json!({ "text": "[[how/release]] and [[ops/rollback]]", "revision": null });
+        let (status, body) = send(&app, Method::PUT, &uri("index"), Some(index)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["missing"], json!(["how/release", "ops/rollback"]));
+        let release = json!({ "text": "Run it.", "revision": null });
+        send(&app, Method::PUT, &uri("how/release"), Some(release)).await;
+        let (_, body) = send(&app, Method::GET, &uri("how/release"), None).await;
+        assert_eq!(
+            (&body["linked_from"], &body["missing"]),
+            (&json!(["index"]), &json!([]))
+        );
+        let (_, body) = send(&app, Method::GET, &uri("index"), None).await;
+        assert_eq!(body["missing"], json!(["ops/rollback"]));
+        let graph = format!("/teams/{team}/wiki/graph");
+        let (status, body) = send(&app, Method::GET, &graph, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body["links"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({ "from": "index", "to": "ops/rollback" }))
+        );
+        let bob = db
+            .call(|conn| Ok(insert_user(conn, "bob@example.com")))
+            .await
+            .unwrap();
+        let as_bob = routes().layer(Extension(bob)).with_state(Wiki {
+            db: db.clone(),
+            limits: Limits::DEFAULT,
+        });
+        assert_eq!(
+            send(&as_bob, Method::GET, &graph, None).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    /// The paths of team `team`'s pages the search index has for `word`, after FTS5's integrity
+    /// check, which compares the index with every live page.
+    fn indexed(conn: &Connection, team: i64, word: &str) -> Vec<String> {
+        conn.execute(
+            "INSERT INTO wiki_fts (wiki_fts, rank) VALUES ('integrity-check', 1)",
+            [],
+        )
+        .unwrap();
+        conn.prepare(
+            "SELECT p.path FROM wiki_fts JOIN wiki_pages p ON p.id = wiki_fts.rowid
+             WHERE wiki_fts MATCH ?1 ORDER BY p.path",
+        )
+        .unwrap()
+        .query_map([format!("team : \"t{team}\" AND \"{word}\"")], |row| {
+            row.get(0)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    /// Migration 70's index follows a page as it is written, changed, deleted and purged, and as
+    /// its team is deleted; an update of its history's size leaves it be.
+    #[test]
+    fn the_search_index_follows_every_change_to_a_page() {
+        let db = Db::open_in_memory().unwrap();
+        db.call_now(|conn| {
+            let (team, _) = page(conn)?;
+            let at = |path: &str, text: Option<&str>| {
+                write(
+                    conn,
+                    Limits::DEFAULT,
+                    team,
+                    path,
+                    text,
+                    Author::Agent(7),
+                    None,
+                )
+                .unwrap()
+                .unwrap()
+            };
+            at("how/release", Some("Deploying a release."));
+            at("how/build", Some("Build first."));
+            assert_eq!(indexed(conn, team, "deploy"), ["how/release"]);
+            at("how/build", Some("Build, then deploy."));
+            assert_eq!(indexed(conn, team, "deploy"), ["how/build", "how/release"]);
+            assert_eq!(indexed(conn, team, "first"), Vec::<String>::new());
+            at("how/build", None);
+            assert_eq!(indexed(conn, team, "deploy"), ["how/release"]);
+            assert_eq!(purge(conn, team, "how/build", 3)?, Some(Ok(())));
+            assert_eq!(indexed(conn, team, "deploy"), ["how/release"]);
+
+            let other: i64 = conn.query_row(
+                "INSERT INTO teams (org_id, name) SELECT org_id, 'other' FROM teams WHERE id = ?1
+                 RETURNING id",
+                [team],
+                |row| row.get(0),
+            )?;
+            write(
+                conn,
+                Limits::DEFAULT,
+                other,
+                "ops",
+                Some("Deploy on Fridays."),
+                Author::Agent(7),
+                None,
+            )?
+            .unwrap();
+            assert_eq!(indexed(conn, other, "deploy"), ["ops"]);
+            assert_eq!(indexed(conn, team, "friday"), Vec::<String>::new());
+            conn.execute("DELETE FROM teams WHERE id = ?1", [other])?;
+            assert_eq!(indexed(conn, other, "deploy"), Vec::<String>::new());
+            assert_eq!(indexed(conn, team, "deploy"), ["how/release"]);
+            Ok(())
+        })
+        .unwrap();
     }
 
     /// A model's change to a page that shapes every agent, or to the user's own notes, waits for

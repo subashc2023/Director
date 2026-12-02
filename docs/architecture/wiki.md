@@ -5,8 +5,9 @@ Director's notes (which are wiki pages too), and Director's own manual. Part of 
 [architecture map](../ARCHITECTURE.md). How agents are told to use them is in the manual itself,
 `docs/manual/wiki.md` and `docs/manual/tools.md`.
 
-Code: `wiki.rs`, `notes.rs`, `context.rs` (what a chat is told), `docs/manual/*.md`; the web app's
-`routes/wiki.tsx` and `routes/prompt.tsx`.
+Code: `wiki.rs` with `wiki/find.rs` (search) and `wiki/links.rs` (links), `notes.rs`, `context.rs`
+(what a chat is told), `docs/manual/*.md`; the web app's `routes/wiki.tsx`, `routes/wiki-graph.tsx`,
+`wiki-list.tsx` and `routes/prompt.tsx`.
 
 ## The team wiki
 
@@ -20,15 +21,18 @@ machine they use.
 - **Storage.** An org's wikis share one limit, history included
   ([accounts](accounts.md#storage-limits)).
 - **The tools.** The `wiki` toolset, in the chat's team, has `wiki_list`, `wiki_read`,
-  `wiki_search`, `wiki_write`, `wiki_edit` and `wiki_delete`, which read and edit as the file
-  tools do. `wiki_edit` matches by `director_machine::file_tools::replace_text`; `wiki_delete`
-  deletes from the revision it read, as a person's `DELETE` does. A change and its result are one
-  transaction.
+  `wiki_find`, `wiki_search`, `wiki_write`, `wiki_edit` and `wiki_delete`, which read and edit as
+  the file tools do. `wiki_find` ranks pages by words ([search](#search)); `wiki_search` matches a
+  regex line by line. `wiki_edit` matches by `director_machine::file_tools::replace_text`;
+  `wiki_delete` deletes from the revision it read, as a person's `DELETE` does. A change and its
+  result are one transaction. The reads run on the read connections
+  ([database](database.md#read-connections)), so a search of a large wiki holds no turn up.
 - **Guarded pages.** A model's change (a delete included) to `index`, `agents/*` or `skills/*`,
   which shape what every agent in the team is told, asks the user first whatever its policy, as a
   write to a protected file name does. People edit them freely.
 - **For people:** `GET /api/teams/:id/wiki?prefix=`, `GET/PUT/DELETE
-  /api/teams/:id/wiki/page?path=` and `GET .../wiki/revisions?path=`. A `PUT` or `DELETE` names
+  /api/teams/:id/wiki/page?path=`, `GET .../wiki/revisions?path=`, `GET .../wiki/find?q=&prefix=`
+  and `GET .../wiki/graph`. A `PUT` or `DELETE` names
   the revision it was made from, and another one now is a 409, so two people's changes never
   overwrite each other unseen. Only the team's members reach it; anyone else gets a 404.
 - **The index.** A chat offered the wiki tools is told its team's `index` page in its system entry
@@ -39,7 +43,63 @@ machine they use.
   and [agents](agents.md#agent-types).
 - **The web app's Wiki page** (`routes/wiki.tsx`, from the left strip) lists a team's pages, shows
   one rendered as markdown (as replies are) with an editor, and its history, where a past revision
-  shows as written and an agent's change links to its chat.
+  shows as written and an agent's change links to its chat. The sidebar's Search filters the list
+  by path and, under it, In pages lists `find`'s hits with their snippets, 250 ms after typing
+  stops. A page's `[[path]]` links open in place, a missing page's marked; under the page,
+  Linked from lists its backlinks.
+
+## Search
+
+`wiki/find.rs`, `plans/wiki-search-and-links.md`. Migration 70's FTS5 index ranks a team's pages
+by words.
+
+- **The index** (`wiki_fts`) holds every team's live pages: its team as `t` and the id (a word no
+  page's text is likely to hold, unlike a bare number), its path and its text, porter stemmed, so
+  "deploying" finds "deploy". Its content is the view `wiki_live`, not a copy, so snippets read the
+  pages themselves; a deleted page keeps its row with `text` NULL, and the view leaves it out, as
+  FTS5 needs its content to match the index row for row. Triggers on `wiki_pages` keep it,
+  cascades included ([database](database.md#triggers)).
+- **A query** names its team as that column, so FTS5 reads only the team's hits, and joins the
+  pages on the team as well. Its words are always quoted, so an operator, a column filter or a `*`
+  in them is text. A phrase in double quotes stays a phrase, and the last word also matches as the
+  start of a word once it has 3 letters.
+- **Ranking:** `bm25` with a match in the path worth five in the text; at most 20 pages, each with
+  a snippet whose matched words are marked. The manual's pages are built in, so they have an index
+  of their own, in memory, made the same way, and come after the team's.
+- **A misspelled word.** When nothing matches, each word no page has gives way to the closest term
+  in the index's vocabulary (`wiki_terms`): within an edit distance of 1 up to 5 letters and 2
+  beyond, compared stem to stem, a swap counting as one edit. The vocabulary is every team's, so a
+  term is only taken when the team's pages or the manual have it. The result says which words it
+  searched past.
+- **Its cost**, measured on a scratch database at the limits (two teams of 2,000 pages, 240 MB of
+  text): the index is 85 MB; a page's write updates it in a few milliseconds; a word on every page
+  is the slowest search, 136 to 185 ms, a rarer one 30 to 60 ms; the closest-word scan reads the
+  vocabulary in about 200 ms.
+
+## Links
+
+`wiki/links.rs`. `[[path]]` in a page, or `[[path|label]]` to show the label, links to page `path`,
+which may not exist yet.
+
+- **What counts:** a path that holds no bracket, `|` or line break and passes `check_path`,
+  trimmed; never inside a fenced code block or a code span. The web app's parser
+  (`markdown.ts`'s `parseMarkdown` with `wikiLinks`) reads the same, and both have the same cases
+  in their tests.
+- **The table** (`wiki_links`, migration 71) holds each live page's targets by path. `wiki::write`
+  replaces a page's links in its transaction, leaving out a link to itself; a delete leaves none,
+  and a purge or a team's deletion cascades. Migration 71's Rust step filled it for the pages there
+  were (`BACKFILLS`, [database](database.md#the-schema)). Neither it nor the search index counts
+  against the wiki's limit: both are made from the pages.
+- **What agents see:** `wiki_read` ends a page with `[linked from: …]` (at most 20, then how many
+  more), and `wiki_write` and `wiki_edit` name the links that lead nowhere.
+- **For people:** a page's `GET` and `PUT` give its `linked_from` and its `missing` links, and
+  `GET .../wiki/graph` every live page (the manual's included), every link, and each page a link
+  leads to that doesn't exist.
+- **The graph** (`routes/wiki-graph.tsx`, from the Wiki page's Graph button) shows the pages as
+  dots, sized by the pages linking to them, laid out by `d3-force` until it settles
+  (`wiki-graph.ts`). `index` is pinned in the middle; the manual's pages are grey and missing pages
+  hollow. Pointing at a dot lights its links and fades the rest; a dot opens its page, or a missing
+  page's editor.
 
 ## The Director's notes
 
@@ -96,6 +156,7 @@ the binary.
   folder) and the `papercut-fixer` type the Director installs in the team's `agents/`. That type
   has a worker change the source, runs the checks, has a reviewer review it, then pushes a
   `fix/<name>` branch and opens the pull request.
+- **Links.** Its pages refer to each other as `[[director/…]]` links.
 - **Held to the code** (`wiki.rs`'s tests): each fenced example parses with the parser its info
   string names (`agent-type`, `skill`, or a tool's name for its arguments); each snake_case word
   is a tool, an old name or a word of a tool's parameters; the tools page names every tool; the
@@ -104,4 +165,4 @@ the binary.
   `cargo test -p directord manual`.
 
 Plans: `plans/superagent.md`, `plans/unified-director.md`, `plans/self-fix-loop.md`,
-`plans/storage-limits.md`.
+`plans/storage-limits.md`, `plans/wiki-search-and-links.md`.

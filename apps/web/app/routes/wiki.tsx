@@ -1,8 +1,8 @@
-import { useNavigate } from "react-router";
+import { Link, useNavigate } from "react-router";
 import { PageEditor } from "../page-editor";
 import { openLeft, usePrefs } from "../prefs";
 import { useCatalogs } from "../shell-state";
-import { useWikiPlace, wikiHref } from "../wiki-list";
+import { useWikiPlace, wikiGraphHref, wikiHref } from "../wiki-list";
 
 /**
  * The team wiki (`/api/teams/:id/wiki`), `?team=<id>` or the personal team, and `&page=<path>`:
@@ -21,18 +21,23 @@ export default function Wiki() {
   if (team === null) return <p className="muted">Loading…</p>;
   return (
     <div className="wide">
-      {usable.length > 1 && (
-        <label className="team-select">
-          Team
-          <select value={team} onChange={(event) => void navigate(wikiHref(Number(event.target.value), null))}>
-            {usable.map((choice) => (
-              <option key={choice.id} value={choice.id}>
-                {choice.label}
-              </option>
-            ))}
-          </select>
-        </label>
-      )}
+      <div className="row wiki-head">
+        {usable.length > 1 && (
+          <label className="team-select">
+            Team
+            <select value={team} onChange={(event) => void navigate(wikiHref(Number(event.target.value), null))}>
+              {usable.map((choice) => (
+                <option key={choice.id} value={choice.id}>
+                  {choice.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        <Link className="button" to={wikiGraphHref(team)}>
+          Graph
+        </Link>
+      </div>
       {page === null ? (
         <p className="muted">
           {leftOpen ? (

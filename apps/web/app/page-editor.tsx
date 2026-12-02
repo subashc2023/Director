@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Link } from "react-router";
 import { api, json } from "./api";
 import type { WikiPage } from "./bindings/WikiPage";
@@ -6,8 +6,9 @@ import type { WikiRevisions } from "./bindings/WikiRevisions";
 import { confirmDialog } from "./dialogs";
 import { formatDateTime } from "./format";
 import { errorText, Loaded, useLoad } from "./load";
-import { Markdown } from "./markdown-view";
+import { Markdown, type WikiLinks } from "./markdown-view";
 import { usePage } from "./shell-state";
+import { wikiHref } from "./wiki-list";
 
 /** What deleting a page is called, and what the user is asked first. */
 export interface PageRemoval {
@@ -16,8 +17,9 @@ export interface PageRemoval {
 }
 
 /**
- * One wiki page of `team`: its text as markdown (`Markdown`, never as HTML), an editor, and its
- * history. A page that doesn't exist yet opens in the editor. A save is made against the revision
+ * One wiki page of `team`: its text as markdown (`Markdown`, never as HTML), its `[[path]]` links
+ * opening the wiki's pages, the pages that link to it, an editor, and its history. A page that
+ * doesn't exist yet opens in the editor. A save is made against the revision
  * loaded, so one made over another's change is refused, not lost. `onSaved` runs after a save,
  * `onRemoved` after `remove` deleted the page (history stays) or `purge` deleted it with its
  * history (the team's managers'); without them the page can't be deleted from here. The wiki's
@@ -45,6 +47,11 @@ export function PageEditor({
   const [draft, setDraft] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [history, setHistory] = useState(false);
+  const missingList = page.status === "ready" ? page.data.missing : null;
+  const links = useMemo<WikiLinks>(
+    () => ({ href: (to) => wikiHref(team, to), missing: new Set(missingList) }),
+    [team, missingList],
+  );
   const missing = page.status === "error" && page.message.startsWith("there is no page");
   if (page.status === "loading" || (page.status === "error" && !missing)) {
     return <Loaded what="the page" state={page} retry={reload} />;
@@ -97,8 +104,19 @@ export function PageEditor({
         <>
           {current !== null && (
             <div className="wiki-text md">
-              <Markdown text={current.text} />
+              <Markdown text={current.text} wiki={links} />
             </div>
+          )}
+          {current !== null && current.linked_from.length > 0 && (
+            <p className="muted small wiki-backlinks">
+              Linked from{" "}
+              {current.linked_from.map((from, index) => (
+                <span key={from}>
+                  {index > 0 && ", "}
+                  <Link to={wikiHref(team, from)}>{from}</Link>
+                </span>
+              ))}
+            </p>
           )}
           {!current?.read_only && (
             <div className="row">
