@@ -1070,6 +1070,84 @@ mod tests {
         }
     }
 
+    /// The paths of team `team`'s pages the search index has for `word`, after FTS5's integrity
+    /// check, which compares the index with every live page.
+    fn indexed(conn: &Connection, team: i64, word: &str) -> Vec<String> {
+        conn.execute(
+            "INSERT INTO wiki_fts (wiki_fts, rank) VALUES ('integrity-check', 1)",
+            [],
+        )
+        .unwrap();
+        conn.prepare(
+            "SELECT p.path FROM wiki_fts JOIN wiki_pages p ON p.id = wiki_fts.rowid
+             WHERE wiki_fts MATCH ?1 ORDER BY p.path",
+        )
+        .unwrap()
+        .query_map([format!("team : \"t{team}\" AND \"{word}\"")], |row| {
+            row.get(0)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    /// Migration 70's index follows a page as it is written, changed, deleted and purged, and as
+    /// its team is deleted; an update of its history's size leaves it be.
+    #[test]
+    fn the_search_index_follows_every_change_to_a_page() {
+        let db = Db::open_in_memory().unwrap();
+        db.call_now(|conn| {
+            let (team, _) = page(conn)?;
+            let at = |path: &str, text: Option<&str>| {
+                write(
+                    conn,
+                    Limits::DEFAULT,
+                    team,
+                    path,
+                    text,
+                    Author::Agent(7),
+                    None,
+                )
+                .unwrap()
+                .unwrap()
+            };
+            at("how/release", Some("Deploying a release."));
+            at("how/build", Some("Build first."));
+            assert_eq!(indexed(conn, team, "deploy"), ["how/release"]);
+            at("how/build", Some("Build, then deploy."));
+            assert_eq!(indexed(conn, team, "deploy"), ["how/build", "how/release"]);
+            assert_eq!(indexed(conn, team, "first"), Vec::<String>::new());
+            at("how/build", None);
+            assert_eq!(indexed(conn, team, "deploy"), ["how/release"]);
+            assert_eq!(purge(conn, team, "how/build", 3)?, Some(Ok(())));
+            assert_eq!(indexed(conn, team, "deploy"), ["how/release"]);
+
+            let other: i64 = conn.query_row(
+                "INSERT INTO teams (org_id, name) SELECT org_id, 'other' FROM teams WHERE id = ?1
+                 RETURNING id",
+                [team],
+                |row| row.get(0),
+            )?;
+            write(
+                conn,
+                Limits::DEFAULT,
+                other,
+                "ops",
+                Some("Deploy on Fridays."),
+                Author::Agent(7),
+                None,
+            )?
+            .unwrap();
+            assert_eq!(indexed(conn, other, "deploy"), ["ops"]);
+            assert_eq!(indexed(conn, team, "friday"), Vec::<String>::new());
+            conn.execute("DELETE FROM teams WHERE id = ?1", [other])?;
+            assert_eq!(indexed(conn, other, "deploy"), Vec::<String>::new());
+            assert_eq!(indexed(conn, team, "deploy"), ["how/release"]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
     /// A model's change to a page that shapes every agent, or to the user's own notes, waits for
     /// the user; reading never does.
     #[test]

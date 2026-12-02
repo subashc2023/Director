@@ -1,6 +1,6 @@
 -- The schema a new database has. `cargo test` writes this file
 -- (db.rs, `schema_sql_is_what_a_new_database_has`); don't edit it.
--- user_version 69
+-- user_version 70
 
 CREATE TABLE projects (
         id         INTEGER PRIMARY KEY,
@@ -774,3 +774,39 @@ CREATE INDEX chat_entries_spend ON chat_entries (session_id, created_at)
          WHERE kind IN ('assistant', 'compaction');
 
 CREATE INDEX tool_reviews_by_session ON tool_reviews (session_id, created_at);
+
+CREATE VIEW wiki_live AS
+         SELECT id, 't' || team_id AS team, path, text FROM wiki_pages WHERE text IS NOT NULL;
+
+CREATE VIRTUAL TABLE wiki_fts USING fts5(team, path, text, content = 'wiki_live',
+         content_rowid = 'id', tokenize = 'porter unicode61 remove_diacritics 2');
+
+CREATE TABLE 'wiki_fts_data'(id INTEGER PRIMARY KEY, block BLOB);
+
+CREATE TABLE 'wiki_fts_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID;
+
+CREATE TABLE 'wiki_fts_docsize'(id INTEGER PRIMARY KEY, sz BLOB);
+
+CREATE TABLE 'wiki_fts_config'(k PRIMARY KEY, v) WITHOUT ROWID;
+
+CREATE VIRTUAL TABLE wiki_terms USING fts5vocab(wiki_fts, 'row');
+
+CREATE TRIGGER wiki_fts_insert AFTER INSERT ON wiki_pages WHEN NEW.text IS NOT NULL
+     BEGIN
+         INSERT INTO wiki_fts (rowid, team, path, text)
+         VALUES (NEW.id, 't' || NEW.team_id, NEW.path, NEW.text);
+     END;
+
+CREATE TRIGGER wiki_fts_update AFTER UPDATE OF team_id, path, text ON wiki_pages
+     BEGIN
+         INSERT INTO wiki_fts (wiki_fts, rowid, team, path, text)
+         SELECT 'delete', OLD.id, 't' || OLD.team_id, OLD.path, OLD.text WHERE OLD.text IS NOT NULL;
+         INSERT INTO wiki_fts (rowid, team, path, text)
+         SELECT NEW.id, 't' || NEW.team_id, NEW.path, NEW.text WHERE NEW.text IS NOT NULL;
+     END;
+
+CREATE TRIGGER wiki_fts_delete AFTER DELETE ON wiki_pages WHEN OLD.text IS NOT NULL
+     BEGIN
+         INSERT INTO wiki_fts (wiki_fts, rowid, team, path, text)
+         VALUES ('delete', OLD.id, 't' || OLD.team_id, OLD.path, OLD.text);
+     END;
