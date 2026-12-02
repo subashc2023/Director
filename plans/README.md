@@ -90,6 +90,7 @@ deploy is a tag and a GitHub release (docs/hosting.md), not a commit to the plan
 | [v1-roadmap](v1-roadmap.md) | done: phases A to E built, with deploy day's item 10 still waiting | The phase plans above |
 | [wake-timers](wake-timers.md) | done | architecture/agents.md (waking later); architecture/tools.md (toolsets: `wake_after`) |
 | [web-structure](web-structure.md) | done; deployed as director-0.1.0-b43cea652e | architecture/web-app.md (streams and shared state); README (Check); AGENTS.md (Tests) |
+| [wiki-search-and-links](wiki-search-and-links.md) | active | To come: architecture/wiki.md; architecture/database.md; hosting (Sizing the disk) |
 | [workspace](workspace.md) | done | architecture/accounts.md; architecture/chat.md; architecture/web-app.md |
 | [workspaces-and-tools](workspaces-and-tools.md) | done | architecture/sentinel.md; architecture/machines.md |
 | [write-then-run](write-then-run.md) | done; deployed as director-0.1.0-c4c5aed869 | architecture/sentinel.md (write, then run; what it doesn't see); machines (Reviewing) |
