@@ -49,6 +49,7 @@ deploy is a tag and a GitHub release (docs/hosting.md), not a commit to the plan
 | [managed-deployment](managed-deployment.md) | done, except deploy day's item 10 (the first invite), which waits for the owner | hosting (On a Linux server, backups); architecture/turns.md (stopping the daemon) |
 | [markdown-rendering](markdown-rendering.md) | done | architecture/web-app.md (a chat) |
 | [mcp-on-machines](mcp-on-machines.md) | done | architecture/machines.md (MCP servers); architecture/tools.md (definitions, tool settings); machines (MCP servers) |
+| [memory-from-chats](memory-from-chats.md) | active | To come: architecture/wiki.md (the Director's notes); architecture/context.md; the manual's memory.md |
 | [message-actions](message-actions.md) | done | architecture/chat.md (versions and branches); architecture/web-app.md; README |
 | [model-picker](model-picker.md) | done | architecture/providers.md (the account's model settings); architecture/web-app.md |
 | [model-picking](model-picking.md) | done | architecture/tools.md (toolsets: `models_pick`) |
@@ -61,7 +62,7 @@ deploy is a tag and a GitHub release (docs/hosting.md), not a commit to the plan
 | [polish-run](polish-run.md) | done | README; the map (principle 7: the retired desktop app) |
 | [prompt-layers](prompt-layers.md) | done; deployed as director-0.1.0-15a1fd6321 | architecture/context.md (the system entry) |
 | [providers-and-tool-policy](providers-and-tool-policy.md) | done | architecture/tools.md; architecture/accounts.md (keys); architecture/providers.md |
-| [read-connections](read-connections.md) | active | architecture/database.md (read connections, indexes for spend); architecture/spend.md (the ledger); hosting (the load line) |
+| [read-connections](read-connections.md) | done; merged in #48 and deployed from director-0.1.0-400b6c7047 | architecture/database.md (read connections, indexes for spend); architecture/spend.md (the ledger); hosting (the load line) |
 | [reply-length](reply-length.md) | done | architecture/providers.md (reply length) |
 | [repo-cleanup](repo-cleanup.md) | done; open question 9 answered 2026-11-28 (yes), and collapse-migrations used it | AGENTS.md (Landing); README (prerequisites); hosting (releases and tags, rollback); machines (The lock, Running it as its own user, Python and the terminal); `.github/workflows/` |
 | [restart-gap](restart-gap.md) | done | architecture/turns.md (stopping the daemon); docs/hosting.md (upgrades) |
