@@ -47,13 +47,16 @@ export function shellState(overrides: Partial<ShellState> = {}): ShellState {
   };
 }
 
-/** `children` inside a memory router and the shell `value`; render it again with another value to change it. */
-export function InShell({ value, children }: { value: ShellState; children: ReactNode }) {
+/**
+ * `children` inside a memory router, at `at` (default `/`), and the shell `value`; render it again
+ * with another value to change it.
+ */
+export function InShell({ value, at, children }: { value: ShellState; at?: string; children: ReactNode }) {
   const { view, setView, context, reloadContext, bottomSlot, setBottomSlot, ...rest } = value;
   const { sessions, refreshSessions, waiting, settings, setSettings, wikiChanged, wikiSaved, limited, ...catalogs } =
     rest;
   return (
-    <MemoryRouter>
+    <MemoryRouter initialEntries={at === undefined ? undefined : [at]}>
       <PageContext value={{ settings, setSettings, wikiChanged, wikiSaved, limited }}>
         <ChatListContext value={{ sessions, refreshSessions, waiting }}>
           <CatalogsContext value={catalogs}>

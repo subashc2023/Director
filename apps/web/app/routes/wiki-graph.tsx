@@ -2,8 +2,9 @@ import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router";
 import type { WikiGraph } from "../bindings/WikiGraph";
 import { Loaded, useLoad } from "../load";
+import { openLeft, usePrefs } from "../prefs";
 import { bounds, type GraphLink, type GraphNode, layout, neighbours, radius, settle } from "../wiki-graph";
-import { useWikiPlace, wikiHref } from "../wiki-list";
+import { useWikiPlace, WikiTeamSelect, wikiHref } from "../wiki-list";
 
 export const handle = { title: "Wiki graph", fill: true };
 
@@ -21,7 +22,8 @@ const TOP_LABELS = 25;
  * pages link to them, and its links as lines, laid out by a force simulation that runs until it
  * settles (`wiki-graph.ts`). `index` is in the middle; the manual's pages are grey and pages that
  * links lead to but don't exist are hollow. Pointing at a dot names it and lights its links; a dot
- * opens its page.
+ * opens its page. It is the wiki's first view (`wikiHref` with no page); the pages are listed in the
+ * left sidebar.
  */
 export default function WikiGraphPage() {
   const { team } = useWikiPlace();
@@ -40,6 +42,7 @@ function GraphView({ team, graph }: { team: number; graph: WikiGraph }) {
   const laid = useMemo(() => layout(graph), [graph]);
   const [, setFrame] = useState(0);
   const [pointed, setPointed] = useState<string | null>(null);
+  const { leftOpen } = usePrefs();
   useEffect(() => {
     let frame = 0;
     const step = () => {
@@ -65,9 +68,12 @@ function GraphView({ team, graph }: { team: number; graph: WikiGraph }) {
   return (
     <div className="wiki-graph">
       <div className="row wiki-graph-head">
-        <Link className="button" to={wikiHref(team, null)}>
-          Pages
-        </Link>
+        <WikiTeamSelect team={team} />
+        {!leftOpen && (
+          <button type="button" onClick={openLeft}>
+            Pages
+          </button>
+        )}
         <span className="muted small">
           {pages} pages, {graph.links.length} links
         </span>

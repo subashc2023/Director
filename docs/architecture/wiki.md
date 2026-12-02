@@ -98,7 +98,8 @@ which may not exist yet.
 - **For people:** a page's `GET` and `PUT` give its `linked_from` and its `missing` links, and
   `GET .../wiki/graph` every live page (the manual's included), every link, and each page a link
   leads to that doesn't exist.
-- **The graph** (`routes/wiki-graph.tsx`, from the Wiki page's Graph button) shows the pages as
+- **The graph** (`routes/wiki-graph.tsx`) is the wiki's first view: `/wiki` with no page opens
+  it, and a page's Graph button goes back to it. It shows the pages as
   dots, sized by the pages linking to them, laid out by `d3-force` until it settles
   (`wiki-graph.ts`). `index` is pinned in the middle; the manual's pages are grey and missing pages
   hollow. Pointing at a dot lights its links and fades the rest; a dot opens its page, or a missing
