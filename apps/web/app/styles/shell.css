@@ -332,6 +332,37 @@ main > .wide {
   margin-top: var(--space-4);
 }
 
+/* In pages: the search's hits, each its path over its snippet, the matched words marked. */
+.wiki-found h3 {
+  margin: var(--space-6) 0 0;
+  padding: 0 var(--space-4);
+  font-weight: normal;
+}
+
+.wiki-found p {
+  margin: var(--space-2) 0 0;
+  padding: 0 var(--space-4);
+}
+
+.nav-list a.wiki-hit {
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.wiki-snippet {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--fg-muted);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+.wiki-snippet mark {
+  color: var(--fg);
+  background: var(--accent-tint);
+}
+
 /*
  * A page's text in a box: the page itself as markdown (.md), a past revision as written, its
  * line breaks kept.

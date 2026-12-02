@@ -484,6 +484,12 @@ struct PrefixQuery {
 }
 
 #[derive(Deserialize)]
+struct FindQuery {
+    q: String,
+    prefix: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct PathQuery {
     path: String,
     /// For a delete: the revision it was made from.
@@ -503,6 +509,7 @@ pub struct Wiki {
 pub fn routes() -> Router<Wiki> {
     Router::new()
         .route("/teams/{id}/wiki", get(list_pages))
+        .route("/teams/{id}/wiki/find", get(find_pages))
         .route(
             "/teams/{id}/wiki/page",
             get(get_page).put(put_page).delete(delete_page),
@@ -529,6 +536,38 @@ async fn as_member<T: Send + 'static>(
     })
     .await?
     .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such team"))
+}
+
+/// `as_member` for a read that decides nothing written after it, on a read connection.
+async fn reading_as_member<T: Send + 'static>(
+    db: &Db,
+    user: UserId,
+    team: i64,
+    f: impl FnOnce(&Connection, i64) -> rusqlite::Result<T> + Send + 'static,
+) -> Result<T, ApiError> {
+    db.read(move |conn| match teams::usable(conn, user, team)? {
+        Some(found) => f(conn, found.id).map(Some),
+        None => Ok(None),
+    })
+    .await?
+    .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such team"))
+}
+
+/// The team's pages about the words of `q`, best first, under `prefix` when one is given
+/// (`find`). A query without words finds nothing.
+async fn find_pages(
+    State(Wiki { db, .. }): State<Wiki>,
+    Extension(user): Extension<UserId>,
+    UrlPath(team): UrlPath<i64>,
+    Query(query): Query<FindQuery>,
+) -> Result<Json<find::WikiFound>, ApiError> {
+    let terms = find::terms(&query.q);
+    let prefix = query.prefix.unwrap_or_default();
+    let found = reading_as_member(&db, user, team, move |conn, team| {
+        find::find(conn, team, &terms, &prefix)
+    })
+    .await?;
+    Ok(Json(found))
 }
 
 /// The team's pages, under `prefix` when one is given.
@@ -1108,6 +1147,61 @@ mod tests {
                 StatusCode::NOT_FOUND
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_api_finds_a_teams_pages_for_its_members_only() {
+        use axum::http::Method;
+        let db = Db::open_in_memory().unwrap();
+        let (team, ann, bob) = db
+            .call(|conn| {
+                let (team, ann) = page(conn)?;
+                write(
+                    conn,
+                    Limits::DEFAULT,
+                    team,
+                    "how/release",
+                    Some("Deploying a release."),
+                    Author::Person(ann),
+                    None,
+                )?
+                .unwrap();
+                Ok((team, ann, insert_user(conn, "bob@example.com")))
+            })
+            .await
+            .unwrap();
+        let app = |user: UserId| {
+            routes().layer(Extension(user)).with_state(Wiki {
+                db: db.clone(),
+                limits: Limits::DEFAULT,
+            })
+        };
+        let uri = format!("/teams/{team}/wiki/find?q=deploy%20relase&prefix=how/");
+        let (status, body) = send(&app(ann), Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["hits"][0]["path"], "how/release");
+        assert_eq!(body["close_to"], serde_json::json!(["relase"]));
+        let marked: Vec<&str> = body["hits"][0]["snippet"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|part| part["marked"] == true)
+            .map(|part| part["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(marked, ["Deploying", "release"]);
+        let (status, _) = send(&app(bob), Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, body) = send(
+            &app(ann),
+            Method::GET,
+            &format!("/teams/{team}/wiki/find?q=%20-%20"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            (status, &body["hits"]),
+            (StatusCode::OK, &serde_json::json!([]))
+        );
     }
 
     /// The paths of team `team`'s pages the search index has for `word`, after FTS5's integrity
