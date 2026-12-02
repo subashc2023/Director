@@ -2,11 +2,16 @@ import { useId, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import type { AsksGoTo } from "./bindings/AsksGoTo";
 import type { Compactor } from "./bindings/Compactor";
+import type { MemoryStatus } from "./bindings/MemoryStatus";
 import type { ModelTiers } from "./bindings/ModelTiers";
+import { api } from "./api";
 import { useCatalogs, usePage } from "./shell-state";
-import { Loaded, useLoad } from "./load";
+import { errorText, Loaded, useLoad } from "./load";
+import { formatCost } from "./money";
 import { openRight } from "./prefs";
 import { promptHref } from "./prompt-view";
+import { Switch } from "./switch";
+import { wikiHref } from "./wiki-list";
 
 /** Who answers a hired agent's ask first, as the menu names them. */
 const ASKS_GO_TO: { to: AsksGoTo; label: string }[] = [
@@ -230,6 +235,7 @@ export function DirectorSettings() {
           </select>
         </Row>
       </section>
+      <Memory on={settings.data.memory} save={(memory) => director.save({ memory })} />
       <section>
         <h3>Elsewhere</h3>
         <Row label="Notes">
@@ -252,4 +258,83 @@ export function DirectorSettings() {
       </section>
     </>
   );
+}
+
+/**
+ * Settings → Director → Memory (`/api/memory`): whether chats are remembered, the fast tier that
+ * runs it, the pages kept, this month's cost, and Remember for the chats from before memory.
+ */
+function Memory({ on, save }: { on: boolean; save: (on: boolean) => void }) {
+  const { setSettings } = usePage();
+  const [loaded, reload] = useLoad<MemoryStatus>("/memory");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const status = loaded.status === "ready" ? loaded.data : null;
+  const rememberPast = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api<MemoryStatus>("/memory/past", { method: "POST" });
+      reload();
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <section>
+      <h3>Memory</h3>
+      <Row label="Remember chats" hint="Kept as pages in your wiki">
+        <Switch checked={on} onChange={save}>
+          {on ? "On" : "Off"}
+        </Switch>
+      </Row>
+      {loaded.status === "error" && <Loaded what="memory" state={loaded} retry={reload} />}
+      {status && (
+        <>
+          <Row label="Runs on" hint={status.problem === null ? "Your fast tier" : sentence(status.problem)}>
+            {status.model ?? (
+              <button type="button" className="link" onClick={() => setSettings("models")}>
+                Models
+              </button>
+            )}
+          </Row>
+          <Row label="Pages">
+            <span>
+              {status.pages} of {status.max_pages}{" "}
+              <Link to={wikiHref(status.team, null)} onClick={() => setSettings(null)}>
+                Wiki
+              </Link>
+            </span>
+          </Row>
+          <Row label="This month">
+            <span>{formatCost(status.month_cost)}</span>
+          </Row>
+          {status.past > 0 && (
+            <Row label="Older chats" hint={`${status.past} from before memory`}>
+              <button type="button" disabled={busy} onClick={() => void rememberPast()}>
+                Remember
+              </button>
+            </Row>
+          )}
+          {status.error && (
+            <Row label="Last run" hint={status.error}>
+              {null}
+            </Row>
+          )}
+        </>
+      )}
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+    </section>
+  );
+}
+
+/** `text` with its first letter capitalized, as a hint shows the daemon's reason. */
+function sentence(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }
