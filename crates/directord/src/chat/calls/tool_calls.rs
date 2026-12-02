@@ -3471,6 +3471,7 @@ mod tests {
                 "wiki_list",
                 "wiki_read",
                 "wiki_search",
+                "wiki_find",
                 "wiki_write",
                 "wiki_edit",
                 "wiki_delete",

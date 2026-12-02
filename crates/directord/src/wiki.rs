@@ -2,8 +2,8 @@
 //! keep current, in the database so every member reaches them whatever machine they use. A page
 //! is a path (lowercase segments of `a-z0-9._-` joined by `/`) and its text, with every revision
 //! and who made it: a person, or an agent (its chat). It is Karpathy's "LLM wiki": an `index`
-//! page, pages it links to, and the model keeping them up to date; agents find things in it with a
-//! regex, as in code.
+//! page, pages it links to, and the model keeping them up to date; agents find things in it by
+//! words, best first (`find`), or with a regex, as in code.
 
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
@@ -21,6 +21,8 @@ use crate::http::ApiError;
 use crate::notes;
 use crate::storage::{self, Limits};
 use crate::teams;
+
+pub mod find;
 
 /// Longest page, in characters.
 pub const MAX_PAGE_CHARS: usize = 64_000;
@@ -705,6 +707,11 @@ pub enum WikiCall {
         pattern: Pattern,
         prefix: String,
     },
+    /// The pages about some words, best first (`find`).
+    Find {
+        terms: Vec<find::Term>,
+        prefix: String,
+    },
     Write {
         path: String,
         content: String,
@@ -819,6 +826,9 @@ pub fn run(
                 }
                 Outcome::ok(text)
             }
+        }
+        WikiCall::Find { terms, prefix } => {
+            Outcome::ok(find::text(&find::find(conn, team, terms, prefix)?))
         }
         WikiCall::Write { path, content } => {
             match write(conn, limits, team, path, Some(content), author, None)? {

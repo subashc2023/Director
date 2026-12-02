@@ -694,7 +694,7 @@ mod tests {
         .await;
         read_prices_from_the_fake(&mut h);
         // Three replies of up to 1,000 tokens at $5 a million: $0.015 at least.
-        make_foreman(&h, SESSION, 10_000_000).await;
+        make_foreman(&h, SESSION, 12_000_000).await;
         let got = results(&h.say("Map them.").await);
         assert!(
             got[0]

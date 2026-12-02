@@ -2495,14 +2495,14 @@ mod tests {
     async fn a_chat_stops_before_a_call_its_allowance_cant_hold_and_your_next_message_renews_it() {
         let mut h = harness(vec![
             vendor_model_prices(),
-            search_costing(0.006),
+            search_costing(0.008),
             text_reply("Done."),
         ])
         .await;
         read_prices_from_the_fake(&mut h);
-        make_foreman(&h, SESSION, 10_000_000).await;
+        make_foreman(&h, SESSION, 12_000_000).await;
 
-        // The first call fits $0.01; the second, after $0.006 spent, can't.
+        // A call can cost about $0.01: the first fits $0.012; the second, after $0.008 spent, can't.
         let entries = h.say("go").await;
         assert_eq!(
             kinds(&entries),
@@ -2515,7 +2515,7 @@ mod tests {
         );
         assert!(
             notice.ends_with(
-                "and this chat's allowance of $0.01 per message has $0.004 left. Send a message \
+                "and this chat's allowance of $0.012 per message has $0.004 left. Send a message \
                  to go on."
             ),
             "{notice}"
@@ -2525,8 +2525,8 @@ mod tests {
         assert_eq!(
             agent_budget(&h, SESSION).await,
             Some(AgentBudget {
-                budget: usd(10_000_000),
-                spent: usd(6_000_000),
+                budget: usd(12_000_000),
+                spent: usd(8_000_000),
                 reserved: UsdNanos::ZERO,
                 left: usd(4_000_000),
                 capped_by: None,
@@ -2540,7 +2540,7 @@ mod tests {
         assert_eq!(paused_of(&h, SESSION).await, None);
         assert_eq!(
             agent_budget(&h, SESSION).await.map(|b| (b.spent, b.left)),
-            Some((usd(12_500), usd(10_000_000 - 12_500)))
+            Some((usd(12_500), usd(12_000_000 - 12_500)))
         );
 
         // Config changes this chat's allowance.
@@ -2584,7 +2584,7 @@ mod tests {
         script.extend(g.replies);
         let mut h = harness(script).await;
         read_prices_from_the_fake(&mut h);
-        make_foreman(&h, SESSION, 10_000_000).await;
+        make_foreman(&h, SESSION, 12_000_000).await;
 
         h.chat
             .send(h.user, SESSION, "go".into(), None)
@@ -2594,12 +2594,12 @@ mod tests {
         let held = agent_budget(&h, SESSION).await.unwrap();
         // The prompt's price, with its tools, and the reply limit's: most of the budget.
         assert!(
-            (usd(5_000_000)..usd(10_000_000)).contains(&held.reserved),
+            (usd(5_000_000)..usd(12_000_000)).contains(&held.reserved),
             "{held:?}"
         );
         assert_eq!(
             (held.spent, held.left),
-            (UsdNanos::ZERO, usd(10_000_000 - held.reserved.nanos()))
+            (UsdNanos::ZERO, usd(12_000_000 - held.reserved.nanos()))
         );
 
         g.gates[0].notify_one();
@@ -2608,10 +2608,10 @@ mod tests {
         assert_eq!(
             agent_budget(&h, SESSION).await,
             Some(AgentBudget {
-                budget: usd(10_000_000),
+                budget: usd(12_000_000),
                 spent: usd(12_500),
                 reserved: UsdNanos::ZERO,
-                left: usd(10_000_000 - 12_500),
+                left: usd(12_000_000 - 12_500),
                 capped_by: None,
             })
         );
@@ -2749,10 +2749,10 @@ mod tests {
         script.push(text_reply("Noted."));
         let mut h = harness(script).await;
         read_prices_from_the_fake(&mut h);
-        // Each call can cost $0.005 to $0.009: one fits the foreman's $0.01, two don't.
-        make_foreman(&h, SESSION, 10_000_000).await;
-        let first = hire(&h, SESSION, "worker", 10_000_000).await;
-        let second = hire(&h, SESSION, "worker", 10_000_000).await;
+        // A worker's call can cost about $0.008: one fits the foreman's $0.012, two don't.
+        make_foreman(&h, SESSION, 12_000_000).await;
+        let first = hire(&h, SESSION, "worker", 12_000_000).await;
+        let second = hire(&h, SESSION, "worker", 12_000_000).await;
 
         h.chat.send(h.user, first, "go".into(), None).await.unwrap();
         g.arrived.wait(0).await;
@@ -2760,8 +2760,9 @@ mod tests {
         assert_eq!(kinds(&entries), ["user", "notice"]);
         let notice = notice_text(&entries[1]);
         assert!(
-            notice
-                .contains("and the allowance of director #1 (test) of $0.01 per message has $0.00"),
+            notice.contains(
+                "and the allowance of director #1 (test) of $0.012 per message has $0.00"
+            ),
             "{notice}"
         );
         // Its report wakes the foreman, whose call doesn't fit either while the first holds.

@@ -1758,6 +1758,7 @@ pub mod tests {
                     ("wiki_list", Policy::Allow),
                     ("wiki_read", Policy::Allow),
                     ("wiki_search", Policy::Allow),
+                    ("wiki_find", Policy::Allow),
                     ("wiki_write", Policy::Allow),
                     ("wiki_edit", Policy::Allow),
                     ("wiki_delete", Policy::Allow),

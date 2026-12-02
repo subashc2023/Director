@@ -394,6 +394,7 @@ mod tests {
                 "wiki_list",
                 "wiki_read",
                 "wiki_search",
+                "wiki_find",
                 "wiki_write",
                 "wiki_edit",
                 "wiki_delete",
@@ -442,7 +443,7 @@ mod tests {
         )
         .await;
         h.say("one").await;
-        assert_eq!(h.request_tools(0).unwrap().len(), 14);
+        assert_eq!(h.request_tools(0).unwrap().len(), 15);
         h.say_in(other, "two").await;
         assert_eq!(
             h.request_tools(1).unwrap(),
@@ -451,6 +452,7 @@ mod tests {
                 "wiki_list",
                 "wiki_read",
                 "wiki_search",
+                "wiki_find",
                 "wiki_write",
                 "wiki_edit",
                 "wiki_delete",
@@ -533,6 +535,7 @@ mod tests {
             "wiki_list",
             "wiki_read",
             "wiki_search",
+            "wiki_find",
             "wiki_write",
             "wiki_edit",
             "wiki_delete",
@@ -667,6 +670,7 @@ mod tests {
             "wiki_list",
             "wiki_read",
             "wiki_search",
+            "wiki_find",
             "wiki_write",
             "wiki_edit",
             "wiki_delete",
@@ -770,7 +774,7 @@ mod tests {
         // The prompt holds the change, so the message comes as it was written.
         assert_eq!(second.last().unwrap()["content"], "second");
         assert_eq!(
-            h.request_tools(1).unwrap()[8..],
+            h.request_tools(1).unwrap()[9..],
             [
                 "files_list",
                 "files_read",

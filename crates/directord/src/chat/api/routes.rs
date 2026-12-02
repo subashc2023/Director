@@ -692,6 +692,7 @@ mod tests {
                 ("wiki_list", false),
                 ("wiki_read", false),
                 ("wiki_search", false),
+                ("wiki_find", false),
                 ("wiki_write", true),
                 ("wiki_edit", true),
                 ("wiki_delete", true),

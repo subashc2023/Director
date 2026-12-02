@@ -18,6 +18,7 @@ A model's change to `index`, `agents/` or `skills/`, a delete included, asks the
 
 ## Conventions
 
+- Look with wiki_find first: it ranks the pages holding every word you give, matches word forms (deploying finds deploy) and gets past a typo. Use wiki_search for an exact string or a pattern.
 - One topic a page, at a path named for what someone would look for.
 - Read a page before you change it, and change a part with wiki_edit: wiki_write replaces the whole page, and doesn't see a change made since you read it.
 - Say how you know: the command that showed it, the file, the date.

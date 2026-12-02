@@ -647,6 +647,7 @@ struct WikiArguments {
     offset: Option<usize>,
     limit: Option<usize>,
     pattern: Option<String>,
+    query: Option<String>,
     content: Option<String>,
     old_text: Option<String>,
     new_text: Option<String>,
@@ -662,6 +663,7 @@ impl WikiArguments {
             ("offset", self.offset.is_some()),
             ("limit", self.limit.is_some()),
             ("pattern", self.pattern.is_some()),
+            ("query", self.query.is_some()),
             ("content", self.content.is_some()),
             ("old_text", self.old_text.is_some()),
             ("new_text", self.new_text.is_some()),
@@ -671,6 +673,7 @@ impl WikiArguments {
             "wiki_list" => &["prefix"],
             "wiki_read" => &["path", "offset", "limit"],
             "wiki_search" => &["pattern", "prefix"],
+            "wiki_find" => &["query", "prefix"],
             "wiki_write" => &["path", "content"],
             "wiki_delete" => &["path"],
             _ => &["path", "old_text", "new_text", "replace_all"],
@@ -710,6 +713,16 @@ impl WikiArguments {
                 pattern: Pattern::parse(&needed(self.pattern, "pattern")?)?,
                 prefix: self.prefix.unwrap_or_default(),
             },
+            "wiki_find" => {
+                let terms = wiki::find::terms(&needed(self.query, "query")?);
+                if terms.is_empty() {
+                    return Err("query has no words to find".to_owned());
+                }
+                WikiCall::Find {
+                    terms,
+                    prefix: self.prefix.unwrap_or_default(),
+                }
+            }
             "wiki_write" => WikiCall::Write {
                 path: path(self.path)?,
                 content: needed(self.content, "content")?,
@@ -926,6 +939,7 @@ const TOOLS: &[ToolFacts] = &[
     tool("wiki_list", "wiki", "List the team's wiki pages", READS, None),
     tool("wiki_read", "wiki", "Read a wiki page", READS, None),
     tool("wiki_search", "wiki", "Search the team's wiki", READS, None),
+    tool("wiki_find", "wiki", "Find wiki pages by words", READS, None),
     tool("wiki_write", "wiki", "Create or replace a wiki page", WRITES, None),
     tool("wiki_edit", "wiki", "Replace text in a wiki page", WRITES, None),
     tool("wiki_delete", "wiki", "Delete a wiki page", WRITES, None),
@@ -1195,7 +1209,7 @@ fn wiki_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "wiki_search".into(),
-            description: "Find the lines matching a regular expression in the team's wiki: each page's path, then its matching lines as `number: text`; at most 200 matches.".into(),
+            description: "Find the lines matching a regular expression in the team's wiki: each page's path, then its matching lines as `number: text`; at most 200 matches. For an exact string or a pattern; to find the pages about a topic, use wiki_find.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1203,6 +1217,19 @@ fn wiki_specs() -> Vec<ToolSpec> {
                     "prefix": { "type": "string", "description": "Search only the pages whose path starts with this. Default: all." }
                 },
                 "required": ["pattern"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolSpec {
+            name: "wiki_find".into(),
+            description: "Find the team's wiki pages about some words, best first: each page's path and revision, and a line around its best match. A page must hold every word. Word forms match (deploying finds deploy), the last word also matches as the start of a word, and a word no page has gives way to the closest one the wiki has. For an exact string or a pattern, use wiki_search.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "The words to look for, e.g. release rollback. Put a phrase in double quotes to match its words together, in order." },
+                    "prefix": { "type": "string", "description": "Search only the pages whose path starts with this. Default: all." }
+                },
+                "required": ["query"],
                 "additionalProperties": false,
             }),
         },
@@ -2082,8 +2109,8 @@ impl Tool {
                     agent: args.agent,
                 })
             }
-            "wiki_list" | "wiki_read" | "wiki_search" | "wiki_write" | "wiki_edit"
-            | "wiki_delete" => {
+            "wiki_list" | "wiki_read" | "wiki_search" | "wiki_find" | "wiki_write"
+            | "wiki_edit" | "wiki_delete" => {
                 let args: WikiArguments = serde_json::from_str(arguments).map_err(invalid)?;
                 Ok(Tool::Wiki(args.check(name)?))
             }
@@ -2540,6 +2567,7 @@ mod tests {
                 "wiki_list",
                 "wiki_read",
                 "wiki_search",
+                "wiki_find",
                 "wiki_write",
                 "wiki_edit",
                 "wiki_delete",
@@ -2594,6 +2622,7 @@ mod tests {
             "wiki_list",
             "wiki_read",
             "wiki_search",
+            "wiki_find",
             "wiki_write",
             "wiki_edit",
             "wiki_delete",
@@ -2978,6 +3007,7 @@ mod tests {
                 ("wiki_list".to_owned(), Policy::Deny),
                 ("wiki_read".to_owned(), Policy::Allow),
                 ("wiki_search".to_owned(), Policy::Allow),
+                ("wiki_find".to_owned(), Policy::Allow),
                 ("wiki_write".to_owned(), Policy::Allow),
                 ("wiki_edit".to_owned(), Policy::Allow),
                 ("wiki_delete".to_owned(), Policy::Allow),
@@ -3099,6 +3129,7 @@ mod tests {
         match name {
             "files_list" | "files_read" => r#"{"path":"."}"#,
             "files_search" | "history_search" | "wiki_search" => r#"{"pattern":"x"}"#,
+            "wiki_find" => r#"{"query":"x"}"#,
             "wiki_read" | "wiki_delete" => r#"{"path":"index"}"#,
             "wiki_write" => r#"{"path":"index","content":""}"#,
             "wiki_edit" => r#"{"path":"index","old_text":"x","new_text":"y"}"#,
