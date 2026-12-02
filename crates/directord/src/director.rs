@@ -163,6 +163,9 @@ pub struct DirectorSettings {
     pub context_compact_percent: u8,
     /// How a chat compacts: its own model from the cache, or the account's fast tier.
     pub compaction: Compactor,
+    /// Whether what each chat nobody hired taught is kept in memory pages once it goes quiet
+    /// (`memory`): on until they turn it off.
+    pub memory: bool,
 }
 
 /// Fields left out stay as they are. Each change applies to every chat with the Director from its
@@ -203,6 +206,9 @@ pub struct DirectorUpdate {
     /// Applies from each chat's next compaction.
     #[ts(optional)]
     pub compaction: Option<Compactor>,
+    /// Off: no chat is read for memory from now on; the pages stay.
+    #[ts(optional)]
+    pub memory: Option<bool>,
 }
 
 /// A 400 naming `field`'s range when `value` is outside it.
@@ -283,6 +289,7 @@ async fn update(
     let asks_go_to = input.asks_go_to.map(AsksGoTo::as_str);
     let turns = input.unattended_turns;
     let compaction = input.compaction.map(Compactor::as_str);
+    let memory = input.memory;
     Ok(Json(
         db.call(move |conn| {
             let tx = conn.transaction()?;
@@ -302,7 +309,8 @@ async fn update(
                      context_warn_percent = COALESCE(?8, context_warn_percent),
                      context_warn_every_percent = COALESCE(?9, context_warn_every_percent),
                      context_compact_percent = COALESCE(?10, context_compact_percent),
-                     compaction = COALESCE(?11, compaction)
+                     compaction = COALESCE(?11, compaction),
+                     memory = COALESCE(?12, memory)
                  WHERE user_id = ?1",
                 params![
                     user.0,
@@ -315,7 +323,8 @@ async fn update(
                     warn_percent,
                     every_percent,
                     compact_percent,
-                    compaction
+                    compaction,
+                    memory
                 ],
             )?;
             let settings = load(&tx, user)?;
@@ -341,7 +350,20 @@ pub fn load(conn: &Connection, user: UserId) -> rusqlite::Result<DirectorSetting
         context_warn_every_percent: context.warn_every_percent,
         context_compact_percent: context.compact_percent,
         compaction: compactor(conn, user)?,
+        memory: memory_on(conn, user)?,
     })
+}
+
+/// Whether `user`'s chats are read for memory: yes until they turn it off.
+pub fn memory_on(conn: &Connection, user: UserId) -> rusqlite::Result<bool> {
+    let stored = conn
+        .query_row(
+            "SELECT memory FROM director_settings WHERE user_id = ?1",
+            [user.0],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(stored.unwrap_or(true))
 }
 
 /// The tool settings of `user`'s chats with the Director, as stored: hidden toolsets, and only the
@@ -709,5 +731,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stored, (Compactor::Fast, Compactor::Cached));
+    }
+
+    #[tokio::test]
+    async fn memory_is_on_until_an_account_turns_it_off() {
+        let db = Db::open_in_memory().unwrap();
+        let (ada, bob) = db
+            .call(|conn| {
+                Ok((
+                    insert_user(conn, "ada@example.com"),
+                    insert_user(conn, "bob@example.com"),
+                ))
+            })
+            .await
+            .unwrap();
+        let app = routes().layer(Extension(ada)).with_state(db.clone());
+        let (_, start) = send(&app, Method::GET, None).await;
+        assert_eq!(start["memory"], true);
+
+        let (status, body) = send(&app, Method::PATCH, Some(json!({ "memory": false }))).await;
+        assert_eq!((status, &body["memory"]), (StatusCode::OK, &json!(false)));
+        let (_, body) = send(&app, Method::PATCH, Some(json!({ "allowance": 1 }))).await;
+        assert_eq!(body["memory"], false, "left out, it stays");
+        let stored = db
+            .call(move |conn| Ok((memory_on(conn, ada)?, memory_on(conn, bob)?)))
+            .await
+            .unwrap();
+        assert_eq!(stored, (false, true));
     }
 }

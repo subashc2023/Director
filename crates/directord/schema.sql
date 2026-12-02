@@ -1,6 +1,6 @@
 -- The schema a new database has. `cargo test` writes this file
 -- (db.rs, `schema_sql_is_what_a_new_database_has`); don't edit it.
--- user_version 71
+-- user_version 72
 
 CREATE TABLE projects (
         id         INTEGER PRIMARY KEY,
@@ -340,7 +340,8 @@ CREATE TABLE director_settings (
         CHECK (context_warn_percent BETWEEN 10 AND 90), context_warn_every_percent INTEGER NOT NULL DEFAULT 10
         CHECK (context_warn_every_percent BETWEEN 5 AND 50), context_compact_percent INTEGER NOT NULL DEFAULT 75
         CHECK (context_compact_percent BETWEEN 50 AND 100), compaction TEXT NOT NULL DEFAULT 'cached'
-        CHECK (compaction IN ('cached', 'fast'))) STRICT;
+        CHECK (compaction IN ('cached', 'fast')), memory INTEGER NOT NULL DEFAULT 1
+         CHECK (memory IN (0, 1)), memory_from TEXT) STRICT;
 
 CREATE TABLE deleted_spend (
         team_id           INTEGER REFERENCES teams(id) ON DELETE SET NULL,
@@ -818,3 +819,12 @@ CREATE TABLE wiki_links (
     ) STRICT, WITHOUT ROWID;
 
 CREATE INDEX wiki_links_to ON wiki_links (target, page_id);
+
+CREATE TABLE memory_runs (
+        session_id INTEGER PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,
+        through_id INTEGER CHECK (through_id IS NULL OR through_id > 0),
+        attempts   INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+        error      TEXT,
+        retry_at   TEXT,
+        updated_at TEXT NOT NULL
+    ) STRICT;

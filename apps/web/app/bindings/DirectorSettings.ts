@@ -42,4 +42,9 @@ context_warn_tokens: number, context_warn_percent: number, context_warn_every_pe
 /**
  * How a chat compacts: its own model from the cache, or the account's fast tier.
  */
-compaction: Compactor, };
+compaction: Compactor, 
+/**
+ * Whether what each chat nobody hired taught is kept in memory pages once it goes quiet
+ * (`memory`): on until they turn it off.
+ */
+memory: boolean, };

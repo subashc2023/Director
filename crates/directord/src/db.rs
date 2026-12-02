@@ -86,6 +86,26 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (page_id, target)
     ) STRICT, WITHOUT ROWID;
      CREATE INDEX wiki_links_to ON wiki_links (target, page_id);",
+    // 72: memory from past chats (`plans/memory-from-chats.md`). `memory_runs` is each chat's
+    // run: `through_id` the head it last read (NULL: none yet); `attempts`, `error` and
+    // `retry_at` how often, why and when it's tried again, `retry_at` NULL while it waits for the
+    // chat's next entry. Gone with its chat. `director_settings.memory` turns it off for an
+    // account; `memory_from` is when it came, so a chat with no message from the user since
+    // waits for Remember past chats (NULL: none waits). Every account there is gets a row, so
+    // its older chats wait; a later account's row is made with NULL.
+    "CREATE TABLE memory_runs (
+        session_id INTEGER PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,
+        through_id INTEGER CHECK (through_id IS NULL OR through_id > 0),
+        attempts   INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+        error      TEXT,
+        retry_at   TEXT,
+        updated_at TEXT NOT NULL
+    ) STRICT;
+     ALTER TABLE director_settings ADD COLUMN memory INTEGER NOT NULL DEFAULT 1
+         CHECK (memory IN (0, 1));
+     ALTER TABLE director_settings ADD COLUMN memory_from TEXT;
+     INSERT INTO director_settings (user_id) SELECT id FROM users WHERE true ON CONFLICT DO NOTHING;
+     UPDATE director_settings SET memory_from = strftime('%Y-%m-%dT%H:%M:%fZ', 'now');",
 ];
 
 /// A migration's step that SQL can't do, run right after that migration's SQL, in its
@@ -1901,6 +1921,56 @@ mod tests {
             ),
             ["how/release"]
         );
+    }
+
+    /// Migration 72: the accounts there were wait for Remember past chats, a later one doesn't,
+    /// and a chat's memory run goes with it.
+    #[test]
+    fn older_accounts_wait_to_remember_and_a_run_goes_with_its_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = database_at(dir.path(), BASELINE_VERSION);
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO users (id, email, name, password_hash)
+                 VALUES (1, 'a@x', 'A', 'h'), (2, 'b@x', 'B', 'h');
+                 INSERT INTO director_settings (user_id, unattended_turns) VALUES (2, 20);",
+            )
+            .unwrap();
+        let db = Db::open(&path).unwrap();
+        let conn = db.conn.lock().unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (id, email, name, password_hash) VALUES (3, 'c@x', 'C', 'h');
+             INSERT INTO director_settings (user_id) VALUES (3);",
+        )
+        .unwrap();
+        assert_eq!(
+            rows::<String>(
+                &conn,
+                "SELECT user_id || ':' || memory || ':' || (memory_from IS NOT NULL) || ':'
+                        || unattended_turns
+                 FROM director_settings ORDER BY user_id"
+            ),
+            ["1:1:1:100", "2:1:1:20", "3:1:0:100"]
+        );
+        assert!(
+            conn.execute("UPDATE director_settings SET memory = 2", [])
+                .is_err()
+        );
+        conn.execute_batch(
+            "INSERT INTO chat_sessions (id, title, model) VALUES (1, 't', 'a/b');
+             INSERT INTO memory_runs (session_id, through_id, updated_at) VALUES (1, 5, 'now');",
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO memory_runs (session_id, attempts, updated_at) VALUES (1, -1, 'now')",
+                []
+            )
+            .is_err()
+        );
+        conn.execute("DELETE FROM chat_sessions", []).unwrap();
+        assert_eq!(rows::<i64>(&conn, "SELECT count(*) FROM memory_runs"), [0]);
     }
 
     #[test]
