@@ -18,7 +18,7 @@ use super::streams::OpenStream;
 use crate::agents;
 use crate::auth::UserId;
 use crate::chat::error::SessionError;
-use crate::chat::owned::Mine;
+use crate::chat::owned::Readable;
 use crate::chat::{Chat, EVENTS_CHECK, SESSIONS_CHECK};
 use crate::money::{UsdNanos, money_from_nanos};
 use crate::sentinel::{Risk, Stage, Verdict};
@@ -271,14 +271,14 @@ pub(super) struct TeamStreamQuery {
 }
 
 impl Chat {
-    /// The tree chat `mine` is in, from its root (`read`). `after`: only the events past it.
+    /// The tree `chat` is in, from its root (`read`). `after`: only the events past it.
     pub(super) async fn tree_team(
         &self,
-        mine: Mine,
+        chat: Readable,
         window: Window,
         after: Option<Cursor>,
     ) -> Result<Team, SessionError> {
-        let id = mine.id();
+        let id = chat.id();
         let running = self.lock().waiting_for_slot();
         Ok(self
             .db
@@ -289,13 +289,13 @@ impl Chat {
             .await?)
     }
 
-    /// A team stream (`TeamFollow`) over the tree chat `mine` is in.
+    /// A team stream (`TeamFollow`) over the tree `chat` is in.
     pub(super) async fn follow_team(
         self: &Arc<Self>,
-        mine: Mine,
+        chat: Readable,
         window: Window,
     ) -> Result<TeamFollow, SessionError> {
-        let (user, id) = (mine.user(), mine.id());
+        let (user, id) = (chat.user(), chat.id());
         Ok(TeamFollow {
             _open: OpenStream::new(&self.streams),
             changed: self.list_changed.subscribe(),
@@ -309,7 +309,8 @@ impl Chat {
         })
     }
 
-    /// `read_next` for `user`'s session `id`; `NotFound` once it is gone or isn't `user`'s.
+    /// `read_next` for session `id` as `user` reads it; `NotFound` once it is gone or `user` may
+    /// no longer read it.
     async fn next_team(
         &self,
         user: UserId,
@@ -317,7 +318,7 @@ impl Chat {
         window: Window,
         sent: Option<Sent>,
     ) -> Result<Option<(Team, Sent)>, SessionError> {
-        self.owned(user, id).await?;
+        self.readable(user, id).await?;
         let running = self.lock().waiting_for_slot();
         Ok(self
             .db
@@ -397,11 +398,11 @@ impl TeamFollow {
 }
 
 /// `GET /api/sessions/:id/team?window=run|all&after=<cursor>`: the tree `:id` is in, from its
-/// root (`Team`). `:id` is any agent of it, the user's; 404 for another account's, 400 for an
-/// `after` that no answer gave.
+/// root (`Team`). `:id` is any agent of it, the user's or shared with them; 404 for another
+/// account's, 400 for an `after` that no answer gave.
 pub(super) async fn get_team(
     State(chat): State<Arc<Chat>>,
-    mine: Mine,
+    readable: Readable,
     Query(query): Query<TeamQuery>,
 ) -> Result<Json<Team>, SessionError> {
     let after = query
@@ -412,7 +413,7 @@ pub(super) async fn get_team(
                 .ok_or_else(|| SessionError::Invalid("after must be a cursor from a team".into()))
         })
         .transpose()?;
-    Ok(Json(chat.tree_team(mine, query.window, after).await?))
+    Ok(Json(chat.tree_team(readable, query.window, after).await?))
 }
 
 /// The tree below `root` as `Team` tells it. `running`: the sessions whose turn runs, each with

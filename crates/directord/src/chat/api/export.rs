@@ -14,10 +14,10 @@ use crate::chat::engine::turn_call::{
     call_options, callable, read_request, request_messages, with_files,
 };
 use crate::chat::error::SessionError;
-use crate::chat::owned::Mine;
+use crate::chat::owned::{Mine, Readable};
 use crate::chat::{Chat, EXPORT_FORMAT};
 use crate::chat_completions::{Call, ChatError};
-use crate::chat_store::{self, ChatEntry};
+use crate::chat_store::{self, ChatEntry, Reader};
 use crate::sentinel;
 use crate::sessions::{self, Session, SessionContext, SessionState};
 use crate::summaries;
@@ -143,18 +143,21 @@ impl Chat {
         Ok(page)
     }
 
-    /// The session and the entries `page` names (see `chat_store::entries`).
+    /// The session and the entries `page` names (see `chat_store::entries`), as its reader is
+    /// shown them: a viewer of a shared chat isn't shown its system and context entries or its
+    /// queued messages (`plans/chat-sharing.md`).
     pub async fn state(
         &self,
-        mine: Mine,
+        chat: impl Into<Readable>,
         page: chat_store::Page,
     ) -> Result<SessionState, SessionError> {
         // Read before the session and the entries: `running: false` then means the entries are
         // complete and `awaiting_approval`, which a turn sets just before it ends, is final.
-        let (user, id) = (mine.user(), mine.id());
+        let chat = chat.into();
+        let (user, id, reader) = (chat.user(), chat.id(), chat.reader());
         let running = self.lock().is_busy(id);
         // So the session is read again, after `running`.
-        let mut session = self.owned(user, id).await?.into_session();
+        let mut session = self.readable(user, id).await?.into_session();
         session.running = running;
         let awaiting = session.awaiting_approval.clone();
         let (entries, has_older, awaiting_review, (queued, summaries)) = self
@@ -164,17 +167,20 @@ impl Chat {
                     Some(call) => sentinel::review_of(conn, id, call)?,
                     None => None,
                 };
-                let entries = chat_store::entries(conn, id, page)?;
+                let entries = chat_store::entries_for(conn, id, page, reader)?;
                 // A full page may have left older entries out; a shorter one has them all. A
                 // read after an id has what came before it.
                 let after = matches!(page, chat_store::Page::After(_));
                 let has_older = match entries.first() {
                     Some(first) if !after && entries.len() == chat_store::PAGE_LIMIT => {
-                        chat_store::has_before(conn, id, first.id())?
+                        chat_store::has_before(conn, id, first.id(), reader)?
                     }
                     _ => false,
                 };
-                let queued = chat_store::queued(conn, id)?;
+                let queued = match reader {
+                    Reader::Owner => chat_store::queued(conn, id)?,
+                    Reader::Viewer => Vec::new(),
+                };
                 let labels = summaries::of_session(conn, id)?;
                 Ok((entries, has_older, review, (queued, labels)))
             })
@@ -238,15 +244,18 @@ impl Chat {
     }
 
     /// The session as JSON Lines, to take elsewhere: a header line, then every entry on every
-    /// branch, oldest first, each with its `parent_id` (`ExportLine`). Providers' native content
-    /// (thinking signatures) is left out: it means nothing outside the provider that made it.
-    pub async fn export(&self, mine: Mine) -> Result<String, SessionError> {
-        let id = mine.id();
-        let session = mine.into_session();
-        let entries = self
+    /// branch its reader is shown (`Reader::sees`), oldest first, each with its `parent_id`
+    /// (`ExportLine`). Providers' native content (thinking signatures) is left out: it means
+    /// nothing outside the provider that made it.
+    pub async fn export(&self, chat: impl Into<Readable>) -> Result<String, SessionError> {
+        let chat = chat.into();
+        let (id, reader) = (chat.id(), chat.reader());
+        let session = chat.into_session();
+        let mut entries = self
             .db
             .read(move |conn| chat_store::all_entries(conn, id))
             .await?;
+        entries.retain(|(_, entry)| reader.sees(entry));
         let header = ExportLine::Session {
             format: EXPORT_FORMAT,
             id,

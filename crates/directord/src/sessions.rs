@@ -229,6 +229,13 @@ pub struct Session {
     /// The schedule (`GET /api/schedules`) whose run this chat is; `null` for any other chat and
     /// once that schedule is deleted.
     pub schedule_id: Option<i64>,
+    /// Shared with its team, which reads it and its hires (`plans/chat-sharing.md`): set on a
+    /// chat nobody hired only, by its owner (`SessionUpdate::shared`).
+    pub shared: bool,
+    /// The name of the account that shared it, when it is someone else's: the reader may only
+    /// read it, and isn't shown its tool settings (`hidden_toolsets` and `tool_policies` are
+    /// empty). `null` for the reader's own.
+    pub shared_by: Option<String>,
     /// Whether a turn is running in this session.
     pub running: bool,
     /// The timer it set (`wake_after`), until it fires or is cancelled (`DELETE
@@ -578,7 +585,7 @@ fn context_limits(conn: &Connection, user: Option<i64>) -> rusqlite::Result<Cont
 const COLUMNS: &str = "id, title, role, budget_nanos, parent_id, paused, model, hidden_toolsets, \
                        tool_policies, awaiting_call_id, awaiting_with, provider, model_machine_id, effort, \
                        max_output_tokens, folders, machine_id, team_id, created_at, updated_at, \
-                       agent_type, starred_at, archived_at, schedule_id, \
+                       agent_type, starred_at, archived_at, schedule_id, shared_at, \
                        (WITH RECURSIVE up(id, parent_id) AS ( \
                             SELECT chat_sessions.id, chat_sessions.parent_id \
                             UNION ALL \
@@ -638,6 +645,8 @@ fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
         archived: row.get::<_, Option<String>>("archived_at")?.is_some(),
         autopilot: row.get("tree_autopilot")?,
         schedule_id: row.get("schedule_id")?,
+        shared: row.get::<_, Option<String>>("shared_at")?.is_some(),
+        shared_by: None,
         running: false,
         timer: match (row.get("timer_due_at")?, row.get("timer_note")?) {
             (Some(due_at), Some(note)) => Some(Timer { due_at, note }),
@@ -1132,6 +1141,38 @@ pub fn get(conn: &Connection, user: UserId, id: i64) -> rusqlite::Result<Option<
         session_from_row,
     )
     .optional()
+}
+
+/// Session `id`, when it is someone else's in a chat shared with a team `user` may use
+/// (`teams::usable`) that isn't a personal one, as `user` is shown it (`Session::shared_by`).
+/// `None` otherwise, the same as a missing one (`plans/chat-sharing.md`).
+pub fn shared_with(conn: &Connection, user: UserId, id: i64) -> rusqlite::Result<Option<Session>> {
+    let root: Option<(i64, i64, String)> = conn
+        .query_row(
+            &format!(
+                "WITH RECURSIVE {UP}
+                 SELECT s.team_id, s.user_id, u.name FROM chat_sessions s
+                 JOIN users u ON u.id = s.user_id
+                 WHERE s.id IN up AND s.parent_id IS NULL AND s.shared_at IS NOT NULL
+                   AND s.user_id IS NOT ?2"
+            ),
+            params![id, user.0],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((team, owner, name)) = root else {
+        return Ok(None);
+    };
+    if teams::is_personal(conn, team)? || teams::usable(conn, user, team)?.is_none() {
+        return Ok(None);
+    }
+    let session = get(conn, UserId(owner), id)?.map(|mut session| {
+        session.shared_by = Some(name);
+        session.hidden_toolsets.clear();
+        session.tool_policies.clear();
+        session
+    });
+    Ok(session)
 }
 
 /// All of `user`'s sessions: starred ones first, then the rest, archived ones last, each most
@@ -1659,6 +1700,78 @@ pub mod tests {
             user,
             team: teams::personal(conn, user).unwrap().unwrap(),
         }
+    }
+
+    /// A shared chat and its hires are read by whoever may use its team, an org admin
+    /// included, without the owner's tool settings; not by its owner (whose own `get` reads
+    /// it), by an org member outside the team, or by anyone once it's unshared.
+    #[test]
+    fn a_shared_chat_is_read_by_those_who_may_use_its_team() {
+        let db = Db::open_in_memory().unwrap();
+        db.call_now(|conn| {
+            let [ann, cousin, admin, outsider] =
+                ["ann", "cousin", "admin", "outsider"].map(|name| insert_user(conn, name));
+            let org: i64 = conn
+                .query_row(
+                    "INSERT INTO orgs (name) VALUES ('Family') RETURNING id",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let team: i64 = conn
+                .query_row(
+                    "INSERT INTO teams (org_id, name) VALUES (?1, 'Everyone') RETURNING id",
+                    [org],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            conn.execute(
+                "INSERT INTO org_members (org_id, user_id, role)
+                 VALUES (?1, ?2, 'owner'), (?1, ?3, 'member'), (?1, ?4, 'admin'), (?1, ?5, 'member')",
+                params![org, ann.0, cousin.0, admin.0, outsider.0],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO team_members (team_id, user_id) VALUES (?1, ?2), (?1, ?3)",
+                params![team, ann.0, cousin.0],
+            )
+            .unwrap();
+            conn.execute("UPDATE users SET name = 'Ann' WHERE id = ?1", [ann.0])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO chat_sessions (id, user_id, team_id, title, model, role, budget_nanos,
+                                            shared_at)
+                 VALUES (1, ?1, ?2, 'Trip', 'a/b', 'foreman', 1, 'now')",
+                params![ann.0, team],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chat_sessions (id, user_id, team_id, title, model, role, budget_nanos,
+                                            parent_id, hidden_toolsets)
+                 VALUES (2, ?1, ?2, 'Hire', 'a/b', 'worker', 1, 1, '[\"web\"]')",
+                params![ann.0, team],
+            )
+            .unwrap();
+
+            let hire = get(conn, ann, 2).unwrap().unwrap();
+            assert_eq!(hire.hidden_toolsets, ["web"]);
+            assert!(!hire.tool_policies.is_empty());
+            let shown = shared_with(conn, cousin, 2).unwrap().unwrap();
+            assert_eq!(shown.shared_by.as_deref(), Some("Ann"));
+            assert!(shown.hidden_toolsets.is_empty() && shown.tool_policies.is_empty());
+            let readers = |id: i64| {
+                [ann, cousin, admin, outsider]
+                    .map(|user| shared_with(conn, user, id).unwrap().is_some())
+            };
+            assert_eq!(readers(1), [false, true, true, false]);
+            assert_eq!(readers(3), [false; 4]);
+            conn.execute("UPDATE chat_sessions SET shared_at = NULL", [])
+                .unwrap();
+            assert_eq!(readers(1), [false; 4]);
+            assert_eq!(readers(2), [false; 4]);
+            Ok(())
+        })
+        .unwrap();
     }
 
     fn hide_wake() -> ToolSettings {

@@ -1021,37 +1021,84 @@ pub enum Page {
     Before(i64),
 }
 
-/// The transcript's entries that `page` names, oldest first, at most `PAGE_LIMIT`.
+/// Who reads a transcript (`plans/chat-sharing.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reader {
+    /// The chat's account: every entry.
+    Owner,
+    /// An account the chat is shared with: not its system and context entries, which hold the
+    /// owner's notes, machines and memory pages.
+    Viewer,
+}
+
+impl Reader {
+    /// Whether `entry` is one this reader is shown.
+    pub fn sees(self, entry: &ChatEntry) -> bool {
+        self == Reader::Owner
+            || !matches!(entry, ChatEntry::System { .. } | ChatEntry::Context { .. })
+    }
+}
+
+/// The kinds of entry a `Reader::Viewer` isn't shown, as SQL.
+const NOT_SHARED: &str = "('system', 'context')";
+
+/// The transcript's entries that `page` names, as its owner reads them (`entries_for`).
+#[cfg(test)]
 pub fn entries(conn: &Connection, session: i64, page: Page) -> rusqlite::Result<Vec<ChatEntry>> {
+    entries_for(conn, session, page, Reader::Owner)
+}
+
+/// The transcript's entries that `page` names, of those `reader` is shown, oldest first, at
+/// most `PAGE_LIMIT`.
+pub fn entries_for(
+    conn: &Connection,
+    session: i64,
+    page: Page,
+    reader: Reader,
+) -> rusqlite::Result<Vec<ChatEntry>> {
     let limit = PAGE_LIMIT as i64;
+    let all = reader == Reader::Owner;
     let newest = |below: i64| {
         conn.prepare_cached(&format!(
             "{PATH} SELECT * FROM (SELECT {ENTRY_COLUMNS} FROM chat_entries
-                                   WHERE id IN path AND id < ?2 ORDER BY id DESC LIMIT ?3)
+                                   WHERE id IN path AND id < ?2
+                                     AND (?4 OR kind NOT IN {NOT_SHARED})
+                                   ORDER BY id DESC LIMIT ?3)
              ORDER BY id"
         ))?
-        .query_map(params![session, below, limit], entry_from_row)?
+        .query_map(params![session, below, limit, all], entry_from_row)?
         .collect()
     };
     match page {
         Page::After(after) => conn
             .prepare_cached(&format!(
                 "{PATH} SELECT {ENTRY_COLUMNS} FROM chat_entries
-                 WHERE id IN path AND id > ?2 ORDER BY id LIMIT ?3"
+                 WHERE id IN path AND id > ?2 AND (?4 OR kind NOT IN {NOT_SHARED})
+                 ORDER BY id LIMIT ?3"
             ))?
-            .query_map(params![session, after, limit], entry_from_row)?
+            .query_map(params![session, after, limit, all], entry_from_row)?
             .collect(),
         Page::Newest => newest(i64::MAX),
         Page::Before(before) => newest(before),
     }
 }
 
-/// Whether the transcript (the branch on screen) has an entry older than `entry`.
-pub fn has_before(conn: &Connection, session: i64, entry: i64) -> rusqlite::Result<bool> {
+/// Whether the transcript (the branch on screen) has an entry older than `entry` that `reader`
+/// is shown.
+pub fn has_before(
+    conn: &Connection,
+    session: i64,
+    entry: i64,
+    reader: Reader,
+) -> rusqlite::Result<bool> {
     conn.prepare_cached(&format!(
-        "{PATH} SELECT EXISTS (SELECT 1 FROM chat_entries WHERE id IN path AND id < ?2)"
+        "{PATH} SELECT EXISTS (SELECT 1 FROM chat_entries
+                               WHERE id IN path AND id < ?2
+                                 AND (?3 OR kind NOT IN {NOT_SHARED}))"
     ))?
-    .query_row(params![session, entry], |row| row.get(0))
+    .query_row(params![session, entry, reader == Reader::Owner], |row| {
+        row.get(0)
+    })
 }
 
 /// Every entry of the session, on every branch, oldest first, each with the entry it follows:

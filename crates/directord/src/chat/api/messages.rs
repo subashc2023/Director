@@ -12,7 +12,7 @@ use crate::chat::engine::turn::Allowed;
 use crate::chat::engine::turn_call::callable;
 use crate::chat::engine::turns::Start;
 use crate::chat::error::{SessionError, check_text, no_such_message};
-use crate::chat::owned::Mine;
+use crate::chat::owned::{Mine, Readable};
 use crate::chat::{Chat, DENIED_BY_USER};
 use crate::chat_store::{self, ChatEntry, TurnKind};
 use crate::compaction;
@@ -358,8 +358,12 @@ impl Chat {
 
     /// File `file` of session `id` and its bytes (`GET /api/sessions/:id/files/:file`).
     /// `NoSuchFile` when it isn't that session's; `FileStore` when its bytes can't be read.
-    pub async fn file(&self, mine: Mine, file: i64) -> Result<(FileInfo, Arc<[u8]>), SessionError> {
-        let id = mine.id();
+    pub async fn file(
+        &self,
+        chat: Readable,
+        file: i64,
+    ) -> Result<(FileInfo, Arc<[u8]>), SessionError> {
+        let id = chat.id();
         let found = self
             .db
             .call(move |conn| chat_store::file(conn, id, file))
