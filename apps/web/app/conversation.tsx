@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { useNavigate } from "react-router";
+import { useLocation, useNavigate } from "react-router";
 import { api, ApiError, json } from "./api";
 import type { ChatEntry } from "./bindings/ChatEntry";
 import type { CompactRequest } from "./bindings/CompactRequest";
@@ -16,6 +16,7 @@ import type { SessionState } from "./bindings/SessionState";
 import type { SessionUpdate } from "./bindings/SessionUpdate";
 import type { ShowBranch } from "./bindings/ShowBranch";
 import { Composer, useDraftFiles } from "./composer";
+import { chatFile } from "./continue-chat";
 import { errorText } from "./load";
 import { MessageRail } from "./message-rail";
 import { useSessionEvents } from "./session-events";
@@ -105,6 +106,9 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
   const [acting, setActing] = useState(false);
   const [text, setText] = useState("");
   const draftFiles = useDraftFiles();
+  const location = useLocation();
+  /** A draft's files from Continue in my chat (`handOff`) were attached. */
+  const handedOff = useRef(false);
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -639,6 +643,29 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
     }
   }
 
+  // A draft opened by Continue in my chat starts with the shared chat's file, once: the state is
+  // cleared, so a reload doesn't attach it again.
+  const handed = (location.state as { attach?: unknown } | null)?.attach;
+  const attachDraft = draftFiles.attach;
+  useEffect(() => {
+    if (initial !== null || handedOff.current || !Array.isArray(handed)) return;
+    handedOff.current = true;
+    attachDraft(handed.filter((file): file is File => file instanceof File));
+    void navigate(location.pathname, { replace: true, state: null });
+  }, [initial, handed, attachDraft, navigate, location.pathname]);
+
+  /** Opens a new chat of your own with this shared one's messages attached as a Markdown file. */
+  async function handOff() {
+    if (session === null) return;
+    setError(null);
+    try {
+      const file = await chatFile(session, entries, hasOlder);
+      void navigate("/chat", { state: { attach: [file] } });
+    } catch (cause) {
+      setError(errorText(cause));
+    }
+  }
+
   const sharedBy = session?.shared_by ?? null;
   const awaiting = running || sharedBy !== null ? null : (session?.awaiting_approval ?? null);
   const approval: Approval | null =
@@ -663,9 +690,17 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
   const composer =
     sharedBy !== null ? (
       <div className="composer docked">
-        <p className="notice shared-note" role="note">
-          Shared by {sharedBy}
-        </p>
+        <div className="notice shared-note">
+          <span role="note">Shared by {sharedBy}</span>
+          <button type="button" className="link" onClick={() => void handOff()}>
+            Continue in my chat
+          </button>
+        </div>
+        {error && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
       </div>
     ) : (
       <Composer
