@@ -565,14 +565,20 @@ async fn daemon_tool(
                 skip(db, session, call, "not run: this chat has no account").await?;
                 return Ok(CallStep::Answered);
             };
-            let limits = chat.storage;
-            store_run(db, session, call, move |tx| {
-                Ok(match teams::personal(tx, user)? {
-                    Some(personal) => notes::run(tx, limits, personal.id, session, &notes)?,
+            let (limits, reads) = (chat.storage, notes.reads());
+            let run = move |conn: &rusqlite::Connection| {
+                Ok(match teams::personal(conn, user)? {
+                    Some(personal) => notes::run(conn, limits, personal.id, session, &notes)?,
                     None => Outcome::error("not run: the account has no personal team"),
                 })
-            })
-            .await?;
+            };
+            if reads {
+                let started = Instant::now();
+                let outcome = db.read(run).await?;
+                store_result(db, session, call, outcome, Some(started.elapsed())).await?;
+            } else {
+                store_run(db, session, call, move |tx| run(tx)).await?;
+            }
             Ok(CallStep::Answered)
         }
         Tool::Wake { minutes, note } => {

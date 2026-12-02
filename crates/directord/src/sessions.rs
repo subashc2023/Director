@@ -1763,6 +1763,7 @@ pub mod tests {
                     ("wiki_edit", Policy::Allow),
                     ("wiki_delete", Policy::Allow),
                     ("notes_read", Policy::Allow),
+                    ("notes_find", Policy::Allow),
                     ("notes_write", Policy::Allow),
                     ("notes_edit", Policy::Allow),
                     ("files_list", Policy::Allow),

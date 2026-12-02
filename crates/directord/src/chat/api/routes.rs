@@ -697,6 +697,7 @@ mod tests {
                 ("wiki_edit", true),
                 ("wiki_delete", true),
                 ("notes_read", false),
+                ("notes_find", false),
                 ("notes_write", true),
                 ("notes_edit", true),
                 ("files_list", false),
