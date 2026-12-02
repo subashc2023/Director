@@ -241,6 +241,11 @@
   margin: 0 0 var(--space-4);
 }
 
+/* A chat shared with you has this line where its composer would be. */
+.shared-note {
+  margin: 0 0 var(--space-5);
+}
+
 .budget-form {
   display: flex;
   gap: var(--space-3);

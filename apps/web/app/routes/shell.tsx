@@ -145,8 +145,10 @@ function Grid({
   const onAgents = pathname.startsWith("/agents");
   // The right bar is the open chat's, so a page without one, and the team view, have none.
   const chatOpen = useChatView() !== null;
+  // A chat shared with you isn't in your list: its team view is offered whether or not it hired.
   const hasTeam =
-    sessions.status === "ready" && view?.session != null && teamRootOf(sessions.data, view.session.id) !== undefined;
+    view?.session?.shared_by != null ||
+    (sessions.status === "ready" && view?.session != null && teamRootOf(sessions.data, view.session.id) !== undefined);
   const matches = useMatches();
   const handle = pageHandle(matches.at(-1)?.handle);
   // The list's copy first: a rename (chat-menu.tsx) refreshes the list, not the open chat's own.

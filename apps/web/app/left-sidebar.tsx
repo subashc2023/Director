@@ -104,12 +104,12 @@ export function LeftSidebar() {
 
 /**
  * The chats you started, in groups (`chat-groups.ts`): starred, the Director's, a machine's with a
- * group for each project in it, then archived. Hires aren't listed: the chat they belong to is
- * lit while one or its team page is open, and its dot sums up its tree. Each group folds; the
- * folded ones are in the prefs.
+ * group for each project in it, the chats others shared with you, then archived. Hires aren't
+ * listed: the chat they belong to is lit while one or its team page is open, and its dot sums up
+ * its tree. Each group folds; the folded ones are in the prefs.
  */
 function ChatList() {
-  const { sessions, refreshSessions } = useChatList();
+  const { sessions, refreshSessions, shared } = useChatList();
   const { machines, reloadMachines } = useCatalogs();
   const { pathname } = useLocation();
   const { collapsed } = usePrefs();
@@ -125,7 +125,8 @@ function ChatList() {
   if (sessions.status === "ready" && machines.status !== "loading") {
     const all = sessions.data;
     const groups = chatGroups(all, machines.status === "ready" ? machines.data.machines : []);
-    const open = rootOf(all, Number(/^\/(?:chat|team)\/(\d+)/.exec(pathname)?.[1]))?.id;
+    const openId = Number(/^\/(?:chat|team)\/(\d+)/.exec(pathname)?.[1]);
+    const open = rootOf(all, openId)?.id;
     const onTeam = pathname.startsWith("/team/");
     // In a flat list (starred, archived) a manager's project is named, as nothing else says it.
     const list = (chats: Chat[], flat: boolean) => (
@@ -142,8 +143,19 @@ function ChatList() {
         ))}
       </ul>
     );
+    const sharedChats = shared.status === "ready" ? shared.data : [];
+    const sharedList = (
+      <ul className="nav-list">
+        {sharedChats.map((session) => (
+          <SharedRow key={session.id} session={session} open={session.id === openId} />
+        ))}
+      </ul>
+    );
     shown = all.every((s) => s.parent_id !== null) ? (
-      <p className="muted">No chats yet.</p>
+      <>
+        <p className="muted">No chats yet.</p>
+        {sharedChats.length > 0 && group("shared", "Shared with you", 0, sharedList)}
+      </>
     ) : (
       <>
         {groups.starred.length > 0 && group("starred", "Starred", 0, list(groups.starred, true))}
@@ -158,6 +170,7 @@ function ChatList() {
             ),
           ),
         )}
+        {sharedChats.length > 0 && group("shared", "Shared with you", 0, sharedList)}
         {groups.archived.length > 0 && group("archived", "Archived", 0, list(groups.archived, true))}
       </>
     );
@@ -253,6 +266,22 @@ function ChatRow({
         </span>
       </NavLink>
       <ChatMenu chat={session} all={all} />
+    </li>
+  );
+}
+
+/** A chat someone shared with you: whose it is in place of its model, and no menu. */
+function SharedRow({ session, open }: { session: Session; open: boolean }) {
+  return (
+    <li className="nav-row">
+      <NavLink to={`/chat/${session.id}`} className={({ isActive }) => (isActive || open ? "active" : "")}>
+        <span className="nav-title">{session.title}</span>
+        <span className="nav-meta muted">
+          <span className="nav-model" title={`Shared by ${session.shared_by}`}>
+            {session.shared_by}
+          </span>
+        </span>
+      </NavLink>
     </li>
   );
 }

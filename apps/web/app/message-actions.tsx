@@ -31,7 +31,8 @@ export interface MessageActions {
 /**
  * A user message with its files, Copy, Edit and Retry, and arrows between its versions when it
  * has several. On a touch screen, holding the message opens Copy, Edit and Retry in a sheet
- * instead. Retry sends the files again; Edit can drop some, but not add any.
+ * instead. Retry sends the files again; Edit can drop some, but not add any. Without `actions` (a
+ * chat shared with you), only Copy.
  */
 export function UserMessage({
   sessionId,
@@ -40,7 +41,7 @@ export function UserMessage({
 }: {
   sessionId: number;
   entry: UserEntry;
-  actions: MessageActions;
+  actions: MessageActions | null;
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(entry.text);
@@ -50,13 +51,14 @@ export function UserMessage({
   const position = entry.versions.indexOf(entry.id);
   const previous = entry.versions[position - 1];
   const next = entry.versions[position + 1];
-  const { resendBlocked, switchBlocked } = actions;
+  const resendBlocked = actions?.resendBlocked ?? null;
+  const switchBlocked = actions?.switchBlocked ?? null;
 
   const canSendEdit = (draft.trim() !== "" || kept.length > 0) && resendBlocked === null;
 
   async function sendEdit() {
     const keep = kept.map((file) => file.id);
-    if (await actions.sendVersion(entry.id, draft, keep)) setEditing(false);
+    if (await actions?.sendVersion(entry.id, draft, keep)) setEditing(false);
   }
 
   function edit() {
@@ -66,7 +68,7 @@ export function UserMessage({
   }
 
   function retry() {
-    void actions.sendVersion(
+    void actions?.sendVersion(
       entry.id,
       entry.text,
       entry.files.map((file) => file.id),
@@ -132,7 +134,7 @@ export function UserMessage({
       )}
       {entry.files.length > 0 && <MessageFiles sessionId={sessionId} files={entry.files} />}
       <div className="msg-actions">
-        {entry.versions.length > 1 && (
+        {actions !== null && entry.versions.length > 1 && (
           <span className="versions" title={switchBlocked ?? undefined}>
             <button
               type="button"
@@ -161,55 +163,63 @@ export function UserMessage({
           </span>
         )}
         {entry.text !== "" && <CopyButton text={entry.text} />}
-        <button
-          type="button"
-          className="icon-btn"
-          aria-label="Edit"
-          disabled={resendBlocked !== null}
-          title={resendBlocked ?? "Edit"}
-          onClick={edit}
-        >
-          <PenLine className="icon" size={ICON_SIZE.menu} aria-hidden="true" />
-        </button>
-        <button
-          type="button"
-          className="icon-btn"
-          aria-label="Retry"
-          disabled={resendBlocked !== null}
-          title={resendBlocked ?? "Retry"}
-          onClick={retry}
-        >
-          <RotateCw className="icon" size={ICON_SIZE.menu} aria-hidden="true" />
-        </button>
+        {actions !== null && (
+          <>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Edit"
+              disabled={resendBlocked !== null}
+              title={resendBlocked ?? "Edit"}
+              onClick={edit}
+            >
+              <PenLine className="icon" size={ICON_SIZE.menu} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Retry"
+              disabled={resendBlocked !== null}
+              title={resendBlocked ?? "Retry"}
+              onClick={retry}
+            >
+              <RotateCw className="icon" size={ICON_SIZE.menu} aria-hidden="true" />
+            </button>
+          </>
+        )}
       </div>
       {sheet && (
         <ActionSheet label="Message actions" text={entry.text} onClose={() => setSheet(false)}>
           <SheetCopy text={entry.text} onCopied={() => setSheet(false)}>
             Copy
           </SheetCopy>
-          <button
-            type="button"
-            disabled={resendBlocked !== null}
-            onClick={() => {
-              setSheet(false);
-              edit();
-            }}
-          >
-            <PenLine className="icon" size={ICON_SIZE.menu} aria-hidden="true" />
-            Edit
-          </button>
-          <button
-            type="button"
-            disabled={resendBlocked !== null}
-            onClick={() => {
-              setSheet(false);
-              retry();
-            }}
-          >
-            <RotateCw className="icon" size={ICON_SIZE.menu} aria-hidden="true" />
-            Retry
-          </button>
-          {resendBlocked !== null && <p className="muted small">{resendBlocked}</p>}
+          {actions !== null && (
+            <>
+              <button
+                type="button"
+                disabled={resendBlocked !== null}
+                onClick={() => {
+                  setSheet(false);
+                  edit();
+                }}
+              >
+                <PenLine className="icon" size={ICON_SIZE.menu} aria-hidden="true" />
+                Edit
+              </button>
+              <button
+                type="button"
+                disabled={resendBlocked !== null}
+                onClick={() => {
+                  setSheet(false);
+                  retry();
+                }}
+              >
+                <RotateCw className="icon" size={ICON_SIZE.menu} aria-hidden="true" />
+                Retry
+              </button>
+              {resendBlocked !== null && <p className="muted small">{resendBlocked}</p>}
+            </>
+          )}
         </ActionSheet>
       )}
     </div>

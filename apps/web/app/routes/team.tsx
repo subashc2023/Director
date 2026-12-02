@@ -39,9 +39,11 @@ export default function Team({ loaderData }: Route.ComponentProps) {
   const navigate = useNavigate();
   const { sessions } = useChatList();
   const root = sessions.status === "ready" ? rootOf(sessions.data, id) : undefined;
+  // A chat shared with you isn't in your list: its stream follows the agent open, any of its tree.
+  const follow = root?.id ?? (loaderData.session.shared_by === null ? null : id);
   const [window, setWindow] = useState<TeamWindow>("run");
   const [panel, setPanel] = useState<Panel>("team");
-  const [state, error] = useTeam(root?.id ?? null, window);
+  const [state, error] = useTeam(follow, window);
   // Keyed, so moving between agents starts each chat with its own state; kept as one element so
   // the team's updates don't render the whole transcript again.
   const conversation = useMemo(

@@ -74,7 +74,9 @@ const MEMORY = ["history", "notes", "wiki"];
  * the first message creates the session. Publishes its config to the shell for the right
  * sidebar. Mount it with `key` set to the session id, so each session starts clean. `inTeam`: it
  * sits in the team view's panel, so its composer keeps its config line under the box instead of
- * handing it to the page's bottom bar.
+ * handing it to the page's bottom bar. A chat someone shared with you is read only: who shared it
+ * in place of the composer, and no message actions, approvals or Run anyway
+ * (`plans/chat-sharing.md`).
  */
 export function Conversation({ initial, inTeam }: { initial: SessionState | null; inTeam: boolean }) {
   const navigate = useNavigate();
@@ -637,7 +639,8 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
     }
   }
 
-  const awaiting = running ? null : (session?.awaiting_approval ?? null);
+  const sharedBy = session?.shared_by ?? null;
+  const awaiting = running || sharedBy !== null ? null : (session?.awaiting_approval ?? null);
   const approval: Approval | null =
     awaiting === null
       ? null
@@ -657,32 +660,39 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
     sendVersion,
   };
 
-  const composer = (
-    <Composer
-      docked={session !== null}
-      inTeam={inTeam}
-      view={view}
-      text={text}
-      onText={setText}
-      files={draftFiles.files}
-      onAttach={draftFiles.attach}
-      onRemoveFile={draftFiles.remove}
-      onSend={() => void send()}
-      onStop={() => void stop()}
-      queued={queued}
-      onUnqueue={(id) => void unqueue(id)}
-      sending={sending}
-      stopping={stopping}
-      error={error}
-      stopLabel={agents.length > 0 ? "Stop all" : "Stop"}
-      agentsWorking={agentsWorking}
-      note={paused === null ? null : pausedNote(paused, listedSession ?? session, unattendedTurns)}
-      timer={timer}
-      onCancelTimer={() => void cancelTimer()}
-      jobs={jobs}
-      onStopJob={(job) => void stopJob(job)}
-    />
-  );
+  const composer =
+    sharedBy !== null ? (
+      <div className="composer docked">
+        <p className="notice shared-note" role="note">
+          Shared by {sharedBy}
+        </p>
+      </div>
+    ) : (
+      <Composer
+        docked={session !== null}
+        inTeam={inTeam}
+        view={view}
+        text={text}
+        onText={setText}
+        files={draftFiles.files}
+        onAttach={draftFiles.attach}
+        onRemoveFile={draftFiles.remove}
+        onSend={() => void send()}
+        onStop={() => void stop()}
+        queued={queued}
+        onUnqueue={(id) => void unqueue(id)}
+        sending={sending}
+        stopping={stopping}
+        error={error}
+        stopLabel={agents.length > 0 ? "Stop all" : "Stop"}
+        agentsWorking={agentsWorking}
+        note={paused === null ? null : pausedNote(paused, listedSession ?? session, unattendedTurns)}
+        timer={timer}
+        onCancelTimer={() => void cancelTimer()}
+        jobs={jobs}
+        onStopJob={(job) => void stopJob(job)}
+      />
+    );
 
   // A draft has no transcript yet: the composer floats in the middle of the page, with the first
   // run's checklist under it. Its Memory switch is in the bottom-right corner (RightBottomCorner).
@@ -717,8 +727,8 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
               running={running}
               live={live}
               approval={approval}
-              rerun={rerun}
-              actions={actions}
+              rerun={sharedBy === null ? rerun : null}
+              actions={sharedBy === null ? actions : null}
             />
             {streamError && (
               <p role="alert" className="error">

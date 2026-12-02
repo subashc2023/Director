@@ -250,3 +250,19 @@ test("a draft starts on the daemon's default when the last chat's provider can't
   );
   expect(body).toMatchObject({ provider: null, model: null, effort: null });
 });
+
+test("a chat shared with you is read only: who shared it in place of the composer, and only Copy", () => {
+  const call = { ...reply(2, "Running it"), tool_calls: [{ id: "c1", name: "shell_run", arguments: "{}" }] };
+  const theirs = session({ shared_by: "Ann", awaiting_approval: "c1" });
+  show(sessionState(theirs, [userEntry(1, "Deploy it"), call]));
+  expect(screen.getByRole("note").textContent).toBe("Shared by Ann");
+  expect(screen.queryByRole("textbox")).toBeNull();
+  for (const name of ["Edit", "Retry", "Allow", "Deny"]) expect(screen.queryByRole("button", { name })).toBeNull();
+  expect(screen.getAllByRole("button", { name: /copy/i }).length).toBeGreaterThan(0);
+});
+
+test("your own chat waiting on a call offers Allow, and Edit and Retry", () => {
+  const call = { ...reply(2, "Running it"), tool_calls: [{ id: "c1", name: "shell_run", arguments: "{}" }] };
+  show(sessionState(session({ awaiting_approval: "c1" }), [userEntry(1, "Deploy it"), call]));
+  for (const name of ["Edit", "Retry", "Allow"]) expect(screen.getByRole("button", { name })).toBeTruthy();
+});
