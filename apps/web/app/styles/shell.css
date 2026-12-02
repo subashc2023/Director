@@ -34,6 +34,11 @@
   --right-w: min(var(--right-open-w), 42vw);
 }
 
+/* With no chat open, the right bar isn't there (shell.tsx), and the page takes its width. */
+.shell[data-right="none"] {
+  --right-w: 0px;
+}
+
 /* While an edge or a divider is dragged (split.ts), the panes follow the pointer without easing. */
 .shell[data-resizing] {
   cursor: col-resize;
