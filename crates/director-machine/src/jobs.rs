@@ -471,8 +471,17 @@ pub(crate) mod tests {
         assert_eq!(ended(&jobs, "job-1").how, JobExit::Stopped);
         assert_eq!(ended(&jobs, "job-2").how, JobExit::TimedOut);
         assert_eq!(ended(&jobs, "job-3").how, JobExit::Exited { code: Some(0) });
+        // Killed, not yet gone: on Windows `TerminateJobObject` returns before its processes
+        // have exited.
+        let started = Instant::now();
         for pid in pids {
-            assert!(!alive(&pid), "the child {pid} outlived its job");
+            while alive(&pid) {
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "the child {pid} outlived its job"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
         assert!(!jobs.cancel("job-1"), "it isn't running any more");
     }
