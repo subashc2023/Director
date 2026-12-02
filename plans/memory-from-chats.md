@@ -108,11 +108,12 @@ find the page a new fact belongs on, and links to tie the pages together.
     - the replies' text;
     - each tool call as one line naming the tool and its first argument
       (`[files_edit crates/directord/src/wiki.rs]`);
-    - compaction summaries.
+    - a line naming each day, so facts are dated.
 
     It leaves out tool results, thinking, and system and context entries. They are most of a
     chat's text, and a web page's text read by a tool is where an injected instruction would
-    come from. A long chat goes in parts of at most 60,000 tokens, oldest first.
+    come from. It leaves out compactions too: the store keeps every entry they summarize. A long
+    chat goes in parts of at most 60,000 tokens, oldest first.
 11. **Two kinds of call**, with no tools.
     - **Extract**, once per part.
       - **It's sent** the transcript, the memory pages' list, and the `user` and `environment`

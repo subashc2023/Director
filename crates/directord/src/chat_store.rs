@@ -1627,7 +1627,7 @@ pub const SCAN_BYTES: usize = 2 << 20;
 
 /// A row's `text`, as SQL over `chat_entries`: a user message's is followed by a line naming its
 /// files (`Attached: a.png, b.pdf`), as the history tools and a compaction's transcript show it.
-const NAMED_TEXT: &str = "CASE WHEN kind = 'user' AND EXISTS (
+pub(crate) const NAMED_TEXT: &str = "CASE WHEN kind = 'user' AND EXISTS (
         SELECT 1 FROM chat_message_files n WHERE n.entry_id = chat_entries.id
     ) THEN (
         SELECT CASE WHEN chat_entries.text = '' THEN '' ELSE chat_entries.text || char(10) END

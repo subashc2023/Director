@@ -29,6 +29,11 @@ mod ledger;
 mod load;
 mod machines;
 mod mail;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the worker reads it, from the plan's fourth step")
+)]
+mod memory;
 mod money;
 mod notes;
 mod notifications;
