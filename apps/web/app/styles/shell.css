@@ -34,6 +34,11 @@
   --right-w: min(var(--right-open-w), 42vw);
 }
 
+/* With no chat open, the right bar isn't there (shell.tsx), and the page takes its width. */
+.shell[data-right="none"] {
+  --right-w: 0px;
+}
+
 /* While an edge or a divider is dragged (split.ts), the panes follow the pointer without easing. */
 .shell[data-resizing] {
   cursor: col-resize;
@@ -803,6 +808,18 @@ main[data-fill] {
   /* The model chip's thinking level is in its label and the menu; the row needs the room. */
   .model-button .model-level {
     display: none;
+  }
+
+  /*
+   * With no docked composer's controls in it, the bottom bar would be an empty strip, so the page
+   * takes its row. The account corner, shown here only with the navigation open, still sits in it.
+   */
+  .shell:not(:has(.dock-slot > *)) .bottombar {
+    display: none;
+  }
+
+  .shell:not(:has(.dock-slot > *)) :is(main, .backdrop) {
+    grid-row: 2 / 4;
   }
 }
 

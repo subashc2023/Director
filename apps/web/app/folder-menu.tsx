@@ -331,7 +331,11 @@ export function FolderMenu({ view }: { view: ChatView }) {
         }
       >
         <Folder size={ICON_SIZE.inline} aria-hidden="true" />
-        <span className="folder-label" data-long={cuttable(label) ? "" : undefined}>
+        <span
+          className="folder-label"
+          data-long={cuttable(label) ? "" : undefined}
+          data-none={chosen.length === 0 && machineName === null ? "" : undefined}
+        >
           {label}
         </span>
         <ChevronUp size={ICON_SIZE.inline} aria-hidden="true" />

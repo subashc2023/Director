@@ -4,6 +4,7 @@ import { test } from "vitest";
 import {
   agentMachineName,
   chipName,
+  lastChatModel,
   levelChoices,
   levelLabel,
   machineLabel,
@@ -236,6 +237,36 @@ const tests = {
     assert.deepEqual(ids(moreRows("openai", listed, shown, [], "  orI ")), ["o9"]);
     assert.deepEqual(ids(moreRows("openai", listed, shown, [], "GPT-6")), ["gpt-6.1"]);
     assert.deepEqual(ids(moreRows("openai", listed, shown, [], "nothing")), []);
+  },
+
+  "a new chat starts on the chat used last, by when, not by the list's starred-first order"() {
+    const chat = (id, model, updated_at, more = {}) => ({
+      id,
+      provider: "anthropic",
+      model,
+      effort: null,
+      max_output_tokens: null,
+      model_machine_id: null,
+      parent_id: null,
+      schedule_id: null,
+      updated_at,
+      ...more,
+    });
+    const starred = chat(1, "claude-haiku-5-5", "2026-11-20T09:00:00Z", { starred: true });
+    const used = chat(2, "claude-opus-5-5", "2026-11-30T09:00:00Z", { effort: "high" });
+    const runs = () => true;
+    assert.deepEqual(lastChatModel([starred, used], runs), {
+      provider: "anthropic",
+      model: "claude-opus-5-5",
+      effort: "high",
+      maxOutputTokens: null,
+      modelMachineId: null,
+    });
+    assert.equal(
+      lastChatModel([starred, used], (provider) => provider !== "anthropic"),
+      null,
+    );
+    assert.equal(lastChatModel([], runs), null);
   },
 };
 

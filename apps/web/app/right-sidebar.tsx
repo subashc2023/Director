@@ -84,8 +84,11 @@ export function RightSidebar() {
   );
 }
 
-/** The open chat's view; none on the Agents page, whose schedule editor sets a draft for its pickers alone. */
-function useChatView(): ChatView | null {
+/**
+ * The open chat's view; none on the Agents page, whose schedule editor sets a draft for its pickers
+ * alone. Without one, the shell leaves out the right bar.
+ */
+export function useChatView(): ChatView | null {
   const { view } = useOpenChat();
   const onAgents = useLocation().pathname.startsWith("/agents");
   return onAgents ? null : view;

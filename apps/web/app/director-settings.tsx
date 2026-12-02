@@ -163,6 +163,7 @@ export function DirectorSettings() {
         </Row>
         <NumberRow
           label="Turns without you"
+          hint="Agent turns since your last message, then it pauses"
           shown={String(settings.data.unattended_turns)}
           field={{ ...integer, ...TURNS }}
           parse={whole(TURNS)}

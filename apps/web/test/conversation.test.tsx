@@ -1,8 +1,12 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
+import type { KeySource } from "../app/bindings/KeySource";
 import type { LiveUpdate } from "../app/bindings/LiveUpdate";
+import type { NewSession } from "../app/bindings/NewSession";
+import type { ProviderInfo } from "../app/bindings/ProviderInfo";
 import type { SessionState } from "../app/bindings/SessionState";
 import { Conversation } from "../app/conversation";
+import type { ShellState } from "../app/shell-state";
 import { FakeEventSource, fakeEventSource, latest } from "./support/event-source";
 import { ok, stubFetch } from "./support/fetch";
 import { InShell, reply, session, sessionState, shellState, stubLayout, userEntry } from "./support/shell";
@@ -124,6 +128,14 @@ test("the rail shows a long message's label once it comes, and a short one's own
   expect(lines()).toEqual(["Message 1: Hi", "Message 2: Nightly backup failure"]);
 });
 
+test("the rail waits for a second message of yours", () => {
+  show(sessionState(running, [userEntry(1, "Hi"), reply(2, "Hello")]));
+  expect(screen.queryAllByRole("button", { name: /^Message \d/ })).toEqual([]);
+
+  latest().send("state", sessionState(running, [userEntry(3, "And then?")]));
+  expect(screen.getAllByRole("button", { name: /^Message \d/ })).toHaveLength(2);
+});
+
 /** Gives the chat's scroll area a layout: jsdom has none. `height` may change as entries go in. */
 function layOut(container: HTMLElement, height: () => number, shown = 500) {
   const area = container.querySelector<HTMLElement>(".chat-scroll")!;
@@ -167,4 +179,74 @@ test("Show older puts the page above in front, keeping the place, until there is
   // What was at the top is where it was: 600 pixels came in above it.
   expect(area.scrollTop).toBe(600);
   expect(screen.queryByRole("button", { name: "Show older" })).toBeNull();
+});
+
+/** A provider as `/providers` lists it: ready unless its key is `missing`. */
+function provider(id: string, key: KeySource | null): ProviderInfo {
+  const slot = `${id.toUpperCase()}_API_KEY`;
+  return {
+    id,
+    label: id,
+    base_url: `https://${id}.test`,
+    inference_key: key === null ? null : slot,
+    pricing: "estimated",
+    keys:
+      key === null
+        ? []
+        : [{ name: slot, label: "API key", used_for: "Model calls", source: key, last4: null, in_environment: false }],
+  };
+}
+
+/** Sends `text` from a draft shown with `shell`, and returns the new chat's request body. */
+async function sendFromDraft(shell: ShellState, text: string): Promise<NewSession> {
+  const { fetch } = stubFetch((path) =>
+    ok(path === "/sessions" ? { session: session({ id: 9 }), entry: userEntry(10, text) } : []),
+  );
+  show(null, shell);
+  const box = screen.getByRole("textbox", { name: "Message" });
+  fireEvent.change(box, { target: { value: text } });
+  const form = box.closest("form");
+  if (form === null) throw new Error("The message box has no form");
+  fireEvent.submit(form);
+  await settle();
+  const sent = fetch.mock.calls.find(([input, init]) => String(input) === "/api/sessions" && init?.method === "POST");
+  return JSON.parse(String(sent?.[1]?.body));
+}
+
+const DEFAULTS = { status: "ready", data: { provider: "openrouter", model: "anthropic/claude-haiku-5.5" } } as const;
+
+test("a draft starts on the model of the chat you started and used last, and sends it", async () => {
+  const yours = session({
+    id: 3,
+    provider: "ollama",
+    model: "qwen3",
+    effort: "high",
+    max_output_tokens: 4096,
+    updated_at: "2026-11-30T09:00:00Z",
+  });
+  // Newer, but a hire's and a schedule's run: their models were picked for them.
+  const hire = session({ id: 4, parent_id: 3, model: "claude-opus-5-5", updated_at: "2026-11-30T10:00:00Z" });
+  const run = session({ id: 5, schedule_id: 1, model: "claude-opus-5-5", updated_at: "2026-11-30T11:00:00Z" });
+  const body = await sendFromDraft(
+    shellState({
+      sessions: { status: "ready", data: [hire, run, yours] },
+      defaults: DEFAULTS,
+      providers: { status: "ready", data: [provider("ollama", null), provider("anthropic", "saved")] },
+    }),
+    "Go",
+  );
+  expect(body).toMatchObject({ provider: "ollama", model: "qwen3", effort: "high", max_output_tokens: 4096 });
+});
+
+test("a draft starts on the daemon's default when the last chat's provider can't run now", async () => {
+  const yours = session({ id: 3, provider: "anthropic", model: "claude-opus-5-5" });
+  const body = await sendFromDraft(
+    shellState({
+      sessions: { status: "ready", data: [yours] },
+      defaults: DEFAULTS,
+      providers: { status: "ready", data: [provider("anthropic", "missing"), provider("openrouter", "saved")] },
+    }),
+    "Go",
+  );
+  expect(body).toMatchObject({ provider: null, model: null, effort: null });
 });

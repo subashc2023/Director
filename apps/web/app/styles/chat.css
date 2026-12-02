@@ -1061,6 +1061,17 @@ a.file-chip:hover {
   flex: none;
 }
 
+/*
+ * On a phone, "No folder" is said by the chip's icon and label alone (folder-menu.tsx), so the
+ * row's room goes to the model's name. After the rule above, which it overrides. Mirrors NARROW
+ * in prefs.ts.
+ */
+@media (max-width: 719.98px) {
+  .folder-button .folder-label[data-none] {
+    display: none;
+  }
+}
+
 .model-menu,
 .folder-menu {
   position: fixed;

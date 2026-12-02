@@ -5,6 +5,7 @@ import type { Machine } from "./bindings/Machine";
 import type { ModelChoice } from "./bindings/ModelChoice";
 import type { ModelPin } from "./bindings/ModelPin";
 import type { ProviderModel } from "./bindings/ProviderModel";
+import type { Session } from "./bindings/Session";
 import type { TeamMachine } from "./bindings/TeamMachine";
 
 /** The provider whose models run on one of the account's machines (`model_machine_id`). */
@@ -40,6 +41,28 @@ export function pickConfig(provider: string, model: ProviderModel, effort: Effor
 /** What choosing `model` from machine `machineId`'s model server sends (`pickConfig`'s rules). */
 export function pickOnMachine(machineId: number, model: ProviderModel, effort: Effort | null): Pick {
   return { ...pickConfig(MACHINE_PROVIDER, model, effort), modelMachineId: machineId };
+}
+
+/**
+ * The model a new chat starts on before one is picked: the one on the chat you started and used
+ * last (not a hire, nor a schedule's run, which start on what their hirer or schedule chose), with
+ * its level and limit, while `runs` says its provider can still start a chat here. Null: no such
+ * chat, so the daemon's default (`SessionDefaults`).
+ */
+export function lastChatModel(sessions: readonly Session[], runs: (provider: string) => boolean): Pick | null {
+  let last: Session | undefined;
+  for (const session of sessions) {
+    if (session.parent_id !== null || session.schedule_id !== null) continue;
+    if (last === undefined || Date.parse(session.updated_at) > Date.parse(last.updated_at)) last = session;
+  }
+  if (last === undefined || !runs(last.provider)) return null;
+  return {
+    provider: last.provider,
+    model: last.model,
+    effort: last.effort,
+    maxOutputTokens: last.max_output_tokens,
+    modelMachineId: last.model_machine_id,
+  };
 }
 
 /**

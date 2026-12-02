@@ -8,7 +8,7 @@ import { teamRootOf } from "../chat-groups";
 import { ICON_SIZE } from "../icons";
 import { LeftSidebar, LeftToggle, UserCorner } from "../left-sidebar";
 import { clampSidebarWidth, previewSidebarWidth, SIDEBAR_WIDTH, type Side, setPrefs, usePrefs } from "../prefs";
-import { RightBottomCorner, RightCorner, RightSidebar } from "../right-sidebar";
+import { RightBottomCorner, RightCorner, RightSidebar, useChatView } from "../right-sidebar";
 import { SettingsDialog } from "../settings-dialog";
 import { formatDateTime, timeAgo } from "../format";
 import { projectName } from "../labels";
@@ -143,6 +143,8 @@ function Grid({
   const onTeam = pathname.startsWith("/team/");
   // The schedule form shows its pickers by being the open draft, but isn't a new chat.
   const onAgents = pathname.startsWith("/agents");
+  // The right bar is the open chat's, so a page without one has none.
+  const chatOpen = useChatView() !== null;
   const hasTeam =
     sessions.status === "ready" && view?.session != null && teamRootOf(sessions.data, view.session.id) !== undefined;
   const matches = useMatches();
@@ -158,7 +160,11 @@ function Grid({
   useOpenFromNotifications();
 
   return (
-    <div className="shell" data-left={leftOpen ? "open" : "closed"} data-right={rightOpen ? "open" : "closed"}>
+    <div
+      className="shell"
+      data-left={leftOpen ? "open" : "closed"}
+      data-right={chatOpen ? (rightOpen ? "open" : "closed") : "none"}
+    >
       <div className="corner tl">
         <Link to="/" className="logo" aria-label="Director">
           <span className="logo-d" aria-hidden="true">
@@ -200,9 +206,11 @@ function Grid({
           </Link>
         )}
       </div>
-      <div className="corner tr">
-        <RightCorner />
-      </div>
+      {chatOpen && (
+        <div className="corner tr">
+          <RightCorner />
+        </div>
+      )}
 
       <aside id="left-sidebar" className="side left" aria-label="Navigation">
         <LeftSidebar />
@@ -216,13 +224,17 @@ function Grid({
         {/* A docked composer portals its config line in here. */}
         <div className="dock-slot" ref={setBottomSlot} />
       </footer>
-      <div className="corner br">
-        <RightBottomCorner />
-      </div>
-      <aside id="right-sidebar" className="side right" aria-label="Session">
-        <RightSidebar />
-      </aside>
-      {rightOpen && <SidebarEdge side="right" />}
+      {chatOpen && (
+        <>
+          <div className="corner br">
+            <RightBottomCorner />
+          </div>
+          <aside id="right-sidebar" className="side right" aria-label="Session">
+            <RightSidebar />
+          </aside>
+          {rightOpen && <SidebarEdge side="right" />}
+        </>
+      )}
       <div className="corner bl">
         <UserCorner user={user} storage={storage} onSettings={setSettings} />
       </div>

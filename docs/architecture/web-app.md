@@ -10,6 +10,10 @@ tests in `apps/web/test`.
 ## The shell
 
 - **The left strip** is Chat, Agents, Prompt and Wiki.
+- **The right bar** is the open chat's: its Config, Tools and Tasks tabs and its switches. A page
+  with no chat open (the Agents page, Prompt, Wiki) has none, and takes its width.
+- **The bottom bar** holds a docked composer's controls. On a phone, a page without them gives the
+  bar's row to the page.
 - **A curved screen.** The page covers the whole screen (`viewport-fit=cover`) and the shell pads
   by its safe areas (`--safe-*` in `base.css`), so in the home-screen app on a phone the bars'
   buttons stay clear of the screen's corners and its home indicator.
@@ -29,10 +33,16 @@ tests in `apps/web/test`.
 
 ## A chat
 
+- **Its model** to start with, until one is picked, is the one on the chat you started and used
+  last (a hire's or a schedule's run doesn't count), with its level and limit, while its provider
+  can still run for the draft's team; else the daemon's default, `DIRECTOR_MODEL`
+  (`model-picker.ts`'s `lastChatModel`).
 - **The bottom-right corner** holds the open chat's Memory, Tools and Autopilot switches
   (`right-sidebar.tsx`). A draft's Memory is its own to set, and a chat keeps the one it started
   with; Tools shows or hides every toolset; Autopilot is a draft's or a chat's to set, and a hire
   has its chat's ([sentinel](sentinel.md#autopilot)).
+- **The rail** on the transcript's left has a line per message of yours, which jumps to it
+  (`message-rail.tsx`). It shows from the second.
 - **Markdown.** Replies, stored and streaming, and what a brief or a report says, render as
   markdown. `markdown.ts` parses with marked's lexer into a closed tree of its own, where raw HTML
   stays text, an image becomes a link, and a link goes only to an `https:`, `http:` or `mailto:`
@@ -92,8 +102,9 @@ it, as the installed app's badge (`navigator.setAppBadge`).
 `routes/agents.tsx`, `projects.ts`. What needs you, then the board as cards in a grid the page's
 width (one column on a phone), those that need you first. Schedules are set up here too.
 
-- **A card** is a chat with the Director or a manager, yours or hired, with the agents it hired as
-  rows (a worker whose hirer isn't listed gets its own card). It shows its project and machine,
+- **A card** is a manager, yours or hired, or a chat with the Director once it has hired anyone,
+  with the agents it hired as rows (a worker whose hirer isn't listed gets its own card). Until
+  then a chat with the Director is only in the chat list. It shows its project and machine,
   state, title (two lines at most), kind, model and who started it; spend against its budget or
   allowance; context against its model's window, and the cache share; the asks it holds; its last
   report (three lines, as markdown); and when it was last active.

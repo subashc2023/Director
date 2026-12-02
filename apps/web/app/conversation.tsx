@@ -20,8 +20,10 @@ import { errorText } from "./load";
 import { MessageRail } from "./message-rail";
 import { useSessionEvents } from "./session-events";
 import { pausedNote } from "./status";
+import { lastChatModel } from "./model-picker";
 import {
   providerReady,
+  providerRuns,
   useOpenChat,
   useChatList,
   useCatalogs,
@@ -78,7 +80,7 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
   const navigate = useNavigate();
   const { setView } = useOpenChat();
   const { refreshSessions, sessions } = useChatList();
-  const { defaults, models, teams, director } = useCatalogs();
+  const { defaults, models, providers, teams, director } = useCatalogs();
   const [session, setSession] = useState<Session | null>(initial?.session ?? null);
   const [entries, setEntries] = useState(initial?.entries ?? []);
   /** Whether the branch has entries older than the first on screen (`SessionState.has_older`). */
@@ -303,11 +305,21 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
   }, [sessionId]);
 
   const shown = defaults.status === "ready" ? defaults.data : null;
-  const provider = session?.provider ?? draft.provider ?? shown?.provider ?? null;
-  const model = session?.model ?? draft.model ?? shown?.model ?? null;
-  const modelMachineId = session !== null ? session.model_machine_id : (draft.modelMachineId ?? null);
+  // A draft starts on the model of the chat used last, else the daemon's default; what it picks,
+  // even a level alone, goes over that.
+  const lastModel = useMemo(
+    () =>
+      session === null && sessions.status === "ready"
+        ? lastChatModel(sessions.data, (id) => providerRuns(providers, id))
+        : null,
+    [session, sessions, providers],
+  );
+  const picked: ConfigPatch = lastModel === null ? draft : { ...lastModel, ...draft };
+  const provider = session?.provider ?? picked.provider ?? shown?.provider ?? null;
+  const model = session?.model ?? picked.model ?? shown?.model ?? null;
+  const modelMachineId = session !== null ? session.model_machine_id : (picked.modelMachineId ?? null);
   // A session's null is a choice (the model's default), not a gap to fill from the draft.
-  const effort = session !== null ? session.effort : (draft.effort ?? null);
+  const effort = session !== null ? session.effort : (picked.effort ?? null);
   const shared = director.settings.status === "ready" ? director.settings.data : null;
   const hiddenToolsets = sharedTools ? (shared?.hidden_toolsets ?? NONE) : (session?.hidden_toolsets ?? NONE);
   const toolPolicies = sharedTools ? (shared?.tool_policies ?? NO_POLICIES) : (session?.tool_policies ?? NO_POLICIES);
@@ -422,17 +434,17 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
     setError(null);
     try {
       if (session === null) {
-        // A model picked on the draft brought its limit; the default model's comes from its
-        // provider's list (the open chat's, so loaded by now unless it failed).
+        // A model picked on the draft, or the last chat's, brought its limit; the default model's
+        // comes from its provider's list (the open chat's, so loaded by now unless it failed).
         const listed = models.status === "ready" ? models.data.models.find((m) => m.id === model) : undefined;
         const input: NewSession = {
           text,
           files,
-          provider: draft.provider ?? null,
-          model: draft.model ?? null,
-          model_machine_id: draft.modelMachineId ?? null,
-          effort: draft.effort ?? null,
-          max_output_tokens: draft.maxOutputTokens ?? listed?.max_output_tokens ?? null,
+          provider: picked.provider ?? null,
+          model: picked.model ?? null,
+          model_machine_id: picked.modelMachineId ?? null,
+          effort: picked.effort ?? null,
+          max_output_tokens: picked.maxOutputTokens ?? listed?.max_output_tokens ?? null,
           memory: draftMemory,
           autopilot: draftAutopilot,
           folders: draft.folders ?? [],
@@ -688,7 +700,8 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
   return (
     <div className="chat">
       <div className="chat-main">
-        <MessageRail messages={railMessages} scroller={scroller} />
+        {/* One line has nowhere to jump to, and reads as a stray mark. */}
+        {railMessages.length > 1 && <MessageRail messages={railMessages} scroller={scroller} />}
         <div ref={scroller} className="chat-scroll">
           <div className="chat-column transcript" role="log" aria-live="polite" aria-label="Conversation">
             {hasOlder && (
