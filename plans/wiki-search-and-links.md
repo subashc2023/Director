@@ -55,8 +55,9 @@ The regex `wiki_search` stays as it is: it is the right tool for an exact string
    built with FTS5):
 
    ```sql
-   CREATE VIEW wiki_live AS SELECT id, team_id, path, text FROM wiki_pages WHERE text IS NOT NULL;
-   CREATE VIRTUAL TABLE wiki_fts USING fts5(team_id, path, text, content = 'wiki_live',
+   CREATE VIEW wiki_live AS
+       SELECT id, 't' || team_id AS team, path, text FROM wiki_pages WHERE text IS NOT NULL;
+   CREATE VIRTUAL TABLE wiki_fts USING fts5(team, path, text, content = 'wiki_live',
        content_rowid = 'id', tokenize = 'porter unicode61 remove_diacritics 2');
    CREATE VIRTUAL TABLE wiki_terms USING fts5vocab(wiki_fts, 'row');
    ```
@@ -72,37 +73,43 @@ The regex `wiki_search` stays as it is: it is the right tool for an exact string
      on ([database](../docs/architecture/database.md#triggers)). An update of `revision_bytes`
      doesn't touch the index.
    - **The migration fills it** from `wiki_live`.
-2. **One team's pages.** The index holds every team's pages. A query is
-   `team_id : "<team>" AND (<the words>)`, so FTS5 reads only that team's hits, and joins
-   `wiki_pages` on `p.team_id = ?` as well, so a team never sees another's page even if the query
-   building is wrong.
-3. **The words.** `wiki::find_query` builds the FTS5 query from the user's or model's text. Never
+2. **One team's pages.** The index holds every team's pages, each filed under `t` and its team's
+   id: a bare number would also match every page whose text holds it, and the team's word would
+   read them all. A query is `team : "t<team>" AND (<the words>)`, so FTS5 reads only that team's
+   hits, and joins `wiki_pages` on `p.team_id = ?` as well, so a team never sees another's page
+   even if the query building is wrong.
+3. **The words.** `wiki::find::terms` and `quoted` build the FTS5 query from the user's or model's text. Never
    passed through: each word is quoted (a `"` doubled), so `OR`, `NEAR`, `*`, `^`, a column
    filter or a stray quote is just a word. A phrase in double quotes stays a phrase; the last word
    also matches as a prefix (`"rel"*`) once it has 3 characters.
 4. **Ranking.** `bm25(wiki_fts, 0, 5, 1)`: a match in the path counts five times one in the text.
    At most 20 pages, each with `snippet()` around the best match.
 5. **A misspelled word.** When the query finds nothing, each word that matches nothing in the team
-   is swapped for the closest term in `wiki_terms` (edit distance 1 up to 5 letters, 2 beyond;
-   the index keeps porter stems, so a stem is compared with the word's start of the same length;
-   ties go to the term in more pages). The query runs again, and the result says what it searched
-   for instead. `wiki_terms` is every team's vocabulary, so a correction is only used when it
-   finds pages in this team, where the word already is.
-6. **The manual.** Its nine pages are built in, not rows. `wiki_find` ranks them in Rust by how
-   many of the query's words each holds and lists those that match after the team's pages.
-7. **`wiki_find`** (`wiki` toolset, reads; label "Find wiki pages"): `{ query, prefix? }`.
+   is swapped for the closest term in `wiki_terms`: within an edit distance of 1 up to 5 letters
+   and 2 beyond, a swap of two letters one edit. The index keeps porter stems, so the word is
+   stemmed first, by the same tokenizer (a scratch table in the manual's index), and compared
+   stem to stem; porter can't stem a misspelled suffix ("configuraton"), so a term of 5 letters or
+   more is also compared with the stem's start, a step further off. Best first: the nearest, the
+   longest, the one in more pages. The term then matches as a prefix, since porter would cut a
+   stem again ("releas" is "relea"). The result says which words it searched past.
+   `wiki_terms` is every team's vocabulary, so a term is only taken when the team's pages or the
+   manual have it.
+6. **The manual.** Its nine pages are built in, not rows, so they have an FTS5 index of their own,
+   in memory, made the same way; `wiki_find` lists its hits after the team's.
+7. **`wiki_find`** (`wiki` toolset, reads; label "Find wiki pages by words"): `{ query, prefix? }`.
 
    ```
    how/release (revision 4, 2026-11-30)
      …**Deploying** a release: run upgrade.sh, which snapshots…
    ops/rollback (revision 2, 2026-11-12)
      …if the new build fails its health check, **deploy** the last one…
-   [no page has "depoly"; searched for "deploy"]
+   [no page has "depoly": these are for the closest words the wiki has]
    ```
 
 8. **For people:** `GET /api/teams/:id/wiki/find?q=&prefix=`: each hit's path, revision, last
-   change and snippet, the matched words as character ranges (the web app marks them without
-   HTML), and the correction if there was one.
+   change and snippet, in pieces marked where a word matched (the web app marks them without
+   HTML; pieces, not ranges, since JavaScript counts characters differently), and the words it
+   searched past.
 
 ### Links
 
@@ -210,21 +217,30 @@ The regex `wiki_search` stays as it is: it is the right tool for an exact string
 
 ## Progress
 
-- [ ] Migration 70: the index, its triggers and its filling, with tests that it follows a write,
+- [x] Migration 70: the index, its triggers and its filling, with tests that it follows a write,
   an edit, a delete, a purge and a team's deletion (FTS5's `integrity-check` after each).
-- [ ] `wiki::find` and `wiki_find`: the query building (operators and quotes in a query are words;
+- [x] `wiki::find` and `wiki_find`: the query building (operators and quotes in a query are words;
   another team's pages never show), ranking by path, word forms, prefixes, the manual's pages, and
-  a test that the query plan uses the index.
-- [ ] The closest-word fallback, with tests that it corrects a typo and never uses a word only
+  a test that the query plan uses the index. A call's worst case grew past the $0.01 four budget
+  tests held, so they hold $0.012, keeping "one call fits, two don't".
+- [x] The closest-word fallback, with tests that it corrects a typo and never uses a word only
   another team has.
-- [ ] The wiki's reads on `Db::read`, tested through `harness_on_file`.
-- [ ] `GET .../wiki/find` and the sidebar's Search.
-- [ ] Migration 71 and `BACKFILLS`: links kept by `write`, backlinks in `wiki_read`, missing links
+- [x] The wiki's reads on `Db::read`, tested through `harness_on_file`.
+- [x] `GET .../wiki/find` and the sidebar's Search.
+- [x] Migration 71 and `BACKFILLS`: links kept by `write`, backlinks in `wiki_read`, missing links
   named on a write, with a test that migrating a database with pages fills its links.
-- [ ] The web app: `[[path]]` links, missing ones marked, Linked from.
-- [ ] `GET .../wiki/graph` and the graph view.
-- [ ] A load check on a scratch database: every team at its limits from generated text, and
-  optionally a Simple English Wikipedia dump (asks before downloading); index size and query
-  times, recorded here.
-- [ ] Docs: `architecture/wiki.md`, `architecture/database.md` (the index, the links,
-  `BACKFILLS`), `hosting.md` (Sizing the disk), the manual's `wiki.md` and `tools.md`.
+- [x] The web app: `[[path]]` links, missing ones marked, Linked from. The manual's own
+  cross-references are links; its example of the syntax is in a code span, or it would link to a
+  page called `path`.
+- [x] `GET .../wiki/graph` and the graph view, tried on a local server: search with a typo, links,
+  Linked from, the graph, pointing at a dot, and a missing page's dot opening its editor.
+- [x] A load check on a scratch database (SQLite 3.54.1, as bundled): two teams at 2,000 pages of
+  60,000 characters, 240 MB of text, words drawn from 60,000 with a Zipf-like spread. The index
+  is 85 MB. A word on every page of a team is the slowest search, 136 to 185 ms (two such words,
+  272 to 388 ms); a word on 1,297 pages 43 to 58 ms; on 322 pages 28 to 38 ms; a 3-letter prefix
+  43 to 59 ms. A page's rewrite takes 2 to 12 ms, and the closest-word scan reads the vocabulary
+  (57,461 terms) in 157 to 225 ms. The ranges are two runs, the second on a busy machine. The
+  Simple English Wikipedia dump wasn't tried: generated text at the limits answers the question.
+- [x] Docs: `architecture/wiki.md` (search, links, the graph), `architecture/database.md`
+  (`BACKFILLS`, the reads, the index's triggers), `hosting.md` (Sizing the disk), the map, the
+  manual's `wiki.md` and `tools.md`.

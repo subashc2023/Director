@@ -26,6 +26,9 @@ The schema is a baseline and the migrations after it (`db.rs`).
   migrations made, at version 67. A test holds the baseline's hash, so it never changes.
 - **`MIGRATIONS`** holds the ones after it, numbered from 68. `PRAGMA user_version` counts them.
   The list is append only: an entry is never edited or reordered once it has shipped.
+- **`BACKFILLS`** holds a migration's step that SQL can't do, by version, run right after that
+  migration's SQL in the same transaction: 71's reads the links out of the wiki's pages
+  ([wiki](wiki.md#links)). Append only, as `MIGRATIONS` is.
 - **One transaction** applies what is pending. Foreign keys are off meanwhile, as SQLite's
   procedure for rebuilding a table requires, and `PRAGMA foreign_key_check` must find none broken
   before the commit.
@@ -71,7 +74,9 @@ Reads that only report run beside the writer, on read-only connections (`Db::rea
   - the Agents page (`Chat::agents_page`);
   - a chat's state (`Chat::state`: `GET /api/sessions/:id` and every events stream);
   - the team view and its stream;
-  - a chat's export and the account's export.
+  - a chat's export and the account's export;
+  - the wiki tools' reads (`wiki_list`, `wiki_read`, `wiki_search`, `wiki_find`), and the wiki's
+    `GET .../page`, `.../find` and `.../graph`.
 - **What a read may miss:** a write under way. It sees the state from just before, as a read
   queued behind that write would have a moment earlier. No read moved here decides a write.
 - **The tests.** A database in memory has no readers: `read` runs on the writer, so every test
@@ -115,6 +120,10 @@ statement that writes, cascades included:
 - A wiki revision's bytes, plus 100, go into its page's `revision_bytes`, and the page's text plus
   those into `teams.wiki_bytes`.
 - There are two levels so that a cascade's order doesn't matter.
+
+**The wiki's search index** (`wiki_fts`, [wiki](wiki.md#search)) follows `wiki_pages`: a live page
+joins it when it is written, and leaves it, as it was, when it changes, is deleted or goes with its
+team. An update of a page's `revision_bytes` leaves it be.
 
 **Invariants** the code relies on:
 

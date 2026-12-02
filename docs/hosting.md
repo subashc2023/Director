@@ -116,9 +116,10 @@ in the [README](../README.md)).
 
 So by default one account can make the server keep about 2.8 GB, except the server owner, whose
 own chats and personal org aren't limited. Files attached to chats count toward the chats' limit,
-though they're kept beside the database rather than in it. Size the disk for the accounts you let
-in, plus room for the backups: copies of the database, and one more copy of each file. The counts
-track the database's size within a few percent. Deleting chats makes
+though they're kept beside the database rather than in it. The wiki's search index counts toward
+no limit, and adds about a third of the wikis' live text (85 MB for 240 MB). Size the disk for the
+accounts you let in, plus room for the backups: copies of the database, and one more copy of each
+file. The counts, with that index, track the database's size within a few percent. Deleting chats makes
 room for new ones at once, but the file only shrinks with `VACUUM`.
 
 ## On a Linux server
