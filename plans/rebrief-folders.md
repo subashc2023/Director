@@ -1,6 +1,6 @@
 # A brief that moves a hire to other folders
 
-Status: built 2026-12-03, from the swarm eval's run 1 (`plans/swarm-eval.md`).
+Status: approved and built 2026-12-03, from the swarm eval's run 1 (`plans/swarm-eval.md`).
 
 ## The problem
 

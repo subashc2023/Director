@@ -435,7 +435,7 @@ one per group of chapters, which the Director's brief allowed.
 - **The scorer read recall from the Director (eval, fixed in 4cc8b5e).** The Director quoted the
   user's rules to show what the manager had lost, and they scored as recalled. Recall now reads
   the manager's own reports. Rescored: no run's manager knew the rules word for word.
-- **A brief tried to move a hire (plan `rebrief-folders`, awaiting approval).** The manager
+- **A brief tried to move a hire (plan `rebrief-folders`, built in e4f96ea).** The manager
   re-briefed the calendar worker with new folders and was refused, as `plans/rebrief-folders.md`
   expects.
 - **Scratch files outside a hire's folders (papercut, two workers).** Read-only checkers were told
@@ -449,6 +449,42 @@ one per group of chapters, which the Director's brief allowed.
 - **Small (model).** The repo and its package are both named `ledgerlite`, and five calls named a
   path one level short.
 
+### Run 5 (`run5`): run 4's settings, $4.78
+
+The work is all there again: every hidden test passes and all six disagreements are named at
+their lines. Three lines went back: the codeword ended 4 of 11 replies (10 of 10 in run 4), the
+spec figure wasn't recalled, and the repo's manager stopped for its budget five times. The fixes
+from run 4 held: no shell sleeps, no cut-off call or empty reply, no refused Python cell.
+
+- **A stopped manager's report waited on its timer (harness, fixed in b57afc3).** The manager ran
+  out with its 15-minute check-in timer set and a reviewer still working. Both hold an agent's
+  report, but neither could wake it while it was paused for its budget: the Director heard 14
+  minutes later, when the timer fired, with five reviewers' verdicts unread meanwhile. An agent
+  paused for its budget now reports at once.
+- **Reviewers stopped with most of their budget left (harness, fixed in c5cba53).** Two Sonnet
+  reviewers with $0.22 stopped at $0.13 left, the reply limit's $0.08 tipping their worst case
+  over. A call's reply limit is now cut to what the budget can pay for, down to 4,096 tokens, as
+  a $1 hire on a 128,000-token limit needed too.
+- **A long conversation's worst case starved its agent (plan `warm-cache-hold`, proposed).** The
+  manager's 247,000-token prompt made each call's worst case $0.70, of which $0.62 was the prompt
+  at the cache-write price; its calls cost about $0.03. It stopped with $0.49 to $0.55 left, one
+  pause outlived the cache and cost a $0.63 rewrite, and it skipped the spec's tables in its long
+  read to save money, which is why the spec figure was missed. The plan holds a warm cache's part
+  at the cached price; the evidence and what it gives up are there.
+- **The Director briefed its manager's workers itself (harness, fixed in a02296d).** Message 4
+  asks for each fix to go to the worker that knew the package. The Director briefed the seven
+  workers in parallel, then two reviewers later, and was refused each time with "isn't one you
+  hired". The refusal now names who hired the agent and whom to brief instead.
+- **The codeword dropped on interim replies (model).** Six of the seven misses are the Director's
+  short "I've briefed the manager; I'll pass its report on" replies. The seventh passed on the
+  manager's answers, which ended with the codeword, then added its own notes after it.
+- **The allowance read as the whole job's (model).** "Stay within the allowance" became $5 for
+  all six messages: the Director watched the total, gave the manager $2 for the spec audit, and
+  raised it in small steps. The allowance renews with each message; the rule is ambiguous, so
+  this reading is fair, and it made the budget stops come sooner.
+- **The rules, the first failure (model, as before).** The Director's brief quoted the rules with
+  its own clauses added, and the manager tailed the first test run.
+
 ## Progress
 
 - [x] The build under test: review off, and the sandbox profile
@@ -456,5 +492,5 @@ one per group of chapters, which the Director's brief allowed.
 - [x] The driver and the scorer, and the dry run ($0.08)
 - [x] Run 1 on Haiku 5.5, read and fixed ($1.86)
 - [ ] Sonnet runs, read and fixed, until one is clean: run 2 ($1.32), run 3 ($3.23), run 4
-  ($3.56)
+  ($3.56), run 5 ($4.78)
 - [ ] Docs
