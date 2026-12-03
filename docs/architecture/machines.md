@@ -49,6 +49,28 @@ A chat's Python kernel and terminal run on its machine, which keeps them per cha
   when its shell is turned off; and with the program.
 - Stop interrupts a cell; for a send it ends only the wait.
 
+## Scratch folders
+
+Each chat has a folder of its own on its machine for the files it doesn't keep (scripts, test
+output, copies), so its agents don't leave them in the shared temp folder (`scratch.rs`):
+
+- **Its name** is the server's random id (`this_server`, made once) and the chat's id, so two
+  servers' chats on one machine never share one. The server sends it with each file, shell,
+  Python and context op (`scratch`); a machine from before scratch folders ignores it.
+- **Where it is:** `director-scratch/<name>` in the machine's temp folder, made on first use. The
+  root and the folder are the program's user's alone (0700); one of another user's, or a link, in
+  their place is refused.
+- **How it's reached:** the file tools, shell and Python take it as one more of the chat's folders,
+  after its own, and commands and the kernel get it as their temp folder (`TMPDIR`; `TEMP` and
+  `TMP` on Windows). The context load answers with its path, which the chat's part of the prompt
+  names ([context](context.md#the-system-entry)); a user's new chat has no id yet, so its next
+  checkpoint names it.
+- **A cut stream.** A command's result keeps the first and last 4,500 bytes of each stream. A
+  longer one goes whole, up to 64 MB, to `output/<call>-<stream>.txt` in the folder, and the cut
+  names the file (`shell::Captured`), for `shell_run` and `shell_start` alike.
+- **Sweep.** A folder unused for a week (its `.director-used` file's time) is deleted, at the first
+  request after the program starts and then once a day, on a thread of its own.
+
 ## MCP servers
 
 `mcp__<server>__<tool>`: the tools of an MCP server on the chat's machine.

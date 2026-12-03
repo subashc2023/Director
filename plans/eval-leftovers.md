@@ -1,6 +1,6 @@
 # The swarm eval's leftovers
 
-Status: proposed 2026-12-03, on branch `eval-leftovers`.
+Status: approved and built 2026-12-03, on branch `eval-leftovers`; not pushed.
 
 ## Goal
 
@@ -159,10 +159,11 @@ One commit each, about 200 lines or less, in this order: 4, 3, 2, 1, 6 (machine,
 
 ## Progress
 
-- [ ] 4. Default reply limit
-- [ ] 3. Compaction tried again
-- [ ] 2. Hire budget floor
-- [ ] 1. Budget wording and note
-- [ ] 6. Scratch folder
-- [ ] 5. Whole output in a file
-- [ ] Docs, manual, `pnpm check`, PR
+- [x] 4. Default reply limit
+- [x] 3. Compaction tried again
+- [x] 2. Hire budget floor
+- [x] 1. Budget wording and note
+- [x] 6. Scratch folder
+- [x] 5. Whole output in a file
+- [x] Docs, manual, `pnpm check`
+- [ ] PR

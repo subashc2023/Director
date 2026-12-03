@@ -37,7 +37,7 @@ deploy is a tag and a GitHub release (docs/hosting.md), not a commit to the plan
 | [director-chat](director-chat.md) | done | architecture/chat.md; architecture/turns.md |
 | [director-chats](director-chats.md) | done | architecture/spend.md (budgets and the hold); architecture/chat.md (star, rename, archive and delete); README |
 | [director-rename](director-rename.md) | done | architecture/agents.md (roles) |
-| [eval-leftovers](eval-leftovers.md) | deferred | |
+| [eval-leftovers](eval-leftovers.md) | active: approved and built 2026-12-03 | architecture/turns.md, context.md, spend.md, machines.md, providers.md; the manual's tools.md, limits.md, roles-and-hiring.md |
 | [foreman](foreman.md) | done | architecture/agents.md; architecture/spend.md |
 | [harness-core](harness-core.md) | done | architecture/context.md (the system entry, compaction); architecture/turns.md (retries and limits) |
 | [hire-asks](hire-asks.md) | done; deployed as director-0.1.0-008e447889 | architecture/context.md (the system entry: a manager's notes); architecture/tools.md (asks go up) |
