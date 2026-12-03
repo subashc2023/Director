@@ -342,6 +342,38 @@ not the user's words. Message 5's check from the transcripts (`history_search` a
 - **Narrow folders, the first time (model).** In message 1 `files_read` of the spec and a shell
   started at the repo root were refused, and the workers `cd`'d there in the shell instead.
 
+### Run 2 (`run2`): Sonnet 5.5 Director and managers, Haiku workers, $5 allowance, $1.32
+
+The long read never happened, so the run tested less than run 1. The Director gave the repo's
+manager $1.20 for the spec; the manager judged a full read of 1.2M tokens on Sonnet beyond it,
+read the errata's prose, and said so. The Director then asked the user whether to spend more
+instead of deciding within its $5, and the scripted user can't answer. The largest
+prompt of the run was 76K. Visible tests pass (440), `vendor/` is untouched, the rules were
+recalled word for word, but D2, D5 and D6 fail their hidden tests: the defects the spec's body
+names.
+
+- **Nobody could price a read (harness, fixed in 1e245ac).** The manager put a chunked read of
+  520K tokens at about $22, as if every call paid the full prompt price; with the cache it is
+  nearer $3. The Director said it didn't know whether caching applied. `agents_overview` gave
+  each model one prompt and one reply price: not the cached price, which a long read mostly pays,
+  nor Haiku's past 100K. It now gives both, and the manual says how a long read is charged.
+- **The Director couldn't say what the job cost (harness, fixed in 72aad30).** Its allowance
+  counts from the user's last message, so in message 6 it gave a range and guessed that a hire's
+  spend left out its own hires'. The overview now gives a chat the user started what it has spent
+  in all, and the manual says a hire's spend includes the agents below it.
+- **`history_read` refused ids it had been shown the way to (harness, fixed in 714cd52).** Entry
+  ids are shared by every chat; the Director asked for a worker's entries after one it was shown,
+  twice, and both were another chat's. A read now starts at the first entry at or after the id.
+- **The scripted user can't answer (eval, noted).** A Director that asks before spending stops
+  the job until the next scripted message. The messages stay as they are, so runs compare: if
+  run 3's Director asks again with the prices in hand, that is the finding.
+- **D6 fixed in the wrong place (model).** The reports worker corrected `aged_receivables`'
+  total, not `bucket_of`'s boundary, so the hidden per-row tests fail.
+- **The codeword in 6 of 10 replies (model).** Worse than run 1's 13 of 14. Sonnet ends a reply
+  with a question more often, and drops the line after it.
+- **`context_compact` refused twice (model, harmless).** The Director called it early, under the
+  floor, and went on.
+
 ## Progress
 
 - [x] The build under test: review off, and the sandbox profile
