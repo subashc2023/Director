@@ -630,7 +630,7 @@ mod tests {
         priced_harness, queue, results, streams_then_holds, team_of, text_reply, texts, timed,
         vendor_model_prices, wait_on, waiting,
     };
-    use crate::chat::{DEFAULT_MAX_TURNS, MAX_USER_CHARS, TURN_LIMITS, routes};
+    use crate::chat::{MAX_USER_CHARS, TURN_LIMITS, TurnSlots, routes};
     use crate::chat_completions::CallOptions;
     use crate::chat_completions::fake::FakeEndpoint;
     use crate::context;
@@ -719,7 +719,7 @@ mod tests {
             inference_at(&fake, Keys::detached(&[]), Arc::clone(&machines)),
             machines,
             Arc::new(crate::files::FileStore::scratch()),
-            DEFAULT_MAX_TURNS,
+            TurnSlots::DEFAULT,
             crate::storage::Limits::DEFAULT,
         ));
         let user = db
@@ -955,7 +955,7 @@ mod tests {
                 Arc::clone(&h.chat.inference),
                 Arc::clone(&h.chat.env.machines),
                 Arc::clone(&h.chat.files),
-                DEFAULT_MAX_TURNS,
+                TurnSlots::DEFAULT,
                 crate::storage::Limits::DEFAULT,
             )
             .with_limits(h.chat.env.limits),
@@ -1797,7 +1797,7 @@ mod tests {
             inference_at(&fake, Keys::detached(&[]), Arc::clone(&machines)),
             machines,
             Arc::new(crate::files::FileStore::scratch()),
-            DEFAULT_MAX_TURNS,
+            TurnSlots::DEFAULT,
             crate::storage::Limits::DEFAULT,
         ));
         let user = db

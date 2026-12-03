@@ -33,10 +33,11 @@ Code: `chat/engine/` (`turns.rs`, `slots.rs`, `turn.rs`, `turn_call.rs`, `live.r
 
 ## Slots
 
-- One turn runs per session, at most four per team, and at most `DIRECTOR_MAX_TURNS` (16) across
-  the server.
-- Of a team's four, at most three are turns an agent's message started (a hire, a brief, a
-  report), so the user's own never waits behind agents.
+- One turn runs per session, at most `DIRECTOR_TEAM_TURNS` (4) per team, and at most
+  `DIRECTOR_MAX_TURNS` (16) across the server (`chat::TurnSlots`).
+- Of a team's, at most `DIRECTOR_AGENT_TURNS` (3) are turns an agent's message started (a hire, a
+  brief, a report). The daemon refuses to start unless that is fewer than a team's, so the user's
+  own never waits behind agents.
 - A turn beyond them is started anyway and waits in its own task: an agent's for one of its team's
   agent slots first, then any turn for its team's slot, then the server's. They wait in the order
   they asked (tokio's fair semaphores), saying so in the events stream, and Stop ends the wait.

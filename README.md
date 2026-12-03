@@ -172,7 +172,9 @@ Daemon settings are environment variables:
 | `DIRECTOR_DEV_ORIGIN`       | unset                        | A loopback origin whose page may also change state: the hot-reload server, `http://localhost:7778`. |
 | `DIRECTOR_DATA_DIR`         | `data`                       | Directory for `director.db`, `secret.key` and `files/` (files attached to chats); made 0700, and logged if open to others. |
 | `DIRECTOR_WEB_DIR`          | `apps/web/build/client`      | Built UI to serve; when unset and absent, API only.                                     |
-| `DIRECTOR_MAX_TURNS`        | `16`                         | Chat turns that run at once across all teams (1 to 1,000), four at most per team.       |
+| `DIRECTOR_MAX_TURNS`        | `16`                         | Chat turns that run at once across all teams (1 to 1,000).                              |
+| `DIRECTOR_TEAM_TURNS`       | `4`                          | Chat turns of one team that run at once (1 to 1,000).                                   |
+| `DIRECTOR_AGENT_TURNS`      | `3`                          | Of a team's, turns agents started; fewer than `DIRECTOR_TEAM_TURNS`, so yours never wait behind agents. |
 | `DIRECTOR_CHAT_STORAGE_MB`  | `2000`                       | What each account's chats may hold, hires' included, in decimal MB (at least 10). The server owner's aren't limited. |
 | `DIRECTOR_WIKI_STORAGE_MB`  | `128`                        | What each org's wiki may hold, its teams' pages and their history, in MB (at least 1).  |
 | `RUST_LOG`                  | `info`                       | Log filter, e.g. `info,directord::http=warn` to leave out the line each request logs.   |

@@ -18,7 +18,7 @@ use crate::chat::api::messages::{Decision, SendReply};
 use crate::chat::api::routes::routes;
 use crate::chat::engine::turns::TurnState;
 use crate::chat::owned::Mine;
-use crate::chat::{Chat, DEFAULT_MAX_TURNS, TURN_LIMITS, TurnLimits};
+use crate::chat::{Chat, TURN_LIMITS, TurnLimits, TurnSlots};
 use crate::chat_completions::fake::{FakeEndpoint, Reply};
 use crate::chat_completions::{CallOptions, FinishReason, ToolCall};
 use crate::chat_store::{self, ChatEntry};
@@ -64,7 +64,7 @@ pub(super) async fn harness(script: Vec<Reply>) -> Harness {
 
 /// `harness`, with turns limited by `limits`.
 pub(super) async fn harness_limited(script: Vec<Reply>, limits: TurnLimits) -> Harness {
-    harness_with(script, limits, DEFAULT_MAX_TURNS).await
+    harness_with(script, limits, TurnSlots::DEFAULT.server).await
 }
 
 /// `harness_limited`, with `max_turns` server-wide turn slots.
@@ -82,7 +82,7 @@ pub(super) async fn harness_on_file(script: Vec<Reply>) -> Harness {
     harness_at(
         script,
         retrying_after(Duration::ZERO),
-        DEFAULT_MAX_TURNS,
+        TurnSlots::DEFAULT.server,
         true,
     )
     .await
@@ -115,7 +115,10 @@ async fn harness_at(
             inference_at(&fake, keys, Arc::clone(&machines)),
             machines,
             Arc::new(crate::files::FileStore::scratch()),
-            max_turns,
+            TurnSlots {
+                server: max_turns,
+                ..TurnSlots::DEFAULT
+            },
             crate::storage::Limits::DEFAULT,
         )
         .with_limits(limits)
@@ -172,7 +175,7 @@ pub(super) async fn harness_with_storage(script: Vec<Reply>, chats: u64) -> Harn
             inference_at(&fake, Arc::clone(&keys), Arc::clone(&machines)),
             machines,
             Arc::new(crate::files::FileStore::scratch()),
-            DEFAULT_MAX_TURNS,
+            TurnSlots::DEFAULT,
             storage,
         )
         .with_limits(retrying_after(Duration::ZERO)),
@@ -995,7 +998,7 @@ pub(super) fn read_prices_from_the_fake_limited(h: &mut Harness, limits: TurnLim
             Arc::new(inference),
             machines,
             Arc::clone(&h.chat.files),
-            DEFAULT_MAX_TURNS,
+            TurnSlots::DEFAULT,
             crate::storage::Limits::DEFAULT,
         )
         .with_limits(limits),

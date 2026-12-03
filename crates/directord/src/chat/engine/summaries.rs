@@ -781,7 +781,7 @@ mod tests {
             ),
             h.chat.env.machines.clone(),
             Arc::new(crate::files::FileStore::scratch()),
-            crate::chat::DEFAULT_MAX_TURNS,
+            crate::chat::TurnSlots::DEFAULT,
             crate::storage::Limits::DEFAULT,
         ));
         message(&h, SESSION, LONG, None);

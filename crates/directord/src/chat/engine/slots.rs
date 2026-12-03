@@ -8,11 +8,11 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use super::live::Live;
 use super::turns::{StopReason, stopped};
-use crate::chat::{MAX_AGENT_TURNS, MAX_TEAM_TURNS};
+use crate::chat::TurnSlots;
 use crate::poison::exit_on_poison;
 
-/// Turn slots: at most `MAX_TEAM_TURNS` turns of one team run at once, at most `MAX_AGENT_TURNS`
-/// of them agents', and at most the server's limit across all teams. An agent's turn takes one of
+/// Turn slots: at most `TurnSlots::team` turns of one team run at once, at most
+/// `TurnSlots::agents` of them agents', and at most `TurnSlots::server` across all teams. An agent's turn takes one of
 /// its team's agent slots first; then every turn takes its team's slot, then the server's, always
 /// in that order, and holds them all until it ends. A waiting agent's turn holds no team slot, so
 /// it never stands in the queue ahead of the user's own. Tokio's semaphores are fair, so turns
@@ -20,6 +20,9 @@ use crate::poison::exit_on_poison;
 /// for after it.
 pub(in crate::chat) struct Slots {
     pub(super) server: Arc<Semaphore>,
+    /// Each team's slots, and its agents'.
+    team: usize,
+    agents: usize,
     /// One per team that has run a turn since startup, kept until the process ends: a few dozen
     /// bytes each.
     pub(super) teams: Mutex<HashMap<i64, TeamSlots>>,
@@ -39,9 +42,11 @@ pub(super) struct Slot {
 }
 
 impl Slots {
-    pub(in crate::chat) fn new(server: usize) -> Self {
+    pub(in crate::chat) fn new(slots: TurnSlots) -> Self {
         Slots {
-            server: Arc::new(Semaphore::new(server)),
+            server: Arc::new(Semaphore::new(slots.server)),
+            team: slots.team,
+            agents: slots.agents,
             teams: Mutex::default(),
         }
     }
@@ -61,8 +66,8 @@ impl Slots {
             .unwrap_or_else(|_| exit_on_poison("the slots lock"))
             .entry(team)
             .or_insert_with(|| TeamSlots {
-                turns: Arc::new(Semaphore::new(MAX_TEAM_TURNS)),
-                agents: Arc::new(Semaphore::new(MAX_AGENT_TURNS)),
+                turns: Arc::new(Semaphore::new(self.team)),
+                agents: Arc::new(Semaphore::new(self.agents)),
             })
             .clone();
         let server = Arc::clone(&self.server);
@@ -122,6 +127,36 @@ mod tests {
     use crate::chat_completions::CallOptions;
     use crate::sessions;
     use crate::teams;
+
+    use super::{Live, Slots, TurnSlots};
+    use futures_util::FutureExt;
+    use tokio::sync::watch;
+
+    /// A team gets the turn slots the operator set: here 2, of which 1 is agents'. A second
+    /// agent's turn waits while the user's still starts; a third turn waits for either.
+    #[tokio::test]
+    async fn a_team_gets_the_slots_the_operator_set() {
+        let slots = Slots::new(TurnSlots {
+            server: 16,
+            team: 2,
+            agents: 1,
+        });
+        let live = watch::channel(Live::default()).0;
+        let (_stop, stop) = watch::channel(None);
+        let agent = slots.take(1, true, &live, &stop).now_or_never();
+        assert!(matches!(agent, Some(Ok(_))), "the one agent slot");
+        let second = slots.take(1, true, &live, &stop).now_or_never();
+        assert!(second.is_none(), "a second agent's turn waits");
+        let user = slots.take(1, false, &live, &stop).now_or_never();
+        assert!(matches!(user, Some(Ok(_))), "the user's own starts");
+        let third = slots.take(1, false, &live, &stop).now_or_never();
+        assert!(third.is_none(), "the team's two are taken");
+        let other_team = slots.take(2, false, &live, &stop).now_or_never();
+        assert!(
+            matches!(other_team, Some(Ok(_))),
+            "another team has its own"
+        );
+    }
 
     #[tokio::test]
     async fn a_teams_fifth_turn_waits_for_a_slot_says_so_and_starts_when_one_ends() {

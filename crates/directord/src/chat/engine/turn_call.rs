@@ -1099,7 +1099,7 @@ mod tests {
 
     use super::*;
     use crate::budget::AgentBudget;
-    use crate::chat::DEFAULT_MAX_TURNS;
+    use crate::chat::TurnSlots;
     use crate::chat::test_support::{
         Harness, SEARCH, SESSION, STOPPED_UNPRICED, agent_budget, app, assert_valid, brief_by_hand,
         call, calls_reply, delta, flagged, gated, harness, harness_limited, harness_with_storage,
@@ -1441,7 +1441,7 @@ mod tests {
             Arc::new(inference),
             Arc::clone(&h.chat.env.machines),
             Arc::clone(&h.chat.files),
-            DEFAULT_MAX_TURNS,
+            TurnSlots::DEFAULT,
             crate::storage::Limits::DEFAULT,
         ));
         slot.set(Arc::clone(&h.chat)).ok().unwrap();

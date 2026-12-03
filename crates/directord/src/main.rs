@@ -303,8 +303,17 @@ async fn run() -> Result<(), BoxError> {
         Arc::clone(&machines),
         |provider| bases[provider.id].clone(),
     ));
-    let max_turns = max_turns(&env_or("DIRECTOR_MAX_TURNS", "")?)?;
-    tracing::info!(max_turns, "chat turns that run at once, across all teams");
+    let slots = turn_slots(
+        &env_or("DIRECTOR_MAX_TURNS", "")?,
+        &env_or("DIRECTOR_TEAM_TURNS", "")?,
+        &env_or("DIRECTOR_AGENT_TURNS", "")?,
+    )?;
+    tracing::info!(
+        server = slots.server,
+        team = slots.team,
+        agents = slots.agents,
+        "chat turns that run at once: across all teams, in one, and of those agents'"
+    );
     let storage = storage::Limits::parse(
         &env_or("DIRECTOR_CHAT_STORAGE_MB", "")?,
         &env_or("DIRECTOR_WIKI_STORAGE_MB", "")?,
@@ -319,7 +328,7 @@ async fn run() -> Result<(), BoxError> {
         Arc::clone(&inference),
         Arc::clone(&machines),
         Arc::clone(&files),
-        max_turns,
+        slots,
         storage,
     ));
 
@@ -738,23 +747,44 @@ fn base_url(
     }
 }
 
-/// `DIRECTOR_MAX_TURNS`, as set: chat turns that run at once across all teams, 1 to
-/// `MAX_TURNS_LIMIT`. Empty is unset: `chat::DEFAULT_MAX_TURNS`.
-fn max_turns(raw: &str) -> Result<usize, BoxError> {
+/// The turn slots as `DIRECTOR_MAX_TURNS`, `DIRECTOR_TEAM_TURNS` and `DIRECTOR_AGENT_TURNS` set
+/// them: turns that run at once across all teams, in one team, and of those, agents'. Each is 1 to
+/// `MAX_TURNS_LIMIT`, empty being unset (`chat::TurnSlots::DEFAULT`'s), and agents' are fewer than
+/// a team's, so the user's own turn never waits behind agents.
+fn turn_slots(server: &str, team: &str, agents: &str) -> Result<chat::TurnSlots, BoxError> {
+    let default = chat::TurnSlots::DEFAULT;
+    let slots = chat::TurnSlots {
+        server: turns("DIRECTOR_MAX_TURNS", server, default.server)?,
+        team: turns("DIRECTOR_TEAM_TURNS", team, default.team)?,
+        agents: turns("DIRECTOR_AGENT_TURNS", agents, default.agents)?,
+    };
+    if slots.agents >= slots.team {
+        return Err(format!(
+            "DIRECTOR_AGENT_TURNS ({}) must be under DIRECTOR_TEAM_TURNS ({}), so a user's own turn \
+             never waits behind agents",
+            slots.agents, slots.team
+        )
+        .into());
+    }
+    Ok(slots)
+}
+
+/// One count of turns, `name` as set: 1 to `MAX_TURNS_LIMIT`, or `default` when empty.
+fn turns(name: &str, raw: &str, default: usize) -> Result<usize, BoxError> {
     if raw.is_empty() {
-        return Ok(chat::DEFAULT_MAX_TURNS);
+        return Ok(default);
     }
     match raw.parse::<usize>() {
         Ok(turns) if (1..=MAX_TURNS_LIMIT).contains(&turns) => Ok(turns),
-        _ => Err(format!(
-            "DIRECTOR_MAX_TURNS must be a whole number from 1 to {MAX_TURNS_LIMIT}, not {raw:?}"
-        )
-        .into()),
+        _ => Err(
+            format!("{name} must be a whole number from 1 to {MAX_TURNS_LIMIT}, not {raw:?}")
+                .into(),
+        ),
     }
 }
 
-/// The most `DIRECTOR_MAX_TURNS` may be: far past what one process should run, and far under
-/// what a semaphore can count.
+/// The most a count of turns may be: far past what one process should run, and far under what a
+/// semaphore can count.
 const MAX_TURNS_LIMIT: usize = 1_000;
 
 /// The value of `name`, or `default` when it's unset. Set but not UTF-8 is an error.
@@ -861,13 +891,44 @@ mod tests {
     }
 
     #[test]
-    fn max_turns_is_a_whole_number_from_1_to_the_limit_and_unset_when_empty() {
-        assert_eq!(max_turns("").unwrap(), chat::DEFAULT_MAX_TURNS);
-        assert_eq!(max_turns("1").unwrap(), 1);
-        assert_eq!(max_turns("1000").unwrap(), MAX_TURNS_LIMIT);
+    fn each_count_of_turns_is_a_whole_number_from_1_to_the_limit_and_unset_when_empty() {
+        assert_eq!(turn_slots("", "", "").unwrap(), chat::TurnSlots::DEFAULT);
+        let set = chat::TurnSlots {
+            server: 1000,
+            team: 8,
+            agents: 7,
+        };
+        assert_eq!(turn_slots("1000", "8", "7").unwrap(), set);
+        assert_eq!(turn_slots("1", "", "").unwrap().server, 1);
         for bad in ["0", "1001", "-1", "4.5", "many", " 4"] {
-            assert!(max_turns(bad).is_err(), "{bad:?}");
+            let err = turn_slots(bad, "", "").unwrap_err().to_string();
+            assert!(
+                err.starts_with("DIRECTOR_MAX_TURNS must be"),
+                "{bad:?}: {err}"
+            );
+            let err = turn_slots("", bad, "1").unwrap_err().to_string();
+            assert!(
+                err.starts_with("DIRECTOR_TEAM_TURNS must be"),
+                "{bad:?}: {err}"
+            );
+            let err = turn_slots("", "", bad).unwrap_err().to_string();
+            assert!(
+                err.starts_with("DIRECTOR_AGENT_TURNS must be"),
+                "{bad:?}: {err}"
+            );
         }
+    }
+
+    /// Agents' slots stay below a team's, so the user's own turn never waits behind agents.
+    #[test]
+    fn agents_get_fewer_turns_than_a_team() {
+        let err = turn_slots("", "4", "4").unwrap_err().to_string();
+        assert!(err.starts_with("DIRECTOR_AGENT_TURNS (4) must be under DIRECTOR_TEAM_TURNS (4)"));
+        assert!(
+            turn_slots("", "2", "").is_err(),
+            "the default 3 agents' isn't under 2"
+        );
+        assert_eq!(turn_slots("", "2", "1").unwrap().agents, 1);
     }
 
     /// A stop while a turn's model call is held and a browser follows both the chat list and that
@@ -927,7 +988,7 @@ mod tests {
             Arc::clone(&inference),
             Arc::clone(&machines),
             Arc::new(crate::files::FileStore::scratch()),
-            chat::DEFAULT_MAX_TURNS,
+            chat::TurnSlots::DEFAULT,
             crate::storage::Limits::DEFAULT,
         ));
         let accounts = auth::Config {

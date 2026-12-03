@@ -1116,7 +1116,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::chat::DEFAULT_MAX_TURNS;
+    use crate::chat::TurnSlots;
     use crate::chat::api::messages::Decision;
     use crate::chat::test_support::{
         Harness, SEARCH, SESSION, app, assert_valid, awaiting, call, calls_reply, decide_call,
@@ -3682,7 +3682,7 @@ mod tests {
                 Arc::new(inference),
                 machines,
                 Arc::clone(&h.chat.files),
-                DEFAULT_MAX_TURNS,
+                TurnSlots::DEFAULT,
                 crate::storage::Limits::DEFAULT,
             )
             .with_limits(retrying_after(Duration::ZERO))
