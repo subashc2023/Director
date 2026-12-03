@@ -263,6 +263,17 @@ pub fn in_all(conn: &Connection, id: i64) -> rusqlite::Result<Option<UsdNanos>> 
         .transpose()
 }
 
+/// What session `id`'s own calls have cost since it began (its model calls, their reviews and
+/// its tools' paid work), its hires' left out: where a tree's spend went.
+pub fn itself(conn: &Connection, id: i64) -> rusqlite::Result<UsdNanos> {
+    let spent = conn.query_row(
+        &format!("WITH {SPEND} SELECT COALESCE(SUM(cost), 0) FROM spend WHERE session_id = ?1"),
+        [id],
+        |row| row.get(0),
+    )?;
+    money_from_nanos(spent)
+}
+
 /// The budgets that cap session `id`'s calls: its own, then each above it, each with what its
 /// tree has spent and holds. Empty for a plain chat, which has no budget and no agent above it.
 fn chain(conn: &Connection, id: i64) -> rusqlite::Result<Vec<Cap>> {

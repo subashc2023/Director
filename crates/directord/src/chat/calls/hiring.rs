@@ -2,6 +2,7 @@
 //! what a hirer is shown. Inside `chat`, so it has `Chat`'s state and what the turn engine
 //! offers; the rules that need no chat (depth, reports, machine names) are in `agents`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use director_machine::Outcome;
@@ -986,7 +987,7 @@ impl Chat {
             _ => agents::Scope::Below(session),
         };
         let busy = self.lock().busy();
-        let ((own, in_all), machines, shared, (pins, tiers), board) = self
+        let ((own, in_all, yourself), machines, shared, (pins, tiers), (board, itself)) = self
             .db
             .call(move |conn| {
                 let machines: Vec<(i64, String, String)> = conn
@@ -999,12 +1000,23 @@ impl Chat {
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 let shared = agents::shared_machines(conn, user, team.id)?;
                 let board = agents::board(conn, scope, &busy)?;
+                // A hire's own calls, apart from its tree's: both count since it began.
+                let itself = board
+                    .agents
+                    .iter()
+                    .filter(|agent| agent.hired_by.is_some() && agent.budget.is_some())
+                    .map(|agent| Ok((agent.id, budget::itself(conn, agent.id)?)))
+                    .collect::<rusqlite::Result<HashMap<i64, UsdNanos>>>()?;
                 Ok((
-                    (budget::of(conn, session)?, budget::in_all(conn, session)?),
+                    (
+                        budget::of(conn, session)?,
+                        budget::in_all(conn, session)?,
+                        budget::itself(conn, session)?,
+                    ),
                     machines,
                     shared,
                     (pins::load(conn, user)?.pins, tiers::load(conn, user)?),
-                    board,
+                    (board, itself),
                 ))
             })
             .await?;
@@ -1023,6 +1035,7 @@ impl Chat {
                 budget["renews"] = json!("with each message from the user");
                 budget["spent_in_all"] = json!(in_all.map(dollars));
             }
+            budget["spent_yourself_in_all"] = json!(dollars(yourself));
             budget
         });
         let mut listed = Vec::new();
@@ -1195,6 +1208,13 @@ impl Chat {
                     "last_active": agent.last_active,
                     "last_report": agent.last_report,
                 });
+                // Only a hire whose hires spent has the key: its `spent` counts theirs.
+                if let Some(own) = itself
+                    .get(&agent.id)
+                    .filter(|own| Some(**own) != agent.spent)
+                {
+                    line["spent_itself"] = json!(dollars(*own));
+                }
                 // Only an agent with a list has the key.
                 if let Some(tasks) = tasks::progress(&agent.tasks) {
                     line["tasks"] = json!(tasks);
@@ -3218,6 +3238,58 @@ mod tests {
         h.chat.wait_idle().await;
     }
 
+    /// A manager's line counts its workers' spend, as its budget does, and says apart what its own
+    /// calls cost, so a cost report can say where the money went; a worker's has nothing apart.
+    #[tokio::test]
+    async fn the_overview_says_what_a_hire_spent_itself_apart_from_its_hires() {
+        let mut h = harness(vec![]).await;
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let manager = hire(&h, SESSION, "manager", 80_000_000).await;
+        let worker = hire(&h, manager, "worker", 20_000_000).await;
+        h.db.call(move |conn| {
+            for (session, nanos) in [
+                (SESSION, 3_000_000),
+                (manager, 20_000_000),
+                (worker, 5_000_000),
+            ] {
+                conn.execute(
+                    "INSERT INTO tool_spend (session_id, call_id, provider, calls, cost_nanos)
+                     VALUES (?1, 'x', 'openrouter', 1, ?2)",
+                    [session, nanos],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        h.fake = FakeEndpoint::start(vec![
+            vendor_model_prices(),
+            calls_reply(&[("o", "agents_overview", "{}")]),
+            text_reply("Seen."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+
+        let got = results(&h.say("look").await);
+        let seen: Value = serde_json::from_str(&got[0].1).unwrap();
+        // The chat's own: its tool's $0.003 and the call that asked, $0.0000125.
+        assert_eq!(seen["your_budget"]["spent_in_all"], "$0.0280125");
+        assert_eq!(seen["your_budget"]["spent_yourself_in_all"], "$0.0030125");
+        let line = |id: i64| {
+            seen["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|agent| agent["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(line(manager)["spent"], "$0.025");
+        assert_eq!(line(manager)["spent_itself"], "$0.02");
+        assert_eq!(line(worker)["spent"], "$0.005");
+        assert_eq!(line(worker).get("spent_itself"), None);
+    }
+
     /// A hire's budget is for its lifetime and the foreman's is an allowance: a raise is checked by
     /// the room it gives past what the hire has spent, so a hire that has spent most of one
     /// allowance can still be given the next.
@@ -3626,12 +3698,14 @@ mod tests {
         let got = results(&h.say("look").await);
         let seen: Value = serde_json::from_str(&got[0].1).unwrap();
         // The call that asked for it cost $0.0000125. A chat with the Director's budget is an
-        // allowance per message, and the overview says what the whole chat has spent too.
+        // allowance per message, and the overview says what the whole chat, and its own calls,
+        // have spent too.
         assert_eq!(
             seen["your_budget"],
             json!({ "budget": "$0.10", "spent": "$0.0000125", "held_for_calls_in_flight": "$0.00",
                     "left": "$0.0999875", "capped_by": null,
-                    "renews": "with each message from the user", "spent_in_all": "$0.0000125" })
+                    "renews": "with each message from the user", "spent_in_all": "$0.0000125",
+                    "spent_yourself_in_all": "$0.0000125" })
         );
         assert_eq!(
             seen["machines"],

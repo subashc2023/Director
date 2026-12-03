@@ -70,14 +70,17 @@ or a manager, or briefs one the hirer hired. It returns at once.
 **`agents_overview`** shows:
 
 - the hirer's budget; for a chat the user started, also what its tree spent across all of the
-  user's messages (`budget::in_all`), which the allowance forgets;
+  user's messages (`budget::in_all`), which the allowance forgets; and what its own calls cost
+  since it began (`budget::itself`);
 - the account's machines, and those shared with its team for models only, named `gufo (Ana)`,
   which `agents_delegate`'s `on` takes;
 - the models it may hire with: its own, the tiers' and the account's pinned ones, each once, with
   list prices per million tokens and windows (the budget check counts the dearer prices of long
   prompts and cache writes);
 - the tiers;
-- its agents, as the board.
+- its agents, as the board, where a hire whose hires spent also has its own calls' cost apart
+  (`spent_itself`): in run 6 of the swarm eval a Director summed the board's tree figures into
+  a cost report and counted the workers twice.
 
 **The board** (`agents::board`) is every agent below the caller and, for a chat with the
 Director, every agent of the account and each manager the user started, in tree order. Each row

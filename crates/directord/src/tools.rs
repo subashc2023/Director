@@ -1594,7 +1594,7 @@ fn agents_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "agents_overview".into(),
-            description: "See what you can hire with and who works below you: the user's machines, each with the folders it shares while online, and those their team shares for models only, your model and the user's tiers and pinned models with their prices and windows, your budget, and every agent below you, each after the one that hired it, with what it is doing, how far its task list is and the gist of its last report. In a chat with the Director, that is every agent of the user's, in all their chats.".into(),
+            description: "See what you can hire with and who works below you: the user's machines, each with the folders it shares while online, and those their team shares for models only, your model and the user's tiers and pinned models with their prices and windows, your budget, and every agent below you, each after the one that hired it, with what it is doing, what it spent (its hires' included, and its own calls apart when they differ), how far its task list is and the gist of its last report. In a chat with the Director, that is every agent of the user's, in all their chats.".into(),
             parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         },
         ToolSpec {
