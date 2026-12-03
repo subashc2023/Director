@@ -966,7 +966,7 @@ mod tests {
     /// copy is cut to what its command line takes, saying so.
     #[test]
     fn a_cli_worker_is_told_its_job_its_type_and_the_accounts_part_cut_to_fit() {
-        let committer = crate::agent_types::built_ins().swap_remove(3).hired_as();
+        let committer = crate::agent_types::from_manual("committer").hired_as();
         let told = instructions(Some(3), Some(&committer), "Yours.\n\n");
         assert!(told.starts_with("You are a worker that Director hired, from chat 3,"));
         assert!(told.ends_with(&format!(

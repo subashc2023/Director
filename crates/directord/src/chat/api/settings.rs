@@ -785,7 +785,6 @@ mod tests {
                 "agents_delegate",
                 "agents_overview",
                 "agents_decide",
-                "models_pick",
                 "context_compact",
                 "web_fetch",
                 "llm_map",
@@ -1048,7 +1047,10 @@ mod tests {
         h.chat.wait_for_turn(id).await;
 
         let first = system_prompts(&h, id).await.remove(0);
-        assert!(first.contains(context::STARTED_MANAGER_PROMPT), "{first}");
+        assert!(
+            first.contains(&context::started_manager_lines(true)),
+            "{first}"
+        );
         assert!(!first.contains(context::FOREMAN_PROMPT), "{first}");
         assert!(first.contains("<note name=\"environment\"") && !first.contains("name=\"memory\""));
         let frozen =
@@ -1143,32 +1145,32 @@ mod tests {
         };
         assert_eq!(
             patch(json!({})).await,
-            json!({ "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_find": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_find": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "models_pick": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow", "tasks_update": "allow" }),
+            json!({ "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_find": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_find": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow", "tasks_update": "allow" }),
             "every tool shows, allow by default"
         );
         assert_eq!(
             patch(json!({ "tool_policies": { "files_write": "ask" } })).await,
-            json!({ "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_find": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_find": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "models_pick": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow", "tasks_update": "allow" })
+            json!({ "history_search": "allow", "history_read": "allow", "wiki_list": "allow", "wiki_read": "allow", "wiki_search": "allow", "wiki_find": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_find": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow", "tasks_update": "allow" })
         );
         // The next PATCH names other tools: write_file keeps its policy.
         assert_eq!(
             patch(json!({ "tool_policies": { "wiki_list": "deny", "history_search": "ask" } }))
                 .await,
-            json!({ "history_search": "ask","history_read": "allow", "wiki_list": "deny", "wiki_read": "allow", "wiki_search": "allow", "wiki_find": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_find": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "models_pick": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow", "tasks_update": "allow" })
+            json!({ "history_search": "ask","history_read": "allow", "wiki_list": "deny", "wiki_read": "allow", "wiki_search": "allow", "wiki_find": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_find": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "ask", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow", "tasks_update": "allow" })
         );
         // Naming a tool sets it, allow included, and the others stay.
         assert_eq!(
             patch(json!({ "tool_policies": { "files_write": "allow" } })).await,
-            json!({ "history_search": "ask","history_read": "allow", "wiki_list": "deny", "wiki_read": "allow", "wiki_search": "allow", "wiki_find": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_find": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "models_pick": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow", "tasks_update": "allow" })
+            json!({ "history_search": "ask","history_read": "allow", "wiki_list": "deny", "wiki_read": "allow", "wiki_search": "allow", "wiki_find": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_find": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow", "tasks_update": "allow" })
         );
         // Other fields, and an empty map, leave them be.
         assert_eq!(
             patch(json!({ "model": "a/b", "hidden_toolsets": ["wake"] })).await,
-            json!({ "history_search": "ask","history_read": "allow", "wiki_list": "deny", "wiki_read": "allow", "wiki_search": "allow", "wiki_find": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_find": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "models_pick": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow", "tasks_update": "allow" })
+            json!({ "history_search": "ask","history_read": "allow", "wiki_list": "deny", "wiki_read": "allow", "wiki_search": "allow", "wiki_find": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_find": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow", "tasks_update": "allow" })
         );
         assert_eq!(
             patch(json!({ "tool_policies": {} })).await,
-            json!({ "history_search": "ask","history_read": "allow", "wiki_list": "deny", "wiki_read": "allow", "wiki_search": "allow", "wiki_find": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_find": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "models_pick": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow", "tasks_update": "allow" })
+            json!({ "history_search": "ask","history_read": "allow", "wiki_list": "deny", "wiki_read": "allow", "wiki_search": "allow", "wiki_find": "allow", "wiki_write": "allow", "wiki_edit": "allow", "wiki_delete": "allow", "notes_read": "allow", "notes_find": "allow", "notes_write": "allow", "notes_edit": "allow", "files_list": "allow", "files_read": "allow", "files_search": "allow", "files_write": "allow", "files_edit": "allow", "shell_run": "allow", "shell_start": "allow", "shell_stop": "allow", "agents_delegate": "allow", "agents_overview": "allow", "agents_decide": "allow", "wake_after": "allow", "context_compact": "allow", "web_search": "allow", "web_fetch": "allow", "llm_map": "allow", "python_run": "allow", "terminal_send": "allow", "tasks_update": "allow" })
         );
     }
 
@@ -2499,7 +2501,6 @@ mod tests {
                     "agents_delegate",
                     "agents_overview",
                     "agents_decide",
-                    "models_pick",
                     "wake_after",
                     "context_compact",
                     "web_fetch",
@@ -2573,7 +2574,6 @@ mod tests {
                 "agents_delegate",
                 "agents_overview",
                 "agents_decide",
-                "models_pick",
                 "wake_after",
                 "context_compact",
                 "web_fetch",

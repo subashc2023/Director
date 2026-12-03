@@ -410,7 +410,6 @@ mod tests {
                 "wiki_write",
                 "wiki_edit",
                 "wiki_delete",
-                "models_pick",
                 "wake_after",
                 "context_compact",
                 "web_fetch",
@@ -455,7 +454,7 @@ mod tests {
         )
         .await;
         h.say("one").await;
-        assert_eq!(h.request_tools(0).unwrap().len(), 15);
+        assert_eq!(h.request_tools(0).unwrap().len(), 14);
         h.say_in(other, "two").await;
         assert_eq!(
             h.request_tools(1).unwrap(),
@@ -468,7 +467,6 @@ mod tests {
                 "wiki_write",
                 "wiki_edit",
                 "wiki_delete",
-                "models_pick",
                 "context_compact",
                 "web_fetch",
                 "llm_map",
@@ -484,7 +482,7 @@ mod tests {
             &app(&h),
             Method::PATCH,
             &format!("/sessions/{SESSION}"),
-            Some(json!({ "hidden_toolsets": ["history", "wake", "wiki", "context", "web", "llm", "models", "tasks"] })),
+            Some(json!({ "hidden_toolsets": ["history", "wake", "wiki", "context", "web", "llm", "tasks"] })),
         )
         .await;
         h.say("hi").await;
@@ -551,7 +549,6 @@ mod tests {
             "wiki_write",
             "wiki_edit",
             "wiki_delete",
-            "models_pick",
         ];
         let after = ["context_compact", "web_fetch", "llm_map", "tasks_update"];
         assert_eq!(h.request_tools(0).unwrap(), [&before[..], &after].concat());
@@ -686,7 +683,6 @@ mod tests {
             "wiki_write",
             "wiki_edit",
             "wiki_delete",
-            "models_pick",
             "context_compact",
             "web_fetch",
             "llm_map",
@@ -796,7 +792,6 @@ mod tests {
                 "shell_run",
                 "shell_start",
                 "shell_stop",
-                "models_pick",
                 "wake_after",
                 "context_compact",
                 "web_fetch",

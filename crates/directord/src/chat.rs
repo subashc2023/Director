@@ -21,8 +21,8 @@
 //! is asked to make it again, and the same call then runs without review.
 //!
 //! Sessions are independent: each has its own transcript, model and tool settings, and at most
-//! one running turn. At most `MAX_TEAM_TURNS` turns of one team run at once, of which at most
-//! `MAX_AGENT_TURNS` are agents', and the server's limit across all teams; a turn beyond them
+//! one running turn. At most `TurnSlots::team` turns of one team run at once, of which at most
+//! `TurnSlots::agents` are agents', and `TurnSlots::server` across all teams; a turn beyond them
 //! waits for a slot (`Slots`). That bounds what many open tabs can spend, one team can't take
 //! every slot, and agents can't take the user's last. Ownership is checked once per
 //! request, by the `Mine` a route takes (`owned.rs`): a session that is someone else's is
@@ -41,7 +41,6 @@ use std::time::Duration;
 
 use tokio::sync::{Notify, broadcast, watch};
 
-use crate::arena::{self, Arena};
 use crate::db::Db;
 use crate::files::FileStore;
 use crate::inference::Inference;
@@ -117,13 +116,26 @@ const DELETE_WAIT: Duration = Duration::from_secs(10);
 const MAX_TOOL_CALLS_PER_REPLY: usize = 64;
 /// The result of a call the user denied.
 const DENIED_BY_USER: &str = "Denied by the user.";
-/// Turns of one team that run at once; another waits for a slot (`Slots`).
-const MAX_TEAM_TURNS: usize = 4;
-/// Of those, turns an agent's message started (`Start::Woken`), so the user's own never waits
-/// behind agents (`plans/foreman.md`, question 4).
-const MAX_AGENT_TURNS: usize = 3;
-/// Turns that run at once across all teams, unless `DIRECTOR_MAX_TURNS` says otherwise.
-pub const DEFAULT_MAX_TURNS: usize = 16;
+/// How many turns run at once; another waits for a slot (`Slots`). The operator sets them
+/// (`DIRECTOR_MAX_TURNS`, `DIRECTOR_TEAM_TURNS`, `DIRECTOR_AGENT_TURNS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TurnSlots {
+    /// Across all teams.
+    pub server: usize,
+    /// Of one team.
+    pub team: usize,
+    /// Of those, turns an agent's message started (`Start::Woken`): fewer than a team's, so the
+    /// user's own never waits behind agents (`plans/foreman.md`, question 4).
+    pub agents: usize,
+}
+
+impl TurnSlots {
+    pub const DEFAULT: TurnSlots = TurnSlots {
+        server: 16,
+        team: 4,
+        agents: 3,
+    };
+}
 /// Longest user message, in characters. The web UI's textarea `maxLength` mirrors it.
 pub const MAX_USER_CHARS: usize = 20_000;
 /// How long `shutdown` lets stopped turns end before aborting them. A model call is cut at once;
@@ -198,8 +210,6 @@ struct ToolEnv {
     slots: Slots,
     /// Reads web pages, for `web_fetch`.
     web: Web,
-    /// LMArena's leaderboards, for `models_pick`.
-    arena: Arena,
 }
 
 /// What `GET /api/sessions/:id/export` lines are: version 2, whose user entries list their files
@@ -207,13 +217,13 @@ struct ToolEnv {
 const EXPORT_FORMAT: u32 = 2;
 
 impl Chat {
-    /// `max_turns`: the server's turn slots across all teams, at least 1.
+    /// `slots`: how many turns run at once, each at least 1.
     pub fn new(
         db: Db,
         inference: Arc<Inference>,
         machines: Arc<Machines>,
         files: Arc<FileStore>,
-        max_turns: usize,
+        slots: TurnSlots,
         storage: storage::Limits,
     ) -> Self {
         Self {
@@ -224,11 +234,8 @@ impl Chat {
                 machines,
                 sentinel: Sentinel::new(Arc::clone(&inference)),
                 limits: TURN_LIMITS,
-                slots: Slots::new(max_turns),
+                slots: Slots::new(slots),
                 web: Web::new(),
-                arena: Arena::new(
-                    reqwest::Url::parse(arena::DATASET_URL).expect("the dataset's URL parses"),
-                ),
             },
             inference,
             turns: Mutex::new(Turns::default()),
@@ -275,13 +282,6 @@ impl Chat {
     #[cfg(test)]
     fn with_web(mut self, web: Web) -> Self {
         self.env.web = web;
-        self
-    }
-
-    /// The same, reading the leaderboards from `arena`: a test's reads its fake.
-    #[cfg(test)]
-    fn with_arena(mut self, arena: Arena) -> Self {
-        self.env.arena = arena;
         self
     }
 

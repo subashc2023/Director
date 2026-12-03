@@ -1942,7 +1942,6 @@ pub mod tests {
                     ("agents_delegate", Policy::Allow),
                     ("agents_overview", Policy::Allow),
                     ("agents_decide", Policy::Allow),
-                    ("models_pick", Policy::Allow),
                     ("wake_after", Policy::Allow),
                     ("context_compact", Policy::Allow),
                     ("web_search", Policy::Allow),

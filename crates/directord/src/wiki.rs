@@ -1901,7 +1901,7 @@ mod tests {
 
         // The words a snake_case word in the manual may be besides a tool's name, so a tool that
         // is gone fails below whatever its toolset was: each tool's parameter names and the
-        // values its lists hold (an enum's), and models_pick's result fields, which no schema has.
+        // values its lists hold (an enum's).
         fn words_of(value: &serde_json::Value, words: &mut Vec<String>) {
             match value {
                 serde_json::Value::Object(fields) => {
@@ -1921,7 +1921,7 @@ mod tests {
                 _ => {}
             }
         }
-        let mut parameter_words = vec!["from_overall".to_owned(), "workers_only".to_owned()];
+        let mut parameter_words = Vec::new();
         for spec in tools::specs() {
             words_of(&spec.parameters, &mut parameter_words);
         }
@@ -2008,10 +2008,6 @@ mod tests {
         for (path, says) in [
             ("director/roles-and-hiring", depth.clone()),
             ("director/roles-and-hiring", unattended.clone()),
-            (
-                "director/roles-and-hiring",
-                format!("over the last {} days", agents::TRACK_DAYS),
-            ),
             ("director/limits", depth),
             ("director/limits", unattended),
             (

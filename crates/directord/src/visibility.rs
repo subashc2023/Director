@@ -4,9 +4,8 @@
 //! then family, then group, then provider); with none, the model is shown, so a rule written at
 //! a family also covers models that appear later.
 //!
-//! The daemon stores and checks the rules, and applies them only where it chooses models itself
-//! (`is_shown`, for `models_pick`). Clients apply them (the settings' tree and the picker), and
-//! `/providers/{id}/models` still lists every model.
+//! The daemon stores and checks the rules; clients apply them (the settings' tree and the
+//! picker), and `/providers/{id}/models` still lists every model.
 
 use axum::extract::State;
 use axum::routing::get;
@@ -70,33 +69,6 @@ async fn replace(
 ) -> Result<Json<ModelVisibility>, ApiError> {
     check(&input.rules).map_err(ApiError::bad_request)?;
     Ok(Json(db.call(move |conn| store(conn, user, input)).await?))
-}
-
-/// Whether `rules` show model `model` of `provider`, in `group` and `family` (`families`): what
-/// the most specific rule that matches it says, and shown when none does. The browser's `isShown`
-/// (apps/web/app/model-visibility.ts); the tests repeat its cases, so the two agree. `check`
-/// refuses two rules with one scope, so there is no tie.
-pub fn is_shown(
-    rules: &[VisibilityRule],
-    provider: &str,
-    group: Option<&str>,
-    family: &str,
-    model: &str,
-) -> bool {
-    let matches = |rule: &&VisibilityRule| {
-        rule.provider == provider
-            && rule.group.as_deref().is_none_or(|g| Some(g) == group)
-            && rule.family.as_deref().is_none_or(|f| f == family)
-            && rule.model.as_deref().is_none_or(|m| m == model)
-    };
-    // Model beats family beats group beats provider.
-    let specificity = |rule: &&VisibilityRule| {
-        4 * u8::from(rule.model.is_some())
-            + 2 * u8::from(rule.family.is_some())
-            + u8::from(rule.group.is_some())
-    };
-    let decides = rules.iter().filter(matches).max_by_key(specificity);
-    decides.is_none_or(|rule| rule.shown)
 }
 
 pub fn load(conn: &rusqlite::Connection, user: UserId) -> rusqlite::Result<ModelVisibility> {
@@ -348,125 +320,5 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(kept, (0, 1));
-    }
-
-    /// A rule as `apps/web/scripts/check-model-visibility.mjs` writes one.
-    fn scoped(
-        provider: &str,
-        group: Option<&str>,
-        family: Option<&str>,
-        model: Option<&str>,
-        shown: bool,
-    ) -> VisibilityRule {
-        VisibilityRule {
-            provider: provider.into(),
-            group: group.map(str::to_owned),
-            family: family.map(str::to_owned),
-            model: model.map(str::to_owned),
-            shown,
-        }
-    }
-
-    // The cases of `isShown` in apps/web/scripts/check-model-visibility.mjs, in its order.
-
-    #[test]
-    fn with_no_rule_a_model_is_shown() {
-        assert!(is_shown(&[], "openai", None, "GPT 6", "gpt-6"));
-    }
-
-    #[test]
-    fn a_provider_rule_covers_all_its_models_and_no_other_providers() {
-        let rules = [scoped("openai", None, None, None, false)];
-        assert!(!is_shown(&rules, "openai", None, "GPT 6", "gpt-6"));
-        let haiku = "claude-haiku-5-5";
-        assert!(is_shown(&rules, "anthropic", None, "Claude 5.5", haiku));
-    }
-
-    #[test]
-    fn the_most_specific_rule_wins_whatever_the_order() {
-        let provider = scoped("openrouter", None, None, None, false);
-        let group = scoped("openrouter", Some("openai"), None, None, true);
-        let family = scoped("openrouter", Some("openai"), Some("GPT 6"), None, false);
-        let luna = "openai/gpt-6-luna";
-        let model = scoped(
-            "openrouter",
-            Some("openai"),
-            Some("GPT 6"),
-            Some(luna),
-            true,
-        );
-        let openai = Some("openai");
-        for rules in [
-            [&provider, &group, &family, &model],
-            [&model, &family, &group, &provider],
-            [&family, &provider, &model, &group],
-        ] {
-            let rules: Vec<VisibilityRule> = rules.into_iter().cloned().collect();
-            assert!(is_shown(&rules, "openrouter", openai, "GPT 6", luna));
-            let terra = "openai/gpt-6-terra";
-            assert!(!is_shown(&rules, "openrouter", openai, "GPT 6", terra));
-            assert!(is_shown(
-                &rules,
-                "openrouter",
-                openai,
-                "GPT 5",
-                "openai/gpt-5"
-            ));
-            let gemini = "google/gemini-3.5-pro";
-            let google = Some("google");
-            assert!(!is_shown(
-                &rules,
-                "openrouter",
-                google,
-                "Gemini 3.5",
-                gemini
-            ));
-        }
-    }
-
-    #[test]
-    fn a_family_rule_covers_a_model_that_appears_later() {
-        let only55 = [
-            scoped("anthropic", None, None, None, false),
-            scoped("anthropic", None, Some("Claude 5.5"), None, true),
-        ];
-        let opus55 = "claude-opus-5-5";
-        assert!(is_shown(&only55, "anthropic", None, "Claude 5.5", opus55));
-        let opus45 = "claude-opus-4-5";
-        assert!(!is_shown(&only55, "anthropic", None, "Claude 4.5", opus45));
-    }
-
-    #[test]
-    fn a_family_rule_names_a_group_only_when_the_rule_does() {
-        let rules = [scoped("openrouter", None, Some("GPT 6"), None, false)];
-        let (openai, azure) = (Some("openai"), Some("azure"));
-        assert!(!is_shown(
-            &rules,
-            "openrouter",
-            openai,
-            "GPT 6",
-            "openai/gpt-6"
-        ));
-        assert!(!is_shown(
-            &rules,
-            "openrouter",
-            azure,
-            "GPT 6",
-            "azure/gpt-6"
-        ));
-        let in_group = [scoped(
-            "openrouter",
-            Some("openai"),
-            Some("GPT 6"),
-            None,
-            false,
-        )];
-        assert!(is_shown(
-            &in_group,
-            "openrouter",
-            azure,
-            "GPT 6",
-            "azure/gpt-6"
-        ));
     }
 }

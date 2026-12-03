@@ -18,7 +18,7 @@ use crate::chat::api::messages::{Decision, SendReply};
 use crate::chat::api::routes::routes;
 use crate::chat::engine::turns::TurnState;
 use crate::chat::owned::Mine;
-use crate::chat::{Chat, DEFAULT_MAX_TURNS, TURN_LIMITS, TurnLimits};
+use crate::chat::{Chat, TURN_LIMITS, TurnLimits, TurnSlots};
 use crate::chat_completions::fake::{FakeEndpoint, Reply};
 use crate::chat_completions::{CallOptions, FinishReason, ToolCall};
 use crate::chat_store::{self, ChatEntry};
@@ -64,7 +64,7 @@ pub(super) async fn harness(script: Vec<Reply>) -> Harness {
 
 /// `harness`, with turns limited by `limits`.
 pub(super) async fn harness_limited(script: Vec<Reply>, limits: TurnLimits) -> Harness {
-    harness_with(script, limits, DEFAULT_MAX_TURNS).await
+    harness_with(script, limits, TurnSlots::DEFAULT.server).await
 }
 
 /// `harness_limited`, with `max_turns` server-wide turn slots.
@@ -82,7 +82,7 @@ pub(super) async fn harness_on_file(script: Vec<Reply>) -> Harness {
     harness_at(
         script,
         retrying_after(Duration::ZERO),
-        DEFAULT_MAX_TURNS,
+        TurnSlots::DEFAULT.server,
         true,
     )
     .await
@@ -115,7 +115,10 @@ async fn harness_at(
             inference_at(&fake, keys, Arc::clone(&machines)),
             machines,
             Arc::new(crate::files::FileStore::scratch()),
-            max_turns,
+            TurnSlots {
+                server: max_turns,
+                ..TurnSlots::DEFAULT
+            },
             crate::storage::Limits::DEFAULT,
         )
         .with_limits(limits)
@@ -172,7 +175,7 @@ pub(super) async fn harness_with_storage(script: Vec<Reply>, chats: u64) -> Harn
             inference_at(&fake, Arc::clone(&keys), Arc::clone(&machines)),
             machines,
             Arc::new(crate::files::FileStore::scratch()),
-            DEFAULT_MAX_TURNS,
+            TurnSlots::DEFAULT,
             storage,
         )
         .with_limits(retrying_after(Duration::ZERO)),
@@ -614,6 +617,24 @@ pub(super) fn app_as(h: &Harness, user: UserId) -> Router {
         .with_state(Arc::clone(&h.chat))
 }
 
+/// Installs the manual's types `names` in the user's personal team as its pages agents/<name>
+/// (`agent_types::manual_file`), as a team that wants them does.
+pub(super) async fn install_types(h: &Harness, names: &'static [&'static str]) {
+    let (team, user) = (team_of(&h.db, h.user).id, h.user);
+    h.db.call(move |conn| {
+        for name in names {
+            let path = format!("{}{name}", crate::wiki::TYPES);
+            let file = crate::agent_types::manual_file(name);
+            let by = crate::wiki::Author::Person(user);
+            let limits = crate::storage::Limits::DEFAULT;
+            crate::wiki::write(conn, limits, team, &path, Some(file), by, None)?.expect("written");
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
 /// `user`'s personal team, as `http::authenticate` finds it.
 pub(super) fn team_of(db: &Db, user: UserId) -> Team {
     db.call_now(|conn| teams::personal(conn, user))
@@ -977,7 +998,7 @@ pub(super) fn read_prices_from_the_fake_limited(h: &mut Harness, limits: TurnLim
             Arc::new(inference),
             machines,
             Arc::clone(&h.chat.files),
-            DEFAULT_MAX_TURNS,
+            TurnSlots::DEFAULT,
             crate::storage::Limits::DEFAULT,
         )
         .with_limits(limits),

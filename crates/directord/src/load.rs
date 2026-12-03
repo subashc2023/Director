@@ -183,7 +183,7 @@ mod tests {
                 inference,
                 Arc::clone(&machines),
                 Arc::new(crate::files::FileStore::scratch()),
-                crate::chat::DEFAULT_MAX_TURNS,
+                crate::chat::TurnSlots::DEFAULT,
                 crate::storage::Limits::DEFAULT,
             )),
             db,

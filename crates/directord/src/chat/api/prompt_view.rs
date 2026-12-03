@@ -192,7 +192,7 @@ impl Chat {
                     .map(|(note, page)| (*note, page.text.clone()))
                     .collect();
                 let owned = machines::prompt_facts(conn, user)?;
-                let (papercuts, wiki, hires) = (
+                let (writes_wiki, wiki, hires) = (
                     has("wiki_write"),
                     has("wiki_read"),
                     agents::hires(Some(role)),
@@ -214,7 +214,7 @@ impl Chat {
                     .filter(|kind| kind.source == agent_types::BUILT_IN)
                     .and_then(|kind| agent_types::built_in_file(&kind.name))
                     .map(str::to_owned);
-                let fixed = fixed_pieces(role, kind.as_ref(), papercuts);
+                let fixed = fixed_pieces(role, kind.as_ref(), writes_wiki);
                 let yours = yours_pieces(told, &written, &context);
                 Ok(Ok(PromptView {
                     kind: query.kind,
@@ -235,8 +235,8 @@ impl Chat {
 }
 
 /// Director's part, piece by piece: the base rules, the role (a type's text, then Director's own
-/// lines for a hire), and the papercuts line for a chat offered `wiki_write`.
-fn fixed_pieces(role: Role, kind: Option<&AgentType>, papercuts: bool) -> Vec<PromptPiece> {
+/// lines for a hire), and the papercuts line for a chat offered `wiki_write` (`writes_wiki`).
+fn fixed_pieces(role: Role, kind: Option<&AgentType>, writes_wiki: bool) -> Vec<PromptPiece> {
     let mut pieces = vec![piece(
         "Base rules",
         PieceSource::BuiltIn,
@@ -251,7 +251,7 @@ fn fixed_pieces(role: Role, kind: Option<&AgentType>, papercuts: bool) -> Vec<Pr
             None,
         )),
         Some(kind) => {
-            let (body, lines) = context::hire_text(role, Some(&kind.hired_as()));
+            let (body, lines) = context::hire_text(role, Some(&kind.hired_as()), writes_wiki);
             let (source, page) = match kind.source.strip_prefix("wiki:") {
                 Some(page) => (PieceSource::TypePage, page.to_owned()),
                 None => (
@@ -263,7 +263,7 @@ fn fixed_pieces(role: Role, kind: Option<&AgentType>, papercuts: bool) -> Vec<Pr
             pieces.push(piece("Hire", PieceSource::BuiltIn, &lines, None));
         }
     }
-    if papercuts {
+    if writes_wiki {
         pieces.push(piece(
             "Papercuts",
             PieceSource::BuiltIn,
@@ -459,7 +459,7 @@ mod tests {
         assert_eq!(view["yours"]["pieces"][2]["text"], "");
         assert!(view["tool_chars"].as_u64().unwrap() > 1000);
         let types = view["types"].as_array().unwrap();
-        assert!(types.iter().any(|kind| kind["name"] == "committer"));
+        assert!(types.iter().any(|kind| kind["name"] == "manager"));
     }
 
     /// A type's preview is a hire's: its text, Director's lines, and of the account, the agents and
@@ -472,24 +472,17 @@ mod tests {
             let app = app(&h);
             async move { call(&app, Method::GET, &uri, None).await }
         };
-        let (status, view) = get("/prompt?kind=committer".to_owned()).await;
+        let (status, view) = get("/prompt?kind=worker".to_owned()).await;
         assert_eq!(status, StatusCode::OK, "{view}");
         let fixed = view["fixed"]["text"].as_str().unwrap();
-        assert!(
-            fixed.contains("You were hired as a committer for one job"),
-            "{fixed}"
-        );
-        let committer = &view["fixed"]["pieces"][1];
+        assert!(fixed.contains("You were hired for one job"), "{fixed}");
+        let worker = &view["fixed"]["pieces"][1];
         assert_eq!(
+            (&worker["label"], &worker["source"], &worker["page"]),
             (
-                &committer["label"],
-                &committer["source"],
-                &committer["page"]
-            ),
-            (
-                &json!("committer"),
+                &json!("worker"),
                 &json!("built_in"),
-                &json!("agents/committer")
+                &json!("agents/worker")
             )
         );
         let labels = |part: &str| -> Vec<String> {
@@ -505,11 +498,11 @@ mod tests {
         // Its file whole, for a team page to start from: its tools and model carry over.
         let file = view["type_file"].as_str().unwrap();
         assert!(
-            file.starts_with("---\nname: committer\n") && !file.contains('\r'),
+            file.starts_with("---\nname: worker\n") && !file.contains('\r'),
             "{file}"
         );
         let parsed = agent_types::parse(file, agent_types::BUILT_IN).unwrap().0;
-        assert_eq!(parsed, agent_types::built_ins().swap_remove(3));
+        assert_eq!(parsed, agent_types::built_ins().swap_remove(0));
         let (_, director) = get("/prompt?kind=director".to_owned()).await;
         assert_eq!(director["type_file"], Value::Null);
 
@@ -517,14 +510,14 @@ mod tests {
         let (team, theirs) =
             h.db.call(move |conn| {
                 let team = teams::personal(conn, user)?.expect("a personal team").id;
-                let page = "---\nname: committer\ndescription: Ours.\n---\nCommit with care.";
+                let page = "---\nname: worker\ndescription: Ours.\n---\nWork with care.";
                 let by = wiki::Author::Person(user);
                 assert!(
                     wiki::write(
                         conn,
                         crate::storage::Limits::DEFAULT,
                         team,
-                        "agents/committer",
+                        "agents/worker",
                         Some(page),
                         by,
                         None
@@ -536,11 +529,11 @@ mod tests {
             })
             .await
             .unwrap();
-        let (_, view) = get(format!("/prompt?kind=committer&team={team}")).await;
-        let committer = &view["fixed"]["pieces"][1];
+        let (_, view) = get(format!("/prompt?kind=worker&team={team}")).await;
+        let worker = &view["fixed"]["pieces"][1];
         assert_eq!(
-            (&committer["source"], &committer["text"]),
-            (&json!("type_page"), &json!("Commit with care."))
+            (&worker["source"], &worker["text"]),
+            (&json!("type_page"), &json!("Work with care."))
         );
         assert_eq!(view["type_file"], Value::Null);
         for uri in [
