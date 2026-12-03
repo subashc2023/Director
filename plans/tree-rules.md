@@ -1,6 +1,7 @@
 # The user's rules for a chat's whole tree, word for word
 
-Status: proposed 2026-12-03, from the swarm eval's runs 4 to 7 (`plans/swarm-eval.md`).
+Status: approved and built 2026-12-03 on the `swarm-eval` branch, not merged; from the swarm
+eval's runs 4 to 7 (`plans/swarm-eval.md`).
 
 ## The problem
 
@@ -60,5 +61,8 @@ About 200 lines with tests.
 
 ## Progress
 
-- [ ] Approved
-- [ ] Built
+- [x] Approved 2026-12-03
+- [x] Built: migration 75, `rules_set` in a Director-only `rules` toolset,
+  `Settings::rules` from the root, `context::rules_block` in the chat's part, and the rules in
+  the checkpoint test. The Director's tools' size limit went from 29,000 to 29,500 characters.
+  Tests in `tools`, `chat_store` and `prompt`.

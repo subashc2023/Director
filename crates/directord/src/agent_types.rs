@@ -642,6 +642,7 @@ mod tests {
                 "mcp__slack",
                 "notes",
                 "python",
+                "rules",
                 "shell",
                 "tasks",
                 "terminal",

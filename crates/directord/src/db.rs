@@ -142,6 +142,11 @@ const MIGRATIONS: &[&str] = &[
      BEGIN
          UPDATE chat_sessions SET shared_at = NULL WHERE id = NEW.id;
      END;",
+    // 75: the user's rules for every agent in a chat's tree, word for word
+    // (`plans/tree-rules.md`), on a chat nobody hired only: each agent in its tree is told them
+    // in its system prompt.
+    "ALTER TABLE chat_sessions ADD COLUMN rules TEXT
+         CHECK (rules IS NULL OR (parent_id IS NULL AND length(rules) BETWEEN 1 AND 4000));",
 ];
 
 /// A migration's step that SQL can't do, run right after that migration's SQL, in its

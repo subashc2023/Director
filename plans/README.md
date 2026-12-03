@@ -88,7 +88,7 @@ deploy is a tag and a GitHub release (docs/hosting.md), not a commit to the plan
 | [thinking-levels](thinking-levels.md) | done | architecture/providers.md (thinking) |
 | [tool-call-duration](tool-call-duration.md) | done | The code (`duration_ms` on a tool result, migration 14) and the plan |
 | [tool-definitions](tool-definitions.md) | done; deployed as director-0.1.0-175d6ce348 | architecture/tools.md (definitions); tools.rs's first comment (adding a tool) |
-| [tree-rules](tree-rules.md) | deferred: proposed 2026-12-03 | this plan |
+| [tree-rules](tree-rules.md) | active: built on swarm-eval | architecture/agents.md (briefs and reports); the manual's tools.md and roles-and-hiring.md |
 | [ui-overhaul](ui-overhaul.md) | done; deployed as director-0.1.0-7510e27b4d; the walk has gaps (sign-in pages, Safari) | The code (`apps/web/app/themes.ts`, `theme-check.ts`, `styles/`) and the plan |
 | [ui-polish](ui-polish.md) | done | architecture/web-app.md |
 | [ui-system](ui-system.md) | done; deployed as director-0.1.0-c39ead50aa | The code (`apps/web/app/app.css`'s tokens) and the plan |

@@ -63,6 +63,11 @@ memory_pages: MemoryRef | null,
  */
 manager_notes: ManagerNotes | null, 
 /**
+ * The user's rules for every agent in the chat's tree, as its root holds them
+ * (`sessions::set_rules`) and the prompt tells them word for word; `null` without any.
+ */
+rules: string | null, 
+/**
  * Where the chat's tools run: a machine's name, or the server (`THIS_COMPUTER`).
  */
 computer: string, 

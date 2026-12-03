@@ -38,7 +38,7 @@ use crate::fanout;
 use crate::machines::NewFolder;
 use crate::money::UsdNanos;
 use crate::notes::{self, NotesCall};
-use crate::sessions::Role;
+use crate::sessions::{self, Role};
 use crate::tasks::{self, Task};
 use crate::tiers::Tier;
 use crate::timers;
@@ -118,6 +118,30 @@ pub enum Tool {
     /// names where it is stored. Only Director's own database, so it is never reviewed or asked
     /// about.
     Tasks(Vec<Task>),
+    /// Sets the user's rules for every agent in the chat's tree (`sessions::set_rules`), word for
+    /// word, at most `sessions::MAX_RULES_CHARS`; `None` clears them. Only Director's own
+    /// database, as `Tasks` is.
+    Rules(Option<String>),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RulesArguments {
+    rules: String,
+}
+
+impl RulesArguments {
+    /// The rules as the user wrote them, less the blank lines and spaces around them.
+    fn check(self) -> Result<Tool, String> {
+        let rules = self.rules.trim();
+        if rules.chars().count() > sessions::MAX_RULES_CHARS {
+            return Err(format!(
+                "rules must be at most {} characters",
+                sessions::MAX_RULES_CHARS
+            ));
+        }
+        Ok(Tool::Rules((!rules.is_empty()).then(|| rules.to_owned())))
+    }
 }
 
 #[derive(Deserialize)]
@@ -881,6 +905,14 @@ const TOOLSETS: &[Toolset] = &[
         hirers_only: false,
         directors_only: false,
     },
+    // The chat's own tree, as `tasks` is.
+    Toolset {
+        id: "rules",
+        label: "Rules",
+        needs_folder: false,
+        hirers_only: false,
+        directors_only: true,
+    },
 ];
 
 /// What a client and the daemon know of a built-in tool besides its spec: a row of `TOOLS`.
@@ -965,6 +997,7 @@ const TOOLS: &[ToolFacts] = &[
     tool("python_run", "python", "Run Python, keeping variables", WRITES, None),
     tool("terminal_send", "terminal", "Type into a terminal", WRITES, None),
     tool("tasks_update", "tasks", "Update the task list", WRITES, None),
+    tool("rules_set", "rules", "Set rules for every agent", WRITES, None),
 ];
 
 /// Built-in tool `name`'s row, if there is such a tool.
@@ -1107,6 +1140,7 @@ pub fn specs() -> Vec<ToolSpec> {
         python_specs,
         terminal_specs,
         tasks_specs,
+        rules_specs,
     ]
     .into_iter()
     .flat_map(|toolset_specs| toolset_specs())
@@ -1852,6 +1886,26 @@ fn terminal_specs() -> Vec<ToolSpec> {
     ]
 }
 
+/// The `rules` toolset's tools, in the order `TOOLSETS` lists them.
+fn rules_specs() -> Vec<ToolSpec> {
+    vec![ToolSpec {
+        name: "rules_set".into(),
+        description: "Set the user's rules for every agent in this chat, you included, at every level below you: each is told them word for word in its system prompt from its next message on, so a brief needn't repeat them. Use it when the user gives rules for all the agents, in the user's own words: change, shorten or add none, and leave out what is for this job alone, which goes in briefs. Replaces the rules set before, so give them all each time; an empty string clears them. At most 4,000 characters.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "rules": {
+                    "type": "string",
+                    "maxLength": sessions::MAX_RULES_CHARS,
+                    "description": "The rules, as the user wrote them."
+                }
+            },
+            "required": ["rules"],
+            "additionalProperties": false,
+        }),
+    }]
+}
+
 /// The `tasks` toolset's tools, in the order `TOOLSETS` lists them.
 fn tasks_specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
@@ -2148,6 +2202,10 @@ impl Tool {
             "tasks_update" => {
                 let args: TasksArguments = serde_json::from_str(arguments).map_err(invalid)?;
                 Ok(Tool::Tasks(tasks::check(args.tasks)?))
+            }
+            "rules_set" => {
+                let args: RulesArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                args.check()
             }
             _ if mcp_toolset(name).is_some() => {
                 match serde_json::from_str::<Value>(arguments).map_err(invalid)? {
@@ -2597,7 +2655,8 @@ mod tests {
                 "llm_map",
                 "python_run",
                 "terminal_send",
-                "tasks_update"
+                "tasks_update",
+                "rules_set"
             ]
         );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
@@ -3045,6 +3104,7 @@ mod tests {
                 ("python_run".to_owned(), Policy::Allow),
                 ("terminal_send".to_owned(), Policy::Allow),
                 ("tasks_update".to_owned(), Policy::Allow),
+                ("rules_set".to_owned(), Policy::Allow),
             ])
         );
     }
@@ -3163,6 +3223,7 @@ mod tests {
             "python_run" => r#"{"code":"1"}"#,
             "terminal_send" => r#"{"keys":["ls"]}"#,
             "tasks_update" => r#"{"tasks":[]}"#,
+            "rules_set" => r#"{"rules":"x"}"#,
             _ => "{}",
         }
     }
@@ -3216,6 +3277,23 @@ mod tests {
     }
 
     /// A task list is checked when parsed: its statuses and fields, and its sizes.
+    #[test]
+    fn rules_are_kept_as_written_less_the_space_around_them_and_empty_clears_them() {
+        let parse = |rules: &str| Tool::parse("rules_set", &json!({ "rules": rules }).to_string());
+        assert_eq!(
+            parse("\n  Never edit vendor/.\n\nAsk first.  \n"),
+            Ok(Tool::Rules(Some(
+                "Never edit vendor/.\n\nAsk first.".into()
+            )))
+        );
+        assert_eq!(parse(" \n"), Ok(Tool::Rules(None)));
+        assert_eq!(parse(&"é".repeat(4_000)).map(|_| ()), Ok(()));
+        assert_eq!(
+            parse(&"é".repeat(4_001)),
+            Err("rules must be at most 4000 characters".into())
+        );
+    }
+
     #[test]
     fn a_tasks_update_checks_statuses_fields_and_sizes_and_keeps_the_list() {
         let list = r#"{"tasks":[

@@ -164,6 +164,14 @@ older ones or Claude Code's).
   call waits.
 - **Races.** A wake that finds a turn starting or ending marks it, under the turns lock, to wake
   the chat again when it ends. A wake that finds nothing left queued makes no model call.
+- **The user's rules for every agent** (`plans/tree-rules.md`). The Director's `rules_set`
+  stores them on the chat the user started (`chat_sessions.rules`, at most 4,000 characters,
+  only where `parent_id` is null). Every agent's settings read its root's
+  (`sessions::Settings::rules`), and its system prompt's chat part tells them word for word
+  (`context::rules_block`), so they reach every level as the user wrote them. Briefs used to carry
+  them, and in runs 4 to 7 of the swarm eval each brief retold them for its hire, whatever the
+  manual and the brief's description said. They are in the context snapshot, so a change is a
+  checkpoint (`chat_store::checkpoint`): each agent's next message gets a fresh system prompt.
 
 ## Pausing
 

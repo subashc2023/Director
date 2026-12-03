@@ -2166,7 +2166,8 @@ mod tests {
                     "context_compact",
                     "web_fetch",
                     "llm_map",
-                    "tasks_update"
+                    "tasks_update",
+                    "rules_set"
                 ]
                 .map(String::from)
             )
@@ -2482,8 +2483,8 @@ mod tests {
         assert_eq!(
             session["hidden_toolsets"],
             json!([
-                "agents", "context", "history", "llm", "notes", "python", "tasks", "terminal",
-                "wake", "web", "wiki"
+                "agents", "context", "history", "llm", "notes", "python", "rules", "tasks",
+                "terminal", "wake", "web", "wiki"
             ])
         );
         assert_eq!(

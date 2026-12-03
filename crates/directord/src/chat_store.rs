@@ -620,12 +620,12 @@ fn insert_context_entry(
 /// where its prompt data is read and a fresh system prompt written, on a branch whose newest
 /// system or context entry records `before` and whose newest system entry froze the tools
 /// `frozen`: a change the user made to the chat's role (or a plain chat that became the
-/// Director's), its computer or its folders, or a tool offered that `frozen` lacks. A compaction
-/// is one too (`insert_compaction`).
+/// Director's), its computer, its folders or the rules for its tree (`sessions::set_rules`), or a
+/// tool offered that `frozen` lacks. A compaction is one too (`insert_compaction`).
 fn checkpoint(before: &ChatContext, frozen: &[ToolSpec], now: &ChatContext) -> bool {
     let (was, is) = (&before.snapshot, &now.snapshot);
-    (&was.role, &was.computer, &was.os, &was.folders)
-        != (&is.role, &is.computer, &is.os, &is.folders)
+    (&was.role, &was.computer, &was.os, &was.folders, &was.rules)
+        != (&is.role, &is.computer, &is.os, &is.folders, &is.rules)
         || !now
             .tool_specs
             .iter()
@@ -3282,6 +3282,44 @@ mod tests {
             description: format!("Does {name}."),
             parameters: json!({ "type": "object" }),
         }
+    }
+
+    /// A change to the user's rules for the tree is a checkpoint: the next message gets a fresh
+    /// system prompt that tells them, and names them as reloaded.
+    #[tokio::test]
+    async fn a_change_to_the_rules_is_a_checkpoint() {
+        let db = open().await;
+        db.call(|conn| {
+            let ruled = |rules: Option<&str>| {
+                let mut context = chat_context(&["/w"]);
+                context.snapshot.rules = rules.map(str::to_owned);
+                context
+            };
+            insert_user(conn, S, "q1", None)?;
+            refresh_context(conn, S, ruled(None), ALL)?;
+            assert!(!is_checkpoint(conn, S, &ruled(None))?);
+            assert!(is_checkpoint(conn, S, &ruled(Some("Never edit vendor/.")))?);
+            insert_user(conn, S, "q2", None)?;
+            refresh_context(conn, S, ruled(Some("Never edit vendor/.")), ALL)?;
+            let newest = entries(conn, S, Page::Newest)?;
+            let Some(ChatEntry::System { text, snapshot, .. }) = newest.last() else {
+                panic!("a fresh system entry: {newest:?}");
+            };
+            assert!(
+                text.contains("<rules>\nNever edit vendor/.\n</rules>"),
+                "{text}"
+            );
+            assert_eq!(snapshot.reloaded, ["the user's rules for every agent"]);
+            assert!(!is_checkpoint(
+                conn,
+                S,
+                &ruled(Some("Never edit vendor/."))
+            )?);
+            assert!(is_checkpoint(conn, S, &ruled(None))?, "cleared");
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     /// The first message gets a system prompt; later ones only a change to the date or to the
