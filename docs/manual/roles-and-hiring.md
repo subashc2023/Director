@@ -17,7 +17,7 @@ A new agent gets your account, team, tool settings, machine, folders and model, 
 - `title`: a few words that name the job, at most 60 characters, for the user's board and your list of agents. Needed to hire.
 - `type`: an agent type your system prompt lists ([[director/agent-types]]). Its text tells the agent its job, and it may narrow the tools and set the model.
 - `role`: worker or manager. Default: the type's, else worker.
-- `machine` and `folders`: where it works, as agents_overview lists them. Each folder must already exist, inside one its machine shares. Its file tools reach nothing outside them, and a later brief keeps them: give every folder its job needs, its tests' too.
+- `machine` and `folders`: where it works, as agents_overview lists them. Each folder must already exist, inside one its machine shares. Its file tools reach nothing outside them: give every folder its job needs, its tests' too.
 - `new_folder`: `{"parent": ..., "name": ...}`, a new, empty folder made on its machine for it to work in, along with any `folders`. Without `folders`, it works there alone, not in yours. `parent` must be inside a folder the machine shares, and a folder that already exists is refused: give it in `folders`. It is made after every other check, so a refused hire makes none; a hire that fails once it is made says so, and the folder stays.
 - `model`, from agents_overview, or `tier`: fast, standard or strong, the models the user chose for each. The agent's model is the call's `model`, else its `tier`, else the type's model, else yours; a tier the user hasn't set is yours.
 - `budget_usd`: what it and the agents it hires may spend in all, at most your own budget past what it has spent. Needed to hire ([[director/limits]]). A chat the user started has an allowance instead: what its tree may spend between the user's messages, which each message renews; a hire's budget is for its lifetime.
@@ -38,7 +38,13 @@ To give an agent you hired more work, name it with `agent`, as agents_overview l
 {"agent": 12, "brief": "Now add a test for an empty password, and run the tests.", "budget_usd": 0.2}
 ```
 
-An agent is a role on a project; its model is rented. A brief may also move the agent to another model, with `model` or `tier` (never both), when the job changes: it is checked as the user's change in the agent's settings is, and its next model call is on it. The agent's chat notes who switched it, and the result says what it is on now. A Claude Code or Codex worker stays on its harness (another model of it is fine); hire another worker for another provider. `type`, `role`, `title`, `machine`, `folders` and `new_folder` can't change on a brief.
+An agent is a role on a project; its model is rented. A brief may also move the agent to another model, with `model` or `tier` (never both), when the job changes: it is checked as the user's change in the agent's settings is, and its next model call is on it. The agent's chat notes who switched it, and the result says what it is on now. A Claude Code or Codex worker stays on its harness (another model of it is fine); hire another worker for another provider. `type`, `role`, `title`, `machine` and `new_folder` can't change on a brief.
+
+When the job reaches past the agent's folders, such as tests in another folder, a brief may give `folders`: they replace its own, on its machine, checked as a hire's are, and never none. Its next message gets a fresh system prompt naming them, and its chat notes who moved it. Give every folder it still needs, its old ones included:
+
+```agents_delegate
+{"agent": 12, "brief": "Now add a test for each fix in tests/rounding, and run it.", "folders": ["C:\\src\\app\\rounding", "C:\\src\\app\\tests\\rounding"]}
+```
 
 ```agents_delegate
 {"agent": 12, "brief": "The tests pass. Now review the whole change for bugs.", "tier": "strong"}

@@ -34,6 +34,8 @@ use crate::tools::{self, Delegation, Hire, NewAgent, Policy};
 struct Briefing<'a> {
     agent: i64,
     budget: Option<UsdNanos>,
+    /// Its folders from now on, on its machine: never none.
+    folders: Option<Vec<String>>,
     /// Another model for it, or a tier's: never both.
     model: Option<tools::ModelChoice>,
     tier: Option<Tier>,
@@ -61,12 +63,14 @@ impl Chat {
             Hire::Agent {
                 id,
                 budget,
+                folders,
                 model,
                 tier,
             } => {
                 let briefing = Briefing {
                     agent: id,
                     budget,
+                    folders,
                     model,
                     tier,
                     text: &delegation.brief,
@@ -396,8 +400,9 @@ impl Chat {
 
     /// Briefs agent `briefing.agent`, which agent `session` hired, with the brief (naming
     /// `session`), gives it a new budget when one is given, and resumes it if it was paused:
-    /// queued for its running turn's next step, or a turn on it starts (`wake`). With a model or
-    /// tier it is moved to that model first (`switch_model`), and its chat gets a notice saying
+    /// queued for its running turn's next step, or a turn on it starts (`wake`). With folders it
+    /// is moved to them, checked as a hire's are (`check_folders`, on its machine), and with a
+    /// model or tier to that model (`switch_model`), each first; its chat gets a notice saying
     /// who did. Nothing changes once `session` is paused, as by a Stop while this call ran.
     async fn brief(
         self: &Arc<Self>,
@@ -410,6 +415,7 @@ impl Chat {
         let Briefing {
             agent: id,
             budget,
+            folders,
             model,
             tier,
             text: brief,
@@ -447,6 +453,20 @@ impl Chat {
             }
             None => UsdNanos::ZERO,
         };
+        // Before the model, which is stored as it is switched: a refusal here changes nothing.
+        let moved = match folders {
+            Some(raw) => {
+                let machine = self
+                    .db
+                    .call(move |conn| Ok(sessions::settings(conn, id)?.machine))
+                    .await?;
+                match self.check_folders(user, machine.as_ref(), raw).await {
+                    Ok(paths) => Some((machine.map(|machine| machine.id), paths)),
+                    Err(err) => return told(err).map(Err),
+                }
+            }
+            None => None,
+        };
         let switched = match model.is_some() || tier.is_some() {
             true => match self
                 .switch_model(session, settings, hire, (model, tier))
@@ -477,6 +497,10 @@ impl Chat {
                 }
                 let changes = sessions::Changes {
                     budget,
+                    folders: moved.as_ref().map(|(machine_id, paths)| sessions::Folders {
+                        machine_id: *machine_id,
+                        paths,
+                    }),
                     ..Default::default()
                 };
                 sessions::update(&tx, user, id, &changes)?;
@@ -485,6 +509,12 @@ impl Chat {
                 sessions::unpause(&tx, id)?;
                 // And from the archive: the hirer wants it working again.
                 sessions::unarchive(&tx, id)?;
+                // Its next message writes a fresh system prompt naming them (`checkpoint`).
+                let now_in = moved.map(|(_, paths)| paths.join(", "));
+                if let Some(now_in) = &now_in {
+                    let notice = format!("{hirer} moved this agent to {now_in}.");
+                    chat_store::insert_notice(&tx, id, &notice)?;
+                }
                 if let Some(now_on) = &switched {
                     let notice = format!("{hirer} switched this agent's model to {now_on}.");
                     chat_store::insert_notice(&tx, id, &notice)?;
@@ -498,12 +528,18 @@ impl Chat {
                 let new_model = switched
                     .map(|now_on| format!(", now on {now_on}"))
                     .unwrap_or_default();
+                let new_folders = now_in
+                    .map(|now_in| match new_model.is_empty() {
+                        true => format!(", now in {now_in}"),
+                        false => format!(" in {now_in}"),
+                    })
+                    .unwrap_or_default();
                 let new_budget = budget
                     .map(|budget| new_budget(budget, spent))
                     .unwrap_or_default();
                 let result = format!(
-                    "Briefed {agent}{new_model}{new_budget}. Its report comes back to you as a \
-                     message when its turn ends."
+                    "Briefed {agent}{new_model}{new_folders}{new_budget}. Its report comes back \
+                     to you as a message when its turn ends."
                 );
                 let outcome = Outcome::ok(result);
                 chat_store::insert_tool_result(
@@ -3312,7 +3348,7 @@ mod tests {
             format!("agent {theirs} isn't one you hired; agents_overview lists yours")
         );
         assert!(
-            said[5].contains("with agent, give only brief, budget_usd and model or tier"),
+            said[5].contains("with agent, give only brief, budget_usd, folders and model or tier"),
             "{}",
             said[5]
         );
@@ -3377,6 +3413,145 @@ mod tests {
                 "director #1 (test) switched this agent's model to openrouter other/model.",
                 "director #1 (test) switched this agent's model to openrouter vendor/fast.",
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_brief_with_folders_moves_the_hire_there_and_a_refused_list_changes_nothing() {
+        let mut h = harness(vec![]).await;
+        make_foreman(&h, SESSION, 100_000_000).await;
+        // The worker is on the laptop, served in process sharing `remote/` only.
+        let remote = h.files.path().join("remote");
+        for dir in ["ws/pkg", "ws/tests", "data"] {
+            std::fs::create_dir_all(remote.join(dir)).unwrap();
+        }
+        std::fs::create_dir_all(h.files.path().join("unshared")).unwrap();
+        let user = h.user;
+        let laptop =
+            h.db.call(move |conn| {
+                conn.query_row(
+                    "INSERT INTO machines (user_id, name, os, token_hash)
+                     VALUES (?1, 'Laptop', 'linux', 'h') RETURNING id",
+                    [user.0],
+                    |r| r.get::<_, i64>(0),
+                )
+            })
+            .await
+            .unwrap();
+        let shared = director_machine::protocol::Shared::new(
+            dunce::canonicalize(remote.join("data")).unwrap(),
+            director_machine::folders::Roots::Under(vec![dunce::canonicalize(&remote).unwrap()]),
+        );
+        let machines = Arc::clone(&h.chat.env.machines);
+        tokio::spawn({
+            let machines = Arc::clone(&machines);
+            async move { machines.serve_in_process(laptop, shared, None, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !machines.is_online(laptop) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the laptop comes online");
+        let resolved =
+            |path: std::path::PathBuf| dunce::canonicalize(path).unwrap().display().to_string();
+        let (pkg, tests) = (
+            resolved(remote.join("ws/pkg")),
+            resolved(remote.join("ws/tests")),
+        );
+        let unshared = resolved(h.files.path().join("unshared"));
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        let first = serde_json::to_string(&[&pkg]).unwrap();
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET machine_id = ?2, folders = ?3 WHERE id = ?1",
+                rusqlite::params![worker, laptop, first],
+            )
+        })
+        .await
+        .unwrap();
+        let briefs = [
+            json!({ "brief": "Add the tests.", "agent": worker, "folders": [pkg, tests] }),
+            json!({ "brief": "Also there.", "agent": worker, "folders": [unshared] }),
+            json!({ "brief": "Nowhere.", "agent": worker, "folders": [] }),
+        ]
+        .map(|args| args.to_string());
+        let refs: Vec<(&str, &str, &str)> = ["a", "b", "c"]
+            .into_iter()
+            .zip(&briefs)
+            .map(|(id, args)| (id, "agents_delegate", args.as_str()))
+            .collect();
+        // Its first turn, in `pkg` alone, and the report's; then the briefs, and what they start.
+        let mut script = vec![vendor_model_prices(), text_reply("Started.")];
+        script.push(text_reply("Noted."));
+        script.push(calls_reply(&refs));
+        script.extend((0..4).map(|_| text_reply("Done.")));
+        h.fake = FakeEndpoint::start(script).await;
+        read_prices_from_the_fake(&mut h);
+        brief_by_hand(&h, worker, SESSION).await;
+        h.chat.wait_idle().await;
+
+        let got = results(&h.say("give it the tests").await);
+        assert_eq!(
+            got[0].1,
+            format!(
+                "Briefed worker #{worker} (hired), now in {pkg}, {tests}. Its report comes back \
+                 to you as a message when its turn ends."
+            )
+        );
+        assert!(got[1].1.contains(&unshared), "{}", got[1].1);
+        assert!(
+            got[2].1.contains("folders must name at least one"),
+            "{}",
+            got[2].1
+        );
+        assert_eq!(
+            got.iter().map(|(_, _, error)| *error).collect::<Vec<_>>(),
+            [false, true, true]
+        );
+        let folders =
+            h.db.call(move |conn| Ok(sessions::settings(conn, worker)?.folders))
+                .await
+                .unwrap();
+        assert_eq!(folders, [pkg.clone(), tests.clone()]);
+
+        // Its next request, the brief's, has a fresh system prompt naming both; its chat says who
+        // moved it.
+        h.chat.wait_idle().await;
+        // `seen` holds the fake's lock: let go of it before the next await.
+        let system: Vec<String> = {
+            let seen = h.fake.seen();
+            let briefed = seen
+                .iter()
+                .find(|req| req.body.to_string().contains("Add the tests."))
+                .expect("the worker's call after the brief");
+            briefed.body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] == "system")
+                .filter_map(|message| message["content"].as_str().map(str::to_owned))
+                .collect()
+        };
+        assert!(
+            system.iter().any(|part| part.contains(&tests)),
+            "{system:?}"
+        );
+        let notices: Vec<String> = h
+            .transcript_of(worker)
+            .await
+            .iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::Notice { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            notices,
+            [format!(
+                "director #1 (test) moved this agent to {pkg}, {tests}."
+            )]
         );
     }
 

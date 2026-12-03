@@ -60,6 +60,10 @@ or a manager, or briefs one the hirer hired. It returns at once.
   model (`Chat::switch_model` calls `Chat::update`, so the checks are the Config tab's: the model
   exists, the team may use its provider, a harness worker stays on its harness). The hire's chat
   gets a notice naming the model and who switched it.
+- **Re-briefing with folders.** A brief with `folders` moves the agent to them on its machine,
+  checked as a hire's are (`check_folders`) before anything changes, never none, and stored in the
+  brief's transaction (`sessions::update`). A folder change is a checkpoint, so its next message
+  gets a fresh system prompt naming them. Its chat gets a notice naming them and who moved it.
 
 ## What a hirer sees
 

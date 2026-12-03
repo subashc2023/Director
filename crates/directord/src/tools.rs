@@ -370,11 +370,13 @@ pub struct Delegation {
 #[derive(Debug, PartialEq)]
 pub enum Hire {
     New(Box<NewAgent>),
-    /// One of the caller's agents, with a new budget when one is given, and another model when
-    /// `model` or `tier` is (never both): its next call is on it.
+    /// One of the caller's agents, with a new budget when one is given, other folders on its
+    /// machine when `folders` is (never none), and another model when `model` or `tier` is (never
+    /// both): its next call is on it.
     Agent {
         id: i64,
         budget: Option<UsdNanos>,
+        folders: Option<Vec<String>>,
         model: Option<ModelChoice>,
         tier: Option<Tier>,
     },
@@ -472,6 +474,9 @@ pub fn fallback_title(brief: &str) -> String {
     format!("{}…", words.trim_end())
 }
 
+/// What `agents_delegate` with `agent` refuses past what a brief may give.
+const BRIEF_ONLY: &str = "with agent, give only brief, budget_usd, folders and model or tier";
+
 impl DelegateArguments {
     fn check(self) -> Result<Delegation, String> {
         if self.brief.trim().is_empty() {
@@ -508,15 +513,19 @@ impl DelegateArguments {
                     self.kind.is_some(),
                     self.title.is_some(),
                     self.machine.is_some(),
-                    self.folders.is_some(),
                     self.new_folder.is_some(),
                 ];
                 if new_only.contains(&true) {
-                    return Err("with agent, give only brief, budget_usd and model or tier".into());
+                    return Err(BRIEF_ONLY.into());
+                }
+                // An agent left with none would lose its file and shell tools mid-job.
+                if self.folders.as_ref().is_some_and(Vec::is_empty) {
+                    return Err("folders must name at least one".into());
                 }
                 Hire::Agent {
                     id,
                     budget,
+                    folders: self.folders,
                     model: self.model,
                     tier: self.tier,
                 }
@@ -1523,7 +1532,7 @@ fn agents_specs() -> Vec<ToolSpec> {
                     },
                     "agent": {
                         "type": "integer",
-                        "description": "One of your agents, from agents_overview, to brief instead of hiring a new one. Then give only brief and budget_usd, and a model or tier to move it to another model (a harness worker stays on its harness): an agent is a role, its model is rented, so switch the model rather than hire another agent for the same job."
+                        "description": "One of your agents, from agents_overview, to brief instead of hiring a new one. Then give only brief and budget_usd, folders to move it to others on its machine, and a model or tier to move it to another model (a harness worker stays on its harness): an agent is a role, its model is rented, so switch the model rather than hire another agent for the same job."
                     },
                     "type": {
                         "type": "string",
@@ -1545,7 +1554,7 @@ fn agents_specs() -> Vec<ToolSpec> {
                     "folders": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Folders on that machine for it to work in. Each must exist, inside one the machine shares (agents_overview). Its file tools reach nothing outside them, and a later brief keeps them: give every folder its job needs, its tests' too. Default: yours, when it is on your machine and without new_folder."
+                        "description": "Folders on that machine for it to work in. Each must exist, inside one the machine shares (agents_overview). Its file tools reach nothing outside them: give every folder its job needs, its tests' too. Default: yours, when it is on your machine and without new_folder. With agent: its folders from now on, on its machine, in place of the ones it has."
                     },
                     "new_folder": {
                         "type": "object",
@@ -2731,11 +2740,23 @@ mod tests {
                 to: Hire::Agent {
                     id: 7,
                     budget: None,
+                    folders: None,
                     model: None,
                     tier: None,
                 },
             }))
         );
+        let Ok(Tool::Delegate(Delegation {
+            to: Hire::Agent { folders, .. },
+            ..
+        })) = Tool::parse(
+            "agents_delegate",
+            r#"{"brief":"More.","agent":7,"folders":["/w/a","/w/tests"]}"#,
+        )
+        else {
+            panic!("a brief with folders")
+        };
+        assert_eq!(folders, Some(vec!["/w/a".into(), "/w/tests".into()]));
         let Ok(Tool::Delegate(Delegation {
             to: Hire::Agent { tier, .. },
             ..
@@ -2769,21 +2790,20 @@ mod tests {
                 r#"{"brief":"x","role":"foreman","budget_usd":1}"#,
                 "role must be worker or manager",
             ),
-            (
-                r#"{"brief":"x","agent":7,"role":"worker"}"#,
-                "with agent, give only brief, budget_usd and model or tier",
-            ),
+            (r#"{"brief":"x","agent":7,"role":"worker"}"#, BRIEF_ONLY),
             (
                 r#"{"brief":"x","agent":7,"tier":"fast","type":"reviewer"}"#,
-                "with agent, give only brief, budget_usd and model or tier",
+                BRIEF_ONLY,
             ),
-            (
-                r#"{"brief":"x","agent":7,"type":"reviewer"}"#,
-                "with agent, give only brief, budget_usd and model or tier",
-            ),
+            (r#"{"brief":"x","agent":7,"type":"reviewer"}"#, BRIEF_ONLY),
             (
                 r#"{"brief":"x","agent":7,"new_folder":{"parent":"/w","name":"a"}}"#,
-                "with agent, give only brief, budget_usd and model or tier",
+                BRIEF_ONLY,
+            ),
+            (r#"{"brief":"x","agent":7,"machine":"TOWER"}"#, BRIEF_ONLY),
+            (
+                r#"{"brief":"x","agent":7,"folders":[]}"#,
+                "folders must name at least one",
             ),
             (
                 r#"{"brief":"x","agent":7,"tier":"fast","model":{"provider":"openai","model":"gpt-6.1"}}"#,

@@ -1,6 +1,6 @@
 # A brief that moves a hire to other folders
 
-Status: proposed 2026-12-03, from the swarm eval's run 1 (`plans/swarm-eval.md`).
+Status: built 2026-12-03, from the swarm eval's run 1 (`plans/swarm-eval.md`).
 
 ## The problem
 
@@ -55,5 +55,6 @@ About 150 lines with tests.
 
 ## Progress
 
-- [ ] Approved
-- [ ] Built
+- [x] Approved 2026-12-03
+- [x] Built: one commit, parse to manual. The result reads "now on <model> in <folders>" when a
+  brief moves both.
