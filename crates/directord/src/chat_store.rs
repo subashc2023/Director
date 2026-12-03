@@ -1581,6 +1581,46 @@ pub fn context_estimate(
         .saturating_add(files))
 }
 
+/// How long after a call its prompt is taken to be in the provider's cache still: Anthropic keeps
+/// a prefix 5 minutes from its last use, and OpenAI at least that.
+pub const WARM_FOR: Duration = Duration::from_secs(4 * 60);
+
+/// The prompt tokens of the branch's previous call, when the next call to `model` from `team`'s
+/// `provider` finds them in the provider's cache still: that call was the branch's newest model
+/// call, on the same team, provider and model, it ended under `WARM_FOR` ago, and no compaction
+/// or system entry has changed the prompt's start since. `None` otherwise.
+pub fn warm_prompt(
+    conn: &Connection,
+    session: i64,
+    (team, provider, model): (i64, &str, &str),
+) -> rusqlite::Result<Option<u32>> {
+    let newest = conn
+        .query_row(
+            &format!(
+                "{PATH} SELECT kind = 'assistant' AND team_id IS ?2 AND provider IS ?3
+                               AND model IS ?4
+                               AND created_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?5),
+                        prompt_tokens
+                 FROM chat_entries
+                 WHERE id IN path AND kind IN ('assistant', 'compaction', 'system')
+                 ORDER BY id DESC LIMIT 1"
+            ),
+            params![
+                session,
+                team,
+                provider,
+                model,
+                format!("-{} seconds", WARM_FOR.as_secs())
+            ],
+            |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<i64>>(1)?)),
+        )
+        .optional()?;
+    Ok(match newest {
+        Some((true, Some(tokens))) => Some(u32::try_from(tokens).unwrap_or(u32::MAX)),
+        _ => None,
+    })
+}
+
 /// What the branch's context held after its newest call since the last compaction that reported
 /// its tokens, as `context_estimate` starts from it: that call's prompt and reply tokens. `None`
 /// without one.
@@ -2061,6 +2101,48 @@ mod tests {
                 ChatEntry::Compaction { .. } => "compaction",
             })
             .collect()
+    }
+
+    /// The previous call's prompt is warm for a call on its team, provider and model, until
+    /// `WARM_FOR` passes or a compaction or system entry changes the prompt's start.
+    #[tokio::test]
+    async fn a_prompt_is_warm_for_its_own_model_for_minutes_and_until_its_start_changes() {
+        let db = open().await;
+        db.call(|conn| {
+            conn.execute_batch(
+                "INSERT INTO orgs (id, name) VALUES (1, 'o');
+                 INSERT INTO teams (id, org_id, name) VALUES (1, 1, 't'), (2, 1, 'u');",
+            )?;
+            let key = (1, "anthropic", "m");
+            assert_eq!(warm_prompt(conn, S, key)?, None, "no call yet");
+            insert_assistant(conn, S, Some(1), "anthropic", None, &reply(Some("a"), vec![]))?;
+            insert_user(conn, S, "and", None)?;
+            assert_eq!(warm_prompt(conn, S, key)?, Some(10));
+            for other in [(2, "anthropic", "m"), (1, "openai", "m"), (1, "anthropic", "n")] {
+                assert_eq!(warm_prompt(conn, S, other)?, None, "{other:?}");
+            }
+            let age = |ago: &str| {
+                conn.execute(
+                    "UPDATE chat_entries SET created_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1)
+                     WHERE kind = 'assistant'",
+                    [ago],
+                )
+            };
+            age("-239 seconds")?;
+            assert_eq!(warm_prompt(conn, S, key)?, Some(10));
+            age("-241 seconds")?;
+            assert_eq!(warm_prompt(conn, S, key)?, None, "cold");
+            age("-10 seconds")?;
+            conn.execute(
+                "INSERT INTO chat_entries (session_id, kind, text, context_json, parent_id)
+                 VALUES (?1, 'system', 'new', '{}', (SELECT head_id FROM chat_sessions WHERE id = ?1))",
+                [S],
+            )?;
+            assert_eq!(warm_prompt(conn, S, key)?, None, "a new system prompt");
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     /// A system entry's text splits at its breaks; one from before parts, or with breaks that

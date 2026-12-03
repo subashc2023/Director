@@ -95,7 +95,7 @@ deploy is a tag and a GitHub release (docs/hosting.md), not a commit to the plan
 | [unified-director](unified-director.md) | done; deployed as director-0.1.0-2fc313afc3 | architecture/agents.md (roles); architecture/context.md (the system entry); architecture/web-app.md (the Agents page) |
 | [v1-roadmap](v1-roadmap.md) | done: phases A to E built, with deploy day's item 10 still waiting | The phase plans above |
 | [wake-timers](wake-timers.md) | done | architecture/agents.md (waking later); architecture/tools.md (toolsets: `wake_after`) |
-| [warm-cache-hold](warm-cache-hold.md) | deferred: proposed 2026-12-03 | this plan |
+| [warm-cache-hold](warm-cache-hold.md) | active: built on swarm-eval | architecture/spend.md (before each model call) |
 | [web-structure](web-structure.md) | done; deployed as director-0.1.0-b43cea652e | architecture/web-app.md (streams and shared state); README (Check); AGENTS.md (Tests) |
 | [wiki-search-and-links](wiki-search-and-links.md) | done; deployed as director-0.1.0-a54dd0a8f0 (schema 71) | architecture/wiki.md (the team wiki, search, links); architecture/database.md (the schema, read connections, triggers); hosting (Sizing the disk); the manual's wiki.md and tools.md |
 | [workspace](workspace.md) | done | architecture/accounts.md; architecture/chat.md; architecture/web-app.md |

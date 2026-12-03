@@ -384,7 +384,7 @@ pub(super) async fn drive_turn(
         let least = output_limit.min(SMALLEST_REPLY_TOKENS);
         let model = (&route, settings.model.as_str());
         let reply_limit = match turn
-            .reserve(&settings, model, estimate, (output_limit, least))
+            .reserve(&settings, model, (estimate, true), (output_limit, least))
             .await?
         {
             Ok(reply_limit) => reply_limit,

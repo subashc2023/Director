@@ -619,15 +619,16 @@ impl Inference {
         .await
     }
 
-    /// As `worst_case`, by the length of the reply (`pricing::Worst`).
+    /// As `worst_case`, by the length of the reply, with the first `cached_tokens` of the prompt
+    /// in the provider's cache (`pricing::Worst::of`).
     pub async fn worst(
         &self,
         route: &Route,
         model: &str,
-        prompt_tokens: u32,
+        (prompt_tokens, cached_tokens): (u32, u32),
     ) -> Result<pricing::Worst, Unpriced> {
         self.priced(route, model, pricing::Worst::FREE, |priced| {
-            pricing::Worst::of(priced, prompt_tokens)
+            pricing::Worst::of(priced, prompt_tokens, cached_tokens)
         })
         .await
     }

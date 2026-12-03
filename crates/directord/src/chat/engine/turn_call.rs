@@ -242,7 +242,9 @@ impl Turn<'_> {
     /// Holds the most the next model call can cost against the session's budget, when it has
     /// one (`budget::reserve`): a call to `model` on `route` with a prompt of about
     /// `prompt_tokens` and a reply of up to `most` tokens, or as many as what is left can pay
-    /// for (`budget::room`), but not under `least`. `Ok` with that reply limit, which the call
+    /// for (`budget::room`), but not under `least`. With `extends`, the call sends the branch's
+    /// conversation as its previous call did, and more: while that call's prompt is in the
+    /// provider's cache (`chat_store::warm_prompt`), its part is held at the cache read price. `Ok` with that reply limit, which the call
     /// must use. Storing the call's reply, or the turn's end, lets go of the hold. `Err` with the
     /// notice when the call can't be made: the account's chats are full
     /// (`storage::chats_stopped`; nothing is paused, so each turn an agent's message starts ends
@@ -254,7 +256,7 @@ impl Turn<'_> {
         &self,
         settings: &sessions::Settings,
         (route, model): (&Route, &str),
-        prompt_tokens: u32,
+        (prompt_tokens, extends): (u32, bool),
         (most, least): (u32, u32),
     ) -> rusqlite::Result<Result<u32, String>> {
         // Every call, a plain chat's and a compaction's included, stops while the account's chats
@@ -272,7 +274,19 @@ impl Turn<'_> {
         }
         let least = least.min(most);
         let session = self.session;
-        let by_reply = match self.inference.worst(route, model, prompt_tokens).await {
+        let cached = match extends {
+            true => {
+                let key = (route.team.id, route.provider.id, model.to_owned());
+                self.db
+                    .call(move |conn| {
+                        chat_store::warm_prompt(conn, session, (key.0, key.1, &key.2))
+                    })
+                    .await?
+            }
+            false => None,
+        };
+        let prompt = (prompt_tokens, cached.unwrap_or(0));
+        let by_reply = match self.inference.worst(route, model, prompt).await {
             Ok(by_reply) => by_reply,
             Err(why) => return self.unpriced(model, &why.to_string()).await.map(Err),
         };
@@ -535,7 +549,7 @@ impl Turn<'_> {
             .reserve(
                 &settings,
                 (&by.route, &by.model),
-                prompt_tokens,
+                (prompt_tokens, true),
                 (output_limit, least),
             )
             .await?;
@@ -730,7 +744,7 @@ impl Turn<'_> {
             .reserve(
                 settings,
                 (&by.route, &by.model),
-                prompt_tokens,
+                (prompt_tokens, false),
                 // One reply per result, none of them shorter.
                 (output_tokens, output_tokens),
             )
@@ -807,7 +821,7 @@ impl Turn<'_> {
             .reserve(
                 settings,
                 (&by.route, &by.model),
-                prompt_tokens,
+                (prompt_tokens, false),
                 (output_limit, least),
             )
             .await?;
@@ -2549,6 +2563,71 @@ mod tests {
                 "usage": { "prompt_tokens": 100, "completion_tokens": 20, "cost": cost },
             }),
         )
+    }
+
+    /// A reply named as the chat's own model, whose prompt was `prompt_tokens`.
+    fn reply_of_its_model(prompt_tokens: u32) -> Reply {
+        Reply::json(
+            200,
+            json!({
+                "model": "vendor/model",
+                "choices": [{ "index": 0, "finish_reason": "stop",
+                              "message": { "role": "assistant", "content": "Done." } }],
+                "usage": { "prompt_tokens": prompt_tokens, "completion_tokens": 20,
+                           "cost": 0.000_012_5 },
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_call_minutes_after_the_last_holds_its_prompt_at_the_cache_read_price() {
+        let prices = Reply::json(
+            200,
+            json!({ "data": [{
+                "id": "vendor/model", "name": "Vendor Model", "context_length": 200_000,
+                "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] },
+                "pricing": { "prompt": "0.000001", "completion": "0.000005",
+                             "input_cache_read": "0.0000001" },
+                "supported_parameters": ["tools"],
+            }] }),
+        );
+        let mut h = harness(vec![
+            prices,
+            reply_of_its_model(100_000),
+            reply_of_its_model(100_000),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        // $0.05 a message. The 100,000 tokens of the last call's prompt are $0.10 at the prompt
+        // price, and $0.01 read from the cache.
+        make_foreman(&h, SESSION, 50_000_000).await;
+        let entries = h.say("one").await;
+        assert_eq!(kinds(&entries), ["user", "assistant"]);
+        let age = |ago: &'static str| {
+            h.db.call(move |conn| {
+                conn.execute(
+                    "UPDATE chat_entries SET created_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1)
+                     WHERE kind = 'assistant'",
+                    [ago],
+                )
+            })
+        };
+
+        // Five minutes on, the cache is cold: the whole prompt is held at the prompt price.
+        age("-5 minutes").await.unwrap();
+        let entries = h.say("two").await;
+        assert_eq!(kinds(&entries)[2..], ["user", "notice"]);
+        let notice = notice_text(&entries[3]);
+        assert!(
+            notice.starts_with("Stopped: the next call could cost up to $0.10"),
+            "{notice}"
+        );
+
+        // A minute on, it is warm: the call goes.
+        age("-1 minutes").await.unwrap();
+        let entries = h.say("three").await;
+        assert_eq!(kinds(&entries)[4..], ["user", "assistant"]);
+        assert_eq!(h.fake.seen().len(), 3, "the price list and two calls");
     }
 
     #[tokio::test]

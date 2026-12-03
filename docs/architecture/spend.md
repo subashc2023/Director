@@ -60,7 +60,18 @@ An agent's budget covers its tree: its own calls and reviews, and every agent's 
 
 1. **The worst case** (`pricing::Worst`): the prompt's estimate at the dearer of the prompt
    and cache-write prices, at the tier it falls in, plus the reply limit at the completion price.
-   A free provider's call costs nothing.
+   A free provider's call costs nothing. **A warm cache's part is held at the cache-read price**
+   (`chat_store::warm_prompt`): when the branch's previous model call was on the same team,
+   provider and model (as its reply names it), ended under 4 minutes ago (`WARM_FOR`; Anthropic
+   keeps a prefix 5 minutes from its last use, OpenAI at least that), and no compaction or system
+   entry has changed the prompt's start since, that call's prompt tokens are held at the tier's
+   cache-read price, if it has one. Only calls that send the conversation on take it: a turn's,
+   and a compaction's cached summary; a transcript summary or a long result's doesn't. Without
+   it, a long-context agent's hold was about 20 times what its calls cost (run 5's manager: a
+   $0.62 hold for calls of $0.03), so it stopped with a dozen calls' worth left. What it gives
+   up: a provider that drops a warm cache early makes one call cost up to the cached part's
+   difference more than was held, and a budget can be passed by that much. The spend records it,
+   and the next call is held against what is left.
 2. **The check and the hold** are one transaction on the writer
    ([database](database.md#the-writer)). For the chat's budget and each budget above it, what its
    tree has spent (calls, reviews and what its tools paid services), what it holds, and the worst

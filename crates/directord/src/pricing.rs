@@ -188,7 +188,7 @@ pub fn list_prices(model: &PricedModel) -> Option<ListPrices> {
 /// completion price. Rounded up to the nanodollar. `None` when a price it needs is variable, or
 /// the sum is past what a `UsdNanos` holds.
 pub fn worst_case(model: &PricedModel, prompt_tokens: u32, output_tokens: u32) -> Option<UsdNanos> {
-    Worst::of(model, prompt_tokens)?.with_reply(output_tokens)
+    Worst::of(model, prompt_tokens, 0)?.with_reply(output_tokens)
 }
 
 /// A call's worst case (`worst_case`) for a known prompt, by the length of its reply.
@@ -207,18 +207,30 @@ impl Worst {
         reply: 0,
     };
 
-    /// A call to `model` with a prompt of about `prompt_tokens`. `None` when a price it needs is
+    /// A call to `model` with a prompt of about `prompt_tokens`, of which the first
+    /// `cached_tokens` are in the provider's cache: those at the cache read price, when the tier
+    /// has a fixed one, and the rest as `worst_case` says. `None` when a price it needs is
     /// variable.
-    pub fn of(model: &PricedModel, prompt_tokens: u32) -> Option<Self> {
+    pub fn of(model: &PricedModel, prompt_tokens: u32, cached_tokens: u32) -> Option<Self> {
         let base = &model.summary.prices;
-        let (prompt_price, completion_price, write_price) = match model
+        let (prompt_price, completion_price, read_price, write_price) = match model
             .tiers
             .iter()
             .rev()
             .find(|tier| prompt_tokens > tier.above_prompt_tokens)
         {
-            Some(tier) => (tier.prompt, tier.completion, tier.cache_write),
-            None => (base.prompt, base.completion, base.cache_write),
+            Some(tier) => (
+                tier.prompt,
+                tier.completion,
+                tier.cache_read,
+                tier.cache_write,
+            ),
+            None => (
+                base.prompt,
+                base.completion,
+                base.cache_read,
+                base.cache_write,
+            ),
         };
         let per_million = |price: Price| match price {
             Price::PerMillionTokens { usd_nanos } => Some(i128::from(usd_nanos.nanos())),
@@ -228,8 +240,16 @@ impl Worst {
             Some(write) => per_million(prompt_price)?.max(per_million(write)?),
             None => per_million(prompt_price)?,
         };
+        let (cached, read_per_million) = match read_price.and_then(per_million) {
+            Some(read) => (
+                cached_tokens.min(prompt_tokens),
+                read.min(prompt_per_million),
+            ),
+            None => (0, 0),
+        };
         Some(Self {
-            prompt: prompt_per_million * i128::from(prompt_tokens),
+            prompt: read_per_million * i128::from(cached)
+                + prompt_per_million * i128::from(prompt_tokens - cached),
             reply: per_million(completion_price)?,
         })
     }
@@ -590,9 +610,35 @@ mod tests {
     }
 
     #[test]
+    fn a_cached_part_is_held_at_the_cache_read_price_at_the_whole_prompts_tier() {
+        let tier = PriceTier {
+            above_prompt_tokens: 100_000,
+            prompt: per_million(2.0),
+            completion: per_million(10.0),
+            cache_read: Some(per_million(0.2)),
+            cache_write: Some(per_million(2.5)),
+        };
+        let m = model("a/m", vec![tier]);
+        let worst = |prompt, cached| Worst::of(&m, prompt, cached).unwrap().with_reply(1);
+        // 900 cached at $0.10/M, 100 at the $1.25/M write price, 1 reply token at $5/M.
+        assert_eq!(worst(1_000, 900), usd(90_000 + 125_000 + 5_000));
+        // Never more cached than the prompt.
+        assert_eq!(worst(1_000, 5_000), usd(100_000 + 5_000));
+        // Past the tier, at its prices: 100_000 at $0.20/M and 1 at $2.50/M.
+        assert_eq!(worst(100_001, 100_000), usd(20_000_000 + 2_500 + 10_000));
+        // With no cache read price, nothing is held as cached.
+        let mut no_read = model("a/m", vec![]);
+        no_read.summary.prices.cache_read = None;
+        assert_eq!(
+            Worst::of(&no_read, 1_000, 900),
+            Worst::of(&no_read, 1_000, 0)
+        );
+    }
+
+    #[test]
     fn the_longest_reply_within_a_sum_is_the_one_whose_worst_case_fits_it() {
         // 1000 prompt tokens at $1.25/M are $0.00125; each reply token is $5/M.
-        let worst = Worst::of(&model("a/m", vec![]), 1_000).unwrap();
+        let worst = Worst::of(&model("a/m", vec![]), 1_000, 0).unwrap();
         assert_eq!(worst.reply_within(usd(2_250_000).unwrap()), 200);
         // Short of a whole token's price, the reply is a token shorter.
         assert_eq!(worst.reply_within(usd(2_249_999).unwrap()), 199);
