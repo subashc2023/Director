@@ -30,14 +30,14 @@ deploy is a tag and a GitHub release (docs/hosting.md), not a commit to the plan
 | [ci-releases](ci-releases.md) | done; deployed as director-0.1.0-021b1c3950. Three checks wait: reusing machine builds, a Mac's download, release-linux.ps1 on the Windows PC | hosting (On a Linux server); machines (Getting the program) |
 | [cleanup](cleanup.md) | done; deployed 2026-11-19 as director-0.1.0-08b6b987b1 | Each doc as it lands; this run restructured ARCHITECTURE and split the README |
 | [collapse-migrations](collapse-migrations.md) | done; deployed as director-0.1.0-8617e4f5f1 (schema 67, unchanged) | architecture/database.md (the schema); AGENTS.md (Don't touch); hosting (Schema versions); `crates/directord/schema.sql` |
-| [compact-at-tokens](compact-at-tokens.md) | active: built on swarm-eval | architecture/context.md (compaction); the manual's compaction-and-recall.md |
+| [compact-at-tokens](compact-at-tokens.md) | done; deployed as director-0.1.0-8bc7d0b742 (schema 78) | architecture/context.md (compaction); the manual's compaction-and-recall.md |
 | [compaction-warnings](compaction-warnings.md) | done; deployed with cheap-compaction | architecture/context.md (context warnings, the context endpoint) |
 | [corners](corners.md) | done | architecture/web-app.md (the shell, Settings) |
 | [direct-providers](direct-providers.md) | done | architecture/providers.md |
 | [director-chat](director-chat.md) | done | architecture/chat.md; architecture/turns.md |
 | [director-chats](director-chats.md) | done | architecture/spend.md (budgets and the hold); architecture/chat.md (star, rename, archive and delete); README |
 | [director-rename](director-rename.md) | done | architecture/agents.md (roles) |
-| [eval-leftovers](eval-leftovers.md) | active: approved and built 2026-12-03 | architecture/turns.md, context.md, spend.md, machines.md, providers.md; the manual's tools.md, limits.md, roles-and-hiring.md |
+| [eval-leftovers](eval-leftovers.md) | done; deployed as director-0.1.0-8bc7d0b742 (schema 78) | architecture/turns.md, context.md, spend.md, machines.md, providers.md; the manual's tools.md, limits.md, roles-and-hiring.md |
 | [foreman](foreman.md) | done | architecture/agents.md; architecture/spend.md |
 | [harness-core](harness-core.md) | done | architecture/context.md (the system entry, compaction); architecture/turns.md (retries and limits) |
 | [hire-asks](hire-asks.md) | done; deployed as director-0.1.0-008e447889 | architecture/context.md (the system entry: a manager's notes); architecture/tools.md (asks go up) |
@@ -76,28 +76,28 @@ deploy is a tag and a GitHub release (docs/hosting.md), not a commit to the plan
 | [settings-overhaul](settings-overhaul.md) | done | architecture/web-app.md (Settings) |
 | [shared-machine-models](shared-machine-models.md) | done; deployed in the super-agent build (its own Status line, not edited, says not deployed) | architecture/machines.md (shared models); docs/machines.md |
 | [sign-in-anywhere](sign-in-anywhere.md) | done; deployed as director-0.1.0-fd67d371c3 | README (Passkeys); architecture/security.md (signing in anywhere); hosting (Mail); machines (The lock) |
-| [simpler-harness](simpler-harness.md) | active: approved 2026-12-02 | To come: architecture/context.md (compaction); architecture/tools.md (toolsets); architecture/agents.md (types, slots); the manual's roles-and-hiring.md |
+| [simpler-harness](simpler-harness.md) | active: Phases 1 and 2 deployed as director-0.1.0-8bc7d0b742; the rest waits on use | To come: architecture/context.md (compaction); architecture/tools.md (toolsets); architecture/agents.md (types, slots); the manual's roles-and-hiring.md |
 | [stop-cancels-the-call](stop-cancels-the-call.md) | done | architecture/turns.md (Stop) |
 | [storage-limits](storage-limits.md) | done; deployed as director-0.1.0-c413242976 | architecture/accounts.md (storage limits); architecture/database.md (triggers); hosting (Sizing the disk) |
 | [streaming-and-parity](streaming-and-parity.md) | done | architecture/providers.md (streaming) |
 | [subscription-workers](subscription-workers.md) | done | architecture/machines.md (harness workers); docs/machines.md (Claude Code and Codex) |
 | [summaries](summaries.md) | done; deployed as director-0.1.0-b5c3361db4; the live runs' prompt fixes followed in their own pull requests | architecture/chat.md (titles and labels); README (`DIRECTOR_SUMMARY_MODEL`) |
 | [superagent](superagent.md) | done | architecture/agents.md; architecture/tools.md; architecture/context.md (recall); architecture/wiki.md |
-| [rebrief-folders](rebrief-folders.md) | active: approved and built 2026-12-03 | architecture/agents.md (Re-briefing with folders); the manual's roles-and-hiring.md |
-| [swarm-eval](swarm-eval.md) | active: built on swarm-eval | this plan's Findings; `crates/directord/tests/swarm-eval/` |
+| [rebrief-folders](rebrief-folders.md) | done; deployed as director-0.1.0-8bc7d0b742 | architecture/agents.md (Re-briefing with folders); the manual's roles-and-hiring.md |
+| [swarm-eval](swarm-eval.md) | done; deployed as director-0.1.0-8bc7d0b742 | this plan's Findings; `crates/directord/tests/swarm-eval/` |
 | [team-view](team-view.md) | done; deployed as director-0.1.0-74833ea788 | architecture/agents.md (the team view, hiring); architecture/chat.md (star, rename, archive and delete); architecture/turns.md (event streams: `call_ms`); architecture/tools.md (toolsets: `tasks_update`); architecture/sentinel.md (`screen_nanos`); architecture/web-app.md |
 | [the-company](the-company.md) | done | the map (how an ask moves up); architecture/tools.md (asks go up); architecture/agents.md |
 | [thinking-levels](thinking-levels.md) | done | architecture/providers.md (thinking) |
 | [tool-call-duration](tool-call-duration.md) | done | The code (`duration_ms` on a tool result, migration 14) and the plan |
 | [tool-definitions](tool-definitions.md) | done; deployed as director-0.1.0-175d6ce348 | architecture/tools.md (definitions); tools.rs's first comment (adding a tool) |
-| [tree-rules](tree-rules.md) | active: built on swarm-eval | architecture/agents.md (briefs and reports); the manual's tools.md and roles-and-hiring.md |
+| [tree-rules](tree-rules.md) | done; deployed as director-0.1.0-8bc7d0b742 (schema 78) | architecture/agents.md (briefs and reports); the manual's tools.md and roles-and-hiring.md |
 | [ui-overhaul](ui-overhaul.md) | done; deployed as director-0.1.0-7510e27b4d; the walk has gaps (sign-in pages, Safari) | The code (`apps/web/app/themes.ts`, `theme-check.ts`, `styles/`) and the plan |
 | [ui-polish](ui-polish.md) | done | architecture/web-app.md |
 | [ui-system](ui-system.md) | done; deployed as director-0.1.0-c39ead50aa | The code (`apps/web/app/app.css`'s tokens) and the plan |
 | [unified-director](unified-director.md) | done; deployed as director-0.1.0-2fc313afc3 | architecture/agents.md (roles); architecture/context.md (the system entry); architecture/web-app.md (the Agents page) |
 | [v1-roadmap](v1-roadmap.md) | done: phases A to E built, with deploy day's item 10 still waiting | The phase plans above |
 | [wake-timers](wake-timers.md) | done | architecture/agents.md (waking later); architecture/tools.md (toolsets: `wake_after`) |
-| [warm-cache-hold](warm-cache-hold.md) | active: built on swarm-eval | architecture/spend.md (before each model call) |
+| [warm-cache-hold](warm-cache-hold.md) | done; deployed as director-0.1.0-8bc7d0b742 | architecture/spend.md (before each model call) |
 | [web-structure](web-structure.md) | done; deployed as director-0.1.0-b43cea652e | architecture/web-app.md (streams and shared state); README (Check); AGENTS.md (Tests) |
 | [wiki-search-and-links](wiki-search-and-links.md) | done; deployed as director-0.1.0-a54dd0a8f0 (schema 71) | architecture/wiki.md (the team wiki, search, links); architecture/database.md (the schema, read connections, triggers); hosting (Sizing the disk); the manual's wiki.md and tools.md |
 | [workspace](workspace.md) | done | architecture/accounts.md; architecture/chat.md; architecture/web-app.md |

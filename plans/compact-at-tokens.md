@@ -2,6 +2,7 @@
 
 Status: approved and built 2026-12-03 on the `swarm-eval` branch, not merged; from the swarm
 eval's run 8 (`plans/swarm-eval.md`).
+Done 2026-12-03: merged as #62 and deployed as director-0.1.0-8bc7d0b742 (schema 78).
 
 ## The problem
 

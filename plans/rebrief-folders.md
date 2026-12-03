@@ -1,6 +1,7 @@
 # A brief that moves a hire to other folders
 
 Status: approved and built 2026-12-03, from the swarm eval's run 1 (`plans/swarm-eval.md`).
+Done 2026-12-03: merged as #61 and deployed as director-0.1.0-8bc7d0b742.
 
 ## The problem
 
