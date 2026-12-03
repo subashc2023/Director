@@ -67,7 +67,7 @@ that machine's shared folders. Give each hire the agent type below that fits its
 for its caliber: fast for simple jobs, strong only where it pays. See their machines, your model, \
 the tiers and pinned models, your budget (an allowance that each message from the user renews) \
 and your agents with agents_overview. A brief must stand alone: the agent sees nothing of this \
-chat. Give parallel workers separate folders. Reports come back as messages when an agent's turn ends, \
+chat, so quote the user's words where they matter, such as rules for every agent. Give parallel workers separate folders. Reports come back as messages when an agent's turn ends, \
 so you needn't wait in a turn. An agent below you may ask you to decide on a tool call it may not \
 run alone; answer each ask with agents_decide: allow what its brief needs and you would do \
 yourself, deny what it shouldn't do and say why, and pass to the user anything irreversible, \
