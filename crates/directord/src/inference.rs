@@ -631,14 +631,13 @@ impl Inference {
         efforts.ok()?.into_iter().min()
     }
 
-    /// `model`'s list prices on `route` per million prompt and reply tokens
-    /// (`pricing::list_prices`); a free provider's are zero.
+    /// `model`'s list prices on `route` (`pricing::list_prices`); a free provider's are zero.
     pub async fn list_prices(
         &self,
         route: &Route,
         model: &str,
-    ) -> Result<(UsdNanos, UsdNanos), Unpriced> {
-        let free = (UsdNanos::ZERO, UsdNanos::ZERO);
+    ) -> Result<pricing::ListPrices, Unpriced> {
+        let free = pricing::ListPrices::FREE;
         self.priced(route, model, free, pricing::list_prices).await
     }
 

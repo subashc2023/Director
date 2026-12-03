@@ -23,6 +23,7 @@ use crate::inference::Route;
 use crate::machines::{self, OnMachine};
 use crate::money::UsdNanos;
 use crate::pins;
+use crate::pricing;
 use crate::providers::{self, Base};
 use crate::sessions::{self, AgentRef, Paused, Role, SessionUpdate};
 use crate::tasks;
@@ -1106,14 +1107,20 @@ impl Chat {
                 machine: on.as_ref().map(|(machine, _)| machine.clone()),
             };
             let prices = self.inference.list_prices(&route, &model).await.ok();
-            models.push(json!({
+            let mut line = json!({
                 "provider": provider,
                 "model": model,
                 "on": on.map(|(_, label)| label),
-                "usd_per_million_prompt_tokens": prices.map(|(prompt, _)| prompt.to_string()),
-                "usd_per_million_reply_tokens": prices.map(|(_, reply)| reply.to_string()),
                 "window_tokens": self.inference.context_window(&route, &model).await,
-            }));
+            });
+            let base = prices.map(|prices| prices.base);
+            rates_into(&mut line, base.as_ref());
+            if let Some((over, rates)) = prices.and_then(|prices| prices.longer) {
+                let mut longer = json!({ "over_tokens": over });
+                rates_into(&mut longer, Some(&rates));
+                line["longer_prompts"] = longer;
+            }
+            models.push(line);
         }
         let agents: Vec<Value> = board
             .agents
@@ -1170,6 +1177,16 @@ impl Chat {
         }
         Ok(Outcome::ok(overview.to_string()))
     }
+}
+
+/// A model's `rates` in the overview, per million tokens: what a prompt costs, the part of it the
+/// calls before sent (read from the cache, while it is warm), and the reply. Null when unknown.
+fn rates_into(line: &mut Value, rates: Option<&pricing::Rates>) {
+    let price = |price: Option<UsdNanos>| price.map(|price| price.to_string());
+    line["usd_per_million_prompt_tokens"] = json!(price(rates.map(|rates| rates.prompt)));
+    line["usd_per_million_cached_prompt_tokens"] =
+        json!(price(rates.and_then(|rates| rates.cached)));
+    line["usd_per_million_reply_tokens"] = json!(price(rates.map(|rates| rates.reply)));
 }
 
 /// What a brief's result says of the hire's new `budget`: a budget is for the hire's lifetime,
@@ -3428,9 +3445,15 @@ mod tests {
             seen["models"],
             json!([{ "provider": "openrouter", "model": "vendor/model", "on": null,
                      "usd_per_million_prompt_tokens": "1.00",
-                     "usd_per_million_reply_tokens": "5.00", "window_tokens": 200000 },
+                     "usd_per_million_cached_prompt_tokens": null,
+                     "usd_per_million_reply_tokens": "5.00", "window_tokens": 200000,
+                     "longer_prompts": { "over_tokens": 100000,
+                                         "usd_per_million_prompt_tokens": "2.00",
+                                         "usd_per_million_cached_prompt_tokens": null,
+                                         "usd_per_million_reply_tokens": "10.00" } },
                    { "provider": "openrouter", "model": "other/model", "on": null,
                      "usd_per_million_prompt_tokens": null,
+                     "usd_per_million_cached_prompt_tokens": null,
                      "usd_per_million_reply_tokens": null, "window_tokens": null }])
         );
         // The chat itself tops its tree, and its turn runs. Each was active just now.

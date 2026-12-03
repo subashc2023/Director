@@ -125,15 +125,61 @@ pub fn estimate(model: &PricedModel, completion: &Completion) -> Option<UsdNanos
     UsdNanos::from_nanos(i64::try_from(nanos).ok()?).ok()
 }
 
-/// `model`'s prompt and completion prices per million tokens, for prompts below its first tier
-/// (`worst_case` adds the tiers and cache writes). `None` when either is variable.
-pub fn list_prices(model: &PricedModel) -> Option<(UsdNanos, UsdNanos)> {
+/// A model's prices per million tokens, as agents are told them (`agents_overview`): its prompt,
+/// the part of a prompt read from the cache (`None` when the catalog gives none), and its reply.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rates {
+    pub prompt: UsdNanos,
+    pub cached: Option<UsdNanos>,
+    pub reply: UsdNanos,
+}
+
+/// A model's list prices: for prompts below its first tier, and from that tier's threshold on
+/// when longer prompts cost more (`worst_case` adds the later tiers and cache writes).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ListPrices {
+    pub base: Rates,
+    /// Prompts of more than this many tokens, and what they cost.
+    pub longer: Option<(u32, Rates)>,
+}
+
+impl ListPrices {
+    /// A free provider's.
+    pub const FREE: Self = Self {
+        base: Rates {
+            prompt: UsdNanos::ZERO,
+            cached: Some(UsdNanos::ZERO),
+            reply: UsdNanos::ZERO,
+        },
+        longer: None,
+    };
+}
+
+/// `model`'s list prices. `None` when a prompt or reply price is variable.
+pub fn list_prices(model: &PricedModel) -> Option<ListPrices> {
     let fixed = |price: Price| match price {
         Price::PerMillionTokens { usd_nanos } => Some(usd_nanos),
         Price::Variable => None,
     };
-    let prices = &model.summary.prices;
-    Some((fixed(prices.prompt)?, fixed(prices.completion)?))
+    let rates = |prompt, reply, cached: Option<Price>| {
+        Some(Rates {
+            prompt: fixed(prompt)?,
+            cached: cached.and_then(fixed),
+            reply: fixed(reply)?,
+        })
+    };
+    let base = &model.summary.prices;
+    let longer = match model.tiers.first() {
+        Some(tier) => Some((
+            tier.above_prompt_tokens,
+            rates(tier.prompt, tier.completion, tier.cache_read)?,
+        )),
+        None => None,
+    };
+    Some(ListPrices {
+        base: rates(base.prompt, base.completion, base.cache_read)?,
+        longer,
+    })
 }
 
 /// The most a call to `model` can cost when its prompt is about `prompt_tokens` and its reply at
@@ -377,6 +423,39 @@ mod tests {
         };
         assert_eq!(one_token_at(500_000), usd(1));
         assert_eq!(one_token_at(499_999), usd(0));
+    }
+
+    /// What agents are told: the cached price beside the prompt's, and a tier's prices from its
+    /// threshold on.
+    #[test]
+    fn list_prices_give_the_cached_price_and_the_first_tier() {
+        let tier = PriceTier {
+            above_prompt_tokens: 100_000,
+            prompt: per_million(2.0),
+            completion: per_million(10.0),
+            cache_read: Some(per_million(0.2)),
+            cache_write: None,
+        };
+        let n = |nanos| UsdNanos::from_nanos(nanos).unwrap();
+        let rates = |prompt, cached, reply| Rates {
+            prompt: n(prompt),
+            cached: Some(n(cached)),
+            reply: n(reply),
+        };
+        assert_eq!(
+            list_prices(&model("a/m", vec![])),
+            Some(ListPrices {
+                base: rates(1_000_000_000, 100_000_000, 5_000_000_000),
+                longer: None,
+            })
+        );
+        assert_eq!(
+            list_prices(&model("a/m", vec![tier])),
+            Some(ListPrices {
+                base: rates(1_000_000_000, 100_000_000, 5_000_000_000),
+                longer: Some((100_000, rates(2_000_000_000, 200_000_000, 10_000_000_000))),
+            })
+        );
     }
 
     #[test]

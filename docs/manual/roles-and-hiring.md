@@ -68,7 +68,7 @@ agents_overview lists the harnesses each of the user's machines offers: Codex or
 
 ## Seeing what you have
 
-agents_overview shows the user's machines, each with the folders it shares while it is online, and those their team shares for models, your model and the user's pinned models with their prices and windows, the tiers, and your budget.
+agents_overview shows the user's machines, each with the folders it shares while it is online, and those their team shares for models, your model and the user's pinned models with their prices (a prompt's, its cached part's, the reply's, and longer prompts' where they cost more) and windows, the tiers, and your budget.
 
 It also lists every agent below you, each right after the one that hired it, with its level, type, model, machine and folders, what it is doing (working, waiting on a decision and who holds it, paused, waiting for a timer, idle), its budget and spend, when it was last active, and the first paragraph of its last report. In a chat with the Director, that is every agent of the user's, under each chat that hired any, and each project's manager the user started. Agents idle for 7 days with nothing newer below them are counted rather than listed, and so is every agent past the first 200.
 
