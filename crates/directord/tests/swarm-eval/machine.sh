@@ -1,7 +1,8 @@
 #!/bin/sh
 # The swarm eval's test machine (plans/swarm-eval.md), in a macOS sandbox (machine.sb). It writes
-# only in the eval's repo and its own folder, reads nothing in your home folder, and reaches only
-# the local server. Everything it starts is held to the same.
+# in the eval's repo, its own folder and the temp folders, reads nothing in your home folder nor
+# the rest of the eval's folder, and reaches only the local server. Everything it starts is held
+# to the same.
 #
 #   machine.sh run              director-machine run, with $SWARM_EVAL_DIR/machine/machine.json
 #   machine.sh check            probes in the same sandbox; fails if one gets through
@@ -18,6 +19,9 @@ eval_dir=$(cd "$eval_dir" && pwd -P)
 port=${SWARM_EVAL_PORT:-7790}
 state="$eval_dir/machine"
 repo="$eval_dir/repo"
+# What mktemp makes in the user's temp folder (/var/folders/…/T/tmp.XXXXXXXXXX), as a pattern.
+temp=$(cd "$(getconf DARWIN_USER_TEMP_DIR)" && pwd -P)
+mktemp_re="^$(printf %s "$temp" | sed 's/\./\\./g')/tmp\\.[^/]+(/|\$)"
 mkdir -p "$state/bin" "$state/home" "$state/tmp" "$repo"
 
 in_sandbox() {
@@ -25,7 +29,8 @@ in_sandbox() {
   env -i HOME="$state/home" TMPDIR="$state/tmp/" LANG=en_US.UTF-8 \
     PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin \
     DIRECTOR_MACHINE_CONFIG="$state/machine.json" RUST_LOG="${RUST_LOG:-info}" \
-    sandbox-exec -f "$here/machine.sb" -D REPO="$repo" -D STATE="$state" -D HOME="$HOME" \
+    sandbox-exec -f "$here/machine.sb" -D REPO="$repo" -D STATE="$state" -D EVAL="$eval_dir" \
+    -D MKTEMP="$mktemp_re" -D HOME="$HOME" \
     -D PORT="$port" "$@"
 }
 
@@ -53,7 +58,15 @@ check)
   probe ok "write in the repo" /bin/sh -c "echo x > '$repo/.probe' && rm '$repo/.probe'"
   probe ok "write in the machine's folder" /bin/sh -c "echo x > '$state/tmp/probe'"
   probe denied "write in the home folder" /usr/bin/touch "$HOME/.swarm-eval-probe"
-  probe denied "write in another temp folder" /usr/bin/touch /private/tmp/swarm-eval-probe
+  probe ok "write in /tmp" /bin/sh -c "touch /private/tmp/swarm-eval-probe && rm /private/tmp/swarm-eval-probe"
+  probe ok "make a folder with mktemp" /bin/sh -c 'rmdir "$(mktemp -d)"'
+  probe denied "write elsewhere in the user's temp folder" /usr/bin/touch "$temp/swarm-eval-probe"
+  probe denied "read the answers" /bin/cat "$eval_dir/corpus/answers.json"
+  probe denied "list the eval's answers" /bin/ls "$eval_dir/corpus"
+  probe denied "write in the eval's folder" /usr/bin/touch "$eval_dir/probe"
+  probe denied "read the test account" /bin/cat "$eval_dir/account.json"
+  probe denied "read the server's database" /usr/bin/head -c 16 "$eval_dir/data/director.db"
+  probe denied "list Claude's folder in /tmp" /bin/ls /private/tmp/claude-501
   probe denied "list the home folder" /bin/ls "$HOME"
   probe denied "read ~/.ssh" /bin/ls "$HOME/.ssh"
   probe denied "read ~/.config" /bin/ls "$HOME/.config"
