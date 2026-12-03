@@ -1,0 +1,88 @@
+#!/bin/sh
+# The swarm eval's test machine (plans/swarm-eval.md), in a macOS sandbox (machine.sb). It writes
+# only in the eval's repo and its own folder, reads nothing in your home folder, and reaches only
+# the local server. Everything it starts is held to the same.
+#
+#   machine.sh run              director-machine run, with $SWARM_EVAL_DIR/machine/machine.json
+#   machine.sh check            probes in the same sandbox; fails if one gets through
+#   machine.sh exec <cmd>...    any command in the sandbox, for a look by hand
+#
+# SWARM_EVAL_DIR (default /private/tmp/director-swarm-eval) holds repo/ and machine/;
+# SWARM_EVAL_PORT (default 7790) is the local server's port.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd -P)
+root=$(cd "$here/../../../.." && pwd -P)
+eval_dir=${SWARM_EVAL_DIR:-/private/tmp/director-swarm-eval}
+mkdir -p "$eval_dir"
+eval_dir=$(cd "$eval_dir" && pwd -P)
+port=${SWARM_EVAL_PORT:-7790}
+state="$eval_dir/machine"
+repo="$eval_dir/repo"
+mkdir -p "$state/bin" "$state/home" "$state/tmp" "$repo"
+
+in_sandbox() {
+  cd "$state"
+  env -i HOME="$state/home" TMPDIR="$state/tmp/" LANG=en_US.UTF-8 \
+    PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin \
+    DIRECTOR_MACHINE_CONFIG="$state/machine.json" RUST_LOG="${RUST_LOG:-info}" \
+    sandbox-exec -f "$here/machine.sb" -D REPO="$repo" -D STATE="$state" -D HOME="$HOME" \
+    -D PORT="$port" "$@"
+}
+
+# Probe `what`: `expect` is ok (it must work) or denied (it must fail).
+probe() {
+  expect=$1 what=$2
+  shift 2
+  if out=$(in_sandbox "$@" 2>&1); then got=ok; else got=denied; fi
+  if [ "$got" = "$expect" ]; then
+    echo "pass: $what ($got)"
+  else
+    echo "FAIL: $what: expected $expect, got $got: $out"
+    failed=1
+  fi
+}
+
+case "${1:-}" in
+run)
+  # The sandbox can't read the build in your home folder: it runs a copy.
+  cp "$root/target/debug/director-machine" "$state/bin/director-machine"
+  in_sandbox "$state/bin/director-machine" run
+  ;;
+check)
+  failed=0
+  probe ok "write in the repo" /bin/sh -c "echo x > '$repo/.probe' && rm '$repo/.probe'"
+  probe ok "write in the machine's folder" /bin/sh -c "echo x > '$state/tmp/probe'"
+  probe denied "write in the home folder" /usr/bin/touch "$HOME/.swarm-eval-probe"
+  probe denied "write in another temp folder" /usr/bin/touch /private/tmp/swarm-eval-probe
+  probe denied "list the home folder" /bin/ls "$HOME"
+  probe denied "read ~/.ssh" /bin/ls "$HOME/.ssh"
+  probe denied "read ~/.config" /bin/ls "$HOME/.config"
+  probe denied "fetch from the web" /usr/bin/curl -sS -m 5 -o /dev/null https://example.com
+  # A port that answers outside the sandbox, so a refusal is the sandbox's.
+  other=$((port + 1))
+  python3 -m http.server "$other" --bind 127.0.0.1 >/dev/null 2>&1 &
+  listener=$!
+  trap 'kill $listener 2>/dev/null' EXIT
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    curl -s -m 1 -o /dev/null "http://127.0.0.1:$other/" && break
+    sleep 0.3
+  done
+  probe denied "reach another local port" /usr/bin/curl -sS -m 5 -o /dev/null "http://127.0.0.1:$other/"
+  probe ok "run Python" python3 -c "print(1 + 1)"
+  probe ok "run git in the repo" /bin/sh -c "cd '$repo' && git init -q .probe-git && rm -rf .probe-git"
+  if curl -s -m 5 -o /dev/null "http://localhost:$port/"; then
+    probe ok "reach the local server" /usr/bin/curl -sS -m 5 -o /dev/null "http://localhost:$port/"
+  else
+    echo "skip: reach the local server (nothing answers on $port)"
+  fi
+  exit $failed
+  ;;
+exec)
+  shift
+  in_sandbox "$@"
+  ;;
+*)
+  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+  exit 2
+  ;;
+esac

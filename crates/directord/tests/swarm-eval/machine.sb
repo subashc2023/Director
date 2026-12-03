@@ -1,0 +1,28 @@
+(version 1)
+; The swarm eval's test machine (plans/swarm-eval.md): director-machine and everything it starts.
+; machine.sh passes REPO, STATE (the machine's own folder), HOME (the user's, kept out of) and
+; PORT (the local server's).
+(allow default)
+
+; Writes: the repo, the machine's own folder, and the devices a shell and a terminal use.
+(deny file-write*)
+(allow file-write*
+  (subpath (param "REPO"))
+  (subpath (param "STATE"))
+  (literal "/dev/null")
+  (literal "/dev/zero")
+  (literal "/dev/dtracehelper")
+  (literal "/dev/ptmx")
+  (literal "/dev/tty")
+  (regex #"^/dev/ttys[0-9]+$")
+  (regex #"^/dev/fd/"))
+
+; Reads: nothing in the user's home folder, which holds keys, the real machine's token and other
+; repositories.
+(deny file-read* (subpath (param "HOME")))
+
+; The network: the local server alone, and the resolver that finds it by name.
+(deny network-outbound)
+(allow network-outbound
+  (remote ip (string-append "localhost:" (param "PORT")))
+  (literal "/private/var/run/mDNSResponder"))

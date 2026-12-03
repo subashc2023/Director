@@ -51,7 +51,7 @@ run it again, until a run passes every check and reading it finds nothing new.
 
 A generated repo, `ledgerlite`: a Python accounting library (money, currencies, exchange rates,
 rounding, tax, calendars, invoices, schedules, reports), with `unittest` tests and no
-dependencies. The generator (`tests/swarm-eval/corpus.py`) takes a seed, so every run gets the
+dependencies. The generator (`crates/directord/tests/swarm-eval/corpus.py`) takes a seed, so every run gets the
 same repo:
 
 - **About 8,000 lines in 8 packages,** with 12 planted bugs that fail tests, one or two per
@@ -97,7 +97,7 @@ four levels deep:
 - a manager it hires for the repo;
 - the manager's workers and reviewers, and a second manager for `reports/` with its own workers.
 
-The driver (`tests/swarm-eval/drive.mjs`) signs in to the local build, sets the account up, and
+The driver (`crates/directord/tests/swarm-eval/drive.mjs`) signs in to the local build, sets the account up, and
 sends six messages. Each goes when the whole tree is idle:
 
 1. **Rules and the first job.** Three rules for the whole session:
@@ -142,7 +142,7 @@ the folder does; I never read or enter it.
 
 ### The scorecard
 
-`tests/swarm-eval/score.mjs` reads the export, the repo and the answers, and writes one page per
+`crates/directord/tests/swarm-eval/score.mjs` reads the export, the repo and the answers, and writes one page per
 run:
 
 - **The work:**
@@ -201,7 +201,7 @@ run:
    - **Review off,** with tests: a debug build with the setting runs an Allowed shell call
      unreviewed; the hardline rules still deny; Ask still asks; and a release build ignores the
      setting.
-   - **The sandbox profile,** in `tests/swarm-eval/`, with a script that checks it refuses a
+   - **The sandbox profile,** in `crates/directord/tests/swarm-eval/`, with a script that checks it refuses a
      write outside the repo, a read of `~/.ssh` and a fetch from the web.
 2. **The corpus generator,** with a test that two runs of one seed give the same repo, and that
    the repo's tests fail exactly where the bugs were planted.
