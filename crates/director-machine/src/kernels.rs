@@ -12,7 +12,6 @@
 //! through its wake channel and its process tree.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -24,6 +23,7 @@ use crate::Outcome;
 use crate::calls::STOPPED_BEFORE_START;
 use crate::owned::{Begun, Handle, Owned, Refusal};
 use crate::process::{self, Tree};
+use crate::shell;
 
 pub use crate::owned::IDLE_FOR;
 
@@ -158,21 +158,22 @@ enum After {
 }
 
 impl Kernels {
-    /// Runs `code` in `owner`'s kernel, starting one in `dir` if it has none, for at most
+    /// Runs `code` in `owner`'s kernel, starting one `at` a folder if it has none, for at most
     /// `timeout`: then, or on `cancel` for `call_id`, the cell is interrupted, and if it hasn't
     /// stopped `INTERRUPT_GRACE` later, its kernel is killed. `now` is the time, for `reap`.
-    pub fn python(
+    pub fn python<'a>(
         &self,
         (owner, call_id): (&str, &str),
-        dir: &Path,
+        at: impl Into<shell::At<'a>>,
         code: &str,
         timeout: Duration,
         now: Instant,
     ) -> Outcome {
+        let at = at.into();
         self.reap(now);
         let (mut kernel, fresh) = match self.kernels.begin(owner, call_id) {
             Ok(Begun::Taken(kernel)) => (kernel, false),
-            Ok(Begun::New { fresh }) => match self.start(dir) {
+            Ok(Begun::New { fresh }) => match self.start(at) {
                 Ok(kernel) => (kernel, fresh),
                 Err(why) => {
                     self.kernels.release(call_id);
@@ -237,8 +238,8 @@ impl Kernels {
     }
 
     /// A new kernel in `dir`.
-    fn start(&self, dir: &Path) -> Result<Kernel, String> {
-        Kernel::start(&self.find_python()?, dir)
+    fn start(&self, at: shell::At<'_>) -> Result<Kernel, String> {
+        Kernel::start(&self.find_python()?, at)
     }
 
     /// Python 3.9 or later from the PATH: `python3`, `python`, then `py -3` on Windows. Found
@@ -330,14 +331,15 @@ impl Python {
 impl Kernel {
     /// Starts a kernel on `python` in `dir`, in a process tree of its own, with the shell's
     /// minimal environment.
-    fn start(python: &Python, dir: &Path) -> Result<Kernel, String> {
+    fn start(python: &Python, at: shell::At<'_>) -> Result<Kernel, String> {
         let mut bytes = [0u8; 8];
         getrandom::fill(&mut bytes).map_err(|err| format!("couldn't start Python: {err}"))?;
         let tag: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
         let mut command = python.command();
+        shell::temp_in(&mut command, at.scratch);
         command
             .args(["-c", KERNEL, &tag])
-            .current_dir(dir)
+            .current_dir(at.dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -561,6 +563,7 @@ fn shown(answer: &KernelAnswer, why: Option<&str>) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     const SECOND: Duration = Duration::from_secs(1);
 

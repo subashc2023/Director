@@ -52,6 +52,10 @@ pub struct LoadedContext {
     /// What was found but couldn't be used, each "<path>: <why>" (unreadable, not UTF-8, a skill
     /// without a name or description, ...). Shown to the user, not the model.
     pub skipped: Vec<String>,
+    /// The chat's scratch folder, when the server named one and it could be made
+    /// (`protocol::Op::LoadContext`); `None` from an older machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -96,6 +100,7 @@ pub(crate) fn load(
         skills,
         agent_types,
         skipped,
+        scratch: None,
     })
 }
 

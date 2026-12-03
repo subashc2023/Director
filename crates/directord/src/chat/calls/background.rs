@@ -77,6 +77,7 @@ impl Chat {
             arguments: call.arguments.clone(),
             ask,
             approved,
+            scratch: None,
         };
         let started = Instant::now();
         let answer = env

@@ -388,6 +388,7 @@ mod tests {
             arguments: serde_json::json!({ "path": "a.txt", "content": "x" }).to_string(),
             ask: false,
             approved: true,
+            scratch: None,
         };
         for op in [
             write,

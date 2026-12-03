@@ -106,6 +106,7 @@ impl Chat {
         }
         let op = Op::LoadContext {
             folders: folders.to_vec(),
+            scratch: None,
         };
         let answer = self
             .env

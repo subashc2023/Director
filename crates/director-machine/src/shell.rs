@@ -28,6 +28,33 @@ use crate::process::{self, Tree};
 
 /// A command's timeout when the model gives none, and the longest it may give, in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
+
+/// Where a command runs: `dir`, a folder `fs_scope` allowed, and with the chat's scratch folder
+/// (`scratch`) as its temp folder, when it has one.
+#[derive(Clone, Copy, Debug)]
+pub struct At<'a> {
+    pub dir: &'a Path,
+    pub scratch: Option<&'a Path>,
+}
+
+impl<'a> From<&'a Path> for At<'a> {
+    fn from(dir: &'a Path) -> Self {
+        At { dir, scratch: None }
+    }
+}
+
+/// `command` with `scratch` as its temp folder: `TMPDIR` (`TEMP` and `TMP` on Windows), which
+/// Python's `tempfile` and most tools use.
+pub(crate) fn temp_in(command: &mut std::process::Command, scratch: Option<&Path>) {
+    let Some(scratch) = scratch else {
+        return;
+    };
+    if cfg!(windows) {
+        command.env("TEMP", scratch).env("TMP", scratch);
+    } else {
+        command.env("TMPDIR", scratch);
+    }
+}
 pub const MAX_TIMEOUT_SECS: u64 = 600;
 /// Most shells running at once on one machine.
 const MAX_RUNNING: usize = 4;
@@ -144,7 +171,13 @@ impl Shells {
 
 /// Runs `call` in `dir`, a folder `fs_scope` allowed, as tool call `call_id`. Blocks until the
 /// command ends, times out or is stopped. A non-zero exit code is an error result.
-pub(crate) fn run(call: &ShellCall, dir: &Path, shells: &Shells, call_id: &str) -> Outcome {
+pub(crate) fn run<'a>(
+    call: &ShellCall,
+    at: impl Into<At<'a>>,
+    shells: &Shells,
+    call_id: &str,
+) -> Outcome {
+    let at = at.into();
     let stopped = Arc::new(AtomicBool::new(false));
     {
         let mut state = shells.lock();
@@ -163,7 +196,7 @@ pub(crate) fn run(call: &ShellCall, dir: &Path, shells: &Shells, call_id: &str) 
         }
         running.insert(call_id.to_owned(), Arc::clone(&stopped));
     }
-    let outcome = run_tree(call, dir, &stopped);
+    let outcome = run_tree(call, at, &stopped);
     shells.lock().running.remove(call_id);
     outcome
 }
@@ -177,8 +210,8 @@ pub(crate) enum Ended {
     Lost(io::Error),
 }
 
-fn run_tree(call: &ShellCall, dir: &Path, stopped: &AtomicBool) -> Outcome {
-    let ran = match spawn(&call.command, dir) {
+fn run_tree(call: &ShellCall, at: At<'_>, stopped: &AtomicBool) -> Outcome {
+    let ran = match spawn(&call.command, at) {
         Ok(spawned) => spawned.finish(call.timeout, stopped),
         Err(why) => return Outcome::error(why),
     };
@@ -241,14 +274,15 @@ pub(crate) struct Ran {
     pub label: &'static str,
 }
 
-/// Starts `command` in a shell in `dir`, a folder `fs_scope` allowed, with the allowed
-/// environment and no input, in a process tree that can be killed whole. Why not, for the model.
-pub(crate) fn spawn(command_line: &str, dir: &Path) -> Result<Spawned, String> {
+/// Starts `command` in a shell `at` a folder `fs_scope` allowed, with the allowed environment and
+/// no input, in a process tree that can be killed whole. Why not, for the model.
+pub(crate) fn spawn(command_line: &str, at: At<'_>) -> Result<Spawned, String> {
     let (program, label, args) = shell_for(command_line);
     let mut command = process::sandboxed(&program);
+    temp_in(&mut command, at.scratch);
     command
         .args(args)
-        .current_dir(dir)
+        .current_dir(at.dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -618,7 +652,9 @@ pub(crate) mod tests {
         let running: Vec<_> = (0..MAX_RUNNING)
             .map(|i| {
                 let (shells, dir) = (Arc::clone(&shells), dir.path().to_path_buf());
-                std::thread::spawn(move || run(&call(long, 60), &dir, &shells, &format!("c{i}")))
+                std::thread::spawn(move || {
+                    run(&call(long, 60), dir.as_path(), &shells, &format!("c{i}"))
+                })
             })
             .collect();
         let deadline = Instant::now() + Duration::from_secs(10);

@@ -12,7 +12,6 @@
 //!   serving program's exit kill them all.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -162,13 +161,14 @@ impl Jobs {
     /// once: "started", or why not as an error result. A Stop that came first (`Shells::cancel`,
     /// which `Op::Cancel` tells when no job runs for it) keeps it from starting, as it keeps a
     /// `shell` call; one that comes once its place is held reaches it here.
-    pub(crate) fn start(
+    pub(crate) fn start<'a>(
         self: &Arc<Self>,
         call: &StartCall,
-        dir: &Path,
+        at: impl Into<shell::At<'a>>,
         shells: &Shells,
         call_id: &str,
     ) -> Outcome {
+        let at = at.into();
         let stopped = Arc::new(AtomicBool::new(false));
         {
             let mut state = self.lock();
@@ -190,7 +190,7 @@ impl Jobs {
         }
         let spawned = match shells.take_early(call_id) {
             true => Err("not started: stopped by the user before it started".to_owned()),
-            false => shell::spawn(&call.command, dir),
+            false => shell::spawn(&call.command, at),
         };
         let spawned = match spawned {
             Ok(spawned) => spawned,
