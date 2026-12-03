@@ -19,7 +19,7 @@ A new agent gets your account, team, tool settings, machine, folders and model, 
 - `role`: worker or manager. Default: the type's, else worker.
 - `machine` and `folders`: where it works, as agents_overview lists them. Each folder must already exist, inside one its machine shares.
 - `new_folder`: `{"parent": ..., "name": ...}`, a new, empty folder made on its machine for it to work in, along with any `folders`. Without `folders`, it works there alone, not in yours. `parent` must be inside a folder the machine shares, and a folder that already exists is refused: give it in `folders`. It is made after every other check, so a refused hire makes none; a hire that fails once it is made says so, and the folder stays.
-- `model`, from agents_overview or models_pick, or `tier`: fast, standard or strong, the models the user chose for each. The agent's model is the call's `model`, else its `tier`, else the type's model, else yours; a tier the user hasn't set is yours.
+- `model`, from agents_overview, or `tier`: fast, standard or strong, the models the user chose for each. The agent's model is the call's `model`, else its `tier`, else the type's model, else yours; a tier the user hasn't set is yours.
 - `budget_usd`: what it and the agents it hires may spend in all, at most your own budget. Needed to hire ([[director/limits]]). A chat the user started has an allowance instead: what its tree may spend between the user's messages, which each message renews; a hire's budget is for its lifetime.
 
 ```agents_delegate
@@ -66,26 +66,9 @@ agents_overview lists the harnesses each of the user's machines offers: Codex or
 - Its CLI's own prompt is followed by its type's text, the agents and environment notes and the user's machines, read at each launch.
 - A problem agents_overview lists for a harness (not signed in, no sandbox) stops a hire on it.
 
-## Picking a model
-
-models_pick shows which of the models you may use are the best value for a kind of job, scored on LMArena's public leaderboards (huggingface.co/datasets/lmarena-ai/leaderboard-dataset, CC BY 4.0), which it reads at most once a day. Use it before you hire, or map with llm_map, for a job one of its tasks fits, and take the cheapest model near the best unless the track record says otherwise.
-
-```models_pick
-{"task": "coding"}
-```
-
-- Its tasks: agent, a hire that works with tools over many steps, scored on the arena's own agent runs; webdev, document, search, vision, vision/ocr and vision/diagram; and the text board's categories (overall, coding, math, creative_writing, instruction_following, hard_prompts, expert, multi_turn, longer_query), its eight industries and eight languages.
-- options: at most 5. The best free model comes first (the owner's Ollama, or one a machine offers), then the cheapest rated one, then each dearer one only if it scores clearly better: by 2 Elo points, or 0.002 on agent. Copy a row's model into agents_delegate's or llm_map's model as it is.
-- score: the lower bound of the arena's rating for the task, so a model few have voted on isn't flattered; gap is its distance from the best option. A model with under 300 votes in a category is scored by its board's overall, and its row says from_overall. A model rated at each thinking level has its lowest score, since a hire runs at its provider's default level.
-- Prices are per million prompt and reply tokens, and options are ranked by a blend of 3 prompt to 1 reply. On agent, a row also shows the arena's median cost and output tokens per task, which say how much the model thinks.
-- yours: your own model and the user's tiers, when they aren't options. workers_only: the Claude Code and Codex models on the user's machines, which spend no budget, but only a worker there can use (On Claude Code or Codex, above).
-- unrated counts the models the arena has no score for, and notes say what else was left out: models the user hid in the model picker, or a list that couldn't be read.
-
-The scores come from people voting between two replies, or from the arena's agent runs: they guide a choice, but don't measure work in Director, and the track record does. Hand a part of a job to a worker when models_pick shows a much cheaper model good enough for it; a hire costs a brief and a report, so not for a small part.
-
 ## Seeing what you have
 
-agents_overview shows the user's machines, each with the folders it shares while it is online, and those their team shares for models, your model and the user's pinned models with their prices and windows (models_pick lists more, by task), the tiers, your budget, and the user's track record over the last 30 days: for each type on each model, the agents hired, their reports, those that ended without a final answer, and what each spent on average. Prefer what has worked.
+agents_overview shows the user's machines, each with the folders it shares while it is online, and those their team shares for models, your model and the user's pinned models with their prices and windows, the tiers, your budget, and the user's track record over the last 30 days: for each type on each model, the agents hired, their reports, those that ended without a final answer, and what each spent on average. Prefer what has worked.
 
 It also lists every agent below you, each right after the one that hired it, with its level, type, model, machine and folders, what it is doing (working, waiting on a decision and who holds it, paused, waiting for a timer, idle), its budget and spend, when it was last active, and the first paragraph of its last report. In a chat with the Director, that is every agent of the user's, under each chat that hired any, and each project's manager the user started. Agents idle for 7 days with nothing newer below them are counted rather than listed, and so is every agent past the first 200.
 
