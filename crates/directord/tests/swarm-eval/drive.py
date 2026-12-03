@@ -30,6 +30,7 @@ import json
 import os
 import shutil
 import signal
+import stat
 import sqlite3
 import subprocess
 import sys
@@ -147,6 +148,30 @@ def wait_for_server(timeout=180):
 # ---------------------------------------------------------------------------------------------
 # Processes
 # ---------------------------------------------------------------------------------------------
+
+
+TMP = "/private/tmp"
+# What other programs keep in /tmp, which a run's leftovers never are (as machine.sb names them).
+TMP_NOT_OURS = ("claude-", "ccd-", "cc-socks", "tmux-", "com.apple", "director-swarm-eval")
+
+
+def tmp_names():
+    return sorted(os.listdir(TMP))
+
+
+def take_tmp_leftovers(before, directory):
+    """Moves what appeared in /tmp since `before` into the run's folder, so that the next run's
+    agents can't read this one's scratch files; returns their names. Sockets stay: other programs
+    make them."""
+    left = []
+    for name in tmp_names():
+        path = os.path.join(TMP, name)
+        if name in before or name.startswith(TMP_NOT_OURS) or stat.S_ISSOCK(os.lstat(path).st_mode):
+            continue
+        os.makedirs(os.path.join(directory, "tmp-left"), exist_ok=True)
+        shutil.move(path, os.path.join(directory, "tmp-left", name))
+        left.append(name)
+    return left
 
 
 def run_dir(run):
@@ -465,6 +490,7 @@ def start(args):
         "sent_at": [],
         "done_at": [],
         "started_at": time.time(),
+        "tmp_before": tmp_names(),
         "commit": git("rev-parse", "HEAD", cwd=ROOT).strip(),
     }
     state["server_pid"] = start_server(DATA, os.path.join(directory, "server.log"))
@@ -556,9 +582,12 @@ def finish(args):
         json.dump(results, f, indent=2)
     state["finished_at"] = time.time()
     state["spent"] = spent_usd()
-    save_state(args.run, state)
     stop_pid(state.get("machine_pid"))
     stop_pid(state.get("server_pid"))
+    state["tmp_left"] = take_tmp_leftovers(state.get("tmp_before", []), directory)
+    if state["tmp_left"]:
+        say(f"moved what the run left in /tmp to {directory}/tmp-left: {', '.join(state['tmp_left'])}")
+    save_state(args.run, state)
     say(f"finished {args.run}: spent ${state['spent']:.2f}; next: score.py {args.run}")
 
 
