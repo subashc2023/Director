@@ -190,7 +190,7 @@ impl Jobs {
         }
         let spawned = match shells.take_early(call_id) {
             true => Err("not started: stopped by the user before it started".to_owned()),
-            false => shell::spawn(&call.command, at),
+            false => shell::spawn(&call.command, at, call_id),
         };
         let spawned = match spawned {
             Ok(spawned) => spawned,

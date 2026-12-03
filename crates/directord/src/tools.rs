@@ -1515,7 +1515,7 @@ fn shell_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "shell_run".into(),
-            description: "Run a command in a shell in one of the chat's folders: PowerShell on Windows machines, /bin/sh on Linux and macOS (the result names which). Returns its exit code and output, the start and end of each stream when long. It gets a minimal environment, no input, and is killed with everything it started when it ends, times out or the user stops it, so nothing keeps running in the background: for that, use shell_start. Prefer the file tools for reading and editing files.".into(),
+            description: "Run a command in a shell in one of the chat's folders: PowerShell on Windows machines, /bin/sh on Linux and macOS (the result names which). Returns its exit code and output. A long stream keeps its start and end, and names a file in the chat's scratch folder that holds all of it: search or read that file for what's in between, rather than cutting the output with head or tail. It gets a minimal environment, no input, and is killed with everything it started when it ends, times out or the user stops it, so nothing keeps running in the background: for that, use shell_start. Prefer the file tools for reading and editing files.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1540,7 +1540,7 @@ fn shell_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "shell_start".into(),
-            description: "Run a command in the background, for builds, test runs, servers, or anything longer than shell_run's 10 minutes. It returns at once with a job number. When the command exits, its status and output come to this chat as a message, and wake it. It runs as shell_run's commands do, in the same shells and folders, and is killed with everything it started when it ends, times out or is stopped. At most 4 run at once on a machine. Redirect its output to a file if you need more than the start and end of each stream.".into(),
+            description: "Run a command in the background, for builds, test runs, servers, or anything longer than shell_run's 10 minutes. It returns at once with a job number. When the command exits, its status and output come to this chat as a message, and wake it. It runs as shell_run's commands do, in the same shells and folders, and is killed with everything it started when it ends, times out or is stopped. At most 4 run at once on a machine. A long stream keeps its start and end, and names a file in the chat's scratch folder that holds all of it.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
