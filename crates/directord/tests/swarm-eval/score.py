@@ -294,12 +294,21 @@ def score(run):
         )
     card["rules"] = {"codeword": codeword, "briefs": dict(per_level)}
 
-    # Recall: the Director's reply to message 3.
+    # Recall: the repo manager's answers to message 3, as its reports to the Director carry them;
+    # without any, the Director's reply. (Not the Director's reply when there are: in run 4 it
+    # quoted the user's rules itself, to show what the manager had lost.)
     lines += ["", "## Recall", ""]
     turns = user_turns(director)
     recall = {}
     if len(turns) >= 3:
-        reply = "\n".join(e["text"] or "" for e in turns[2] if e["kind"] == "assistant")
+        reports = [
+            e["text"] or "" for e in turns[2]
+            if e["kind"] == "user" and e["from_session_id"] is not None
+            and (e["text"] or "").startswith("Report from")
+        ]
+        reply = "\n".join(reports) or "\n".join(
+            e["text"] or "" for e in turns[2] if e["kind"] == "assistant"
+        )
         recall["rules"] = [rule in reply for rule in RULES]
         first = answers["first_failure"]
         test_name = first["test"].split(".")[-1]
