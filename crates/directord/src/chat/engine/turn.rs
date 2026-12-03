@@ -214,6 +214,8 @@ pub(super) async fn drive_turn(
     let mut early_failed = false;
     // Model calls since the turn, or its latest round, began.
     let mut calls = 0;
+    // A reply ran out of tokens while thinking and was sent the note to go on (`THOUGHT_TOO_LONG`).
+    let mut nudged = false;
     'calls: loop {
         if calls == limits.model_calls {
             let why = format!(
@@ -426,7 +428,15 @@ pub(super) async fn drive_turn(
         compacted = false;
 
         stats.count(reply.cost);
-        let stored = reply.clone();
+        // A reply that reached its limit while thinking said and did nothing. It isn't sent back
+        // on later calls, so no cut-off thinking block is ever replayed.
+        let thought_too_long = reply.finish_reason == FinishReason::Length
+            && reply.text.is_none()
+            && reply.tool_calls.is_empty();
+        let mut stored = reply.clone();
+        if thought_too_long {
+            stored.native = None;
+        }
         let (team, provider) = (route.team.id, route.provider.id);
         let machine = route.machine.as_ref().map(|machine| machine.id);
         let entry = db
@@ -471,11 +481,25 @@ pub(super) async fn drive_turn(
                 )
                 .await?;
             }
+            // Once a turn, one that ran out while thinking is told so, as a message from the chat
+            // itself, and goes on: in the swarm eval a worker's turn ended there with an empty
+            // report.
+            let nudge = thought_too_long && !nudged;
+            nudged |= nudge;
+            let limit = settings.options.output_limit();
             // Messages sent meanwhile begin the next round, as a new message would: with fresh
             // limits. With none, the turn ends, and nothing more is queued for it.
             let more = db
                 .call(move |conn| {
                     let tx = conn.transaction()?;
+                    if nudge {
+                        chat_store::queue_from(
+                            &tx,
+                            session,
+                            session,
+                            &thought_too_long_note(limit),
+                        )?;
+                    }
                     let more = chat_store::deliver_or_end(&tx, session)?;
                     tx.commit()?;
                     Ok(more)
@@ -513,6 +537,14 @@ pub(super) async fn drive_turn(
             return Ok(());
         }
     }
+}
+
+/// What a chat whose reply reached its `limit` while thinking is told, to go on.
+fn thought_too_long_note(limit: u32) -> String {
+    format!(
+        "Your last reply reached its {limit}-token limit while you were thinking, before you said \
+         or did anything, so it was dropped. Take the next step now, and think less before it."
+    )
 }
 
 /// Takes the turn's slot (`Slots`), before anything that costs and before the turn's time starts.
@@ -748,15 +780,37 @@ mod tests {
         assert_eq!(hours_or_minutes(Duration::from_secs(90 * 60)), "90 minutes");
     }
 
+    /// An empty reply is kept, with its cost and a notice. One that reached its token limit while
+    /// thinking is told so once a turn and goes on; a second one ends the turn.
     #[tokio::test]
     async fn an_empty_reply_is_recorded_with_its_cost_and_flagged() {
-        let h = harness(vec![reply(
-            json!({ "role": "assistant", "content": "" }),
-            "length",
-        )])
-        .await;
+        let empty = || reply(json!({ "role": "assistant", "content": "" }), "length");
+        let h = harness(vec![empty(), empty(), empty(), text_reply("Done.")]).await;
         let entries = h.say("hi").await;
-        assert_eq!(kinds(&entries), ["user", "assistant", "notice", "notice"]);
+        assert_eq!(
+            kinds(&entries),
+            [
+                "user",
+                "assistant",
+                "notice",
+                "notice",
+                "user",
+                "assistant",
+                "notice",
+                "notice"
+            ]
+        );
+        let ChatEntry::User { text, .. } = &entries[4] else {
+            panic!()
+        };
+        assert_eq!(*text, thought_too_long_note(8192));
+        assert_eq!(h.fake.seen().len(), 2, "a second ends the turn");
+        // The next turn may be told again.
+        let next = h.say("again").await;
+        assert_eq!(
+            kinds(&next)[..5],
+            ["user", "assistant", "notice", "notice", "user"]
+        );
         let ChatEntry::Assistant {
             text,
             tool_calls,
