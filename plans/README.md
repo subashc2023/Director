@@ -74,6 +74,7 @@ deploy is a tag and a GitHub release (docs/hosting.md), not a commit to the plan
 | [settings-overhaul](settings-overhaul.md) | done | architecture/web-app.md (Settings) |
 | [shared-machine-models](shared-machine-models.md) | done; deployed in the super-agent build (its own Status line, not edited, says not deployed) | architecture/machines.md (shared models); docs/machines.md |
 | [sign-in-anywhere](sign-in-anywhere.md) | done; deployed as director-0.1.0-fd67d371c3 | README (Passkeys); architecture/security.md (signing in anywhere); hosting (Mail); machines (The lock) |
+| [simpler-harness](simpler-harness.md) | active: approved 2026-12-02 | To come: architecture/context.md (compaction); architecture/tools.md (toolsets); architecture/agents.md (types, slots); the manual's roles-and-hiring.md |
 | [stop-cancels-the-call](stop-cancels-the-call.md) | done | architecture/turns.md (Stop) |
 | [storage-limits](storage-limits.md) | done; deployed as director-0.1.0-c413242976 | architecture/accounts.md (storage limits); architecture/database.md (triggers); hosting (Sizing the disk) |
 | [streaming-and-parity](streaming-and-parity.md) | done | architecture/providers.md (streaming) |
