@@ -1797,7 +1797,7 @@ mod tests {
             missing.2
                 && missing
                     .1
-                    .starts_with("there is no entry #999 in this conversation"),
+                    .starts_with("there is no entry #999 or later in this conversation"),
             "{missing:?}"
         );
         // The summary the model was sent says the tools are there, and which entries it replaced:

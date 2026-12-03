@@ -1134,7 +1134,7 @@ fn history_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "history_read".into(),
-            description: "Read this conversation's own messages, replies, tool calls and results in full, oldest first, from an entry id that history_search or a summary gave; or, with agent, that agent's. Each entry is cut at 20,000 characters, 40,000 in all, and the result says which id to read from next.".into(),
+            description: "Read this conversation's own messages, replies, tool calls and results in full, oldest first, from an entry id that history_search or a summary gave (or the first entry after it); or, with agent, that agent's. Each entry is cut at 20,000 characters, 40,000 in all, and the result says which id to read from next.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -2313,7 +2313,7 @@ pub async fn history_read(
             format!("agent #{agent}'s conversation")
         });
         return Ok(Outcome::error(format!(
-            "there is no entry #{from} in {whose}; history_search lists the ids"
+            "there is no entry #{from} or later in {whose}; history_search lists the ids"
         )));
     };
     let mut shown = Vec::new();
