@@ -129,8 +129,8 @@ older ones or Claude Code's).
   1. the hirer's folders' `.agents/agents/*.md` and `.claude/agents/*.md` (sent whole by
      `Op::LoadContext`, at most 50 of 128 KB; parsed by the daemon);
   2. its team wiki's `agents/*` pages (the first 50 by path; source `wiki:<path>`);
-  3. the built-in ones (`agent_types/*.md`: worker, manager, reviewer, committer, pr-writer,
-     ci-fixer).
+  3. the built-in ones (`agent_types/*.md`: worker and manager). The manual's agent-types page
+     holds reviewer, committer, pr-writer and ci-fixer to install as team pages.
 - **Listed** in the hirer's system prompt; `agents_delegate`'s `type` names one. With none, a hire
   is a plain worker or manager. A file or page that isn't a type shows in the context's problems.
 - **Adding one.** An agent adds a kind of subagent for its folder by writing a file, or for its

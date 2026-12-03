@@ -23,7 +23,7 @@ A new agent gets your account, team, tool settings, machine, folders and model, 
 - `budget_usd`: what it and the agents it hires may spend in all, at most your own budget. Needed to hire ([[director/limits]]). A chat the user started has an allowance instead: what its tree may spend between the user's messages, which each message renews; a hire's budget is for its lifetime.
 
 ```agents_delegate
-{"brief": "Review the change on branch fix-login against main in C:\\src\\app. Report each bug with the file, line and the input that makes it fail.", "title": "Review fix-login", "type": "reviewer", "tier": "strong", "budget_usd": 0.5}
+{"brief": "Review the change on branch fix-login against main in C:\\src\\app. Report each bug with the file, line and the input that makes it fail.", "title": "Review fix-login", "tier": "strong", "budget_usd": 0.5}
 ```
 
 A throwaway job gets a folder of its own, not one that holds the user's work:

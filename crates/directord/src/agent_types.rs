@@ -24,13 +24,11 @@ pub const MAX_NAME_CHARS: usize = 64;
 /// Longest body, in characters, as long as an instruction file.
 pub const MAX_PROMPT_CHARS: usize = 32_000;
 
-const BUILT_INS: [&str; 6] = [
+/// Only the plain roles: fixed steps (a reviewer, a committer) are types in the manual to install
+/// (`docs/manual/agent-types.md`), since a strong model does them in its own context.
+const BUILT_INS: [&str; 2] = [
     include_str!("agent_types/worker.md"),
     include_str!("agent_types/manager.md"),
-    include_str!("agent_types/reviewer.md"),
-    include_str!("agent_types/committer.md"),
-    include_str!("agent_types/pr-writer.md"),
-    include_str!("agent_types/ci-fixer.md"),
 ];
 
 /// Claude Code's tools that Director has, and its names for them.
@@ -283,6 +281,27 @@ pub fn built_in_file(name: &str) -> Option<&'static str> {
         .find(|text| parse(text, BUILT_IN).is_ok_and(|(kind, _)| kind.name == name))
 }
 
+/// Type `name`'s file as the manual gives it to install (`docs/manual/agent-types.md`, Types to
+/// install): what a team that installed it holds as the page agents/<name>.
+#[cfg(test)]
+pub fn manual_file(name: &str) -> &'static str {
+    include_str!("../../../docs/manual/agent-types.md")
+        .split("```agent-type\n")
+        .skip(1)
+        .filter_map(|block| block.split("\n```").next())
+        .find(|text| text.contains(&format!("\nname: {name}\n")))
+        .unwrap_or_else(|| panic!("the manual has no type named {name}"))
+}
+
+/// Type `name` from the manual, as a team that installed it has it (`manual_file`).
+#[cfg(test)]
+pub fn from_manual(name: &str) -> AgentType {
+    let source = format!("wiki:agents/{name}");
+    parse(manual_file(name), &source)
+        .expect("the manual's types parse")
+        .0
+}
+
 /// What an agent of `role` hired with no type is told of its job: the built-in type's body.
 pub fn untyped_prompt(role: Role) -> String {
     let name = match role {
@@ -354,24 +373,9 @@ mod tests {
     fn the_built_in_types_parse_with_unique_names() {
         let kinds = built_ins();
         let names: Vec<&str> = kinds.iter().map(|kind| kind.name.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "worker",
-                "manager",
-                "reviewer",
-                "committer",
-                "pr-writer",
-                "ci-fixer"
-            ]
-        );
+        assert_eq!(names, ["worker", "manager"]);
         assert!(kinds.iter().all(|kind| kind.source == BUILT_IN));
         assert_eq!(kinds[1].role, Role::Manager);
-        assert_eq!(kinds[3].model, TypeModel::Tier(Tier::Fast));
-        assert_eq!(
-            kinds[3].tools.as_deref(),
-            Some(&["files_read", "files_search", "shell_run"].map(String::from)[..])
-        );
         assert!(untyped_prompt(Role::Worker).starts_with("You are a worker"));
         assert!(untyped_prompt(Role::Manager).starts_with("You are a manager"));
     }
@@ -387,6 +391,20 @@ mod tests {
                 "a built-in type has CR in it: delete crates/directord/src/agent_types/*.md and \
                  check them out again (git checkout -- crates/directord/src/agent_types)"
             );
+        }
+    }
+
+    /// The manual's types to install read as the files they were when built in.
+    #[test]
+    fn the_manuals_types_to_install_parse() {
+        let committer = from_manual("committer");
+        assert_eq!(committer.model, TypeModel::Tier(Tier::Fast));
+        assert_eq!(
+            committer.tools.as_deref(),
+            Some(&["files_read", "files_search", "shell_run"].map(String::from)[..])
+        );
+        for name in ["reviewer", "pr-writer", "ci-fixer"] {
+            assert_eq!(from_manual(name).name, name);
         }
     }
 
@@ -507,11 +525,11 @@ mod tests {
             &[
                 file(
                     "/w/.agents/agents/c.md",
-                    "---\nname: committer\ndescription: Ours.\n---\nMine.",
+                    "---\nname: worker\ndescription: Ours.\n---\nMine.",
                 ),
                 file(
                     "/w/.claude/agents/c.md",
-                    "---\nname: committer\ndescription: Again.\n---\nX.",
+                    "---\nname: worker\ndescription: Again.\n---\nX.",
                 ),
                 file("/w/.claude/agents/bad.md", "---\nname: bad\n---\nX."),
             ],
@@ -523,20 +541,13 @@ mod tests {
             .collect();
         assert_eq!(
             listed,
-            [
-                ("committer", "/w/.agents/agents/c.md"),
-                ("worker", BUILT_IN),
-                ("manager", BUILT_IN),
-                ("reviewer", BUILT_IN),
-                ("pr-writer", BUILT_IN),
-                ("ci-fixer", BUILT_IN),
-            ]
+            [("worker", "/w/.agents/agents/c.md"), ("manager", BUILT_IN)]
         );
         assert_eq!(kinds[0].prompt, "Mine.");
         assert_eq!(
             problems,
             [
-                "/w/.claude/agents/c.md: a type named committer is already listed",
+                "/w/.claude/agents/c.md: a type named worker is already listed",
                 "/w/.claude/agents/bad.md: the frontmatter has no description",
             ]
         );
@@ -559,7 +570,7 @@ mod tests {
             &[folder],
             &[
                 page("committer", "description: The team's."),
-                page("reviewer", "description: The team's."),
+                page("manager", "description: The team's.\nrole: manager"),
                 page("tester", "description: Tests.\ntools: files_read, WebFetch"),
                 page("bad", ""),
             ],
@@ -572,15 +583,12 @@ mod tests {
             listed,
             [
                 ("committer", "/w/.agents/agents/c.md"),
-                ("reviewer", "wiki:agents/reviewer"),
+                ("manager", "wiki:agents/manager"),
                 ("tester", "wiki:agents/tester"),
                 ("worker", BUILT_IN),
-                ("manager", BUILT_IN),
-                ("pr-writer", BUILT_IN),
-                ("ci-fixer", BUILT_IN),
             ]
         );
-        assert_eq!(kinds[1].prompt, "The team's reviewer.");
+        assert_eq!(kinds[1].prompt, "The team's manager.");
         assert_eq!(
             problems,
             [

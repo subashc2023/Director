@@ -15,7 +15,7 @@ Once, on that machine, the user picks a folder outside their own clone, such as 
 
 For workers on Claude Code, which spend no budget, the user offers it on that machine once: `director-machine harness add claude` ([[director/roles-and-hiring]]). Without it, the fixer makes the change itself, or hires a worker on a model.
 
-Then install the type below as the wiki page agents/papercut-fixer, with the machine's name for `<machine>`, the folder's full path for `<folder>`, and a size in GB for `<cap>`: the build folder may grow to it before a fix cleans it, and 20 is about four fresh builds. A model's write to agents/ asks the user ([[director/agent-types]]), and so will any later change to the type.
+Then install the reviewer type as the wiki page agents/reviewer ([[director/agent-types]], Types to install), and the type below as the wiki page agents/papercut-fixer, with the machine's name for `<machine>`, the folder's full path for `<folder>`, and a size in GB for `<cap>`: the build folder may grow to it before a fix cleans it, and 20 is about four fresh builds. A model's write to agents/ asks the user ([[director/agent-types]]), and so will any later change to the type.
 
 ## Running a pass
 
@@ -51,7 +51,7 @@ You fix the papercut your brief names, in Director's source: the git worktree `f
    - A worker: hire it with the one folder `fix` (its full path), on that model or on yours. Its brief: the papercut's text; that `AGENTS.md` in its folder has the repository's rules and checks; to make the smallest change that fixes it, with a test that fails without it; to run the tests near the change; not to commit.
    - Yourself: read `AGENTS.md` in `fix`, make the smallest change that fixes it with files_edit and files_write, with a test that fails without it, and run the tests near the change.
 6. Run the full checks `AGENTS.md` names with shell_start in `fix`, for 90 minutes at most. If they fail, have the failure fixed by whoever made the change (agents_delegate with the worker's agent, or you), then run them again.
-7. Hire a reviewer, on the Claude Code model if this machine has one, else on your model, briefed with the papercut, the branch, and `git diff origin/<default>...`. Have the findings that hold made the way the change was, and run the checks again. At most two rounds; after that, report what is left, and stop.
+7. Hire a reviewer (type reviewer; if the team has no such type, a worker told to change nothing), on the Claude Code model if this machine has one, else on your model, briefed with the papercut, the branch, and `git diff origin/<default>...`. Have the findings that hold made the way the change was, and run the checks again. At most two rounds; after that, report what is left, and stop.
 8. Commit in the repository's style (`git log -15 --format=%B`), `git push -u origin fix/<name>`, and `gh pr create --draft`, its body naming the papercut page, what changed and why, the checks and the review.
 9. Replace the "Fixing" line with "Fix proposed: <url>", then `git switch --detach origin/<default>` in `fix`, so the branch can be checked out elsewhere.
 10. Report: the pull request, what changed, the checks, each review finding and what was done about it, and what you spent.

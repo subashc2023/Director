@@ -1348,7 +1348,7 @@ mod tests {
     /// cache; only the chat's part says who hired each. One in another folder shares two.
     #[test]
     fn the_parts_go_from_most_to_least_shared_and_hires_of_a_type_in_a_folder_share_three() {
-        let committer = agent_types::built_ins().swap_remove(3);
+        let committer = agent_types::from_manual("committer");
         let hire = |hirer: i64, folder: &str| {
             let mut chat = context(&[folder], true);
             chat.snapshot.role = Some(Role::Worker);
@@ -1619,7 +1619,7 @@ mod tests {
             )),
             "{prompt}"
         );
-        let committer = agent_types::built_ins().swap_remove(3);
+        let committer = agent_types::from_manual("committer");
         worker.snapshot.role = Some(Role::Worker);
         worker.snapshot.hired_as = Some(committer.hired_as());
         let prompt = system_text(&worker);

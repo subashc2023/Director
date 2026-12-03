@@ -1235,8 +1235,8 @@ mod tests {
     use crate::chat::api::messages::Decision;
     use crate::chat::test_support::{
         Harness, SEARCH, SESSION, agent_budget, app, asks_go_to_the_user, brief_by_hand, call,
-        calls_reply, delta, gated, give_folder, harness, hire, kinds, make_foreman, notice_text,
-        patch_tools, paused_of, prices_of, read_prices_from_the_fake,
+        calls_reply, delta, gated, give_folder, harness, hire, install_types, kinds, make_foreman,
+        notice_text, patch_tools, paused_of, prices_of, read_prices_from_the_fake,
         read_prices_from_the_fake_limited, results, retrying_after, set_director_tools, team_of,
         text_reply, until, usd, vendor_model_prices,
     };
@@ -2288,6 +2288,7 @@ mod tests {
         let mut h = harness(script).await;
         read_prices_from_the_fake(&mut h);
         make_foreman(&h, SESSION, 100_000_000).await;
+        install_types(&h, &["committer", "reviewer"]).await;
         let user = h.user;
         h.db.call(move |conn| {
             let tiers = r#"{"fast":{"provider":"openrouter","model":"vendor/fast"}}"#;
@@ -2366,7 +2367,7 @@ mod tests {
 
         let prompt = h.db.call(move |conn| chat_store::frozen(conn, committer));
         let prompt = prompt.await.unwrap().unwrap().system;
-        let kind = agent_types::built_ins().swap_remove(3);
+        let kind = agent_types::from_manual("committer");
         assert!(
             prompt.contains(&format!(
                 "{}\n\nYou were hired as a committer for one job: the brief.",
@@ -2534,6 +2535,7 @@ mod tests {
         let mut h = harness(script).await;
         read_prices_from_the_fake(&mut h);
         let ws = give_folder(&h).await;
+        install_types(&h, &["reviewer"]).await;
         std::fs::write(std::path::Path::new(&ws).join("AGENTS.md"), "Use tabs.").unwrap();
         let user = h.user;
         h.db.call(move |conn| {
@@ -2616,6 +2618,7 @@ mod tests {
         .await;
         read_prices_from_the_fake_limited(&mut h, limits);
         make_foreman(&h, SESSION, 100_000_000).await;
+        install_types(&h, &["committer"]).await;
         let ws = std::path::PathBuf::from(give_folder(&h).await);
         let git = |args: &[&str]| {
             let out = std::process::Command::new("git")

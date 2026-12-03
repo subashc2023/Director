@@ -614,6 +614,24 @@ pub(super) fn app_as(h: &Harness, user: UserId) -> Router {
         .with_state(Arc::clone(&h.chat))
 }
 
+/// Installs the manual's types `names` in the user's personal team as its pages agents/<name>
+/// (`agent_types::manual_file`), as a team that wants them does.
+pub(super) async fn install_types(h: &Harness, names: &'static [&'static str]) {
+    let (team, user) = (team_of(&h.db, h.user).id, h.user);
+    h.db.call(move |conn| {
+        for name in names {
+            let path = format!("{}{name}", crate::wiki::TYPES);
+            let file = crate::agent_types::manual_file(name);
+            let by = crate::wiki::Author::Person(user);
+            let limits = crate::storage::Limits::DEFAULT;
+            crate::wiki::write(conn, limits, team, &path, Some(file), by, None)?.expect("written");
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
 /// `user`'s personal team, as `http::authenticate` finds it.
 pub(super) fn team_of(db: &Db, user: UserId) -> Team {
     db.call_now(|conn| teams::personal(conn, user))
