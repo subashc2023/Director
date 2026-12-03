@@ -1630,7 +1630,9 @@ pub fn newest_call_tokens(conn: &Connection, session: i64) -> rusqlite::Result<O
 }
 
 /// The branch's newest call after entry `since` that reported its tokens: its id, and its prompt
-/// and reply tokens together.
+/// and reply tokens together. Not an empty reply, which no request sends: a failed summary's is
+/// stored as one, and its prompt was the summarizer's (82K tokens of transcript in the swarm
+/// eval's run 10, for a chat of 120K).
 fn reported_since(
     conn: &Connection,
     session: i64,
@@ -1641,6 +1643,7 @@ fn reported_since(
             "{PATH} SELECT id, prompt_tokens + completion_tokens FROM chat_entries
              WHERE id IN path AND kind = 'assistant' AND id > ?2
                AND prompt_tokens IS NOT NULL AND completion_tokens IS NOT NULL
+               AND NOT (text IS NULL AND tool_calls = '[]')
              ORDER BY id DESC LIMIT 1"
         ),
         params![session, since],
@@ -4010,6 +4013,37 @@ mod tests {
             [session],
             |row| row.get(0),
         )
+    }
+
+    #[tokio::test]
+    async fn a_failed_summarys_tokens_are_not_the_chats() {
+        let db = open().await;
+        db.call(|conn| {
+            insert_user(conn, S, "q", None)?;
+            let answer = Completion {
+                prompt_tokens: Some(120_000),
+                completion_tokens: Some(100),
+                ..reply(Some("a"), vec![])
+            };
+            insert_assistant(conn, S, None, "openrouter", None, &answer)?;
+            let before = context_estimate(conn, S, 0)?;
+            assert!((120_100..121_000).contains(&before), "{before}");
+            // The fast tier's summary call, cut before it wrote: its prompt was the transcript.
+            let failed = Completion {
+                text: None,
+                native: None,
+                prompt_tokens: Some(82_000),
+                completion_tokens: Some(8_192),
+                ..reply(None, vec![])
+            };
+            insert_assistant(conn, S, None, "openrouter", None, &failed)?;
+            // The chat's own call stands, and the empty reply adds its two characters.
+            let after = context_estimate(conn, S, 0)?;
+            assert!((before..before + 10).contains(&after), "{after}");
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

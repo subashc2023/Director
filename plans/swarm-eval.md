@@ -636,7 +636,7 @@ limit of 8,192 tokens.
   fewer or its window is small.
 - **`history_read` refused `"#8"` (harness, fixed 1d29b85).** The summary's note writes ids as
   #8, and the model passed them on as text. The history tools now take `"#8"` and `"8"` as well.
-- **A failed summary's tokens in the context estimate (harness, minor, open).** The failed call
+- **A failed summary's tokens in the context estimate (harness, minor, fixed).** The failed call
   is stored as an empty reply carrying the summarizer's prompt, 82K tokens of transcript. Until
   the chat's next call, the estimate took that as the chat's own size, about 30K low.
 - **No second try within a turn (design, open).** After one failed compaction, a turn doesn't

@@ -2433,9 +2433,9 @@ pub mod tests {
     ) -> rusqlite::Result<()> {
         conn.execute(
             "INSERT INTO chat_entries
-                 (session_id, kind, model, tool_calls, cost_nanos, prompt_tokens, completion_tokens,
-                  provider, parent_id)
-             VALUES (?1, 'assistant', 'm', '[]', ?2, ?3, ?4, 'openrouter',
+                 (session_id, kind, text, model, tool_calls, cost_nanos, prompt_tokens,
+                  completion_tokens, provider, parent_id)
+             VALUES (?1, 'assistant', 'ok', 'm', '[]', ?2, ?3, ?4, 'openrouter',
                      (SELECT head_id FROM chat_sessions WHERE id = ?1))",
             params![session, cost, tokens.map(|t| t.0), tokens.map(|t| t.1)],
         )?;
