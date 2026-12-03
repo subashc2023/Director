@@ -43,7 +43,8 @@ A chat's Python kernel and terminal run on its machine, which keeps them per cha
 
 - `kernels.rs` with `kernel.py`; `terminal.rs` over `pty.rs` (ConPTY or openpty), its screen read
   by `vt100`; both in the `owned.rs` table.
-- At most 4 of each on a machine. Each ends after a day unused; with its chat (`Op::EndSessions`
+- At most 4 of each on a machine. A fifth chat's kernel ends the one idle longest (`Owned::evicting`);
+  a fifth terminal is refused, since an idle one may run a server. Each ends after a day unused; with its chat (`Op::EndSessions`
   on archive and delete, a name kept from before `sessions.rs` became `kernels.rs`); on a lock;
   when its shell is turned off; and with the program.
 - Stop interrupts a cell; for a send it ends only the wait.

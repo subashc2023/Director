@@ -1,6 +1,7 @@
 //! A chat's long-lived processes on this machine (`plans/robust-tools.md`): its Python kernel,
 //! for `python_run`. One per chat, named by its owner (the server's `chat-<id>`), at most
-//! `MAX_KERNELS` here. Each is ended when idle for `IDLE_FOR` (`reap`), when the machine locks or
+//! `MAX_KERNELS` here: a new chat's ends the one idle longest. Each is ended when idle for
+//! `IDLE_FOR` (`reap`), when the machine locks or
 //! its shell is turned off (`end_all`), when the server ends the chat's (`Op::EndSessions`), or
 //! when the program exits: dropping a kernel kills its process tree, and a kernel whose input
 //! closes exits by itself.
@@ -66,7 +67,7 @@ pub struct Kernels {
 impl Default for Kernels {
     fn default() -> Self {
         Self {
-            kernels: Owned::new(MAX_KERNELS),
+            kernels: Owned::evicting(MAX_KERNELS),
             python: Mutex::new(None),
         }
     }
@@ -180,8 +181,8 @@ impl Kernels {
             },
             Err(Refusal::Full) => {
                 return Outcome::error(format!(
-                    "not run: {MAX_KERNELS} Python sessions run on this machine already; they \
-                     end when their chats are archived, or after a day unused"
+                    "not run: {MAX_KERNELS} Python cells are running on this machine already; \
+                     run it again when one is done"
                 ));
             }
             Err(_) => return Outcome::error(STOPPED_BEFORE_START),
@@ -785,20 +786,24 @@ mod tests {
         assert_eq!(next, Outcome::ok(format!("{FRESH}\nFalse")));
     }
 
+    /// In the swarm eval, finished hires' kernels sat idle and refused a reviewer's.
     #[test]
-    fn at_most_4_kernels_run_and_ending_one_makes_room() {
+    fn at_most_4_kernels_run_and_a_fifth_chat_ends_the_one_idle_longest() {
         let (kernels, dir) = (Kernels::default(), dir());
         for chat in 1..=MAX_KERNELS {
             run(&kernels, &format!("chat-{chat}"), dir.path(), "x = 1");
         }
-        let refused = run(&kernels, "chat-5", dir.path(), "x = 1");
-        assert!(refused.is_error && refused.output.contains("4 Python sessions run"));
-        kernels.end("chat-1");
         assert_eq!(
             run(&kernels, "chat-5", dir.path(), "1"),
             Outcome::ok("1".into())
         );
         assert_eq!(kernels.owners(), ["chat-2", "chat-3", "chat-4", "chat-5"]);
+        assert_eq!(
+            run(&kernels, "chat-1", dir.path(), "'x' in globals()"),
+            Outcome::ok(format!("{FRESH}\nFalse")),
+            "ended with its variables"
+        );
+        assert_eq!(kernels.owners(), ["chat-1", "chat-3", "chat-4", "chat-5"]);
         kernels.end_all();
         assert!(kernels.owners().is_empty());
         assert_eq!(
