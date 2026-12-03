@@ -1545,7 +1545,7 @@ fn agents_specs() -> Vec<ToolSpec> {
                     "folders": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Folders on that machine for it to work in. Each must exist, inside one the machine shares (agents_overview). Default: yours, when it is on your machine and without new_folder."
+                        "description": "Folders on that machine for it to work in. Each must exist, inside one the machine shares (agents_overview). Its file tools reach nothing outside them, and a later brief keeps them: give every folder its job needs, its tests' too. Default: yours, when it is on your machine and without new_folder."
                     },
                     "new_folder": {
                         "type": "object",
