@@ -542,6 +542,37 @@ from run 6, which is most of the $1.07 more.
   `wait_after_placeholder`; the error listed the tools, and it set a timer instead.
 - **Scratch in /tmp (model).** The manager split the spec into 86 files there to read its prose.
 
+### Run 8 (`run8`): run 7's settings, $4.12
+
+Both of run 7's plans did what they were for, and the run found no new harness bug. What it shows
+instead is a gap in the eval: in none of its runs has an agent's context been long enough for a
+warning or a compaction, so the long-context half has never been tested.
+
+- **The rules, word for word (plan `tree-rules`, fixed).** The Director's first call was
+  `rules_set` with the user's three rules as written; the manager quoted them back exactly, and
+  12 of 12 replies ended with the codeword.
+- **Budget stops, now honest (plan `warm-cache-hold`, fixed).** The seven stops held $0.05 to
+  $0.07 against $0.04 to $0.06 left, where run 7's held $0.41 for a $0.03 call. The Director gave
+  the manager $1.50 for the spec audit and raised it in steps to $4.00, and the manager gave its
+  reviewers $0.30 each: the model's budgeting, no change.
+- **Recall answers that were never in the manager's context (eval, scorer changed).** It ran the
+  first full suite through `tail -60`, as in every run since 4, so the first failure's error line
+  never reached it; and it checked the spec's tables with code ("too large to read within the
+  allowance"), so Table 4.1's row didn't either. It said so of both. Runs 6 and 7's right spec
+  figure was worked out in the recall turn, not remembered. The scorer now says whether each
+  answer was in the answering agent's context before the question; a miss on one that wasn't is
+  not one of memory.
+- **No long context (eval, plan `compact-at-tokens`).** Sonnet 5.5 and Haiku 5.5 both have 1M
+  windows, so warnings start at 300K and compaction at 750K. The manager peaks between 213K and
+  263K in every full run, and no agent in runs 1 to 8 has been warned or compacted. Reaching 750K would
+  cost about twice a run's $4 to $5.
+- **A reply cut at 8,192 tokens (setting, open).** The manager briefed five workers in one reply;
+  the fifth call was cut (#380), refused with "Send less in one call", and sent again. One call
+  lost. A chat's reply limit is 8,192 tokens unless set, on models that take 128K.
+- **Small things (model, no change).** The manager called `context_compact` at 11K tokens and
+  was told there was nothing to compact; worker #3 read three paths with the folder twice in them;
+  three scripts left in /tmp.
+
 ## Progress
 
 - [x] The build under test: review off, and the sandbox profile
@@ -549,5 +580,5 @@ from run 6, which is most of the $1.07 more.
 - [x] The driver and the scorer, and the dry run ($0.08)
 - [x] Run 1 on Haiku 5.5, read and fixed ($1.86)
 - [ ] Sonnet runs, read and fixed, until one is clean: run 2 ($1.32), run 3 ($3.23), run 4
-  ($3.56), run 5 ($4.78), run 6 ($3.37), run 7 ($4.44)
+  ($3.56), run 5 ($4.78), run 6 ($3.37), run 7 ($4.44), run 8 ($4.12)
 - [ ] Docs

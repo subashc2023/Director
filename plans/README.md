@@ -30,6 +30,7 @@ deploy is a tag and a GitHub release (docs/hosting.md), not a commit to the plan
 | [ci-releases](ci-releases.md) | done; deployed as director-0.1.0-021b1c3950. Three checks wait: reusing machine builds, a Mac's download, release-linux.ps1 on the Windows PC | hosting (On a Linux server); machines (Getting the program) |
 | [cleanup](cleanup.md) | done; deployed 2026-11-19 as director-0.1.0-08b6b987b1 | Each doc as it lands; this run restructured ARCHITECTURE and split the README |
 | [collapse-migrations](collapse-migrations.md) | done; deployed as director-0.1.0-8617e4f5f1 (schema 67, unchanged) | architecture/database.md (the schema); AGENTS.md (Don't touch); hosting (Schema versions); `crates/directord/schema.sql` |
+| [compact-at-tokens](compact-at-tokens.md) | deferred: proposed | architecture/context.md (context warnings) |
 | [compaction-warnings](compaction-warnings.md) | done; deployed with cheap-compaction | architecture/context.md (context warnings, the context endpoint) |
 | [corners](corners.md) | done | architecture/web-app.md (the shell, Settings) |
 | [direct-providers](direct-providers.md) | done | architecture/providers.md |
