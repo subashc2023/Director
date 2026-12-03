@@ -106,7 +106,12 @@ Each session has its own provider and model, and can change both mid-conversatio
 
 ## Reply length
 
-- **`max_output_tokens`** is the session's, or unset for 8,192. Thinking counts toward it.
+- **`max_output_tokens`** is the session's. Thinking counts toward it. Unset, it is 32,768, or
+  less where the model takes fewer or an eighth of its window is less, and never under 8,192
+  (`turn_call::default_reply_limit`, as a summary call's); 8,192 where the model's own most isn't
+  known (a machine's model, Ollama), since a provider refuses a limit its model can't take. It
+  is resolved where a turn reads its session, so the compaction point, the hold and the context
+  endpoint use it too.
 - Like levels, each listed model carries its own limit where the provider says.
 - The web app has no setting for it: choosing a model, and a new chat's first message, set the
   session's limit to the model's own, or unset where the provider doesn't say (Ollama). A chat

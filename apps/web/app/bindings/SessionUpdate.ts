@@ -29,7 +29,7 @@ model_machine_id?: number | null,
  */
 effort?: Effort | null, 
 /**
- * Left out: unchanged. `null`: the default (8,192). At least 1; the daemon doesn't check it
+ * Left out: unchanged. `null`: the default, from the model. At least 1; the daemon doesn't check it
  * against the model's own limit, so a model call it's too large for fails with the
  * provider's message.
  */

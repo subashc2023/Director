@@ -123,9 +123,10 @@ pub(in crate::chat) fn call_options(session: i64, settings: &sessions::Settings)
 pub(super) const SMALLEST_REPLY_TOKENS: u32 = 4_096;
 
 /// The most tokens a summary call's reply may use, thinking included, where its model takes that
-/// many and its window has room (`summary_options`). A chat's own limit, 8,192 tokens unless set,
-/// is too few for a model that thinks first over a long conversation: in the swarm eval's run 10
-/// the fast tier thought through all 8,192 and wrote no summary.
+/// many and its window has room (`summary_options`), and a chat's that sets no limit
+/// (`default_reply_limit`). 8,192 is too few for a model that thinks first over a long
+/// conversation: in the swarm eval's run 10 the fast tier thought through all 8,192 and wrote no
+/// summary, and a manager writing five briefs in one reply was cut (run 8).
 pub(super) const SUMMARY_REPLY_TOKENS: u32 = 32_768;
 
 /// A summary call's `options`: a reply limit of `SUMMARY_REPLY_TOKENS`, or less where the model
@@ -145,6 +146,39 @@ pub(super) fn summary_options(
         .min(window / 8)
         .max(options.output_limit());
     with_reply_limit(options, limit)
+}
+
+/// A chat's `options` with the reply limit its calls get when it sets none: a summary call's
+/// (`summary_options`), so 32,768 tokens or less where its model takes fewer or its `window` is
+/// small, and `DEFAULT_MAX_OUTPUT_TOKENS` when the model's most isn't known. A limit it sets is
+/// kept.
+pub(in crate::chat) fn default_reply_limit(
+    options: CallOptions,
+    window: u32,
+    max_output: Option<u32>,
+) -> CallOptions {
+    match options.max_output_tokens {
+        Some(_) => options,
+        None => summary_options(options, window, max_output),
+    }
+}
+
+/// `settings` with the reply limit its calls get (`default_reply_limit`), from its model's window
+/// and most on its route; unchanged when it sets one or can't be called now.
+pub(in crate::chat) async fn with_default_reply_limit(
+    inference: &Inference,
+    mut settings: sessions::Settings,
+) -> sessions::Settings {
+    if settings.options.max_output_tokens.is_some() {
+        return settings;
+    }
+    let Ok(route) = callable(&settings) else {
+        return settings;
+    };
+    let window = window_of(inference, &route, &settings.model).await;
+    let most = inference.max_output(&route, &settings.model).await;
+    settings.options = default_reply_limit(settings.options, window, most);
+    settings
 }
 
 /// `options` with the reply limit `Turn::reserve` gave: unchanged when it is already theirs.
@@ -2497,6 +2531,67 @@ mod tests {
             summary_options(long, 1_000_000, Some(128_000)).output_limit(),
             100_000
         );
+    }
+
+    #[test]
+    fn a_chat_that_sets_no_reply_limit_gets_one_from_its_model() {
+        let limit = |set, window, most| {
+            let options = CallOptions {
+                max_output_tokens: set,
+                ..CallOptions::default()
+            };
+            default_reply_limit(options, window, most).output_limit()
+        };
+        assert_eq!(limit(None, 1_000_000, Some(128_000)), 32_768, "Sonnet 5.5");
+        assert_eq!(
+            limit(None, 200_000, Some(64_000)),
+            25_000,
+            "an eighth of 200K"
+        );
+        assert_eq!(limit(None, 64_000, None), 8_192, "the model's most unknown");
+        assert_eq!(
+            limit(None, 32_000, Some(64_000)),
+            8_192,
+            "never less than 8,192"
+        );
+        assert_eq!(limit(Some(1_000), 1_000_000, Some(128_000)), 1_000, "set");
+        assert_eq!(
+            limit(Some(100_000), 1_000_000, Some(128_000)),
+            100_000,
+            "set"
+        );
+    }
+
+    /// Run 8 of the swarm eval: a manager writing five briefs in one reply was cut at 8,192.
+    #[tokio::test]
+    async fn a_turn_sends_its_models_default_reply_limit() {
+        let catalog = Reply::json(
+            200,
+            json!({ "data": [{
+                "id": "vendor/model", "name": "Vendor Model", "context_length": 200_000,
+                "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] },
+                "pricing": { "prompt": "0.000001", "completion": "0.000005" },
+                "supported_parameters": ["tools"],
+                "top_provider": { "max_completion_tokens": 64_000 },
+            }] }),
+        );
+        let mut h = harness(vec![catalog, text_reply("ok"), text_reply("again")]).await;
+        read_prices_from_the_fake(&mut h);
+        h.say("first").await;
+        let sent = |call: usize| h.fake.seen()[call].body["max_completion_tokens"].clone();
+        assert_eq!(sent(1), json!(25_000), "an eighth of its window");
+
+        h.db.call(|conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET max_output_tokens = 1000 WHERE id = ?1",
+                [SESSION],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        h.say("second").await;
+        assert_eq!(sent(2), json!(1_000), "the chat's own");
     }
 
     /// Run 10 of the swarm eval: the fast tier thought through the chat's 8,192 tokens and wrote

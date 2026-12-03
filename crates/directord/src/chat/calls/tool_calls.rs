@@ -12,6 +12,7 @@ use tokio::time::Instant;
 use crate::agents;
 use crate::budget;
 use crate::chat::engine::turn::notice;
+use crate::chat::engine::turn_call::with_default_reply_limit;
 use crate::chat::engine::turns::{StopReason, stop_asked};
 use crate::chat::error::SessionError;
 use crate::chat::{Chat, MAX_TOOL_CALLS_PER_REPLY, NOT_IN_TEAM};
@@ -68,6 +69,11 @@ pub(in crate::chat) async fn answer_pending(
             Ok((pending, sessions::settings(conn, session)?, cut))
         })
         .await?;
+    // A cut call's limit, when the turn didn't say: the one its calls get.
+    let settings = match (&cut, limit) {
+        (Some(_), None) => with_default_reply_limit(&chat.inference, settings).await,
+        _ => settings,
+    };
     let answered = answer_each(
         chat,
         session,

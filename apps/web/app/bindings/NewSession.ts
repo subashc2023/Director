@@ -34,7 +34,7 @@ model_machine_id?: number | null,
  */
 effort?: Effort | null, 
 /**
- * At least 1; `null` or left out: the default (8,192).
+ * At least 1; `null` or left out: the default, from the model (`Session`).
  */
 max_output_tokens?: number | null, 
 /**

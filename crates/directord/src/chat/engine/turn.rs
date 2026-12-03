@@ -10,8 +10,9 @@ use super::live::Live;
 use super::prompt::offered_tools;
 use super::slots::Slot;
 use super::turn_call::{
-    Called, Compacted, SMALLEST_REPLY_TOKENS, Turn, call_options, callable, cut_reply, head_tokens,
-    hours_or_minutes, read_request, request_messages, window_of, with_reply_limit,
+    Called, Compacted, SMALLEST_REPLY_TOKENS, Turn, call_options, callable, cut_reply,
+    default_reply_limit, head_tokens, hours_or_minutes, read_request, request_messages, window_of,
+    with_reply_limit,
 };
 use super::turns::{Start, StopReason, TurnState, stop_asked, stop_reason};
 use crate::budget;
@@ -304,7 +305,7 @@ pub(super) async fn drive_turn(
         // not fit.
         let (head, history, settings, route, window, (estimate, compact_at)) = loop {
             let reading = Arc::clone(inference);
-            let (head, history, settings) = db
+            let (head, history, mut settings) = db
                 .call(move |conn| read_request(conn, session, reading.keys()))
                 .await?;
             let route = match callable(&settings) {
@@ -312,6 +313,8 @@ pub(super) async fn drive_turn(
                 Err(why) => return notice(db, session, why).await,
             };
             let window = window_of(inference, &route, &settings.model).await;
+            let most = inference.max_output(&route, &settings.model).await;
+            settings.options = default_reply_limit(settings.options, window, most);
             let fixed = head_tokens(&head);
             let estimate = db
                 .call(move |conn| chat_store::context_estimate(conn, session, fixed))

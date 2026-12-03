@@ -99,8 +99,8 @@ export interface ConfigPatch {
   /** null: back to the model's default. */
   effort?: Effort | null;
   /**
-   * Most tokens a reply may use; null: the daemon's default (8,192). Set with the model, to the
-   * model's own limit (`pickConfig`).
+   * Most tokens a reply may use; null: the daemon's default, from the model. Set with the model,
+   * to the model's own limit (`pickConfig`).
    */
   maxOutputTokens?: number | null;
   hiddenToolsets?: string[];
