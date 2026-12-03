@@ -716,7 +716,7 @@ async fn machine_tool(
     let ask = policy == Policy::Ask && !autopilot;
     let mut approved = approved;
     let ruled = match command_rule {
-        Some(rule) if policy == Policy::Allow && !approved => Some(rule),
+        Some(rule) if policy == Policy::Allow && !approved => env.sentinel.for_allowed(rule),
         ruled if autopilot => Some(sentinel::asked(ruled)),
         _ => None,
     };
@@ -1120,9 +1120,10 @@ mod tests {
     use crate::chat::api::messages::Decision;
     use crate::chat::test_support::{
         Harness, SEARCH, SESSION, app, assert_valid, awaiting, call, calls_reply, decide_call,
-        flagged, gated, give_folder, harness, harness_on_file, hire, kinds, make_foreman,
-        notice_text, on_machine, patch_tools, read_prices_from_the_fake, results, retrying_after,
-        review_reply, running, screen_reply, team_of, text_reply, timed, vendor_model_prices,
+        flagged, gated, give_folder, harness, harness_on_file, harness_review_off, hire, kinds,
+        make_foreman, notice_text, on_machine, patch_tools, read_prices_from_the_fake, results,
+        retrying_after, review_reply, running, screen_reply, team_of, text_reply, timed,
+        vendor_model_prices,
     };
     use crate::chat_completions::CallOptions;
     use crate::chat_completions::fake::Reply;
@@ -2561,6 +2562,51 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// With reviews off, an allowed shell call runs without a review, a hardline rule still
+    /// denies, and a call set to ask still asks.
+    #[tokio::test]
+    async fn with_reviews_off_an_allowed_call_runs_unreviewed_and_the_rest_hold() {
+        let hello = shell_args(
+            "Write-Output hello-from-the-shell",
+            "echo hello-from-the-shell",
+        );
+        let h = harness_review_off(vec![
+            calls_reply(&[
+                ("r1", "shell_run", &hello),
+                ("r2", "shell_run", r#"{"command":"rm -rf /"}"#),
+            ]),
+            text_reply("done"),
+            calls_reply(&[("r3", "shell_run", &hello)]),
+        ])
+        .await;
+        give_folder(&h).await;
+
+        let entries = h.say("say hello").await;
+        let got = results(&entries);
+        assert!(
+            !got[0].2 && got[0].1.contains("hello-from-the-shell"),
+            "{:?}",
+            got[0]
+        );
+        assert!(review_on(&entries, "r1").is_none());
+        assert!(
+            got[1].2 && got[1].1.starts_with("Denied by the sentinel's rules: it "),
+            "{:?}",
+            got[1]
+        );
+        assert_eq!(h.fake.seen().len(), 2, "no reviewer was asked");
+
+        patch_tools(
+            &h,
+            SESSION,
+            json!({ "tool_policies": { "shell_run": "ask" } }),
+        )
+        .await;
+        let got = results(&h.say("again").await);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(awaiting(&h).await.as_deref(), Some("r3"));
     }
 
     #[tokio::test]

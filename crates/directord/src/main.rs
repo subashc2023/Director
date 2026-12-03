@@ -323,14 +323,29 @@ async fn run() -> Result<(), BoxError> {
         wiki = storage.wiki,
         "storage limits in bytes: an account's chats, an organization's wiki"
     );
-    let chat = Arc::new(chat::Chat::new(
+    let review = env_or("DIRECTOR_REVIEW", "")?;
+    let review_off = review_off(&review, cfg!(debug_assertions))?;
+    if review_off {
+        tracing::warn!(
+            "the sentinel's reviews are off (DIRECTOR_REVIEW=off, a debug build): a call its \
+             policy allows runs unreviewed, unless a hardline rule denies it"
+        );
+    } else if review == "off" {
+        tracing::warn!("DIRECTOR_REVIEW=off is ignored: only a debug build reads it");
+    }
+    let chat = chat::Chat::new(
         db.clone(),
         Arc::clone(&inference),
         Arc::clone(&machines),
         Arc::clone(&files),
         slots,
         storage,
-    ));
+    );
+    let chat = Arc::new(if review_off {
+        chat.with_review_off()
+    } else {
+        chat
+    });
 
     let web_dir = web_dir()?;
     let sign_up = auth::SignUpRule::parse(&env_or("DIRECTOR_SIGNUP", "closed")?)
@@ -783,6 +798,17 @@ fn turns(name: &str, raw: &str, default: usize) -> Result<usize, BoxError> {
     }
 }
 
+/// Whether `DIRECTOR_REVIEW`, as set, turns the sentinel's reviews off: `off` does in a `debug`
+/// build, for an eval in a sandbox (`plans/swarm-eval.md`), and nothing does in a release, so a
+/// server people use can't run unreviewed. Empty or `on` leaves them on.
+fn review_off(raw: &str, debug: bool) -> Result<bool, BoxError> {
+    match raw {
+        "" | "on" => Ok(false),
+        "off" => Ok(debug),
+        _ => Err(format!("DIRECTOR_REVIEW must be on or off, not {raw:?}").into()),
+    }
+}
+
 /// The most a count of turns may be: far past what one process should run, and far under what a
 /// semaphore can count.
 const MAX_TURNS_LIMIT: usize = 1_000;
@@ -929,6 +955,19 @@ mod tests {
             "the default 3 agents' isn't under 2"
         );
         assert_eq!(turn_slots("", "2", "1").unwrap().agents, 1);
+    }
+
+    /// `DIRECTOR_REVIEW=off` turns reviews off in a debug build only; anything but on or off is
+    /// an error.
+    #[test]
+    fn only_a_debug_build_turns_reviews_off() {
+        assert!(review_off("off", true).unwrap());
+        assert!(!review_off("off", false).unwrap(), "a release ignores it");
+        for on in ["", "on"] {
+            assert!(!review_off(on, true).unwrap(), "{on:?}");
+        }
+        let err = review_off("no", true).unwrap_err().to_string();
+        assert_eq!(err, r#"DIRECTOR_REVIEW must be on or off, not "no""#);
     }
 
     /// A stop while a turn's model call is held and a browser follows both the chat list and that
