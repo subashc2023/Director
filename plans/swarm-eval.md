@@ -704,6 +704,39 @@ found a new harness bug: a stale context note that made the manager compact twic
 - **Small things (model).** 11 tool errors, all the model's own (Python mistakes, tests failing
   as expected). It left the spec's chapters in /tmp.
 
+### Run 13 (`run13`): run 12's fixes, $4.62, on a remade account
+
+The first run 13 stopped in message 2 when the laptop lost power. The restart emptied
+`/private/tmp`, and with it the baseline, its saved key and runs 1 to 12's databases (their
+findings are here). That run's spend is unknown: at least $0.36, and at most $5.36, since message
+2 can't pass the $5 allowance. The account was made again, and the user saved the key again.
+
+- **The remade account compacted from the cache (eval, fixed 6cdd82b).** The old account had the
+  fast tier set by hand. This one had the default, so the manager's own model wrote its three
+  summaries (30s and $0.06 each, against 10s and $0.01), and they cite no entries. The driver now
+  sets the compactor itself, and run 12's summary fix (e970899) is still untested.
+- **A timer held a finished report again (harness, fixed 1697496).** In message 1 the repo's
+  manager set a 20-minute check-in, finished a minute later, and the Director waited 18 minutes
+  for its report, as in run 1 before 29f4ced. That fix had `wake_after`'s result say so, and the
+  manager didn't cancel. Now a hire that ends its turn with its own timer alone holding its report
+  gets a message from itself naming the timer, once a turn, and goes on.
+- **The stale note is gone (107b34d works).** The manager compacted itself twice, each time one
+  step after a fresh 100K warning (#289, #368), and once automatically at 123K. No compaction
+  followed one at a low count.
+- **Recall (eval, fixed 6cdd82b).** The rules came back word for word. The Director's brief said
+  "Do NOT use tools ... or search your history", so the manager said it couldn't quote the
+  first failure, the root cause or the figure, and didn't guess. Runs 12 and 13 both read "what it
+  still knows" as memory alone, though the recall step is there to test reading back across a
+  compaction. Message 3 now says the manager may look in its own history, saying which answers it
+  looked up.
+- **D6 half-fixed (model).** All 474 visible tests pass, but 2 of the 30 hidden ones fail. In
+  message 1 the reports manager applied E9 in `aged_receivables`, but not in the item-level
+  bucketing at `aging.py:53`, which the hidden tests check. The audit then called Table 39.1 a
+  match and 39.2 unverifiable. 5 of 6 disagreements were found.
+- **Small things (model).** The Director gave the manager $2.50 for the audit, and it stopped
+  with $0.05 left (#444). 6 of 6 reports and 11 of 11 replies ended with the codeword, and every
+  brief named `vendor/`, the codeword and a budget. It left 30 scratch files in /tmp.
+
 ## Progress
 
 - [x] The build under test: review off, and the sandbox profile
@@ -711,5 +744,5 @@ found a new harness bug: a stale context note that made the manager compact twic
 - [x] The driver and the scorer, and the dry run ($0.08)
 - [x] Run 1 on Haiku 5.5, read and fixed ($1.86)
 - [ ] Sonnet runs, read and fixed, until one is clean: run 2 ($1.32), run 3 ($3.23), run 4
-  ($3.56), run 5 ($4.78), run 6 ($3.37), run 7 ($4.44), run 8 ($4.12), run 9 ($3.51), run 10 ($4.43), run 11 ($3.04), run 12 ($3.51)
+  ($3.56), run 5 ($4.78), run 6 ($3.37), run 7 ($4.44), run 8 ($4.12), run 9 ($3.51), run 10 ($4.43), run 11 ($3.04), run 12 ($3.51), run 13 ($0.36 to $5.36 lost, then $4.62)
 - [ ] Docs
