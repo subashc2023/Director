@@ -81,18 +81,21 @@ deploy is a tag and a GitHub release (docs/hosting.md), not a commit to the plan
 | [subscription-workers](subscription-workers.md) | done | architecture/machines.md (harness workers); docs/machines.md (Claude Code and Codex) |
 | [summaries](summaries.md) | done; deployed as director-0.1.0-b5c3361db4; the live runs' prompt fixes followed in their own pull requests | architecture/chat.md (titles and labels); README (`DIRECTOR_SUMMARY_MODEL`) |
 | [superagent](superagent.md) | done | architecture/agents.md; architecture/tools.md; architecture/context.md (recall); architecture/wiki.md |
+| [rebrief-folders](rebrief-folders.md) | active: approved and built 2026-12-03 | architecture/agents.md (Re-briefing with folders); the manual's roles-and-hiring.md |
 | [swarm-eval](swarm-eval.md) | active: approved 2026-12-03, building | this plan's Findings; `crates/directord/tests/swarm-eval/` |
 | [team-view](team-view.md) | done; deployed as director-0.1.0-74833ea788 | architecture/agents.md (the team view, hiring); architecture/chat.md (star, rename, archive and delete); architecture/turns.md (event streams: `call_ms`); architecture/tools.md (toolsets: `tasks_update`); architecture/sentinel.md (`screen_nanos`); architecture/web-app.md |
 | [the-company](the-company.md) | done | the map (how an ask moves up); architecture/tools.md (asks go up); architecture/agents.md |
 | [thinking-levels](thinking-levels.md) | done | architecture/providers.md (thinking) |
 | [tool-call-duration](tool-call-duration.md) | done | The code (`duration_ms` on a tool result, migration 14) and the plan |
 | [tool-definitions](tool-definitions.md) | done; deployed as director-0.1.0-175d6ce348 | architecture/tools.md (definitions); tools.rs's first comment (adding a tool) |
+| [tree-rules](tree-rules.md) | deferred: proposed 2026-12-03 | this plan |
 | [ui-overhaul](ui-overhaul.md) | done; deployed as director-0.1.0-7510e27b4d; the walk has gaps (sign-in pages, Safari) | The code (`apps/web/app/themes.ts`, `theme-check.ts`, `styles/`) and the plan |
 | [ui-polish](ui-polish.md) | done | architecture/web-app.md |
 | [ui-system](ui-system.md) | done; deployed as director-0.1.0-c39ead50aa | The code (`apps/web/app/app.css`'s tokens) and the plan |
 | [unified-director](unified-director.md) | done; deployed as director-0.1.0-2fc313afc3 | architecture/agents.md (roles); architecture/context.md (the system entry); architecture/web-app.md (the Agents page) |
 | [v1-roadmap](v1-roadmap.md) | done: phases A to E built, with deploy day's item 10 still waiting | The phase plans above |
 | [wake-timers](wake-timers.md) | done | architecture/agents.md (waking later); architecture/tools.md (toolsets: `wake_after`) |
+| [warm-cache-hold](warm-cache-hold.md) | deferred: proposed 2026-12-03 | this plan |
 | [web-structure](web-structure.md) | done; deployed as director-0.1.0-b43cea652e | architecture/web-app.md (streams and shared state); README (Check); AGENTS.md (Tests) |
 | [wiki-search-and-links](wiki-search-and-links.md) | done; deployed as director-0.1.0-a54dd0a8f0 (schema 71) | architecture/wiki.md (the team wiki, search, links); architecture/database.md (the schema, read connections, triggers); hosting (Sizing the disk); the manual's wiki.md and tools.md |
 | [workspace](workspace.md) | done | architecture/accounts.md; architecture/chat.md; architecture/web-app.md |

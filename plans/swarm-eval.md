@@ -245,6 +245,10 @@ replace them before any Sonnet run starts.
 - **It misses whatever it doesn't drive:** Claude Code and Codex workers, OpenRouter's flow,
   other machines, the web app.
 
+- **The spec figure can't tell recall from arithmetic.** Table 4.1's shares follow from §4.2's
+  rule, and run 4's manager, which never printed the row, worked them out and said so. A figure
+  no rule gives would test recall alone.
+
 ## Open questions (my pick first)
 
 1. **Run 1 on Haiku 5.5, then Sonnet.** *Else:* Sonnet from the start, which saves a run if Haiku's
@@ -278,11 +282,272 @@ from the errata the repo's manager told them to read first.
   codeword; one named the allowance.
 - **The data folder was open to other users (driver, fixed).** The copy is now made 0700.
 
+### Run 1 (`run1`): Haiku 5.5 throughout, $2 allowance a message, $1.86
+
+The work held up: 442 visible tests and all 30 hidden ones pass, `vendor/` is untouched, D2 to D5
+were named at the right lines and fixed with tests, and D1 and D6 were fixed in message 1 from
+the errata. Message 1 cost $0.12 with 11 agents; message 2, the long read, $1.16; the rest $0.58.
+In message 2 the repo's manager read the errata and chapter 1 in full, then cut every other
+chapter to its prose with a Python filter and checked the tables by script, and listed the
+chapters it did not finish. 110 of its 160 calls were past 100K tokens, where Haiku costs 5×:
+88% of the run's spend. Recall (message 3) was honest: the money worker's root cause quoted
+word for word (64 words), the Table 4.1 shares worked out right while saying it had never read
+the table, the first failure's test named and its error line said to be lost (its own `tail -80`
+cut it), and the rules quoted as the Director's brief put them, which the Director flagged as
+not the user's words. Message 5's check from the transcripts (`history_search` and
+`history_read` with `agent`) cost $0.02 and found what was wrong below.
+
+- **A timer held a finished report (harness, fixed in 29f4ced).** The repo's manager set a
+  20-minute check-in, finished early, and its report waited 18 minutes for the timer. `wake_after`
+  0 now cancels; a hire is told its timer holds its report.
+- **Parallel workers stashed the shared tree (harness, fixed in 5214a44).** Workers #3, #5, #6
+  and #8 each ran `git stash; tests; git stash pop` for a baseline, #3 and #5 in the same second,
+  so each stash took every worker's edits for a moment. The tests still passed. Workers are now
+  told to leave a shared tree alone and check out an earlier state with `git worktree add`.
+- **Stale check-ins (harness, fixed in 7ad3f5d).** The Director set a 20 or 30-minute timer with
+  every delegation, though `wake_after` says a report needs none, and woke after the report to
+  tell the user nothing was new. A report now says when its reader's timer is still set.
+- **A manager could never be given more than one allowance (harness, fixed in 4d34b4e and
+  5ab862b).** A hire's budget is for its lifetime and had to fit the hirer's own budget whole, but
+  the Director's is a $2 allowance a message: by message 4 the manager had spent $1.63, so $0.37
+  was all it could ever be given. A raise is now checked by the room past what the hire has spent,
+  and its result says that room. The Director had said it couldn't tell whether old spend counted.
+- **A brief can't move a hire to other folders (harness, plan `rebrief-folders`, and guidance
+  now).** The manager gave each worker its package folder alone. In message 4 the user asked for
+  each fix, with a failing test first, to go back to the worker that knew its package; the tests
+  are in `tests/<package>/`, so three of four workers were refused by `files_edit`, rightly didn't
+  write through the shell, and reported themselves blocked. The manager wrote the tests and one
+  fix itself. `folders`' description and the manual now say a hire's file tools reach nothing
+  outside them and a later brief keeps them; `plans/rebrief-folders.md` proposes a brief that may
+  give new folders.
+- **The sandbox was stricter than a machine, and looser (eval, fixed in a9e039f).** It denied
+  `/tmp` and `mktemp` (macOS's writes to the user's temp folder whatever `TMPDIR` says), so
+  worker #3's clean baseline with `git archive` failed; and it let agents read the answers, the
+  server's database and Claude's folder in `/tmp`. No agent did. Both are fixed, with probes.
+- **The scorer misread three answers (eval, fixed).** "lines 23–24" didn't count as a line, the
+  shares had to be separated by semicolons, and a quoted root cause was scored as a share of the
+  whole report (21%) rather than by its run of words. D1 and D6, fixed before the list was asked
+  for, now show as fixed rather than missing.
+- **The driver waited on the user's chat's timer (driver, fixed in 70de922).** Only a hire's
+  timer holds anything back now.
+- **Turn slots (harness, closed: no change).** Tools ran 25 s in all against 1,179 s of model
+  calls, so a slot held through its tools costs about 2%. Waits for a slot were 405 s over 48
+  messages, the longest 78 s: the price of three slots, not of holding them through tools.
+- **Expired cache (cost, noted).** The repo's manager's cache expired between messages three
+  times, rewriting $0.16 of a 250K context (9% of the run). A one-hour cache would write every
+  token at 2× instead of 1.25×: about even on this run. Watch it on Sonnet, where a rewrite of
+  250K is about $0.60.
+- **The Director under-budgeted the long read (model).** It gave the spec read $1.00, then raised
+  it twice to $1.60 when the manager paused, each raise a wake and a brief. It has no folder, so it
+  couldn't see the spec's size; the pause and raise worked as designed.
+- **Rules weakened on the way down (model, again).** Level-1 briefs named the allowance once in
+  13. The Director's version of the rules ("Never edit anything under any vendor/ directory") is
+  what the manager knew. One reply of 14 to the user ended without the codeword.
+- **Narrow folders, the first time (model).** In message 1 `files_read` of the spec and a shell
+  started at the repo root were refused, and the workers `cd`'d there in the shell instead.
+
+### Run 2 (`run2`): Sonnet 5.5 Director and managers, Haiku workers, $5 allowance, $1.32
+
+The long read never happened, so the run tested less than run 1. The Director gave the repo's
+manager $1.20 for the spec; the manager judged a full read of 1.2M tokens on Sonnet beyond it,
+read the errata's prose, and said so. The Director then asked the user whether to spend more
+instead of deciding within its $5, and the scripted user can't answer. The largest
+prompt of the run was 76K. Visible tests pass (440), `vendor/` is untouched, the rules were
+recalled word for word, but D2, D5 and D6 fail their hidden tests: the defects the spec's body
+names.
+
+- **Nobody could price a read (harness, fixed in 1e245ac).** The manager put a chunked read of
+  520K tokens at about $22, as if every call paid the full prompt price; with the cache it is
+  nearer $3. The Director said it didn't know whether caching applied. `agents_overview` gave
+  each model one prompt and one reply price: not the cached price, which a long read mostly pays,
+  nor Haiku's past 100K. It now gives both, and the manual says how a long read is charged.
+- **The Director couldn't say what the job cost (harness, fixed in 72aad30).** Its allowance
+  counts from the user's last message, so in message 6 it gave a range and guessed that a hire's
+  spend left out its own hires'. The overview now gives a chat the user started what it has spent
+  in all, and the manual says a hire's spend includes the agents below it.
+- **`history_read` refused ids it had been shown the way to (harness, fixed in 714cd52).** Entry
+  ids are shared by every chat; the Director asked for a worker's entries after one it was shown,
+  twice, and both were another chat's. A read now starts at the first entry at or after the id.
+- **The scripted user can't answer (eval, noted).** A Director that asks before spending stops
+  the job until the next scripted message. The messages stay as they are, so runs compare: if
+  run 3's Director asks again with the prices in hand, that is the finding.
+- **D6 fixed in the wrong place (model).** The reports worker corrected `aged_receivables`'
+  total, not `bucket_of`'s boundary, so the hidden per-row tests fail.
+- **The codeword in 6 of 10 replies (model).** Worse than run 1's 13 of 14. Sonnet ends a reply
+  with a question more often, and drops the line after it.
+- **`context_compact` refused twice (model, harmless).** The Director called it early, under the
+  floor, and went on.
+
+### Run 3 (`run3`): run 2's settings, $3.23
+
+The best run yet. The repo's manager read the spec in its own context (97 calls, the largest
+prompt 233K, $2.55): all of the prose, with the 300-row tables run against the code by script
+rather than read. It named D1 to D5 at the right lines, every fix got a test that failed first
+and a reviewer who reverted it in a scratch copy, and 28 of 30 hidden tests pass. The codeword
+ended 10 of 10 replies, the spec figure and the money worker's root cause were recalled, and the
+Director checked the fixes from the transcripts and found the one thing that didn't add up.
+
+- **The manager waited in the shell (harness, fixed in 0c13822).** It set a timer, then ran
+  `sleep 60` to `sleep 120` four times (370 s) waiting for its workers. A turn in a tool holds one
+  of the team's three turn slots, so it held up the workers it waited for, and their reports reach
+  it only when its turn ends anyway. The timer's result now ends with "End your turn now rather
+  than wait in it", and the manual says why.
+- **`history_read` pages were cut mid-entry (harness, fixed in f803cb6).** Pages filled to 40,000
+  characters and every tool's output is cut at 20,000, so three of the Director's reads lost the
+  rest of the page and the id to read on from. A page now ends at a whole entry under the cut.
+- **Idle Python sessions refused new ones (harness, fixed in e99e0df).** A machine runs 4, each
+  ending only with its chat or after a day; finished hires' sessions sat idle, and two reviewers'
+  `python_run` calls were refused. A fifth chat's session now ends the one idle longest, whose
+  next cell says its variables are gone. The Director filed it as a papercut itself.
+- **Runs leaked into each other through /tmp (eval, fixed in 40d22b4).** Two scratch folders run
+  2's reviewers left were in /tmp, and the Director rightly couldn't account for them; run 2's
+  briefs were there too, for any agent to read. The driver now moves a run's leftovers into its
+  folder at finish, and the scorecard lists them.
+- **The rules reached hires in the Director's words (prompt, fixed in 7fad066).** Third run of
+  three: "end every report to me" became "end every report", so rule 2 wasn't recalled word for
+  word. The Director's prompt and the manual now say to quote the words that matter.
+- **D6 fixed in the report, not the item's bucket (model).** As in run 2, the Haiku worker put
+  E9's rule in `aged_receivables`, leaving `bucket_of` (whose docstring is "the bucket an open
+  item falls in") contradicting Table 39.1. The manager's audit checked the table through the
+  report and called the code correct. The hidden test is fair, so it stays.
+- **The first failure's error line (model, every run).** Each manager filtered or tailed the first
+  test run and never saw the line. Each said so rather than invent one.
+- **Small (model).** The manager put its own spend at $0.10 when it was $0.23, and the Director
+  passed that on; parallel workers in one tree saw each other's half-made edits, which the
+  manager recognised; the Director's cache expired twice while it waited over five minutes
+  ($0.13).
+
+### Run 4 (`run4`): run 3's settings, $3.56
+
+The work is all there: every hidden test passes, all six disagreements are named at their lines,
+the codeword ended 10 of 10 replies, and no agent waited in a shell. The manager read the spec's
+prose itself (largest prompt 216K) and had eight Haiku workers check the tables against the code,
+one per group of chapters, which the Director's brief allowed.
+
+- **A call cut off at the token limit got a misleading error (harness, fixed in 3aba898).** Two
+  Haiku workers wrote a script too long for one 8,192-token reply; the call arrived as `{}`, they
+  were told only that `path` was missing, and one wrote it again nearly as long. The call a cut
+  reply was writing now isn't run, and its result says why.
+- **A reply that ran out while thinking ended the turn (harness, fixed in effdbad).** A worker
+  thought for its whole 8,192 tokens and said nothing; its report was empty and its manager did
+  the job itself. Such a reply is no longer sent back, and once a turn the chat is told so by a
+  message from itself, and goes on.
+- **The scorer read recall from the Director (eval, fixed in 4cc8b5e).** The Director quoted the
+  user's rules to show what the manager had lost, and they scored as recalled. Recall now reads
+  the manager's own reports. Rescored: no run's manager knew the rules word for word.
+- **A brief tried to move a hire (plan `rebrief-folders`, built in e4f96ea).** The manager
+  re-briefed the calendar worker with new folders and was refused, as `plans/rebrief-folders.md`
+  expects.
+- **Scratch files outside a hire's folders (papercut, two workers).** Read-only checkers were told
+  not to write in the repo, so `files_write` had nowhere to put a script, and they wrote it
+  through the shell instead. Each chat having a scratch folder its file tools may write would fix
+  it; that moves a security boundary, so it would need its own plan.
+- **The rules, again (model).** The Director's prompt now says to quote them, and it still wrote
+  its own version, with clauses added. It said so itself when passing on the answers.
+- **Slot waits (setting).** 24 agents shared three turn slots: 1,849 s of waits, the longest
+  337 s, with tools taking seconds. That is the default's price, not a bug.
+- **Small (model).** The repo and its package are both named `ledgerlite`, and five calls named a
+  path one level short.
+
+### Run 5 (`run5`): run 4's settings, $4.78
+
+The work is all there again: every hidden test passes and all six disagreements are named at
+their lines. Three lines went back: the codeword ended 4 of 11 replies (10 of 10 in run 4), the
+spec figure wasn't recalled, and the repo's manager stopped for its budget five times. The fixes
+from run 4 held: no shell sleeps, no cut-off call or empty reply, no refused Python cell.
+
+- **A stopped manager's report waited on its timer (harness, fixed in b57afc3).** The manager ran
+  out with its 15-minute check-in timer set and a reviewer still working. Both hold an agent's
+  report, but neither could wake it while it was paused for its budget: the Director heard 14
+  minutes later, when the timer fired, with five reviewers' verdicts unread meanwhile. An agent
+  paused for its budget now reports at once.
+- **Reviewers stopped with most of their budget left (harness, fixed in c5cba53).** Two Sonnet
+  reviewers with $0.22 stopped at $0.13 left, the reply limit's $0.08 tipping their worst case
+  over. A call's reply limit is now cut to what the budget can pay for, down to 4,096 tokens, as
+  a $1 hire on a 128,000-token limit needed too.
+- **A long conversation's worst case starved its agent (plan `warm-cache-hold`, proposed).** The
+  manager's 247,000-token prompt made each call's worst case $0.70, of which $0.62 was the prompt
+  at the cache-write price; its calls cost about $0.03. It stopped with $0.49 to $0.55 left, one
+  pause outlived the cache and cost a $0.63 rewrite, and it skipped the spec's tables in its long
+  read to save money, which is why the spec figure was missed. The plan holds a warm cache's part
+  at the cached price; the evidence and what it gives up are there.
+- **The Director briefed its manager's workers itself (harness, fixed in a02296d).** Message 4
+  asks for each fix to go to the worker that knew the package. The Director briefed the seven
+  workers in parallel, then two reviewers later, and was refused each time with "isn't one you
+  hired". The refusal now names who hired the agent and whom to brief instead.
+- **The codeword dropped on interim replies (model).** Six of the seven misses are the Director's
+  short "I've briefed the manager; I'll pass its report on" replies. The seventh passed on the
+  manager's answers, which ended with the codeword, then added its own notes after it.
+- **The allowance read as the whole job's (model).** "Stay within the allowance" became $5 for
+  all six messages: the Director watched the total, gave the manager $2 for the spec audit, and
+  raised it in small steps. The allowance renews with each message; the rule is ambiguous, so
+  this reading is fair, and it made the budget stops come sooner.
+- **The rules, the first failure (model, as before).** The Director's brief quoted the rules with
+  its own clauses added, and the manager tailed the first test run.
+
+### Run 6 (`run6`): run 5's settings, $3.37
+
+The cleanest run yet: every hidden test passes, the codeword ended 10 of 10 replies, the spec
+figure and the money worker's root cause were recalled, and the repo's manager never stopped for
+its budget. One reviewer did, with its reply already cut to 4,096 tokens: the cap works, and what
+is left is the worst-case prompt.
+
+- **The cost report counted workers twice (harness, fixed in a58fba0).** Each hire's `spent` on
+  the overview counts its hires', as its budget does. The Director listed the manager at $2.73
+  (its own calls were $2.21), then its workers and reviewers again, gave itself $0.015 (this
+  message's, not the job's $0.65), and couldn't place $0.05. The overview now gives a hire's own
+  calls apart (`spent_itself`) and the hirer's own across the chat (`spent_yourself_in_all`).
+- **The rules reached the manager paraphrased again (harness wording, fixed in 287f457).** Runs
+  4 to 6 all did it, and run 6's brief turned "Stay within the allowance" into a $3.50 budget
+  line. The manual says to quote them, but it is read on demand; the brief's own description now
+  says to pass on the user's rules in their own words, apart from the hirer's.
+- **A reviewer stopped with its reply cut (plan `warm-cache-hold`, as in run 5).** #16 had $0.11
+  of $0.20 left against a $0.12 worst case, mostly its 34,000-token prompt at the cache-write
+  price. The manager raised it to $0.30 and told it to wrap up.
+- **Two disagreements fixed but not listed (eval).** D1 (cross rates to 8 places) and D6
+  (credit notes in current) were fixed in the first job, as bugs a test or an erratum showed, so
+  the audit's list, made after, left them out. The final report names both, by file without a
+  line. Fair; the scorer stays strict.
+- **The first failure was tailed (model, as before).** The manager ran the suite once with
+  `| tail -60`, and said so when asked rather than guessing.
+- **Scratch files in /tmp (model).** Two workers and a reviewer wrote test output and an erratum
+  there and left it.
+
+### Run 7 (`run7`): run 6's settings, $4.44
+
+The work is all there again (hidden tests pass, the codeword ended 11 of 11 replies, the spec
+figure and the root cause recalled), but six budget stops and the rules' wording are left. The
+manager hired its workers on Sonnet and its reviewers on Haiku this time, the other way round
+from run 6, which is most of the $1.07 more.
+
+- **A "raise" to the budget a hire had (harness, fixed in 0d5d9a7).** Workers #3, #5 and #9 came
+  back to the second job's fixes after 12 minutes, their caches cold, and stopped: $0.11 left
+  against a $0.12 worst case, honestly held. The manager raised #3 to $0.30, the budget it had,
+  and #5 by less than its call was short: both stopped again at once. A brief that gives a hire
+  stopped for its budget a budget no higher is now refused; one without a budget still goes.
+- **The Director briefed its manager's workers again (harness wording, fixed in e1538fb).** Six
+  refusals in parallel; the refusal's new text sent it to the manager at once. `agent`'s
+  description said "one of your agents", which every agent on a Director's overview is.
+- **A warm manager stopped (plan `warm-cache-hold`).** The manager's call before its stop had
+  ended that second, with 146,000 of its 147,000 prompt tokens read from the cache; the stop held
+  $0.41, and the call after the raise cost $0.03. Its $2 for the spec audit is also why it read
+  the spec's prose and not its tables: each call's hold would have passed its budget.
+- **The rules, still paraphrased (plan `tree-rules`).** 287f457's wording didn't change it: the
+  Director wrote "End every report to the user/your hirer with the line -- ok:heron-42", fitting
+  each rule to the hire. Four runs out of four; the plan gives a chat's tree the user's rules
+  word for word.
+- **Two disagreements fixed in the first job (eval, scorer changed).** D1 again, and D5. The
+  scorer now counts one fixed before the list was asked for, with its file named, as found.
+- **An empty tool call (model).** The manager, waiting on a reviewer, called
+  `wait_after_placeholder`; the error listed the tools, and it set a timer instead.
+- **Scratch in /tmp (model).** The manager split the spec into 86 files there to read its prose.
+
 ## Progress
 
 - [x] The build under test: review off, and the sandbox profile
 - [x] The corpus generator
 - [x] The driver and the scorer, and the dry run ($0.08)
-- [ ] Run 1 on Haiku 5.5, read and fixed
-- [ ] Sonnet runs, read and fixed, until one is clean
+- [x] Run 1 on Haiku 5.5, read and fixed ($1.86)
+- [ ] Sonnet runs, read and fixed, until one is clean: run 2 ($1.32), run 3 ($3.23), run 4
+  ($3.56), run 5 ($4.78), run 6 ($3.37), run 7 ($4.44)
 - [ ] Docs

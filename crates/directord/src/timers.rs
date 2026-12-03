@@ -55,17 +55,48 @@ pub fn set(conn: &Connection, session: i64, minutes: u32, note: &str) -> rusqlit
     Ok(Set { due_at, replaced })
 }
 
+/// Ends every `set_result`.
+const END_TURN: &str = " End your turn now rather than wait in it: a message, such as a hire's \
+                        report, wakes you before the timer does.";
+
 /// What `wake_after` answers once `set` has set a timer `minutes` from now: "Timer set: you'll be
-/// woken at 14:05 UTC (in 10 minutes), replacing the one for 13:50 UTC."
-pub fn set_result(minutes: u32, set: &Set) -> String {
+/// woken at 14:05 UTC (in 10 minutes), replacing the one for 13:50 UTC.", and to end the turn: a
+/// manager that set one and then waited in the shell held its turn slot from its own workers. For
+/// a `hired` chat it adds that its report waits for the timer (`Chat::report`).
+pub fn set_result(minutes: u32, set: &Set, hired: bool) -> String {
     let unit = if minutes == 1 { "minute" } else { "minutes" };
     let replacing = match &set.replaced {
         Some(due_at) => format!(", replacing the one for {} UTC", clock(due_at)),
         None => String::new(),
     };
+    let waits = if hired {
+        " Until then you count as working: your report reaches the agent that hired you only \
+         after it fires, so cancel it (minutes 0) if you finish first."
+    } else {
+        ""
+    };
     format!(
-        "Timer set: you'll be woken at {} UTC (in {minutes} {unit}){replacing}.",
+        "Timer set: you'll be woken at {} UTC (in {minutes} {unit}){replacing}.{waits}{END_TURN}",
         clock(&set.due_at)
+    )
+}
+
+/// What `wake_after` with `minutes` 0 answers, by whether there was a timer to cancel.
+pub fn cancel_result(cancelled: bool) -> &'static str {
+    if cancelled {
+        "Timer cancelled."
+    } else {
+        "There was no timer to cancel."
+    }
+}
+
+/// What a report to a chat whose timer is still set ends with (`Chat::report`): a timer set to
+/// check on a hire is stale once its report is in.
+pub fn still_set(timer: &Timer) -> String {
+    format!(
+        "\n\nYour timer for {} UTC is still set. If it was for this report, cancel it with \
+         wake_after 0.",
+        clock(&timer.due_at)
     )
 }
 
@@ -195,16 +226,21 @@ mod tests {
                     note: "Sooner.".into()
                 })
             );
-            let text = set_result(1, &second);
+            let text = set_result(1, &second, false);
             assert_eq!(
                 text,
                 format!(
                     "Timer set: you'll be woken at {} UTC (in 1 minute), replacing the one for \
-                     {} UTC.",
+                     {} UTC.{END_TURN}",
                     &second.due_at[11..16],
                     &first.due_at[11..16]
                 )
             );
+
+            assert!(set_result(1, &second, true).ends_with(&format!(
+                "UTC. Until then you count as working: your report reaches the agent that hired \
+                 you only after it fires, so cancel it (minutes 0) if you finish first.{END_TURN}"
+            )));
 
             assert!(cancel(conn, id)?);
             assert!(!cancel(conn, id)?);

@@ -10,17 +10,17 @@ Agents go at most 6 levels below the Director: managers on the first five, worke
 
 ## Hiring
 
-agents_delegate hires an agent, or gives more work to one you hired. It returns at once. The agent works in its own chat, and its report comes back to you as a message when its turn ends, so you needn't wait in a turn. The agent sees nothing of your chat: the brief must stand alone, with the job, where it is, how to check it and what to report. Files the user attaches reach only your chat, so put what the agent needs from them in the brief.
+agents_delegate hires an agent, or gives more work to one you hired. It returns at once. The agent works in its own chat, and its report comes back to you as a message when its turn ends and wakes you, so end your turn rather than wait in it: a turn that waits, even in a shell sleep, holds one of the team's turn slots, which your own agents may be waiting for. The agent sees nothing of your chat: the brief must stand alone, with the job, where it is, how to check it and what to report. Quote the words that matter rather than retell them, such as rules the user set for every agent, which then reach each level as the user wrote them. Files the user attaches reach only your chat, so put what the agent needs from them in the brief.
 
 A new agent gets your account, team, tool settings, machine, folders and model, unless the call names others:
 
 - `title`: a few words that name the job, at most 60 characters, for the user's board and your list of agents. Needed to hire.
 - `type`: an agent type your system prompt lists ([[director/agent-types]]). Its text tells the agent its job, and it may narrow the tools and set the model.
 - `role`: worker or manager. Default: the type's, else worker.
-- `machine` and `folders`: where it works, as agents_overview lists them. Each folder must already exist, inside one its machine shares.
+- `machine` and `folders`: where it works, as agents_overview lists them. Each folder must already exist, inside one its machine shares. Its file tools reach nothing outside them: give every folder its job needs, its tests' too.
 - `new_folder`: `{"parent": ..., "name": ...}`, a new, empty folder made on its machine for it to work in, along with any `folders`. Without `folders`, it works there alone, not in yours. `parent` must be inside a folder the machine shares, and a folder that already exists is refused: give it in `folders`. It is made after every other check, so a refused hire makes none; a hire that fails once it is made says so, and the folder stays.
 - `model`, from agents_overview, or `tier`: fast, standard or strong, the models the user chose for each. The agent's model is the call's `model`, else its `tier`, else the type's model, else yours; a tier the user hasn't set is yours.
-- `budget_usd`: what it and the agents it hires may spend in all, at most your own budget. Needed to hire ([[director/limits]]). A chat the user started has an allowance instead: what its tree may spend between the user's messages, which each message renews; a hire's budget is for its lifetime.
+- `budget_usd`: what it and the agents it hires may spend in all, at most your own budget past what it has spent. Needed to hire ([[director/limits]]). A chat the user started has an allowance instead: what its tree may spend between the user's messages, which each message renews; a hire's budget is for its lifetime.
 
 ```agents_delegate
 {"brief": "Review the change on branch fix-login against main in C:\\src\\app. Report each bug with the file, line and the input that makes it fail.", "title": "Review fix-login", "tier": "strong", "budget_usd": 0.5}
@@ -32,13 +32,19 @@ A throwaway job gets a folder of its own, not one that holds the user's work:
 {"brief": "Write a Python script that prints the first 20 primes, run it, and report its output.", "title": "First 20 primes", "machine": "TOWER", "new_folder": {"parent": "C:\\scratch", "name": "primes"}, "budget_usd": 0.05}
 ```
 
-To give an agent you hired more work, name it with `agent`, as agents_overview lists it, and give only the brief and, if it needs one, a new budget:
+To give an agent you hired more work, name it with `agent`, as agents_overview lists it, and give only the brief and, if it needs one, a new budget: to one stopped for its budget, a budget above its own by more than its stop said its next call was short. Only the agent that hired one can brief it, or raise its budget: for one further down, brief your agent above it to pass the work on.
 
 ```agents_delegate
 {"agent": 12, "brief": "Now add a test for an empty password, and run the tests.", "budget_usd": 0.2}
 ```
 
-An agent is a role on a project; its model is rented. A brief may also move the agent to another model, with `model` or `tier` (never both), when the job changes: it is checked as the user's change in the agent's settings is, and its next model call is on it. The agent's chat notes who switched it, and the result says what it is on now. A Claude Code or Codex worker stays on its harness (another model of it is fine); hire another worker for another provider. `type`, `role`, `title`, `machine`, `folders` and `new_folder` can't change on a brief.
+An agent is a role on a project; its model is rented. A brief may also move the agent to another model, with `model` or `tier` (never both), when the job changes: it is checked as the user's change in the agent's settings is, and its next model call is on it. The agent's chat notes who switched it, and the result says what it is on now. A Claude Code or Codex worker stays on its harness (another model of it is fine); hire another worker for another provider. `type`, `role`, `title`, `machine` and `new_folder` can't change on a brief.
+
+When the job reaches past the agent's folders, such as tests in another folder, a brief may give `folders`: they replace its own, on its machine, checked as a hire's are, and never none. Its next message gets a fresh system prompt naming them, and its chat notes who moved it. Give every folder it still needs, its old ones included:
+
+```agents_delegate
+{"agent": 12, "brief": "Now add a test for each fix in tests/rounding, and run it.", "folders": ["C:\\src\\app\\rounding", "C:\\src\\app\\tests\\rounding"]}
+```
 
 ```agents_delegate
 {"agent": 12, "brief": "The tests pass. Now review the whole change for bugs.", "tier": "strong"}
@@ -68,7 +74,7 @@ agents_overview lists the harnesses each of the user's machines offers: Codex or
 
 ## Seeing what you have
 
-agents_overview shows the user's machines, each with the folders it shares while it is online, and those their team shares for models, your model and the user's pinned models with their prices and windows, the tiers, and your budget.
+agents_overview shows the user's machines, each with the folders it shares while it is online, and those their team shares for models, your model and the user's pinned models with their prices (a prompt's, its cached part's, the reply's, and longer prompts' where they cost more) and windows, the tiers, and your budget.
 
 It also lists every agent below you, each right after the one that hired it, with its level, type, model, machine and folders, what it is doing (working, waiting on a decision and who holds it, paused, waiting for a timer, idle), its budget and spend, when it was last active, and the first paragraph of its last report. In a chat with the Director, that is every agent of the user's, under each chat that hired any, and each project's manager the user started. Agents idle for 7 days with nothing newer below them are counted rather than listed, and so is every agent past the first 200.
 

@@ -48,6 +48,10 @@ pub(crate) enum Begun<T> {
 
 pub(crate) struct Owned<T, H> {
     max: usize,
+    /// Whether a new owner, when `max` are taken, ends the process idle longest rather than being
+    /// refused: for kernels, whose state a fresh one can rebuild, not terminals, which may run a
+    /// server.
+    evicts: bool,
     state: Mutex<State<T, H>>,
 }
 
@@ -72,8 +76,18 @@ struct Slot<H> {
 
 impl<T, H: Handle> Owned<T, H> {
     pub(crate) fn new(max: usize) -> Self {
+        Self::with(max, false)
+    }
+
+    /// A table whose new owner, when `max` are taken, ends the process idle longest.
+    pub(crate) fn evicting(max: usize) -> Self {
+        Self::with(max, true)
+    }
+
+    fn with(max: usize, evicts: bool) -> Self {
         Self {
             max,
+            evicts,
             state: Mutex::new(State {
                 idle: HashMap::new(),
                 calls: CallTable::default(),
@@ -89,16 +103,28 @@ impl<T, H: Handle> Owned<T, H> {
             .expect("the owned processes' lock is never poisoned")
     }
 
-    /// Takes `owner`'s idle process for `call_id`, or reserves a slot to start one in. `Err` when
-    /// the call was stopped before it began, or `max` processes run already.
+    /// Takes `owner`'s idle process for `call_id`, or reserves a slot to start one in, ending
+    /// the process idle longest first if `max` are taken and the table `evicts`. `Err` when the
+    /// call was stopped before it began, or `max` processes run already and none can be ended.
     pub(crate) fn begin(&self, owner: &str, call_id: &str) -> Result<Begun<T>, Refusal> {
         let mut state = self.lock();
         if state.calls.take_early(call_id) {
             return Err(Refusal::Stopped);
         }
         let taken = state.idle.remove(owner).map(|(process, _)| process);
+        let mut evicted = None;
         if taken.is_none() && state.idle.len() + state.calls.running.len() >= self.max {
-            return Err(Refusal::Full);
+            let oldest = state
+                .idle
+                .iter()
+                .filter(|_| self.evicts)
+                .min_by_key(|(_, (_, since))| *since)
+                .map(|(owner, _)| owner.clone());
+            let Some(oldest) = oldest else {
+                return Err(Refusal::Full);
+            };
+            evicted = state.idle.remove(&oldest);
+            state.lost.insert(oldest);
         }
         let fresh = taken.is_none() && state.lost.contains(owner);
         state.calls.running.insert(
@@ -110,6 +136,8 @@ impl<T, H: Handle> Owned<T, H> {
                 ended: false,
             },
         );
+        drop(state);
+        drop(evicted);
         Ok(match taken {
             Some(process) => Begun::Taken(process),
             None => Begun::New { fresh },
@@ -318,6 +346,36 @@ mod tests {
         let taken = table.begin("a", "4");
         assert!(matches!(taken, Ok(Begun::Taken(_))));
         assert!(dropped.lock().unwrap().is_empty());
+    }
+
+    /// A table that evicts makes room for a new owner by ending the process idle longest, whose
+    /// owner's next one is fresh; with every slot in a call, it refuses as any table does.
+    #[test]
+    fn an_evicting_table_ends_the_longest_idle_for_a_new_owner() {
+        let (table, dropped) = (
+            Owned::<Process, Watch>::evicting(2),
+            Arc::new(StdMutex::new(Vec::new())),
+        );
+        for (owner, call) in [("a", "1"), ("b", "2")] {
+            table.begin(owner, call).ok().unwrap();
+            table.finish(call, Some(Process(owner, Arc::clone(&dropped))));
+        }
+        assert!(matches!(
+            table.begin("c", "3"),
+            Ok(Begun::New { fresh: false })
+        ));
+        assert_eq!(*dropped.lock().unwrap(), ["a"]);
+        assert_eq!(table.owners(), ["b", "c"]);
+        // Its owner holds it in a call.
+        let held = table.begin("b", "4");
+        assert!(matches!(held, Ok(Begun::Taken(_))));
+        assert!(matches!(table.begin("a", "5"), Err(Refusal::Full)));
+        table.finish("3", Some(Process("c", Arc::clone(&dropped))));
+        assert!(matches!(
+            table.begin("a", "5"),
+            Ok(Begun::New { fresh: true })
+        ));
+        assert_eq!(*dropped.lock().unwrap(), ["a", "c"]);
     }
 
     #[test]

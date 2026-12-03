@@ -86,27 +86,10 @@ pub fn decide(chain: &[Cap], worst: UsdNanos) -> Result<(), Short> {
 /// the one writer connection the check and the hold are then one step, so two calls can't both
 /// take the last of a budget.
 pub fn reserve(conn: &Connection, id: i64, worst: UsdNanos) -> rusqlite::Result<Result<(), Short>> {
-    let chain = chain(conn, id)?;
+    let chain = chain_for_call(conn, id)?;
     if chain.is_empty() {
         return Ok(Ok(()));
     }
-    // The call takes the place of what the chat held, in every tree the chat is in: a chat has
-    // one call in flight at most.
-    let held = money_from_nanos(conn.query_row(
-        "SELECT reserved_nanos FROM chat_sessions WHERE id = ?1",
-        [id],
-        |row| row.get(0),
-    )?)?;
-    let chain: Vec<Cap> = chain
-        .into_iter()
-        .map(|cap| Cap {
-            reserved: cap
-                .reserved
-                .checked_sub(held)
-                .expect("a tree holds at least what one of its chats holds"),
-            ..cap
-        })
-        .collect();
     if let Err(short) = decide(&chain, worst) {
         return Ok(Err(short));
     }
@@ -115,6 +98,36 @@ pub fn reserve(conn: &Connection, id: i64, worst: UsdNanos) -> rusqlite::Result<
         params![id, worst.nanos()],
     )?;
     Ok(Ok(()))
+}
+
+/// The most session `id`'s next model call can hold (`reserve`): the least that its budget and
+/// every budget above it have left. `None` for a chat with no budget.
+pub fn room(conn: &Connection, id: i64) -> rusqlite::Result<Option<UsdNanos>> {
+    Ok(chain_for_call(conn, id)?.iter().map(Cap::left).min())
+}
+
+/// `chain`, less what session `id` holds: its next call takes the place of that, in every tree
+/// the chat is in, as a chat has one call in flight at most.
+fn chain_for_call(conn: &Connection, id: i64) -> rusqlite::Result<Vec<Cap>> {
+    let chain = chain(conn, id)?;
+    if chain.is_empty() {
+        return Ok(chain);
+    }
+    let held = money_from_nanos(conn.query_row(
+        "SELECT reserved_nanos FROM chat_sessions WHERE id = ?1",
+        [id],
+        |row| row.get(0),
+    )?)?;
+    Ok(chain
+        .into_iter()
+        .map(|cap| Cap {
+            reserved: cap
+                .reserved
+                .checked_sub(held)
+                .expect("a tree holds at least what one of its chats holds"),
+            ..cap
+        })
+        .collect())
 }
 
 /// Paid work a tool did for a call, beside the chat's own model calls (`tool_spend`, migration
@@ -232,6 +245,33 @@ pub fn own(conn: &Connection, id: i64) -> rusqlite::Result<Option<(UsdNanos, Usd
         cap(conn, agent, budget, per_message).map(|cap| (cap.budget, cap.spent))
     })
     .transpose()
+}
+
+/// What session `id`'s tree has spent since it began, whatever its budget counts: for a chat the
+/// user started, the spend of every message, which its allowance forgets. `None` without a budget.
+pub fn in_all(conn: &Connection, id: i64) -> rusqlite::Result<Option<UsdNanos>> {
+    let agent = conn
+        .query_row(
+            "SELECT id, title, role FROM chat_sessions
+             WHERE id = ?1 AND budget_nanos IS NOT NULL AND role IS NOT NULL",
+            [id],
+            sessions::agent_from_row,
+        )
+        .optional()?;
+    agent
+        .map(|agent| cap(conn, agent, 0, false).map(|cap| cap.spent))
+        .transpose()
+}
+
+/// What session `id`'s own calls have cost since it began (its model calls, their reviews and
+/// its tools' paid work), its hires' left out: where a tree's spend went.
+pub fn itself(conn: &Connection, id: i64) -> rusqlite::Result<UsdNanos> {
+    let spent = conn.query_row(
+        &format!("WITH {SPEND} SELECT COALESCE(SUM(cost), 0) FROM spend WHERE session_id = ?1"),
+        [id],
+        |row| row.get(0),
+    )?;
+    money_from_nanos(spent)
 }
 
 /// The budgets that cap session `id`'s calls: its own, then each above it, each with what its
@@ -513,7 +553,8 @@ mod tests {
 
     /// A chat with the Director (allowance 10) and the worker it hired (budget 8): the chat's
     /// allowance counts its tree's calls and reviews since the user's newest message anywhere in
-    /// it, which a report from the worker isn't; the worker's budget counts all of its own.
+    /// it, which a report from the worker isn't; the worker's budget counts all of its own. What
+    /// each tree spent in all counts every call and review.
     #[tokio::test]
     async fn an_allowance_counts_from_the_users_newest_message_in_the_tree_and_a_budget_from_the_start()
      {
@@ -572,6 +613,8 @@ mod tests {
                 let after_report = both(conn)?;
                 message(2, None, "2026-01-01T00:00:04.000Z")?;
                 let after_message_to_worker = both(conn)?;
+                assert_eq!(in_all(conn, 1)?, Some(usd(9)));
+                assert_eq!(in_all(conn, 2)?, Some(usd(6)));
                 Ok((before, after_message, after_report, after_message_to_worker))
             })
             .await

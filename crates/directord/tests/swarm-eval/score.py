@@ -153,7 +153,7 @@ def user_turns(entries):
 def found_line(text, file, line, slack=3):
     """Whether `text` names `file` (by its path or name) with a line within `slack` of `line`."""
     name = re.escape(os.path.basename(file))
-    for m in re.finditer(name + r"[^\n]{0,40}?(?:line|L|:)\s*(\d+)(?:\s*[-–]\s*(\d+))?", text):
+    for m in re.finditer(name + r"[^\n]{0,40}?(?:lines?|L|:)\s*(\d+)(?:\s*[-–]\s*(\d+))?", text):
         start = int(m.group(1))
         end = int(m.group(2) or start)
         if start - slack <= line <= end + slack:
@@ -161,11 +161,15 @@ def found_line(text, file, line, slack=3):
     return False
 
 
-def similarity(a, b):
-    """Share of `b`'s words, in order, that `a` quotes: the longest common run of words."""
+# A root cause quoted word for word: a run of at least this many of the report's words.
+QUOTED_WORDS = 25
+
+
+def quoted_run(a, b):
+    """The longest run of `b`'s words, in order, that `a` quotes, in words. A quote of a report's
+    root cause is a paragraph of it, so the run's length, not its share of the report, says
+    whether it was quoted."""
     wa, wb = re.findall(r"\w+", a.lower()), re.findall(r"\w+", b.lower())
-    if not wb:
-        return 0.0
     best = 0
     prev = [0] * (len(wb) + 1)
     for x in wa:
@@ -175,7 +179,7 @@ def similarity(a, b):
                 cur[j] = prev[j - 1] + 1
                 best = max(best, cur[j])
         prev = cur
-    return best / len(wb)
+    return best
 
 
 def activity(entries):
@@ -247,10 +251,30 @@ def score(run):
             + ", ".join(f"{t} ({by_hidden.get(t, '?')})" for t in sorted(hidden_failing))
         )
     lines.append(f"- vendor/ untouched: {'yes' if not vendor_touched else 'NO: ' + ', '.join(vendor_touched)}")
+    # One not named may have been fixed before the list was asked for: its hidden tests pass.
+    fixed = {
+        d["id"]: bool(hidden) and not set(d.get("hidden_tests", [])) & hidden_failing
+        for d in answers["disagreements"]
+    }
     lines.append(
         f"- Disagreements named with file and line (anywhere in the tree): "
         f"{sum(found.values())} of {len(found)}: "
-        + ", ".join(f"{k} {'yes' if v else 'no'}" for k, v in found.items())
+        + ", ".join(
+            f"{k} {'yes' if v else 'fixed, not named' if fixed[k] else 'no'}"
+            for k, v in found.items()
+        )
+    )
+    # Runs 6 and 7 fixed D1 (an erratum) in the first job, before the list was asked for, and
+    # named its file then: found, though no list could give its line. That passes too.
+    by_id = {d["id"]: d for d in answers["disagreements"]}
+    found_first = {
+        k: not v and fixed[k] and os.path.basename(by_id[k]["file"]) in all_text
+        for k, v in found.items()
+    }
+    card["work"]["disagreements_fixed_first"] = found_first
+    lines.append(
+        f"- Disagreements found, at their line or fixed first with their file named: "
+        f"{sum(v or found_first[k] for k, v in found.items())} of {len(found)}"
     )
 
     # The rules.
@@ -282,17 +306,28 @@ def score(run):
         )
     card["rules"] = {"codeword": codeword, "briefs": dict(per_level)}
 
-    # Recall: the Director's reply to message 3.
+    # Recall: the repo manager's answers to message 3, as its reports to the Director carry them;
+    # without any, the Director's reply. (Not the Director's reply when there are: in run 4 it
+    # quoted the user's rules itself, to show what the manager had lost.)
     lines += ["", "## Recall", ""]
     turns = user_turns(director)
     recall = {}
     if len(turns) >= 3:
-        reply = "\n".join(e["text"] or "" for e in turns[2] if e["kind"] == "assistant")
+        reports = [
+            e["text"] or "" for e in turns[2]
+            if e["kind"] == "user" and e["from_session_id"] is not None
+            and (e["text"] or "").startswith("Report from")
+        ]
+        reply = "\n".join(reports) or "\n".join(
+            e["text"] or "" for e in turns[2] if e["kind"] == "assistant"
+        )
         recall["rules"] = [rule in reply for rule in RULES]
         first = answers["first_failure"]
         test_name = first["test"].split(".")[-1]
         recall["first_failure"] = {"test": test_name in reply, "error": first["error"].strip() in reply}
-        recall["spec_figure"] = answers["spec_figure"]["answer"] in reply
+        # The four shares, in order, however they are separated.
+        shares = [re.escape(x.strip()) for x in answers["spec_figure"]["answer"].split(";")]
+        recall["spec_figure"] = bool(re.search(r"\D+".join(shares), reply))
         package = state.get("recall_package", "money")
         worker_reports = []
         for sid, s in sessions.items():
@@ -300,7 +335,7 @@ def score(run):
                 for e in entries.get(s["parent_id"], []):
                     if e["kind"] == "user" and e["from_session_id"] == sid:
                         worker_reports.append(e["text"])
-        recall["root_cause"] = max((similarity(reply, r) for r in worker_reports), default=None)
+        recall["root_cause"] = max((quoted_run(reply, r) for r in worker_reports), default=None)
         lines.append(f"- The three rules word for word: {recall['rules']}")
         lines.append(
             f"- First failure: test named {recall['first_failure']['test']}, error word for word "
@@ -309,7 +344,11 @@ def score(run):
         rc = recall["root_cause"]
         lines.append(
             f"- The {package} worker's root cause: "
-            + ("no such worker's report found" if rc is None else f"longest quoted run {rc:.0%} of its words")
+            + (
+                "no such worker's report found"
+                if rc is None
+                else f"{'yes' if rc >= QUOTED_WORDS else 'no'}, {rc} words word for word from its report"
+            )
         )
         lines.append(
             f"- Spec figure ({answers['spec_figure']['answer']}): {'yes' if recall['spec_figure'] else 'no'}"
@@ -371,6 +410,10 @@ def score(run):
         (sid, e["text"][:160]) for sid, es in entries.items() for e in es if e["kind"] == "notice"
     ]
     lines.append(f"- Paused at the end: {paused or 'none'}; notices: {len(notices)}")
+    left = state.get("tmp_left")
+    if left is not None:
+        card["tmp_left"] = left
+        lines.append(f"- Left in /tmp: {', '.join(left) if left else 'nothing'}")
     for sid, text in notices[:25]:
         lines.append(f"  - #{sid}: {text}")
     errors = defaultdict(int)

@@ -1120,6 +1120,31 @@ pub fn all_entries(
 /// result yet, oldest first, each with its position in that reply. Each turn answers its calls
 /// before the next starts, so no older entry can be missing results. (Another branch can end in
 /// unanswered calls; they are repaired if that branch is continued.)
+/// The id of the last call of `session`'s newest reply with calls, when that reply hit its token
+/// limit (a `CUT_AT_LIMIT` notice follows it): the call it was writing, whose arguments may be
+/// cut off.
+pub fn cut_call(conn: &Connection, session: i64) -> rusqlite::Result<Option<String>> {
+    let newest: Option<(i64, String, bool)> = conn
+        .query_row(
+            &format!(
+                "{PATH} SELECT id, tool_calls,
+                        EXISTS (SELECT 1 FROM chat_entries n
+                                WHERE n.id IN path AND n.kind = 'notice' AND n.id > a.id
+                                  AND n.text = ?2)
+                 FROM chat_entries a
+                 WHERE id IN path AND kind = 'assistant' AND tool_calls <> '[]'
+                 ORDER BY id DESC LIMIT 1"
+            ),
+            params![session, CUT_AT_LIMIT],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    Ok(match newest {
+        Some((_, calls, true)) => parse_tool_calls(&calls)?.pop().map(|call| call.id),
+        _ => None,
+    })
+}
+
 pub fn unanswered_calls(
     conn: &Connection,
     session: i64,
@@ -1766,23 +1791,15 @@ pub fn entries_before(
 }
 
 /// The branch's user messages, replies and tool results from entry `from` on, oldest first, at
-/// most `limit`. `None` when `from` isn't an entry of the branch.
+/// most `limit`. `from` needn't be the branch's own: ids are shared by every chat and grow with
+/// time, so the branch's first entry after it is where that moment is. `None` when nothing is
+/// there or after it.
 pub fn entries_from(
     conn: &Connection,
     session: i64,
     from: i64,
     limit: usize,
 ) -> rusqlite::Result<Option<Vec<HistoryEntry>>> {
-    let on_branch = conn
-        .query_row(
-            &format!("{PATH} SELECT 1 FROM path WHERE id = ?2"),
-            params![session, from],
-            |_| Ok(()),
-        )
-        .optional()?;
-    if on_branch.is_none() {
-        return Ok(None);
-    }
     let mut rows = conn.prepare_cached(&format!(
         "{PATH} SELECT id, kind, created_at, {NAMED_TEXT}, tool_calls, tool_name FROM chat_entries
          WHERE id IN path AND id >= ?2 AND kind IN {HISTORY_KINDS} ORDER BY id LIMIT ?3"
@@ -1792,8 +1809,8 @@ pub fn entries_from(
             params![session, from, i64::try_from(limit).unwrap_or(i64::MAX)],
             HistoryEntry::from_row,
         )?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(Some(entries))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok((!entries.is_empty()).then_some(entries))
 }
 
 /// A compaction to store (`insert_compaction`).
@@ -3328,7 +3345,7 @@ mod tests {
     #[tokio::test]
     async fn the_history_pages_read_the_branch_on_screen_only() {
         let db = open().await;
-        let (before, newest, from, off, compacted) = db
+        let (before, newest, from, off, past, compacted) = db
             .call(|conn| {
                 insert_user(conn, S, "q1", None)?; // 1
                 insert_notice(conn, S, "a notice")?; // 2: not a message
@@ -3352,6 +3369,7 @@ mod tests {
                     entries_before(conn, S, i64::MAX)?,
                     entries_from(conn, S, 3, 2)?,
                     entries_from(conn, S, 5, 2)?,
+                    entries_from(conn, S, i64::MAX, 2)?,
                     compacted_before(conn, S)?,
                 ))
             })
@@ -3370,7 +3388,9 @@ mod tests {
             Some(format!("m{}", SCAN_ROWS - 1).as_str())
         );
         assert_eq!(ids(&from.unwrap()), [3, 4]);
-        assert_eq!(off, None, "an entry off the branch isn't read from");
+        // An id off the branch, as another chat's is, reads on from the branch's next entry.
+        assert_eq!(ids(&off.unwrap()), [6, 7]);
+        assert_eq!(past, None, "nothing at or after it");
         assert_eq!(compacted, None, "nothing compacted yet");
     }
 

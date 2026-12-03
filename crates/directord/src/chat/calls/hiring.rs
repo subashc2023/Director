@@ -2,6 +2,7 @@
 //! what a hirer is shown. Inside `chat`, so it has `Chat`'s state and what the turn engine
 //! offers; the rules that need no chat (depth, reports, machine names) are in `agents`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use director_machine::Outcome;
@@ -23,6 +24,7 @@ use crate::inference::Route;
 use crate::machines::{self, OnMachine};
 use crate::money::UsdNanos;
 use crate::pins;
+use crate::pricing;
 use crate::providers::{self, Base};
 use crate::sessions::{self, AgentRef, Paused, Role, SessionUpdate};
 use crate::tasks;
@@ -33,6 +35,8 @@ use crate::tools::{self, Delegation, Hire, NewAgent, Policy};
 struct Briefing<'a> {
     agent: i64,
     budget: Option<UsdNanos>,
+    /// Its folders from now on, on its machine: never none.
+    folders: Option<Vec<String>>,
     /// Another model for it, or a tier's: never both.
     model: Option<tools::ModelChoice>,
     tier: Option<Tier>,
@@ -60,12 +64,14 @@ impl Chat {
             Hire::Agent {
                 id,
                 budget,
+                folders,
                 model,
                 tier,
             } => {
                 let briefing = Briefing {
                     agent: id,
                     budget,
+                    folders,
                     model,
                     tier,
                     text: &delegation.brief,
@@ -395,8 +401,9 @@ impl Chat {
 
     /// Briefs agent `briefing.agent`, which agent `session` hired, with the brief (naming
     /// `session`), gives it a new budget when one is given, and resumes it if it was paused:
-    /// queued for its running turn's next step, or a turn on it starts (`wake`). With a model or
-    /// tier it is moved to that model first (`switch_model`), and its chat gets a notice saying
+    /// queued for its running turn's next step, or a turn on it starts (`wake`). With folders it
+    /// is moved to them, checked as a hire's are (`check_folders`, on its machine), and with a
+    /// model or tier to that model (`switch_model`), each first; its chat gets a notice saying
     /// who did. Nothing changes once `session` is paused, as by a Stop while this call ran.
     async fn brief(
         self: &Arc<Self>,
@@ -409,6 +416,7 @@ impl Chat {
         let Briefing {
             agent: id,
             budget,
+            folders,
             model,
             tier,
             text: brief,
@@ -416,19 +424,86 @@ impl Chat {
         let (Some(user), Some(own)) = (settings.user, settings.budget) else {
             return Ok(Err(format!("not run: {NOT_IN_TEAM}")));
         };
-        if budget.is_some_and(|budget| budget > own) {
-            return Ok(Err(format!(
-                "budget_usd is more than your own budget of ${own}"
-            )));
-        }
         let not_yours =
             move || format!("agent {id} isn't one you hired; agents_overview lists yours");
-        let Some(hire) = self
+        let (hire, below) = self
             .db
-            .call(move |conn| agents::hire(conn, session, id))
-            .await?
-        else {
-            return Ok(Err(not_yours()));
+            .call(move |conn| {
+                Ok(match agents::hire(conn, session, id)? {
+                    Some(hire) => (Some(hire), None),
+                    None => (None, agents::hired_below(conn, session, id)?),
+                })
+            })
+            .await?;
+        let Some(hire) = hire else {
+            // In the swarm eval the Director briefed its manager's workers nine times, in parallel.
+            return Ok(Err(match below {
+                Some((hired_by, own)) if hired_by.id == own.id => format!(
+                    "agent {id} isn't one you hired: {own} hired it, so brief {own} to pass it on"
+                ),
+                Some((hired_by, own)) => format!(
+                    "agent {id} isn't one you hired: {hired_by} hired it, below your {own}, so \
+                     brief {own} to pass it on"
+                ),
+                None => not_yours(),
+            }));
+        };
+        // A hire's budget is for its lifetime, and its hirer's may be an allowance, renewed with
+        // each message: what a new budget gives is the room past what the hire has spent, so that
+        // is what must fit in the hirer's own. Each call is still checked against every budget
+        // above it (`budget::reserve`).
+        let spent = match budget {
+            Some(budget) => {
+                let spent = self
+                    .db
+                    .call(move |conn| budget::own(conn, id))
+                    .await?
+                    .map_or(UsdNanos::ZERO, |(_, spent)| spent);
+                if budget.checked_sub(spent).is_none_or(|room| room > own) {
+                    return Ok(Err(format!(
+                        "budget_usd is more than your own budget of ${own} past the ${spent} it \
+                         has spent"
+                    )));
+                }
+                spent
+            }
+            None => UsdNanos::ZERO,
+        };
+        // A hire stopped for its own budget starts its turn on a brief, and stops again at once
+        // unless the brief raises it: in the swarm eval a manager "raised" a worker to the budget
+        // it had. A brief without budget_usd may go: the budget it stopped for may be one above
+        // it, which has been raised or renewed since.
+        let stopped = self
+            .db
+            .call(move |conn| {
+                Ok(match sessions::paused(conn, id)? {
+                    Some(Paused::Budget) => budget::own(conn, id)?,
+                    _ => None,
+                })
+            })
+            .await?;
+        if let (Some((current, spent)), Some(given)) = (stopped, budget)
+            && given <= current
+        {
+            return Ok(Err(format!(
+                "agent {id} is stopped for its budget, and budget_usd ${given} doesn't raise its \
+                 ${current}, of which it has spent ${spent}: give more, by more than its stop said \
+                 its next call was short"
+            )));
+        }
+        // Before the model, which is stored as it is switched: a refusal here changes nothing.
+        let moved = match folders {
+            Some(raw) => {
+                let machine = self
+                    .db
+                    .call(move |conn| Ok(sessions::settings(conn, id)?.machine))
+                    .await?;
+                match self.check_folders(user, machine.as_ref(), raw).await {
+                    Ok(paths) => Some((machine.map(|machine| machine.id), paths)),
+                    Err(err) => return told(err).map(Err),
+                }
+            }
+            None => None,
         };
         let switched = match model.is_some() || tier.is_some() {
             true => match self
@@ -460,6 +535,10 @@ impl Chat {
                 }
                 let changes = sessions::Changes {
                     budget,
+                    folders: moved.as_ref().map(|(machine_id, paths)| sessions::Folders {
+                        machine_id: *machine_id,
+                        paths,
+                    }),
                     ..Default::default()
                 };
                 sessions::update(&tx, user, id, &changes)?;
@@ -468,6 +547,12 @@ impl Chat {
                 sessions::unpause(&tx, id)?;
                 // And from the archive: the hirer wants it working again.
                 sessions::unarchive(&tx, id)?;
+                // Its next message writes a fresh system prompt naming them (`checkpoint`).
+                let now_in = moved.map(|(_, paths)| paths.join(", "));
+                if let Some(now_in) = &now_in {
+                    let notice = format!("{hirer} moved this agent to {now_in}.");
+                    chat_store::insert_notice(&tx, id, &notice)?;
+                }
                 if let Some(now_on) = &switched {
                     let notice = format!("{hirer} switched this agent's model to {now_on}.");
                     chat_store::insert_notice(&tx, id, &notice)?;
@@ -481,12 +566,18 @@ impl Chat {
                 let new_model = switched
                     .map(|now_on| format!(", now on {now_on}"))
                     .unwrap_or_default();
+                let new_folders = now_in
+                    .map(|now_in| match new_model.is_empty() {
+                        true => format!(", now in {now_in}"),
+                        false => format!(" in {now_in}"),
+                    })
+                    .unwrap_or_default();
                 let new_budget = budget
-                    .map(|budget| format!(", with a budget of ${budget}"))
+                    .map(|budget| new_budget(budget, spent))
                     .unwrap_or_default();
                 let result = format!(
-                    "Briefed {agent}{new_model}{new_budget}. Its report comes back to you as a \
-                     message when its turn ends."
+                    "Briefed {agent}{new_model}{new_folders}{new_budget}. Its report comes back \
+                     to you as a message when its turn ends."
                 );
                 let outcome = Outcome::ok(result);
                 chat_store::insert_tool_result(
@@ -918,7 +1009,7 @@ impl Chat {
             _ => agents::Scope::Below(session),
         };
         let busy = self.lock().busy();
-        let (own, machines, shared, (pins, tiers), board) = self
+        let ((own, in_all, yourself), machines, shared, (pins, tiers), (board, itself)) = self
             .db
             .call(move |conn| {
                 let machines: Vec<(i64, String, String)> = conn
@@ -931,12 +1022,23 @@ impl Chat {
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 let shared = agents::shared_machines(conn, user, team.id)?;
                 let board = agents::board(conn, scope, &busy)?;
+                // A hire's own calls, apart from its tree's: both count since it began.
+                let itself = board
+                    .agents
+                    .iter()
+                    .filter(|agent| agent.hired_by.is_some() && agent.budget.is_some())
+                    .map(|agent| Ok((agent.id, budget::itself(conn, agent.id)?)))
+                    .collect::<rusqlite::Result<HashMap<i64, UsdNanos>>>()?;
                 Ok((
-                    budget::of(conn, session)?,
+                    (
+                        budget::of(conn, session)?,
+                        budget::in_all(conn, session)?,
+                        budget::itself(conn, session)?,
+                    ),
                     machines,
                     shared,
                     (pins::load(conn, user)?.pins, tiers::load(conn, user)?),
-                    board,
+                    (board, itself),
                 ))
             })
             .await?;
@@ -950,10 +1052,12 @@ impl Chat {
                 "capped_by": own.capped_by.map(|agent| agent.to_string()),
             });
             // A chat the user started has an allowance (`budget`), spent since their last
-            // message.
+            // message; what the whole chat spent is the job's cost so far.
             if settings.parent.is_none() {
                 budget["renews"] = json!("with each message from the user");
+                budget["spent_in_all"] = json!(in_all.map(dollars));
             }
+            budget["spent_yourself_in_all"] = json!(dollars(yourself));
             budget
         });
         let mut listed = Vec::new();
@@ -1090,14 +1194,20 @@ impl Chat {
                 machine: on.as_ref().map(|(machine, _)| machine.clone()),
             };
             let prices = self.inference.list_prices(&route, &model).await.ok();
-            models.push(json!({
+            let mut line = json!({
                 "provider": provider,
                 "model": model,
                 "on": on.map(|(_, label)| label),
-                "usd_per_million_prompt_tokens": prices.map(|(prompt, _)| prompt.to_string()),
-                "usd_per_million_reply_tokens": prices.map(|(_, reply)| reply.to_string()),
                 "window_tokens": self.inference.context_window(&route, &model).await,
-            }));
+            });
+            let base = prices.map(|prices| prices.base);
+            rates_into(&mut line, base.as_ref());
+            if let Some((over, rates)) = prices.and_then(|prices| prices.longer) {
+                let mut longer = json!({ "over_tokens": over });
+                rates_into(&mut longer, Some(&rates));
+                line["longer_prompts"] = longer;
+            }
+            models.push(line);
         }
         let agents: Vec<Value> = board
             .agents
@@ -1120,6 +1230,13 @@ impl Chat {
                     "last_active": agent.last_active,
                     "last_report": agent.last_report,
                 });
+                // Only a hire whose hires spent has the key: its `spent` counts theirs.
+                if let Some(own) = itself
+                    .get(&agent.id)
+                    .filter(|own| Some(**own) != agent.spent)
+                {
+                    line["spent_itself"] = json!(dollars(*own));
+                }
                 // Only an agent with a list has the key.
                 if let Some(tasks) = tasks::progress(&agent.tasks) {
                     line["tasks"] = json!(tasks);
@@ -1153,6 +1270,30 @@ impl Chat {
             overview["agents_not_listed"] = json!(left_out.join(", "));
         }
         Ok(Outcome::ok(overview.to_string()))
+    }
+}
+
+/// A model's `rates` in the overview, per million tokens: what a prompt costs, the part of it the
+/// calls before sent (read from the cache, while it is warm), and the reply. Null when unknown.
+fn rates_into(line: &mut Value, rates: Option<&pricing::Rates>) {
+    let price = |price: Option<UsdNanos>| price.map(|price| price.to_string());
+    line["usd_per_million_prompt_tokens"] = json!(price(rates.map(|rates| rates.prompt)));
+    line["usd_per_million_cached_prompt_tokens"] =
+        json!(price(rates.and_then(|rates| rates.cached)));
+    line["usd_per_million_reply_tokens"] = json!(price(rates.map(|rates| rates.reply)));
+}
+
+/// What a brief's result says of the hire's new `budget`: a budget is for the hire's lifetime,
+/// so past what it has `spent` is what it may still spend.
+fn new_budget(budget: UsdNanos, spent: UsdNanos) -> String {
+    match budget.checked_sub(spent) {
+        _ if spent == UsdNanos::ZERO => format!(", with a budget of ${budget}"),
+        Some(left) if left > UsdNanos::ZERO => {
+            format!(", with a budget of ${budget} in all: ${left} past the ${spent} it has spent")
+        }
+        _ => format!(
+            ", with a budget of ${budget} in all, which the ${spent} it has spent already uses up"
+        ),
     }
 }
 
@@ -3095,7 +3236,10 @@ mod tests {
         );
         assert_eq!(
             got[1].1,
-            format!("agent {theirs} isn't one you hired; agents_overview lists yours")
+            format!(
+                "agent {theirs} isn't one you hired: manager #{manager} (hired) hired it, so \
+                 brief manager #{manager} (hired) to pass it on"
+            )
         );
         until(&h, worker, &["user", "assistant"]).await;
         let ChatEntry::User { text, from, .. } = &h.transcript_of(worker).await[0] else {
@@ -3114,6 +3258,198 @@ mod tests {
         );
         assert!(h.transcript_of(theirs).await.is_empty());
         h.chat.wait_idle().await;
+    }
+
+    /// A manager's line counts its workers' spend, as its budget does, and says apart what its own
+    /// calls cost, so a cost report can say where the money went; a worker's has nothing apart.
+    #[tokio::test]
+    async fn the_overview_says_what_a_hire_spent_itself_apart_from_its_hires() {
+        let mut h = harness(vec![]).await;
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let manager = hire(&h, SESSION, "manager", 80_000_000).await;
+        let worker = hire(&h, manager, "worker", 20_000_000).await;
+        h.db.call(move |conn| {
+            for (session, nanos) in [
+                (SESSION, 3_000_000),
+                (manager, 20_000_000),
+                (worker, 5_000_000),
+            ] {
+                conn.execute(
+                    "INSERT INTO tool_spend (session_id, call_id, provider, calls, cost_nanos)
+                     VALUES (?1, 'x', 'openrouter', 1, ?2)",
+                    [session, nanos],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        h.fake = FakeEndpoint::start(vec![
+            vendor_model_prices(),
+            calls_reply(&[("o", "agents_overview", "{}")]),
+            text_reply("Seen."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+
+        let got = results(&h.say("look").await);
+        let seen: Value = serde_json::from_str(&got[0].1).unwrap();
+        // The chat's own: its tool's $0.003 and the call that asked, $0.0000125.
+        assert_eq!(seen["your_budget"]["spent_in_all"], "$0.0280125");
+        assert_eq!(seen["your_budget"]["spent_yourself_in_all"], "$0.0030125");
+        let line = |id: i64| {
+            seen["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|agent| agent["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(line(manager)["spent"], "$0.025");
+        assert_eq!(line(manager)["spent_itself"], "$0.02");
+        assert_eq!(line(worker)["spent"], "$0.005");
+        assert_eq!(line(worker).get("spent_itself"), None);
+    }
+
+    /// A brief to a hire stopped for its budget that gives a budget no higher is refused, since
+    /// the hire would stop again at once; a raise starts it, and so does a brief without a budget
+    /// (the budget short may have been one above it, raised or renewed since).
+    #[tokio::test]
+    async fn a_brief_to_a_hire_stopped_for_its_budget_must_raise_it() {
+        let mut h = harness(vec![]).await;
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 80_000_000).await;
+        h.db.call(move |conn| {
+            conn.execute(
+                "INSERT INTO tool_spend (session_id, call_id, provider, calls, cost_nanos)
+                 VALUES (?1, 'x', 'openrouter', 1, 70000000)",
+                [worker],
+            )?;
+            sessions::pause(conn, worker, Paused::Budget)
+        })
+        .await
+        .unwrap();
+        let brief = |budget: Option<f64>| {
+            let mut brief = json!({ "brief": "Go on.", "agent": worker });
+            if let Some(usd) = budget {
+                brief["budget_usd"] = json!(usd);
+            }
+            brief.to_string()
+        };
+        let (lower, same, raised) = (brief(Some(0.075)), brief(Some(0.08)), brief(Some(0.15)));
+        h.fake = FakeEndpoint::start(vec![
+            vendor_model_prices(),
+            calls_reply(&[
+                ("a", "agents_delegate", &lower),
+                ("b", "agents_delegate", &same),
+                ("c", "agents_delegate", &raised),
+            ]),
+            text_reply("Done."),
+            text_reply("Done."),
+            text_reply("Done."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+
+        let got = results(&h.say("go on").await);
+        let refused = |given: &str| {
+            format!(
+                "agent {worker} is stopped for its budget, and budget_usd ${given} doesn't raise \
+                 its $0.08, of which it has spent $0.07: give more, by more than its stop said its \
+                 next call was short"
+            )
+        };
+        assert_eq!(got[0].1, refused("0.075"));
+        assert_eq!(got[1].1, refused("0.08"));
+        assert!(got[2].1.starts_with("Briefed worker"), "{}", got[2].1);
+        until(&h, worker, &["user", "assistant"]).await;
+        h.chat.wait_idle().await;
+
+        // Stopped again, a brief without a budget goes.
+        h.db.call(move |conn| sessions::pause(conn, worker, Paused::Budget))
+            .await
+            .unwrap();
+        h.fake = FakeEndpoint::start(vec![
+            calls_reply(&[("d", "agents_delegate", &brief(None))]),
+            text_reply("Done."),
+            text_reply("Done."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        let got = results(&h.say("go on again").await);
+        let last = &got.last().unwrap().1;
+        assert!(last.starts_with("Briefed worker"), "{last}");
+        h.chat.wait_idle().await;
+    }
+
+    /// A hire's budget is for its lifetime and the foreman's is an allowance: a raise is checked by
+    /// the room it gives past what the hire has spent, so a hire that has spent most of one
+    /// allowance can still be given the next.
+    #[tokio::test]
+    async fn a_raise_counts_from_what_the_hire_has_spent() {
+        let mut h = harness(vec![]).await;
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 80_000_000).await;
+        h.db.call(move |conn| {
+            conn.execute(
+                "INSERT INTO tool_spend (session_id, call_id, provider, calls, cost_nanos)
+                 VALUES (?1, 'x', 'openrouter', 1, 70000000)",
+                [worker],
+            )
+        })
+        .await
+        .unwrap();
+        let raise = |usd: f64| json!({ "brief": "More.", "agent": worker, "budget_usd": usd });
+        let (over, fits) = (raise(0.171).to_string(), raise(0.17).to_string());
+        h.fake = FakeEndpoint::start(vec![
+            vendor_model_prices(),
+            calls_reply(&[
+                ("a", "agents_delegate", &over),
+                ("b", "agents_delegate", &fits),
+            ]),
+            text_reply("Done."),
+            text_reply("Done."),
+            text_reply("Done."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+
+        let got = results(&h.say("raise it").await);
+        assert_eq!(
+            got[0].1,
+            "budget_usd is more than your own budget of $0.10 past the $0.07 it has spent"
+        );
+        assert_eq!(
+            got[1].1,
+            format!(
+                "Briefed worker #{worker} (hired), with a budget of $0.17 in all: $0.10 past the \
+                 $0.07 it has spent. Its report comes back to you as a message when its turn ends."
+            )
+        );
+        assert_eq!(
+            agent_budget(&h, worker).await.unwrap().budget,
+            usd(170_000_000)
+        );
+        h.chat.wait_idle().await;
+    }
+
+    #[test]
+    fn a_new_budget_says_what_is_left_past_the_spend() {
+        use super::new_budget;
+        let usd = |nanos| crate::money::UsdNanos::from_nanos(nanos).unwrap();
+        assert_eq!(
+            new_budget(usd(500_000_000), usd(0)),
+            ", with a budget of $0.50"
+        );
+        assert_eq!(
+            new_budget(usd(2_000_000_000), usd(1_630_000_000)),
+            ", with a budget of $2.00 in all: $0.37 past the $1.63 it has spent"
+        );
+        assert_eq!(
+            new_budget(usd(1_000_000_000), usd(1_200_000_000)),
+            ", with a budget of $1.00 in all, which the $1.20 it has spent already uses up"
+        );
     }
 
     /// A brief with a model or a tier moves the hire onto it before the brief goes out, so its next
@@ -3192,10 +3528,13 @@ mod tests {
         assert!(said[3].contains("runs on its own machine"), "{}", said[3]);
         assert_eq!(
             said[4],
-            format!("agent {theirs} isn't one you hired; agents_overview lists yours")
+            format!(
+                "agent {theirs} isn't one you hired: manager #{manager} (hired) hired it, so \
+                 brief manager #{manager} (hired) to pass it on"
+            )
         );
         assert!(
-            said[5].contains("with agent, give only brief, budget_usd and model or tier"),
+            said[5].contains("with agent, give only brief, budget_usd, folders and model or tier"),
             "{}",
             said[5]
         );
@@ -3263,6 +3602,145 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_brief_with_folders_moves_the_hire_there_and_a_refused_list_changes_nothing() {
+        let mut h = harness(vec![]).await;
+        make_foreman(&h, SESSION, 100_000_000).await;
+        // The worker is on the laptop, served in process sharing `remote/` only.
+        let remote = h.files.path().join("remote");
+        for dir in ["ws/pkg", "ws/tests", "data"] {
+            std::fs::create_dir_all(remote.join(dir)).unwrap();
+        }
+        std::fs::create_dir_all(h.files.path().join("unshared")).unwrap();
+        let user = h.user;
+        let laptop =
+            h.db.call(move |conn| {
+                conn.query_row(
+                    "INSERT INTO machines (user_id, name, os, token_hash)
+                     VALUES (?1, 'Laptop', 'linux', 'h') RETURNING id",
+                    [user.0],
+                    |r| r.get::<_, i64>(0),
+                )
+            })
+            .await
+            .unwrap();
+        let shared = director_machine::protocol::Shared::new(
+            dunce::canonicalize(remote.join("data")).unwrap(),
+            director_machine::folders::Roots::Under(vec![dunce::canonicalize(&remote).unwrap()]),
+        );
+        let machines = Arc::clone(&h.chat.env.machines);
+        tokio::spawn({
+            let machines = Arc::clone(&machines);
+            async move { machines.serve_in_process(laptop, shared, None, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !machines.is_online(laptop) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the laptop comes online");
+        let resolved =
+            |path: std::path::PathBuf| dunce::canonicalize(path).unwrap().display().to_string();
+        let (pkg, tests) = (
+            resolved(remote.join("ws/pkg")),
+            resolved(remote.join("ws/tests")),
+        );
+        let unshared = resolved(h.files.path().join("unshared"));
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        let first = serde_json::to_string(&[&pkg]).unwrap();
+        h.db.call(move |conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET machine_id = ?2, folders = ?3 WHERE id = ?1",
+                rusqlite::params![worker, laptop, first],
+            )
+        })
+        .await
+        .unwrap();
+        let briefs = [
+            json!({ "brief": "Add the tests.", "agent": worker, "folders": [pkg, tests] }),
+            json!({ "brief": "Also there.", "agent": worker, "folders": [unshared] }),
+            json!({ "brief": "Nowhere.", "agent": worker, "folders": [] }),
+        ]
+        .map(|args| args.to_string());
+        let refs: Vec<(&str, &str, &str)> = ["a", "b", "c"]
+            .into_iter()
+            .zip(&briefs)
+            .map(|(id, args)| (id, "agents_delegate", args.as_str()))
+            .collect();
+        // Its first turn, in `pkg` alone, and the report's; then the briefs, and what they start.
+        let mut script = vec![vendor_model_prices(), text_reply("Started.")];
+        script.push(text_reply("Noted."));
+        script.push(calls_reply(&refs));
+        script.extend((0..4).map(|_| text_reply("Done.")));
+        h.fake = FakeEndpoint::start(script).await;
+        read_prices_from_the_fake(&mut h);
+        brief_by_hand(&h, worker, SESSION).await;
+        h.chat.wait_idle().await;
+
+        let got = results(&h.say("give it the tests").await);
+        assert_eq!(
+            got[0].1,
+            format!(
+                "Briefed worker #{worker} (hired), now in {pkg}, {tests}. Its report comes back \
+                 to you as a message when its turn ends."
+            )
+        );
+        assert!(got[1].1.contains(&unshared), "{}", got[1].1);
+        assert!(
+            got[2].1.contains("folders must name at least one"),
+            "{}",
+            got[2].1
+        );
+        assert_eq!(
+            got.iter().map(|(_, _, error)| *error).collect::<Vec<_>>(),
+            [false, true, true]
+        );
+        let folders =
+            h.db.call(move |conn| Ok(sessions::settings(conn, worker)?.folders))
+                .await
+                .unwrap();
+        assert_eq!(folders, [pkg.clone(), tests.clone()]);
+
+        // Its next request, the brief's, has a fresh system prompt naming both; its chat says who
+        // moved it.
+        h.chat.wait_idle().await;
+        // `seen` holds the fake's lock: let go of it before the next await.
+        let system: Vec<String> = {
+            let seen = h.fake.seen();
+            let briefed = seen
+                .iter()
+                .find(|req| req.body.to_string().contains("Add the tests."))
+                .expect("the worker's call after the brief");
+            briefed.body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] == "system")
+                .filter_map(|message| message["content"].as_str().map(str::to_owned))
+                .collect()
+        };
+        assert!(
+            system.iter().any(|part| part.contains(&tests)),
+            "{system:?}"
+        );
+        let notices: Vec<String> = h
+            .transcript_of(worker)
+            .await
+            .iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::Notice { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            notices,
+            [format!(
+                "director #1 (test) moved this agent to {pkg}, {tests}."
+            )]
+        );
+    }
+
     /// Each model shows once, at its list prices: not a cache write's price or a longer prompt's,
     /// which the budget check counts (`pricing::worst_case`).
     #[tokio::test]
@@ -3313,12 +3791,14 @@ mod tests {
         let got = results(&h.say("look").await);
         let seen: Value = serde_json::from_str(&got[0].1).unwrap();
         // The call that asked for it cost $0.0000125. A chat with the Director's budget is an
-        // allowance per message.
+        // allowance per message, and the overview says what the whole chat, and its own calls,
+        // have spent too.
         assert_eq!(
             seen["your_budget"],
             json!({ "budget": "$0.10", "spent": "$0.0000125", "held_for_calls_in_flight": "$0.00",
                     "left": "$0.0999875", "capped_by": null,
-                    "renews": "with each message from the user" })
+                    "renews": "with each message from the user", "spent_in_all": "$0.0000125",
+                    "spent_yourself_in_all": "$0.0000125" })
         );
         assert_eq!(
             seen["machines"],
@@ -3329,9 +3809,15 @@ mod tests {
             seen["models"],
             json!([{ "provider": "openrouter", "model": "vendor/model", "on": null,
                      "usd_per_million_prompt_tokens": "1.00",
-                     "usd_per_million_reply_tokens": "5.00", "window_tokens": 200000 },
+                     "usd_per_million_cached_prompt_tokens": null,
+                     "usd_per_million_reply_tokens": "5.00", "window_tokens": 200000,
+                     "longer_prompts": { "over_tokens": 100000,
+                                         "usd_per_million_prompt_tokens": "2.00",
+                                         "usd_per_million_cached_prompt_tokens": null,
+                                         "usd_per_million_reply_tokens": "10.00" } },
                    { "provider": "openrouter", "model": "other/model", "on": null,
                      "usd_per_million_prompt_tokens": null,
+                     "usd_per_million_cached_prompt_tokens": null,
                      "usd_per_million_reply_tokens": null, "window_tokens": null }])
         );
         // The chat itself tops its tree, and its turn runs. Each was active just now.

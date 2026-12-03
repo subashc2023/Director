@@ -8,7 +8,7 @@ Better than letting it fall where it may, compact at a natural break, such as a 
 
 Nothing is lost: every entry stays in the chat. When the summary lacks a detail you need, such as an exact error, a path or what the user said, find it rather than work it out again. A summary written from the transcript ends each point with the ids of the entries it came from, as (#1234, #1240), and every summary ends with the ids of the first and last entries it replaced.
 
-- history_read: entries in full, oldest first, from an id that the summary or history_search gave.
+- history_read: entries in full, oldest first, from an id that the summary or history_search gave, or the first entry after it: ids are shared by every chat, so the next one in a chat is rarely one more.
 - history_search: a regular expression over what compaction took out of this chat. It lists the matching entries, newest first, with their ids.
 
 Before any compaction, everything is still in your context, and history_search says so.

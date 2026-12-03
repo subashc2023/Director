@@ -1,14 +1,19 @@
 (version 1)
 ; The swarm eval's test machine (plans/swarm-eval.md): director-machine and everything it starts.
-; machine.sh passes REPO, STATE (the machine's own folder), HOME (the user's, kept out of) and
-; PORT (the local server's).
+; machine.sh passes REPO, STATE (the machine's own folder), EVAL (the eval's folder, which holds
+; both), MKTEMP (a pattern for what macOS's mktemp makes in the user's temp folder, whatever
+; TMPDIR says), HOME (the user's, kept out of) and PORT (the local server's). The last rule that
+; matches wins.
 (allow default)
 
-; Writes: the repo, the machine's own folder, and the devices a shell and a terminal use.
+; Writes: the repo, the machine's own folder, /tmp and mktemp's folders, as on any machine, and
+; the devices a shell and a terminal use.
 (deny file-write*)
 (allow file-write*
   (subpath (param "REPO"))
   (subpath (param "STATE"))
+  (subpath "/private/tmp")
+  (regex (param "MKTEMP"))
   (literal "/dev/null")
   (literal "/dev/zero")
   (literal "/dev/dtracehelper")
@@ -20,6 +25,23 @@
 ; Reads: nothing in the user's home folder, which holds keys, the real machine's token and other
 ; repositories.
 (deny file-read* (subpath (param "HOME")))
+
+; Nothing of the eval's own beyond the repo and the machine's folder: the answers and hidden
+; tests, the server's database, the runs and the test account. Nor the private folders other
+; programs keep in /tmp: Claude's sessions, ssh's and tmux's sockets. (Named one by one: a deny
+; of the whole eval folder, with the repo allowed back, breaks getcwd in the repo.)
+(deny file-read-data file-write*
+  (subpath (string-append (param "EVAL") "/corpus"))
+  (subpath (string-append (param "EVAL") "/data"))
+  (subpath (string-append (param "EVAL") "/runs"))
+  (subpath (string-append (param "EVAL") "/baseline"))
+  (literal (string-append (param "EVAL") "/account.json"))
+  (literal (string-append (param "EVAL") "/baseline-server.log"))
+  (regex #"^/private/tmp/(claude-|ccd-|cc-socks|tmux-)"))
+(deny file-write* (subpath (param "EVAL")))
+(allow file-write*
+  (subpath (param "REPO"))
+  (subpath (param "STATE")))
 
 ; The network: the local server alone, and the resolver that finds it by name.
 (deny network-outbound)

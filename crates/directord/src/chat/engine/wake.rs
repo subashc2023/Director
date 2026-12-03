@@ -184,9 +184,11 @@ impl Chat {
     /// agent's report wakes it, and it reports when that turn ends. An agent that waits to be
     /// woken (`sessions::waiting`) counts as working, so it doesn't report either: it does when
     /// the turn its wake starts ends with nothing to wait for. So does one whose ask is held above
-    /// this agent (`agents::waits_above`): it reports once that is decided. A session that waits
-    /// on an ask an agent holds returns that agent instead, whose chat its ask was queued in when
-    /// the wait began (`agents::wait`).
+    /// this agent (`agents::waits_above`): it reports once that is decided. An agent paused for
+    /// its budget (`Paused::Budget`) reports at once, waiting or not: no wake or report starts its
+    /// next turn, so only its hirer can let it go on. A session that waits on an ask an agent
+    /// holds returns that agent instead, whose chat its ask was queued in when the wait began
+    /// (`agents::wait`).
     pub(in crate::chat) async fn report(&self, id: i64) -> rusqlite::Result<Option<i64>> {
         let holder = self
             .db
@@ -199,6 +201,11 @@ impl Chat {
             .db
             .call(move |conn| match agents::agent(conn, id)? {
                 Some((agent, Some(parent))) => {
+                    // In the swarm eval a manager out of budget, its check-in timer set, reached
+                    // its hirer 14 minutes late, when the timer fired.
+                    if sessions::paused(conn, id)? == Some(Paused::Budget) {
+                        return Ok(Some((agent, parent, Vec::new(), false)));
+                    }
                     let hired = agents::hired_by(conn, id)?;
                     let mut waiting = sessions::waiting(conn, id)?;
                     for child in &hired {
@@ -223,9 +230,12 @@ impl Chat {
         let wakes = self
             .db
             .call(move |conn| {
-                let Some(text) = agents::report(conn, &agent)? else {
+                let Some(mut text) = agents::report(conn, &agent)? else {
                     return Ok(false);
                 };
+                if let Some(timer) = timers::pending(conn, parent)? {
+                    text.push_str(&timers::still_set(&timer));
+                }
                 chat_store::queue_from(conn, parent, agent.id, &text)?;
                 Ok(sessions::paused(conn, agent.id)? != Some(Paused::Stopped))
             })
@@ -482,6 +492,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_manager_out_of_budget_reports_at_once_though_it_and_its_worker_wait_on_timers() {
+        let mut h = harness(vec![vendor_model_prices(), text_reply("Noted.")]).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        // Less than one call's worst case.
+        let manager = hire(&h, SESSION, "manager", 1_000_000).await;
+        let worker = hire(&h, manager, "worker", 1_000_000).await;
+        h.db.call(move |conn| {
+            timers::set(conn, manager, 15, "Check on the worker.")?;
+            timers::set(conn, worker, 5, "Check CI.")
+        })
+        .await
+        .unwrap();
+
+        brief_by_hand(&h, manager, SESSION).await;
+        h.chat.wait_idle().await;
+        assert_eq!(paused_of(&h, manager).await, Some(Paused::Budget));
+        let (report, from) = message_at(&h, SESSION, 0).await;
+        assert!(
+            report.starts_with(&format!(
+                "Manager #{manager} (hired) stopped without a final answer: Stopped: the next \
+                 call could cost up to $"
+            )),
+            "{report}"
+        );
+        assert_eq!(from, Some(manager));
+        assert_eq!(kinds(&h.transcript().await), ["user", "assistant"]);
+    }
+
+    #[tokio::test]
     async fn an_agents_message_queued_while_a_compaction_runs_starts_a_turn_after_it() {
         let long = "a".repeat(100_000);
         let g = gated(vec![text_reply("Summary.")]);
@@ -679,7 +719,8 @@ mod tests {
         let timer = timer_of(&h, SESSION).await.expect("the timer is set");
         assert_eq!(timer.note, "Check CI run 4821.");
         let set = format!(
-            "Timer set: you'll be woken at {} UTC (in 10 minutes).",
+            "Timer set: you'll be woken at {} UTC (in 10 minutes). End your turn now rather than \
+             wait in it: a message, such as a hire's report, wakes you before the timer does.",
             &timer.due_at[11..16]
         );
         assert_eq!(results(&entries), [("w".to_owned(), set, false)]);
@@ -867,6 +908,34 @@ mod tests {
         assert_eq!(message_at(&h, SESSION, 0).await, (report, Some(manager)));
     }
 
+    /// A report that reaches an agent whose own timer is still set ends by saying so, and how to
+    /// cancel it: a timer set to check on a hire is stale once the hire's report is in.
+    #[tokio::test]
+    async fn a_report_to_an_agent_whose_timer_is_set_says_so() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            text_reply("All tests pass."),
+            text_reply("Noted."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let set =
+            h.db.call(|conn| timers::set(conn, SESSION, 30, "Check on my worker."))
+                .await
+                .unwrap();
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        brief_by_hand(&h, worker, SESSION).await;
+        until(&h, SESSION, &["user", "assistant"]).await;
+        h.chat.wait_idle().await;
+        let report = format!(
+            "Report from worker #{worker} (hired):\n\nAll tests pass.\n\nYour timer for {} UTC \
+             is still set. If it was for this report, cancel it with wake_after 0.",
+            &set.due_at[11..16]
+        );
+        assert_eq!(message_at(&h, SESSION, 0).await, (report, Some(worker)));
+    }
+
     /// A chat shows its timer, in its state and in the list; `DELETE …/timer` cancels it, and
     /// again is still 204. Someone else's chat is 404.
     #[tokio::test]
@@ -898,6 +967,43 @@ mod tests {
         assert_eq!(timer_of(&h, SESSION).await, None);
         let (_, list) = call(&app, Method::GET, "/sessions", None).await;
         assert_eq!(list[0]["timer"], Value::Null);
+    }
+
+    /// A hire told that its timer holds its report cancels it with `wake_after` 0 when it finishes
+    /// first: its turn then reports, as one without a timer does, and wakes its foreman.
+    #[tokio::test]
+    async fn a_hire_that_cancels_its_timer_reports_when_its_turn_ends() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            wake_call("w", 30, "Check on my worker."),
+            wake_call("c", 0, ""),
+            text_reply("All tests pass."),
+            text_reply("Noted."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        brief_by_hand(&h, worker, SESSION).await;
+        until(&h, SESSION, &["user", "assistant"]).await;
+        h.chat.wait_idle().await;
+        let results: Vec<String> = h
+            .transcript_of(worker)
+            .await
+            .into_iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::ToolResult { output, .. } => Some(output),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            results[0].contains("your report reaches the agent that hired you only after it fires, so cancel it (minutes 0) if you finish first."),
+            "{results:?}"
+        );
+        assert_eq!(results[1], "Timer cancelled.");
+        assert_eq!(timer_of(&h, worker).await, None);
+        let report = format!("Report from worker #{worker} (hired):\n\nAll tests pass.");
+        assert_eq!(message_at(&h, SESSION, 0).await, (report, Some(worker)));
     }
 
     /// The × on a hire's timer, while no turn runs there, has it report its last turn now, which

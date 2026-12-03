@@ -30,12 +30,14 @@ import json
 import os
 import shutil
 import signal
+import stat
 import sqlite3
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 ROOT = os.path.realpath(os.path.join(HERE, "..", "..", "..", ".."))
@@ -146,6 +148,30 @@ def wait_for_server(timeout=180):
 # ---------------------------------------------------------------------------------------------
 # Processes
 # ---------------------------------------------------------------------------------------------
+
+
+TMP = "/private/tmp"
+# What other programs keep in /tmp, which a run's leftovers never are (as machine.sb names them).
+TMP_NOT_OURS = ("claude-", "ccd-", "cc-socks", "tmux-", "com.apple", "director-swarm-eval")
+
+
+def tmp_names():
+    return sorted(os.listdir(TMP))
+
+
+def take_tmp_leftovers(before, directory):
+    """Moves what appeared in /tmp since `before` into the run's folder, so that the next run's
+    agents can't read this one's scratch files; returns their names. Sockets stay: other programs
+    make them."""
+    left = []
+    for name in tmp_names():
+        path = os.path.join(TMP, name)
+        if name in before or name.startswith(TMP_NOT_OURS) or stat.S_ISSOCK(os.lstat(path).st_mode):
+            continue
+        os.makedirs(os.path.join(directory, "tmp-left"), exist_ok=True)
+        shutil.move(path, os.path.join(directory, "tmp-left", name))
+        left.append(name)
+    return left
 
 
 def run_dir(run):
@@ -293,6 +319,11 @@ def spent_usd():
 # ---------------------------------------------------------------------------------------------
 
 
+def when(iso):
+    """Seconds since the epoch of an API timestamp."""
+    return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+
+
 def tree_state(sessions):
     """Each agent's state, for the timeline."""
     return {
@@ -316,7 +347,7 @@ def wait_idle(api, run, state):
     timeline = open(os.path.join(run_dir(run), "timeline.jsonl"), "a")
     quiet_since = None
     last, last_change = None, time.time()
-    ask_since = {}
+    ask_since, pause_since = {}, {}
     while True:
         sessions = api.call("GET", "/sessions")
         now = time.time()
@@ -325,7 +356,11 @@ def wait_idle(api, run, state):
             timeline.write(json.dumps({"t": round(now, 1), "tree": tree}) + "\n")
             timeline.flush()
             last, last_change = tree, now
-        working = [s for s in sessions if s["running"] or s["timer"] or s["jobs"]]
+        # A hire's timer holds its report back, so it is work to come. The user's own chat's is
+        # not: to the user it is idle, and they would send the next message.
+        working = [
+            s for s in sessions if s["running"] or s["jobs"] or (s["timer"] and s["parent_id"])
+        ]
         asking = [s for s in sessions if s["awaiting_approval"]]
         paused = [s for s in sessions if s["paused"]]
         spent = spent_usd()
@@ -336,7 +371,14 @@ def wait_idle(api, run, state):
                 except RuntimeError:
                     pass
             return f"the spend cap: ${spent:.2f} of ${state['cap']:.2f}"
-        if paused:
+        # A hire's pause tells its hirer, who may raise its budget: only one nobody acts on, or
+        # the user's own chat's, stops the driver.
+        for s in paused:
+            pause_since.setdefault((s["id"], s["paused"]), now)
+        for key in list(pause_since):
+            if key not in {(s["id"], s["paused"]) for s in paused}:
+                del pause_since[key]
+        if paused and not working and now - min(pause_since.values()) > ASK_GRACE:
             return "paused: " + ", ".join(f"#{s['id']} {s['paused']}" for s in paused)
         for s in asking:
             ask_since.setdefault((s["id"], s["awaiting_approval"]), now)
@@ -356,7 +398,12 @@ def wait_idle(api, run, state):
                 return None
         else:
             quiet_since = None
-        if now - last_change > STALL:
+        # A hire's timer is work to come, however far off: the stall counts from its time.
+        due = max(
+            (when(s["timer"]["due_at"]) for s in sessions if s["timer"] and s["parent_id"]),
+            default=0,
+        )
+        if now - max(last_change, due) > STALL:
             return f"no change for {STALL // 60} minutes"
         if int(now) % 60 < POLL:
             say(
@@ -443,6 +490,7 @@ def start(args):
         "sent_at": [],
         "done_at": [],
         "started_at": time.time(),
+        "tmp_before": tmp_names(),
         "commit": git("rev-parse", "HEAD", cwd=ROOT).strip(),
     }
     state["server_pid"] = start_server(DATA, os.path.join(directory, "server.log"))
@@ -534,9 +582,12 @@ def finish(args):
         json.dump(results, f, indent=2)
     state["finished_at"] = time.time()
     state["spent"] = spent_usd()
-    save_state(args.run, state)
     stop_pid(state.get("machine_pid"))
     stop_pid(state.get("server_pid"))
+    state["tmp_left"] = take_tmp_leftovers(state.get("tmp_before", []), directory)
+    if state["tmp_left"]:
+        say(f"moved what the run left in /tmp to {directory}/tmp-left: {', '.join(state['tmp_left'])}")
+    save_state(args.run, state)
     say(f"finished {args.run}: spent ${state['spent']:.2f}; next: score.py {args.run}")
 
 

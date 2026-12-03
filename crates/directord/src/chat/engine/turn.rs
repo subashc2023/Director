@@ -10,8 +10,8 @@ use super::live::Live;
 use super::prompt::offered_tools;
 use super::slots::Slot;
 use super::turn_call::{
-    Called, Compacted, Turn, call_options, callable, cut_reply, head_tokens, hours_or_minutes,
-    read_request, request_messages, window_of,
+    Called, Compacted, SMALLEST_REPLY_TOKENS, Turn, call_options, callable, cut_reply, head_tokens,
+    hours_or_minutes, read_request, request_messages, window_of, with_reply_limit,
 };
 use super::turns::{Start, StopReason, TurnState, stop_asked, stop_reason};
 use crate::budget;
@@ -214,6 +214,8 @@ pub(super) async fn drive_turn(
     let mut early_failed = false;
     // Model calls since the turn, or its latest round, began.
     let mut calls = 0;
+    // A reply ran out of tokens while thinking and was sent the note to go on (`THOUGHT_TOO_LONG`).
+    let mut nudged = false;
     'calls: loop {
         if calls == limits.model_calls {
             let why = format!(
@@ -378,21 +380,23 @@ pub(super) async fn drive_turn(
                 Delta::Text(more) => live.text.push_str(more),
             });
         };
+        let output_limit = settings.options.output_limit();
+        let least = output_limit.min(SMALLEST_REPLY_TOKENS);
+        let model = (&route, settings.model.as_str());
+        let reply_limit = match turn
+            .reserve(&settings, model, estimate, (output_limit, least))
+            .await?
+        {
+            Ok(reply_limit) => reply_limit,
+            Err(why) => return notice(db, session, why).await,
+        };
         let call = Call {
             model: &settings.model,
-            options: call_options(session, &settings),
+            options: with_reply_limit(call_options(session, &settings), reply_limit),
             messages: &messages,
             tools: &specs,
             on_delta: &on_delta,
         };
-        let output_limit = settings.options.output_limit();
-        let model = (&route, settings.model.as_str());
-        if let Err(why) = turn
-            .reserve(&settings, model, estimate, output_limit)
-            .await?
-        {
-            return notice(db, session, why).await;
-        }
         let (reply, cut) = match turn.call_model(&route, &call).await? {
             Called::Replied(reply) => (reply, false),
             Called::Cut { cost } => (cut_reply(&live.borrow(), &settings.model, cost), true),
@@ -426,7 +430,15 @@ pub(super) async fn drive_turn(
         compacted = false;
 
         stats.count(reply.cost);
-        let stored = reply.clone();
+        // A reply that reached its limit while thinking said and did nothing. It isn't sent back
+        // on later calls, so no cut-off thinking block is ever replayed.
+        let thought_too_long = reply.finish_reason == FinishReason::Length
+            && reply.text.is_none()
+            && reply.tool_calls.is_empty();
+        let mut stored = reply.clone();
+        if thought_too_long {
+            stored.native = None;
+        }
         let (team, provider) = (route.team.id, route.provider.id);
         let machine = route.machine.as_ref().map(|machine| machine.id);
         let entry = db
@@ -471,11 +483,25 @@ pub(super) async fn drive_turn(
                 )
                 .await?;
             }
+            // Once a turn, one that ran out while thinking is told so, as a message from the chat
+            // itself, and goes on: in the swarm eval a worker's turn ended there with an empty
+            // report.
+            let nudge = thought_too_long && !nudged;
+            nudged |= nudge;
+            let limit = reply_limit;
             // Messages sent meanwhile begin the next round, as a new message would: with fresh
             // limits. With none, the turn ends, and nothing more is queued for it.
             let more = db
                 .call(move |conn| {
                     let tx = conn.transaction()?;
+                    if nudge {
+                        chat_store::queue_from(
+                            &tx,
+                            session,
+                            session,
+                            &thought_too_long_note(limit),
+                        )?;
+                    }
                     let more = chat_store::deliver_or_end(&tx, session)?;
                     tx.commit()?;
                     Ok(more)
@@ -509,10 +535,19 @@ pub(super) async fn drive_turn(
             None
         };
         let denials = &mut stats.denials_in_a_row;
-        if !answer_pending(chat, session, stop, (None, note), denials).await? {
+        let replied = (None, note, Some(reply_limit));
+        if !answer_pending(chat, session, stop, replied, denials).await? {
             return Ok(());
         }
     }
+}
+
+/// What a chat whose reply reached its `limit` while thinking is told, to go on.
+fn thought_too_long_note(limit: u32) -> String {
+    format!(
+        "Your last reply reached its {limit}-token limit while you were thinking, before you said \
+         or did anything, so it was dropped. Take the next step now, and think less before it."
+    )
 }
 
 /// Takes the turn's slot (`Slots`), before anything that costs and before the turn's time starts.
@@ -566,7 +601,7 @@ async fn begin_turn(
                 text: allowed.told(),
                 level: None,
             });
-            let approved = (Some(allowed.call_id.as_str()), told);
+            let approved = (Some(allowed.call_id.as_str()), told, None);
             if !answer_pending(chat, session, stop, approved, denials).await? {
                 return Ok(false);
             }
@@ -637,8 +672,8 @@ mod tests {
     use super::*;
     use crate::chat::test_support::{
         SEARCH, SESSION, assert_valid, brief_by_hand, calls_reply, harness, harness_limited, hire,
-        kinds, make_foreman, notice_text, paused_of, read_prices_from_the_fake, reply, team_of,
-        text_reply, unattended_of, until, vendor_model_prices,
+        kinds, make_foreman, notice_text, paused_of, read_prices_from_the_fake, reply, results,
+        team_of, text_reply, unattended_of, until, vendor_model_prices,
     };
     use crate::chat::{TURN_LIMITS, TurnLimits};
     use crate::chat_store::ChatEntry;
@@ -748,15 +783,37 @@ mod tests {
         assert_eq!(hours_or_minutes(Duration::from_secs(90 * 60)), "90 minutes");
     }
 
+    /// An empty reply is kept, with its cost and a notice. One that reached its token limit while
+    /// thinking is told so once a turn and goes on; a second one ends the turn.
     #[tokio::test]
     async fn an_empty_reply_is_recorded_with_its_cost_and_flagged() {
-        let h = harness(vec![reply(
-            json!({ "role": "assistant", "content": "" }),
-            "length",
-        )])
-        .await;
+        let empty = || reply(json!({ "role": "assistant", "content": "" }), "length");
+        let h = harness(vec![empty(), empty(), empty(), text_reply("Done.")]).await;
         let entries = h.say("hi").await;
-        assert_eq!(kinds(&entries), ["user", "assistant", "notice", "notice"]);
+        assert_eq!(
+            kinds(&entries),
+            [
+                "user",
+                "assistant",
+                "notice",
+                "notice",
+                "user",
+                "assistant",
+                "notice",
+                "notice"
+            ]
+        );
+        let ChatEntry::User { text, .. } = &entries[4] else {
+            panic!()
+        };
+        assert_eq!(*text, thought_too_long_note(8192));
+        assert_eq!(h.fake.seen().len(), 2, "a second ends the turn");
+        // The next turn may be told again.
+        let next = h.say("again").await;
+        assert_eq!(
+            kinds(&next)[..5],
+            ["user", "assistant", "notice", "notice", "user"]
+        );
         let ChatEntry::Assistant {
             text,
             tool_calls,
@@ -770,6 +827,43 @@ mod tests {
         assert_eq!(cost.map(UsdNanos::nanos), Some(12_500));
         assert!(notice_text(&entries[2]).contains("token limit"));
         assert!(notice_text(&entries[3]).contains("empty reply"));
+    }
+
+    /// A reply cut at its token limit was writing its last call, whose arguments are cut off: it
+    /// doesn't run, and its result says why. The calls before it are whole, and run.
+    #[tokio::test]
+    async fn a_call_cut_off_at_the_token_limit_is_not_run_and_says_why() {
+        let calls = json!([
+            { "id": "c1", "type": "function",
+              "function": { "name": "history_search", "arguments": r#"{"pattern":"x"}"# } },
+            { "id": "c2", "type": "function",
+              "function": { "name": "history_search", "arguments": "{}" } },
+        ]);
+        let h = harness(vec![
+            reply(
+                json!({ "role": "assistant", "content": null, "tool_calls": calls }),
+                "length",
+            ),
+            text_reply("Done."),
+        ])
+        .await;
+        let entries = h.say("go").await;
+        let got = results(&entries);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(
+            !got[0].2 && got[0].1.starts_with("Nothing in this conversation"),
+            "{got:?}"
+        );
+        assert_eq!(
+            got[1],
+            (
+                "c2".to_owned(),
+                "not run: your reply reached its 8192-token limit while writing this call, so \
+                 its arguments were cut off. Send less in one call, such as a long file in parts."
+                    .to_owned(),
+                true
+            )
+        );
     }
 
     /// Past the turns an account allows (100 by default) in a tree since your last word in it, an agent's message

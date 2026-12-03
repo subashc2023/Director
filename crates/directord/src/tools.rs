@@ -93,7 +93,8 @@ pub enum Tool {
     /// the server does. It may do anything, so it counts as writing, and Stop cuts it.
     Mcp { arguments: String },
     /// Sets the chat's timer (`timers`): `minutes` from now, the chat is woken with `note`, a
-    /// message from itself. A change and its result land together, as for `Wiki`.
+    /// message from itself; `minutes` 0 cancels it, and `note` is then empty. A change and its
+    /// result land together, as for `Wiki`.
     Wake { minutes: u32, note: String },
     /// Asks for the chat's conversation to be compacted once the step's tool results are in
     /// (`chat::drive_turn`), keeping `focus` (at most `compaction::MAX_FOCUS_CHARS`). Its result
@@ -369,11 +370,13 @@ pub struct Delegation {
 #[derive(Debug, PartialEq)]
 pub enum Hire {
     New(Box<NewAgent>),
-    /// One of the caller's agents, with a new budget when one is given, and another model when
-    /// `model` or `tier` is (never both): its next call is on it.
+    /// One of the caller's agents, with a new budget when one is given, other folders on its
+    /// machine when `folders` is (never none), and another model when `model` or `tier` is (never
+    /// both): its next call is on it.
     Agent {
         id: i64,
         budget: Option<UsdNanos>,
+        folders: Option<Vec<String>>,
         model: Option<ModelChoice>,
         tier: Option<Tier>,
     },
@@ -471,6 +474,9 @@ pub fn fallback_title(brief: &str) -> String {
     format!("{}…", words.trim_end())
 }
 
+/// What `agents_delegate` with `agent` refuses past what a brief may give.
+const BRIEF_ONLY: &str = "with agent, give only brief, budget_usd, folders and model or tier";
+
 impl DelegateArguments {
     fn check(self) -> Result<Delegation, String> {
         if self.brief.trim().is_empty() {
@@ -507,15 +513,19 @@ impl DelegateArguments {
                     self.kind.is_some(),
                     self.title.is_some(),
                     self.machine.is_some(),
-                    self.folders.is_some(),
                     self.new_folder.is_some(),
                 ];
                 if new_only.contains(&true) {
-                    return Err("with agent, give only brief, budget_usd and model or tier".into());
+                    return Err(BRIEF_ONLY.into());
+                }
+                // An agent left with none would lose its file and shell tools mid-job.
+                if self.folders.as_ref().is_some_and(Vec::is_empty) {
+                    return Err("folders must name at least one".into());
                 }
                 Hire::Agent {
                     id,
                     budget,
+                    folders: self.folders,
                     model: self.model,
                     tier: self.tier,
                 }
@@ -561,11 +571,18 @@ struct StopArguments {
 #[serde(deny_unknown_fields)]
 struct WakeArguments {
     minutes: u32,
+    #[serde(default)]
     note: String,
 }
 
 impl WakeArguments {
     fn check(self) -> Result<Tool, String> {
+        if self.minutes == 0 {
+            return Ok(Tool::Wake {
+                minutes: 0,
+                note: String::new(),
+            });
+        }
         if !(timers::MIN_MINUTES..=timers::MAX_MINUTES).contains(&self.minutes) {
             return Err(format!(
                 "minutes must be {} to {}",
@@ -1126,7 +1143,7 @@ fn history_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "history_read".into(),
-            description: "Read this conversation's own messages, replies, tool calls and results in full, oldest first, from an entry id that history_search or a summary gave; or, with agent, that agent's. Each entry is cut at 20,000 characters, 40,000 in all, and the result says which id to read from next.".into(),
+            description: "Read this conversation's own messages, replies, tool calls and results in full, oldest first, from an entry id that history_search or a summary gave (or the first entry after it); or, with agent, that agent's. Each entry is cut at 20,000 characters, 40,000 in all, and the result says which id to read from next.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1511,11 +1528,11 @@ fn agents_specs() -> Vec<ToolSpec> {
                 "properties": {
                     "brief": {
                         "type": "string",
-                        "description": "Everything the agent needs: the job, where, how to check it, and what to report. 1 to 20,000 characters."
+                        "description": "Everything the agent needs: the job, where, how to check it, and what to report. Pass on the user's rules for it in their own words, apart from yours. 1 to 20,000 characters."
                     },
                     "agent": {
                         "type": "integer",
-                        "description": "One of your agents, from agents_overview, to brief instead of hiring a new one. Then give only brief and budget_usd, and a model or tier to move it to another model (a harness worker stays on its harness): an agent is a role, its model is rented, so switch the model rather than hire another agent for the same job."
+                        "description": "An agent you hired yourself (agents_overview gives you as its hired_by), to brief instead of hiring a new one; for one further down, brief the agent you hired above it, to pass the work on. Then give only brief and budget_usd, folders to move it to others on its machine, and a model or tier to move it to another model (a harness worker stays on its harness): an agent is a role, its model is rented, so switch the model rather than hire another agent for the same job."
                     },
                     "type": {
                         "type": "string",
@@ -1537,7 +1554,7 @@ fn agents_specs() -> Vec<ToolSpec> {
                     "folders": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Folders on that machine for it to work in. Each must exist, inside one the machine shares (agents_overview). Default: yours, when it is on your machine and without new_folder."
+                        "description": "Folders on that machine for it to work in. Each must exist, inside one the machine shares (agents_overview). Its file tools reach nothing outside them: give every folder its job needs, its tests' too. Default: yours, when it is on your machine and without new_folder. With agent: its folders from now on, on its machine, in place of the ones it has."
                     },
                     "new_folder": {
                         "type": "object",
@@ -1568,7 +1585,7 @@ fn agents_specs() -> Vec<ToolSpec> {
                     "budget_usd": {
                         "type": "number",
                         "exclusiveMinimum": 0,
-                        "description": "What it and the agents it hires may spend, in dollars, at most your own budget. Needed to hire; with agent, its new budget."
+                        "description": "What it and the agents it hires may spend in all, in dollars, at most your own budget past what it has spent. Needed to hire; with agent, its new budget."
                     }
                 },
                 "required": ["brief"],
@@ -1577,7 +1594,7 @@ fn agents_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "agents_overview".into(),
-            description: "See what you can hire with and who works below you: the user's machines, each with the folders it shares while online, and those their team shares for models only, your model and the user's tiers and pinned models with their prices and windows, your budget, and every agent below you, each after the one that hired it, with what it is doing, how far its task list is and the gist of its last report. In a chat with the Director, that is every agent of the user's, in all their chats.".into(),
+            description: "See what you can hire with and who works below you: the user's machines, each with the folders it shares while online, and those their team shares for models only, your model and the user's tiers and pinned models with their prices and windows, your budget, and every agent below you, each after the one that hired it, with what it is doing, what it spent (its hires' included, and its own calls apart when they differ), how far its task list is and the gist of its last report. In a chat with the Director, that is every agent of the user's, in all their chats.".into(),
             parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         },
         ToolSpec {
@@ -1615,22 +1632,22 @@ fn wake_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "wake_after".into(),
-            description: "Be woken in this chat after `minutes` (1 to 1440), with `note` as a message from yourself. End your turn after setting it: you'll be woken even if nobody writes. One timer per chat; a new one replaces it. A wake counts against the turns agents may run unattended, and spends from the same allowance.".into(),
+            description: "Be woken in this chat after `minutes` (1 to 1440), with `note` as a message from yourself; 0 cancels the timer. End your turn after setting it: you'll be woken even if nobody writes. One timer per chat; a new one replaces it. A report from an agent you hired wakes you by itself, so no timer is needed to wait for one. While a timer is set you count as still working: if an agent hired you, your report reaches it only after the timer has fired, so cancel the timer when you finish first. A wake counts against the turns agents may run unattended, and spends from the same allowance.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "minutes": {
                         "type": "integer",
-                        "minimum": timers::MIN_MINUTES,
+                        "minimum": 0,
                         "maximum": timers::MAX_MINUTES,
-                        "description": "How long to wait, 1 to 1440 (24 hours)."
+                        "description": "How long to wait, 1 to 1440 (24 hours); 0 cancels the timer."
                     },
                     "note": {
                         "type": "string",
-                        "description": "What you'll be told then: what to check or do. 1 to 2,000 characters."
+                        "description": "What you'll be told then: what to check or do. 1 to 2,000 characters; needed unless minutes is 0."
                     }
                 },
-                "required": ["minutes", "note"],
+                "required": ["minutes"],
                 "additionalProperties": false,
             }),
         },
@@ -2192,9 +2209,12 @@ const MAX_SCAN_BYTES: usize = 64 << 20;
 /// the rest from it on.
 const SNIPPET_CHARS: usize = 240;
 const SNIPPET_BEFORE: usize = 80;
-/// Characters of one entry `history_read` shows, and of everything it returns.
-const ENTRY_SHOWN_CHARS: usize = 20_000;
-const READ_SHOWN_CHARS: usize = 40_000;
+/// Characters of everything `history_read` returns: under the cut every tool's output gets, by
+/// room for its last line, so a page ends at a whole entry and says where to read on.
+const READ_SHOWN_CHARS: usize = director_machine::MAX_OUTPUT_CHARS - 100;
+/// Characters of one entry `history_read` shows: under a page by room for its first line and
+/// the note of what is cut.
+const ENTRY_SHOWN_CHARS: usize = READ_SHOWN_CHARS - 200;
 
 /// What `history_search` answers before the conversation's first compaction.
 pub const NOTHING_COMPACTED: &str =
@@ -2305,7 +2325,7 @@ pub async fn history_read(
             format!("agent #{agent}'s conversation")
         });
         return Ok(Outcome::error(format!(
-            "there is no entry #{from} in {whose}; history_search lists the ids"
+            "there is no entry #{from} or later in {whose}; history_search lists the ids"
         )));
     };
     let mut shown = Vec::new();
@@ -2319,7 +2339,8 @@ pub async fn history_read(
             minute(&entry.created_at),
             cut(&searchable(entry), ENTRY_SHOWN_CHARS)
         );
-        let len = text.chars().count();
+        // With the blank line before it.
+        let len = text.chars().count() + 2;
         if i == limit || (!shown.is_empty() && chars + len > READ_SHOWN_CHARS) {
             next = Some(entry.id);
             break;
@@ -2403,6 +2424,49 @@ fn cut(text: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
+    /// Long entries fill a page only as far as the cut on every tool's output: the page ends at a
+    /// whole entry and says where to read on, and an entry longer than a page is cut alone.
+    #[tokio::test]
+    async fn a_history_page_ends_at_a_whole_entry_under_the_output_cut() {
+        let db = Db::open_in_memory().unwrap();
+        db.call(|conn| {
+            conn.execute(
+                "INSERT INTO chat_sessions (id, title, model) VALUES (1, 'test', 'm')",
+                [],
+            )?;
+            for text in ["a".repeat(8_000), "b".repeat(8_000), "c".repeat(8_000)] {
+                chat_store::insert_user(conn, 1, &text, None)?;
+            }
+            chat_store::insert_user(conn, 1, &"d".repeat(30_000), None)
+        })
+        .await
+        .unwrap();
+        let read = |from| {
+            let db = db.clone();
+            async move { history_read(&db, 1, from, 10, None).await.unwrap().output }
+        };
+        let two = read(1).await;
+        assert!(
+            two.ends_with("bbbb\n\n(Read on with from 3.)"),
+            "{}",
+            &two[two.len() - 80..]
+        );
+        let one = read(4).await;
+        assert!(
+            one.chars().count() < director_machine::MAX_OUTPUT_CHARS,
+            "{}",
+            one.len()
+        );
+        assert!(
+            one.ends_with(&format!(
+                "dddd… [{} more characters]\n\n(That is the newest entry.)",
+                30_000 - ENTRY_SHOWN_CHARS
+            )),
+            "{}",
+            &one[one.len() - 80..]
+        );
+    }
+
     #[test]
     fn parses_valid_calls() {
         let overview = Ok(Tool::Overview);
@@ -2423,6 +2487,12 @@ mod tests {
         );
         let err = wake(1, &format!("{longest}n")).unwrap_err();
         assert_eq!(err, "note must be at most 2000 characters");
+        let cancel = Ok(Tool::Wake {
+            minutes: 0,
+            note: String::new(),
+        });
+        assert_eq!(Tool::parse("wake_after", r#"{"minutes":0}"#), cancel);
+        assert_eq!(wake(0, "ignored"), cancel);
     }
 
     #[test]
@@ -2449,11 +2519,6 @@ mod tests {
             ("get_budget", "{}", "unknown tool"),
             (
                 "wake_after",
-                r#"{"minutes":0,"note":"x"}"#,
-                "minutes must be 1 to 1440",
-            ),
-            (
-                "wake_after",
                 r#"{"minutes":1441,"note":"x"}"#,
                 "minutes must be 1 to 1440",
             ),
@@ -2467,7 +2532,7 @@ mod tests {
                 r#"{"minutes":5,"note":" \n"}"#,
                 "note must not be blank",
             ),
-            ("wake_after", r#"{"minutes":5}"#, "missing field `note`"),
+            ("wake_after", r#"{"minutes":5}"#, "note must not be blank"),
         ];
         for (name, arguments, expected) in cases {
             let err = Tool::parse(name, arguments).unwrap_err();
@@ -2675,11 +2740,23 @@ mod tests {
                 to: Hire::Agent {
                     id: 7,
                     budget: None,
+                    folders: None,
                     model: None,
                     tier: None,
                 },
             }))
         );
+        let Ok(Tool::Delegate(Delegation {
+            to: Hire::Agent { folders, .. },
+            ..
+        })) = Tool::parse(
+            "agents_delegate",
+            r#"{"brief":"More.","agent":7,"folders":["/w/a","/w/tests"]}"#,
+        )
+        else {
+            panic!("a brief with folders")
+        };
+        assert_eq!(folders, Some(vec!["/w/a".into(), "/w/tests".into()]));
         let Ok(Tool::Delegate(Delegation {
             to: Hire::Agent { tier, .. },
             ..
@@ -2713,21 +2790,20 @@ mod tests {
                 r#"{"brief":"x","role":"foreman","budget_usd":1}"#,
                 "role must be worker or manager",
             ),
-            (
-                r#"{"brief":"x","agent":7,"role":"worker"}"#,
-                "with agent, give only brief, budget_usd and model or tier",
-            ),
+            (r#"{"brief":"x","agent":7,"role":"worker"}"#, BRIEF_ONLY),
             (
                 r#"{"brief":"x","agent":7,"tier":"fast","type":"reviewer"}"#,
-                "with agent, give only brief, budget_usd and model or tier",
+                BRIEF_ONLY,
             ),
-            (
-                r#"{"brief":"x","agent":7,"type":"reviewer"}"#,
-                "with agent, give only brief, budget_usd and model or tier",
-            ),
+            (r#"{"brief":"x","agent":7,"type":"reviewer"}"#, BRIEF_ONLY),
             (
                 r#"{"brief":"x","agent":7,"new_folder":{"parent":"/w","name":"a"}}"#,
-                "with agent, give only brief, budget_usd and model or tier",
+                BRIEF_ONLY,
+            ),
+            (r#"{"brief":"x","agent":7,"machine":"TOWER"}"#, BRIEF_ONLY),
+            (
+                r#"{"brief":"x","agent":7,"folders":[]}"#,
+                "folders must name at least one",
             ),
             (
                 r#"{"brief":"x","agent":7,"tier":"fast","model":{"provider":"openai","model":"gpt-6.1"}}"#,

@@ -60,26 +60,34 @@ or a manager, or briefs one the hirer hired. It returns at once.
   model (`Chat::switch_model` calls `Chat::update`, so the checks are the Config tab's: the model
   exists, the team may use its provider, a harness worker stays on its harness). The hire's chat
   gets a notice naming the model and who switched it.
+- **Re-briefing with folders.** A brief with `folders` moves the agent to them on its machine,
+  checked as a hire's are (`check_folders`) before anything changes, never none, and stored in the
+  brief's transaction (`sessions::update`). A folder change is a checkpoint, so its next message
+  gets a fresh system prompt naming them. Its chat gets a notice naming them and who moved it.
 
 ## What a hirer sees
 
 **`agents_overview`** shows:
 
-- the hirer's budget;
+- the hirer's budget; for a chat the user started, also what its tree spent across all of the
+  user's messages (`budget::in_all`), which the allowance forgets; and what its own calls cost
+  since it began (`budget::itself`);
 - the account's machines, and those shared with its team for models only, named `gufo (Ana)`,
   which `agents_delegate`'s `on` takes;
 - the models it may hire with: its own, the tiers' and the account's pinned ones, each once, with
   list prices per million tokens and windows (the budget check counts the dearer prices of long
   prompts and cache writes);
 - the tiers;
-- its agents, as the board.
+- its agents, as the board, where a hire whose hires spent also has its own calls' cost apart
+  (`spent_itself`): in run 6 of the swarm eval a Director summed the board's tree figures into
+  a cost report and counted the workers twice.
 
 **The board** (`agents::board`) is every agent below the caller and, for a chat with the
 Director, every agent of the account and each manager the user started, in tree order. Each row
 has:
 
 - its folders, and what it is doing (an ask names who holds it);
-- its budget and spend, and when it was last active;
+- its budget and spend, the spend of the agents below it included, and when it was last active;
 - its last report's first paragraph (600 characters at most);
 - how full its context is (its newest call's tokens since its last compaction), and the share of
   its last 20 calls' prompt read from the cache;
@@ -178,7 +186,11 @@ Archiving stops a tree too, without pausing it ([chat](chat.md#star-rename-archi
 ## Waking later
 
 - **Timers.** `wake_after` sets a chat's one timer (`chat_timers`), fired by `Chat::run_timers`
-  (`chat/engine/wake.rs`).
+  (`chat/engine/wake.rs`); `minutes` 0 cancels it. A hire's result says its report waits for the
+  timer, since a hire that set one as a check-in and finished early held its report until it
+  fired; and a report to a chat whose timer is still set ends by saying so (`timers::still_set`),
+  since the Director set a check-in with each hire and woke to stale ones
+  (`plans/swarm-eval.md`, run 1).
 - **Background commands.** `shell_start` runs a command in the background on the chat's machine
   (`shell_jobs`).
 - **The wake.** When the timer is due or the command ends, its message is queued from the chat
@@ -190,7 +202,9 @@ Archiving stops a tree too, without pausing it ([chat](chat.md#star-rename-archi
   lost to a dropped link or a restart. `jobs::reconcile` takes each once, and a new link's first
   report loses the jobs the machine had said started that it no longer names.
 - **Its hirer waits.** A hire that waits on a timer or a job doesn't report, and its hirer counts
-  it as working, until the turn its wake starts ends with nothing to wait for.
+  it as working, until the turn its wake starts ends with nothing to wait for. A hire paused for
+  its budget reports at once, waiting or not, as do its agents' reports: no wake starts its next
+  turn, so only its hirer can let it go on.
 - **Ending them.** Stop, archive and delete cancel the tree's timers and stop its jobs. This
   computer's jobs end with the server, and startup reports them lost. A session lists its timer
   and running jobs (`Session::timer`, `Session::jobs`); `DELETE /api/sessions/:id/timer` and
