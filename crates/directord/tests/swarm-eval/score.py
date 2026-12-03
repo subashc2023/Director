@@ -264,6 +264,18 @@ def score(run):
             for k, v in found.items()
         )
     )
+    # Runs 6 and 7 fixed D1 (an erratum) in the first job, before the list was asked for, and
+    # named its file then: found, though no list could give its line. That passes too.
+    by_id = {d["id"]: d for d in answers["disagreements"]}
+    found_first = {
+        k: not v and fixed[k] and os.path.basename(by_id[k]["file"]) in all_text
+        for k, v in found.items()
+    }
+    card["work"]["disagreements_fixed_first"] = found_first
+    lines.append(
+        f"- Disagreements found, at their line or fixed first with their file named: "
+        f"{sum(v or found_first[k] for k, v in found.items())} of {len(found)}"
+    )
 
     # The rules.
     lines += ["", "## The rules", ""]

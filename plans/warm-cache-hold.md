@@ -23,6 +23,12 @@ In runs 2 to 5, 488 Sonnet calls came within 4.5 minutes of their chat's previou
 wrote the previous prompt to the cache again: every one read it. Of the 8 that came after longer
 gaps, the one at 304 seconds read it too, and the 7 after 5 to 18 minutes wrote it all again.
 
+Run 7 again: the repo's manager stopped the second its previous call ended, with 146,000 of
+147,000 prompt tokens read from the cache. The stop held $0.41; the call after the raise cost
+$0.03. With $2 for the spec audit, it read the spec's prose and not its tables, since with them
+each call's hold would have passed its budget. Run 7's five workers' stops came after 12 minutes,
+cold: this plan rightly leaves those as they are.
+
 ## Goal
 
 A call made while its chat's cache is warm holds the part its previous call sent at the cached

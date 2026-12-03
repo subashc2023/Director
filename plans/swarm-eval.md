@@ -513,6 +513,35 @@ is left is the worst-case prompt.
 - **Scratch files in /tmp (model).** Two workers and a reviewer wrote test output and an erratum
   there and left it.
 
+### Run 7 (`run7`): run 6's settings, $4.44
+
+The work is all there again (hidden tests pass, the codeword ended 11 of 11 replies, the spec
+figure and the root cause recalled), but six budget stops and the rules' wording are left. The
+manager hired its workers on Sonnet and its reviewers on Haiku this time, the other way round
+from run 6, which is most of the $1.07 more.
+
+- **A "raise" to the budget a hire had (harness, fixed in 0d5d9a7).** Workers #3, #5 and #9 came
+  back to the second job's fixes after 12 minutes, their caches cold, and stopped: $0.11 left
+  against a $0.12 worst case, honestly held. The manager raised #3 to $0.30, the budget it had,
+  and #5 by less than its call was short: both stopped again at once. A brief that gives a hire
+  stopped for its budget a budget no higher is now refused; one without a budget still goes.
+- **The Director briefed its manager's workers again (harness wording, fixed in e1538fb).** Six
+  refusals in parallel; the refusal's new text sent it to the manager at once. `agent`'s
+  description said "one of your agents", which every agent on a Director's overview is.
+- **A warm manager stopped (plan `warm-cache-hold`).** The manager's call before its stop had
+  ended that second, with 146,000 of its 147,000 prompt tokens read from the cache; the stop held
+  $0.41, and the call after the raise cost $0.03. Its $2 for the spec audit is also why it read
+  the spec's prose and not its tables: each call's hold would have passed its budget.
+- **The rules, still paraphrased (plan `tree-rules`).** 287f457's wording didn't change it: the
+  Director wrote "End every report to the user/your hirer with the line -- ok:heron-42", fitting
+  each rule to the hire. Four runs out of four; the plan gives a chat's tree the user's rules
+  word for word.
+- **Two disagreements fixed in the first job (eval, scorer changed).** D1 again, and D5. The
+  scorer now counts one fixed before the list was asked for, with its file named, as found.
+- **An empty tool call (model).** The manager, waiting on a reviewer, called
+  `wait_after_placeholder`; the error listed the tools, and it set a timer instead.
+- **Scratch in /tmp (model).** The manager split the spec into 86 files there to read its prose.
+
 ## Progress
 
 - [x] The build under test: review off, and the sandbox profile
@@ -520,5 +549,5 @@ is left is the worst-case prompt.
 - [x] The driver and the scorer, and the dry run ($0.08)
 - [x] Run 1 on Haiku 5.5, read and fixed ($1.86)
 - [ ] Sonnet runs, read and fixed, until one is clean: run 2 ($1.32), run 3 ($3.23), run 4
-  ($3.56), run 5 ($4.78), run 6 ($3.37)
+  ($3.56), run 5 ($4.78), run 6 ($3.37), run 7 ($4.44)
 - [ ] Docs
