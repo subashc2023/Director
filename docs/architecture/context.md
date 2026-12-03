@@ -95,6 +95,9 @@ user message the cut fell inside of (word for word), and the entries kept.
   2,000 tokens) are summarized on their own first, 8 at a time, only as many as it takes; if it
   still doesn't fit, it goes in parts, each updating the last part's summary. Nothing is cut, and
   the entry says how it was made.
+- **Ids.** Each line of the transcript starts with its entry's id (`#1234`, as the history tools
+  show it), and the summarizer ends each point with the ids it came from, so the agent can open
+  them without a search. A cached summary has none: its model never saw them.
 
 **Limits.** A conversation compacting can't bring under the share still goes, up to the reply's
 room.
@@ -124,7 +127,9 @@ Settings → Director sets the levels, the share that compacts and how.
 ## Recall
 
 `tools.rs`, `chat_store.rs`. Compaction removes nothing from the store, so when the `history`
-toolset is offered, the summary ends with a note saying the words before it can be found again.
+toolset is offered, the summary ends with a note saying the words before it can be found again,
+and as which entries: from the branch's first, since each summary updates the last, to the newest
+it summarized (`compaction::recall_note`).
 
 - **`history_search`** runs a regex over the branch's user messages, replies (with their calls)
   and tool results from before the newest compaction, newest first. It lists each hit as `#id`,

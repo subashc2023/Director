@@ -239,12 +239,15 @@ Phase 1:
   commit, since either alone leaves dead code)
 - [x] Two built-in types
 - [x] Agent slots in the environment
-- [ ] A task or two by hand, then the deploy
+- [x] A task by hand on a local build, on Claude Haiku 5.5 and Claude Sonnet 5.5
+- [ ] The deploy
 - [ ] Memory reads, after a month
 
 Phase 2:
 
-- [ ] Summaries that open
+- [x] Summaries that open: the transcript's ids, the points' ids, and the range in the note
+- [x] By hand on a local build, with Phase 1's task or two: compact a long chat and open a range its
+  summary names
 
 Phase 3:
 

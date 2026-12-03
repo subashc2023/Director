@@ -1595,6 +1595,9 @@ pub struct CompactionSource {
     pub transcript: Transcript,
     /// The last compaction's summary, which the new one updates.
     pub previous: Option<String>,
+    /// The first and the last user message, reply or tool result the new summary stands for:
+    /// from the branch's first, since it updates the last summary, to the newest it summarizes.
+    pub replaced: Option<(i64, i64)>,
 }
 
 /// What a compaction of the branch on screen would summarize and keep; `None` when there is
@@ -1644,14 +1647,15 @@ pub fn compaction_source(
     };
     let mut transcript = Transcript::default();
     for row in rows.iter().take_while(|row| row.item.id < first_kept) {
-        let text = row.text.as_deref();
+        let (id, text) = (row.item.id, row.text.as_deref());
         match row.kind.as_str() {
-            "user" => transcript.user(text.unwrap_or_default()),
+            "user" => transcript.user(id, text.unwrap_or_default()),
             "assistant" => {
                 let calls = parse_tool_calls(row.tool_calls.as_deref().unwrap_or("[]"))?;
-                transcript.assistant(text, &calls);
+                transcript.assistant(id, text, &calls);
             }
             "tool_result" => transcript.result(
+                id,
                 row.tool_call_id.as_deref().unwrap_or_default(),
                 row.tool_name.as_deref().unwrap_or_default(),
                 text.unwrap_or_default(),
@@ -1660,8 +1664,16 @@ pub fn compaction_source(
             _ => {}
         }
     }
+    let first: Option<i64> = conn.query_row(
+        &format!(
+            "{PATH} SELECT min(id) FROM chat_entries WHERE id IN path AND kind IN {HISTORY_KINDS}"
+        ),
+        [session],
+        |row| row.get(0),
+    )?;
     Ok(Some(CompactionSource {
         first_kept,
+        replaced: first.zip(transcript.last()),
         transcript,
         previous: compacted.map(|compacted| compacted.summary),
     }))
@@ -3363,6 +3375,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_summary_stands_for_the_branch_from_its_first_entry() {
+        let db = open().await;
+        db.call(|conn| {
+            insert_user(conn, S, "q1", None)?; // 1
+            refresh_context(conn, S, chat_context(&["/w"]), ALL)?; // 2: system
+            let long = "a".repeat(100_000); // 25,000 tokens
+            let answer = reply(Some(&long), vec![]);
+            insert_assistant(conn, S, None, "openrouter", None, &answer)?; // 3
+            insert_user(conn, S, "q2", None)?; // 4
+            insert_assistant(conn, S, None, "openrouter", None, &answer)?; // 5
+            let source = compaction_source(conn, S)?.expect("something to summarize");
+            assert_eq!((source.first_kept, source.replaced), (5, Some((1, 4))));
+            let new = NewCompaction {
+                text: "Summary.".into(),
+                first_kept: 5,
+                tokens_before: 60_000,
+                context: chat_context(&["/w"]),
+                unread: None,
+            };
+            let summary_call = reply(Some("Summary."), vec![]);
+            insert_compaction(conn, S, None, "openrouter", None, &summary_call, &new)?; // 6, 7
+            insert_user(conn, S, "q3", None)?; // 8
+            insert_assistant(conn, S, None, "openrouter", None, &answer)?; // 9
+            // The next one summarizes from the last cut on, but it updates the last summary, so
+            // it stands for the branch from its first entry.
+            let source = compaction_source(conn, S)?.expect("something to summarize");
+            assert_eq!((source.first_kept, source.replaced), (9, Some((1, 8))));
+            assert_eq!(
+                source.transcript.text(),
+                format!("#5 [Assistant]: {long}\n#8 [User]: q3")
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn a_compaction_sends_its_summary_the_request_it_cut_inside_and_what_it_kept() {
         let db = open().await;
         let (request, history, estimate, full) = db
@@ -3387,6 +3437,7 @@ mod tests {
                 let source = compaction_source(conn, S)?.expect("something to summarize");
                 assert_eq!(source.first_kept, 5);
                 assert_eq!(source.previous, None);
+                assert_eq!(source.replaced, Some((1, 4)));
                 let request = compaction::request(None, &source.transcript.text(), None);
                 // Offered now in other words than the system entry froze: this build's go.
                 let mut fresh = chat_context(&["/w"]);
@@ -3414,11 +3465,11 @@ mod tests {
 
         // Summarized: everything before the reply that made the call, the request included.
         assert!(
-            request.contains("[User]: q1\n[Assistant]: aaa"),
+            request.contains("#1 [User]: q1\n#3 [Assistant]: aaa"),
             "{}",
             &request[..60]
         );
-        assert!(request.contains("\n[User]: q2\n</conversation>"));
+        assert!(request.contains("\n#4 [User]: q2\n</conversation>"));
         // Every entry stays in the transcript; a fresh system prompt follows the compaction.
         assert_eq!(
             kinds(&full),
@@ -3955,7 +4006,7 @@ mod tests {
                 assert_eq!(source.first_kept, 3);
                 assert_eq!(
                     source.transcript.text(),
-                    "[User]: what's this?\nAttached: a.png"
+                    "#1 [User]: what's this?\nAttached: a.png"
                 );
                 let new = NewCompaction {
                     text: "Summary.".into(),
