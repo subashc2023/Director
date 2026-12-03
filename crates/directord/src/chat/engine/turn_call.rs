@@ -2679,6 +2679,74 @@ mod tests {
         );
     }
 
+    /// Run 10 of the swarm eval: after one failed compaction, a turn grew 35K tokens past its
+    /// compaction point without another try. It tries again one warning step further on.
+    #[tokio::test]
+    async fn a_failed_compaction_is_tried_again_one_warning_step_on() {
+        // A search whose call reported `prompt` tokens, which the next estimate starts from.
+        let search = |id: &str, prompt: u32| {
+            Reply::json(
+                200,
+                json!({
+                    "model": "vendor/model-answered",
+                    "choices": [{ "index": 0, "finish_reason": "tool_calls", "message": {
+                        "role": "assistant", "content": null,
+                        "tool_calls": [{ "id": id, "type": "function", "function":
+                            { "name": "history_search", "arguments": SEARCH } }],
+                    } }],
+                    "usage": { "prompt_tokens": prompt, "completion_tokens": 20 },
+                }),
+            )
+        };
+        // An unknown window, 128,000: compacting at 50,000, a warning step of 12,800. The first
+        // reply is longer than what a compaction keeps.
+        let long = "a".repeat(100_000);
+        let h = harness(vec![
+            text_reply_with_tokens(&long, 60_000, 0),
+            calls_reply(&[("c1", "history_search", SEARCH)]),
+            search("a", 65_000),
+            search("b", 75_000),
+            text_reply("Summary of it."),
+            text_reply("done"),
+        ])
+        .await;
+        let user = h.user.0;
+        h.db.call(move |conn| {
+            conn.execute(
+                "INSERT INTO director_settings (user_id, context_compact_tokens) \
+                 VALUES (?1, 50000)",
+                [user],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        h.say("first").await;
+        let entries = h.say("second").await;
+
+        let notices: Vec<&str> = entries
+            .iter()
+            .filter(|entry| matches!(entry, ChatEntry::Notice { .. }))
+            .map(notice_text)
+            .collect();
+        assert_eq!(notices.len(), 1, "{:?}", kinds(&entries));
+        assert!(
+            notices[0].ends_with("The turn goes on, and tries again at about 73k tokens."),
+            "{}",
+            notices[0]
+        );
+        let summary_asked = |call: usize| {
+            h.request_messages(call).last().unwrap()["content"] == compaction::CACHED_PROMPT
+        };
+        assert!(summary_asked(1), "the first try");
+        assert!(!summary_asked(3), "at 65K, under the step: no try");
+        assert!(summary_asked(4), "at 75K, past it: tried again");
+        assert_eq!(kinds(&entries).last(), Some(&"assistant"));
+        assert!(kinds(&entries).contains(&"compaction"));
+        assert_eq!(h.fake.seen().len(), 6);
+        assert_valid(&entries);
+    }
+
     #[tokio::test]
     async fn a_cached_compaction_that_calls_a_tool_stores_no_summary_and_says_so() {
         let long = "a".repeat(100_000);
@@ -2698,7 +2766,7 @@ mod tests {
         assert_eq!(
             notice_text(&entries[4]),
             "The conversation wasn't compacted: the model called history_search instead of \
-             writing the summary. The turn goes on without it."
+             writing the summary. The turn goes on, and tries again at about 112k tokens."
         );
         // Its cost counts; the call isn't kept, so nothing waits for a result.
         let ChatEntry::Assistant {

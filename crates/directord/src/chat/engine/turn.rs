@@ -211,9 +211,10 @@ pub(super) async fn drive_turn(
     let mut compacted = false;
     // A call refused as too long has been compacted for once already this turn.
     let mut overflowed = false;
-    // A compaction for being past `compact_at` failed this turn: the turn goes on without it,
+    // A compaction for being past `compact_at` failed this turn: the turn goes on without it
+    // until its estimate reaches this, one warning step further on (`compaction::retry_at`),
     // rather than paying for a failing summary call on every step.
-    let mut early_failed = false;
+    let mut retry_at: Option<u32> = None;
     // Model calls since the turn, or its latest round, began.
     let mut calls = 0;
     // A reply ran out of tokens while thinking and was sent the note to go on (`THOUGHT_TOO_LONG`).
@@ -322,7 +323,8 @@ pub(super) async fn drive_turn(
             let output_limit = settings.options.output_limit();
             let compact_at = settings.context.compact_at(window, output_limit);
             let room = compaction::threshold(window, output_limit);
-            if estimate <= compact_at || ((compacted || early_failed) && estimate <= room) {
+            let waiting = retry_at.is_some_and(|at| estimate < at);
+            if estimate <= compact_at || ((compacted || waiting) && estimate <= room) {
                 break (
                     head,
                     history,
@@ -360,9 +362,12 @@ pub(super) async fn drive_turn(
                 }
                 Compacted::Stopped => return Ok(()),
                 Compacted::Failed(why) if estimate <= room => {
-                    early_failed = true;
+                    let at = settings.context.retry_at(estimate, window);
+                    retry_at = Some(at);
                     let why = format!(
-                        "The conversation wasn't compacted: {why}. The turn goes on without it."
+                        "The conversation wasn't compacted: {why}. The turn goes on, and tries \
+                         again at about {}k tokens.",
+                        at.min(room).saturating_add(500) / 1_000
                     );
                     notice(db, session, why).await?;
                 }

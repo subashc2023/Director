@@ -106,7 +106,10 @@ user message the cut fell inside of (word for word), and the entries kept.
   A model that thinks first over a long conversation can spend 8,192 tokens before it writes.
 
 **Limits.** A conversation compacting can't bring under the share still goes, up to the reply's
-room.
+room. One whose compaction failed goes on too, and is tried again once it grows by a warning step
+(`ContextLimits::retry_at`, a tenth of the window by default), since warnings stop at the share
+and the model isn't told again; the notice says at about how many tokens. Past the room a failed
+compaction stops the turn.
 
 **The window** is the provider's (Anthropic's list, OpenRouter's catalog, the catalog entry
 OpenAI's model is priced as), else assumed to be 128,000 tokens. Ollama cuts long prompts itself

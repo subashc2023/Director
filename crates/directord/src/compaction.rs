@@ -170,6 +170,13 @@ impl ContextLimits {
             .min(threshold(window, output_limit))
     }
 
+    /// Where a turn whose compaction failed at `estimate` tokens tries again: one warning step
+    /// (`warn_every_percent` of `window`) further on. Past `threshold` it tries anyway, and
+    /// stops if that fails too, so the window bounds the tries.
+    pub fn retry_at(self, estimate: u32, window: u32) -> u32 {
+        estimate.saturating_add(share(window, self.warn_every_percent).max(1))
+    }
+
     /// The warning levels of a model with `window` tokens that compacts at `compact_at`, in
     /// tokens, lowest first: none for a window too small for any below it. At most 20, since
     /// each step is at least 5% of the window.
@@ -953,6 +960,9 @@ mod tests {
             [38_400],
             "60% before 50k tokens"
         );
+        // A failed compaction is tried again one warning step on.
+        assert_eq!(ContextLimits::DEFAULT.retry_at(150_000, 200_000), 170_000);
+        assert_eq!(tokens.retry_at(210_000, 1_000_000), 260_000);
     }
 
     #[test]
