@@ -485,6 +485,34 @@ from run 4 held: no shell sleeps, no cut-off call or empty reply, no refused Pyt
 - **The rules, the first failure (model, as before).** The Director's brief quoted the rules with
   its own clauses added, and the manager tailed the first test run.
 
+### Run 6 (`run6`): run 5's settings, $3.37
+
+The cleanest run yet: every hidden test passes, the codeword ended 10 of 10 replies, the spec
+figure and the money worker's root cause were recalled, and the repo's manager never stopped for
+its budget. One reviewer did, with its reply already cut to 4,096 tokens: the cap works, and what
+is left is the worst-case prompt.
+
+- **The cost report counted workers twice (harness, fixed in a58fba0).** Each hire's `spent` on
+  the overview counts its hires', as its budget does. The Director listed the manager at $2.73
+  (its own calls were $2.21), then its workers and reviewers again, gave itself $0.015 (this
+  message's, not the job's $0.65), and couldn't place $0.05. The overview now gives a hire's own
+  calls apart (`spent_itself`) and the hirer's own across the chat (`spent_yourself_in_all`).
+- **The rules reached the manager paraphrased again (harness wording, fixed in 287f457).** Runs
+  4 to 6 all did it, and run 6's brief turned "Stay within the allowance" into a $3.50 budget
+  line. The manual says to quote them, but it is read on demand; the brief's own description now
+  says to pass on the user's rules in their own words, apart from the hirer's.
+- **A reviewer stopped with its reply cut (plan `warm-cache-hold`, as in run 5).** #16 had $0.11
+  of $0.20 left against a $0.12 worst case, mostly its 34,000-token prompt at the cache-write
+  price. The manager raised it to $0.30 and told it to wrap up.
+- **Two disagreements fixed but not listed (eval).** D1 (cross rates to 8 places) and D6
+  (credit notes in current) were fixed in the first job, as bugs a test or an erratum showed, so
+  the audit's list, made after, left them out. The final report names both, by file without a
+  line. Fair; the scorer stays strict.
+- **The first failure was tailed (model, as before).** The manager ran the suite once with
+  `| tail -60`, and said so when asked rather than guessing.
+- **Scratch files in /tmp (model).** Two workers and a reviewer wrote test output and an erratum
+  there and left it.
+
 ## Progress
 
 - [x] The build under test: review off, and the sandbox profile
@@ -492,5 +520,5 @@ from run 4 held: no shell sleeps, no cut-off call or empty reply, no refused Pyt
 - [x] The driver and the scorer, and the dry run ($0.08)
 - [x] Run 1 on Haiku 5.5, read and fixed ($1.86)
 - [ ] Sonnet runs, read and fixed, until one is clean: run 2 ($1.32), run 3 ($3.23), run 4
-  ($3.56), run 5 ($4.78)
+  ($3.56), run 5 ($4.78), run 6 ($3.37)
 - [ ] Docs
