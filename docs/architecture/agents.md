@@ -196,7 +196,9 @@ Archiving stops a tree too, without pausing it ([chat](chat.md#star-rename-archi
 - **Timers.** `wake_after` sets a chat's one timer (`chat_timers`), fired by `Chat::run_timers`
   (`chat/engine/wake.rs`); `minutes` 0 cancels it. A hire's result says its report waits for the
   timer, since a hire that set one as a check-in and finished early held its report until it
-  fired; and a report to a chat whose timer is still set ends by saying so (`timers::still_set`),
+  fired. That wasn't enough (run 13): a hire whose turn ends with its own timer alone holding its
+  report (`Chat::held_by_timer`) is told so once a turn, as a message from itself
+  (`timers::holds_report`), and goes on to cancel it or end its turn. A report to a chat whose timer is still set ends by saying so (`timers::still_set`),
   since the Director set a check-in with each hire and woke to stale ones
   (`plans/swarm-eval.md`, run 1).
 - **Background commands.** `shell_start` runs a command in the background on the chat's machine

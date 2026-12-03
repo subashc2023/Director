@@ -100,6 +100,19 @@ pub fn still_set(timer: &Timer) -> String {
     )
 }
 
+/// What a hire is told, as a message from itself, when it ends a turn with its report held by its
+/// own timer alone (`Chat::held_by_timer`), once a turn: in the swarm eval a manager twice set a
+/// 20-minute check-in, finished a minute later, and its report waited 18 minutes for it.
+pub fn holds_report(timer: &Timer) -> String {
+    format!(
+        "Your timer for {} UTC (\"{}\") is still set, so your report waits until it fires. If you \
+         are done, cancel it with wake_after 0 and your report goes now; if you mean to check back \
+         then, end your turn as it is.",
+        clock(&timer.due_at),
+        timer.note
+    )
+}
+
 /// "14:05" of "2026-11-17T14:05:09.123Z".
 fn clock(at: &str) -> &str {
     at.get(11..16).unwrap_or(at)

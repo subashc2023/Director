@@ -995,6 +995,15 @@ pub fn waiting(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
     )
 }
 
+/// Whether session `id` has a command running in the background (`shell_jobs`).
+pub fn running_job(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM shell_jobs WHERE session_id = ?1 AND ended_at IS NULL)",
+        [id],
+        |row| row.get(0),
+    )
+}
+
 /// What a machine calls session `id`'s kernel by (`Op::Python`, `Op::EndSessions`): it keeps no
 /// other idea of a chat.
 pub fn owner_of(id: i64) -> String {
