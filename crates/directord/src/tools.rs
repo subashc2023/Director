@@ -639,12 +639,11 @@ struct CompactArguments {
 impl CompactArguments {
     fn check(self) -> Result<Tool, String> {
         let focus = self.focus.filter(|focus| !focus.trim().is_empty());
-        if focus
-            .as_ref()
-            .is_some_and(|focus| focus.chars().count() > compaction::MAX_FOCUS_CHARS)
-        {
+        let chars = focus.as_ref().map_or(0, |focus| focus.chars().count());
+        // Its length, so the next try fits: run 11's manager cut its focus three times by guess.
+        if chars > compaction::MAX_FOCUS_CHARS {
             return Err(format!(
-                "focus must be at most {} characters",
+                "focus must be at most {} characters; this one is {chars}",
                 compaction::MAX_FOCUS_CHARS
             ));
         }
@@ -3169,6 +3168,16 @@ mod tests {
                 limit: 20,
                 agent: Some(7),
             })
+        );
+        // A focus too long says how long it is.
+        let focus = json!({ "focus": "f".repeat(compaction::MAX_FOCUS_CHARS + 500) }).to_string();
+        assert_eq!(
+            Tool::parse("context_compact", &focus),
+            Err(format!(
+                "focus must be at most {} characters; this one is {}",
+                compaction::MAX_FOCUS_CHARS,
+                compaction::MAX_FOCUS_CHARS + 500
+            ))
         );
         // Ids as the tools and summaries show them (run 10 passed "#8").
         assert_eq!(
