@@ -80,3 +80,5 @@ About 150 lines with tests, and the field.
 - [x] Run 10 ($4.43): compacted during the spec audit; recall across it worked through
   `history_search` and `history_read`. Two summaries failed at the chat's 8,192-token reply
   limit; fixed in 965ac5e.
+- [x] Run 11 ($3.04): two compactions, both whole. The automatic one's summary call used 10,891
+  tokens, past the old limit. Recall across them worked.

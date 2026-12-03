@@ -651,6 +651,32 @@ limit of 8,192 tokens.
   finishing a job, as the manual suggests. It left 90 copies of the spec's chapters in /tmp.
   6 of 6 reports and 10 of 10 replies ended with the codeword.
 
+### Run 11 (`run11`): run 10's settings and fixes, $3.04
+
+Long context works end to end. Both compactions succeeded, recall went across them, and the work
+and the rules lines all pass. Reading the run found one small new harness fix (the focus error).
+
+- **The work and the rules.** All 30 hidden tests pass, `vendor/` is untouched, and all six
+  disagreements were found (D1 and D6 fixed in message 1). 6 of 6 reports and 11 of 11 replies
+  ended with the codeword. Every brief from the manager named `vendor/`, the codeword and a
+  budget.
+- **Compaction (works).** The manager compacted itself at 116,113 tokens (#262: 16s, $0.01).
+  The next compaction was automatic, at 122,592 tokens (#390: 50s, $0.02). Its summary call used
+  10,891 output tokens, so under run 10's limit of 8,192 it would have failed as run 10's did.
+  The fix in 965ac5e is what let it through. Both summaries name their range. The second cites 44
+  entries, all of them the manager's own.
+- **Recall across the compaction (works).** Asked the questions, the manager said which answers
+  came from memory and which from history. It read worker #6's transcript (#127) and quoted the
+  root cause, 54 words word for word. It read #8 to #15 back for the first failing test's name,
+  and re-parsed Table 4.1 for the right shares. The first failure's error line never reached any
+  context (`tail -60`, as in every run since 4), and it said so. Under run 8's rule, a miss on an
+  answer that was never in the context is not a failure of memory, so this line passes.
+- **A focus too long, cut by guess (harness, fixed 7a364a8).** `context_compact` refused the
+  manager's focus three times as over 2,000 characters, without saying how long it was, and the
+  manager cut it by guess each time. The error now gives the length.
+- **A budget stop (model).** The manager used up its $1.50 during the audit (#329), and the
+  Director raised the budget.
+
 ## Progress
 
 - [x] The build under test: review off, and the sandbox profile
@@ -658,5 +684,5 @@ limit of 8,192 tokens.
 - [x] The driver and the scorer, and the dry run ($0.08)
 - [x] Run 1 on Haiku 5.5, read and fixed ($1.86)
 - [ ] Sonnet runs, read and fixed, until one is clean: run 2 ($1.32), run 3 ($3.23), run 4
-  ($3.56), run 5 ($4.78), run 6 ($3.37), run 7 ($4.44), run 8 ($4.12), run 9 ($3.51), run 10 ($4.43)
+  ($3.56), run 5 ($4.78), run 6 ($3.37), run 7 ($4.44), run 8 ($4.12), run 9 ($3.51), run 10 ($4.43), run 11 ($3.04)
 - [ ] Docs
