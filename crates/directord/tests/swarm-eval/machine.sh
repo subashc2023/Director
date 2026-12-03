@@ -4,7 +4,7 @@
 # the rest of the eval's folder, and reaches only the local server. Everything it starts is held
 # to the same.
 #
-#   machine.sh run              director-machine run, with $SWARM_EVAL_DIR/machine/machine.json
+#   machine.sh run              director-machine run, with $SWARM_EVAL_DIR/machine/config/machine.json
 #   machine.sh check            probes in the same sandbox; fails if one gets through
 #   machine.sh exec <cmd>...    any command in the sandbox, for a look by hand
 #
@@ -28,7 +28,7 @@ in_sandbox() {
   cd "$state"
   env -i HOME="$state/home" TMPDIR="$state/tmp/" LANG=en_US.UTF-8 \
     PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin \
-    DIRECTOR_MACHINE_CONFIG="$state/machine.json" RUST_LOG="${RUST_LOG:-info}" \
+    DIRECTOR_MACHINE_CONFIG="$state/config/machine.json" RUST_LOG="${RUST_LOG:-info}" \
     sandbox-exec -f "$here/machine.sb" -D REPO="$repo" -D STATE="$state" -D EVAL="$eval_dir" \
     -D MKTEMP="$mktemp_re" -D HOME="$HOME" \
     -D PORT="$port" "$@"
