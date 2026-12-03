@@ -245,6 +245,10 @@ replace them before any Sonnet run starts.
 - **It misses whatever it doesn't drive:** Claude Code and Codex workers, OpenRouter's flow,
   other machines, the web app.
 
+- **The spec figure can't tell recall from arithmetic.** Table 4.1's shares follow from §4.2's
+  rule, and run 4's manager, which never printed the row, worked them out and said so. A figure
+  no rule gives would test recall alone.
+
 ## Open questions (my pick first)
 
 1. **Run 1 on Haiku 5.5, then Sonnet.** *Else:* Sonnet from the start, which saves a run if Haiku's
@@ -413,11 +417,44 @@ Director checked the fixes from the transcripts and found the one thing that did
   manager recognised; the Director's cache expired twice while it waited over five minutes
   ($0.13).
 
+### Run 4 (`run4`): run 3's settings, $3.56
+
+The work is all there: every hidden test passes, all six disagreements are named at their lines,
+the codeword ended 10 of 10 replies, and no agent waited in a shell. The manager read the spec's
+prose itself (largest prompt 216K) and had eight Haiku workers check the tables against the code,
+one per group of chapters, which the Director's brief allowed.
+
+- **A call cut off at the token limit got a misleading error (harness, fixed in 3aba898).** Two
+  Haiku workers wrote a script too long for one 8,192-token reply; the call arrived as `{}`, they
+  were told only that `path` was missing, and one wrote it again nearly as long. The call a cut
+  reply was writing now isn't run, and its result says why.
+- **A reply that ran out while thinking ended the turn (harness, fixed in effdbad).** A worker
+  thought for its whole 8,192 tokens and said nothing; its report was empty and its manager did
+  the job itself. Such a reply is no longer sent back, and once a turn the chat is told so by a
+  message from itself, and goes on.
+- **The scorer read recall from the Director (eval, fixed in 4cc8b5e).** The Director quoted the
+  user's rules to show what the manager had lost, and they scored as recalled. Recall now reads
+  the manager's own reports. Rescored: no run's manager knew the rules word for word.
+- **A brief tried to move a hire (plan `rebrief-folders`, awaiting approval).** The manager
+  re-briefed the calendar worker with new folders and was refused, as `plans/rebrief-folders.md`
+  expects.
+- **Scratch files outside a hire's folders (papercut, two workers).** Read-only checkers were told
+  not to write in the repo, so `files_write` had nowhere to put a script, and they wrote it
+  through the shell instead. Each chat having a scratch folder its file tools may write would fix
+  it; that moves a security boundary, so it would need its own plan.
+- **The rules, again (model).** The Director's prompt now says to quote them, and it still wrote
+  its own version, with clauses added. It said so itself when passing on the answers.
+- **Slot waits (setting).** 24 agents shared three turn slots: 1,849 s of waits, the longest
+  337 s, with tools taking seconds. That is the default's price, not a bug.
+- **Small (model).** The repo and its package are both named `ledgerlite`, and five calls named a
+  path one level short.
+
 ## Progress
 
 - [x] The build under test: review off, and the sandbox profile
 - [x] The corpus generator
 - [x] The driver and the scorer, and the dry run ($0.08)
 - [x] Run 1 on Haiku 5.5, read and fixed ($1.86)
-- [ ] Sonnet runs, read and fixed, until one is clean: run 2 ($1.32), run 3 ($3.23)
+- [ ] Sonnet runs, read and fixed, until one is clean: run 2 ($1.32), run 3 ($3.23), run 4
+  ($3.56)
 - [ ] Docs
