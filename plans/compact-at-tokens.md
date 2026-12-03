@@ -1,6 +1,7 @@
 # Compact at a number of tokens, and the eval's long context
 
-Status: proposed 2026-12-03, from the swarm eval's run 8 (`plans/swarm-eval.md`).
+Status: approved and built 2026-12-03 on the `swarm-eval` branch, not merged; from the swarm
+eval's run 8 (`plans/swarm-eval.md`).
 
 ## The problem
 
@@ -65,4 +66,12 @@ About 150 lines with tests, and the field.
 
 ## Progress
 
-- [ ] Approved
+- [x] Approved 2026-12-03
+- [x] Step 1: migration 76, `ContextLimits::compact_tokens` and `COMPACT_TOKENS`, the settings
+  API's `context_compact_tokens`; tests in `compaction`, `db` and `director`.
+- [x] Step 2: the settings page's Compact at k tokens, then Or at % of the window; the
+  architecture page and the manual.
+- [x] Step 3: `drive.py`'s `CONTEXT`; the scorecard's Summaries lines (range, ids cited, reads
+  into the range after) and, for each recall answer, whether it was live, compacted away or
+  never in the context before the question. Checked on a copy of run 8 with a compaction added.
+- [ ] Run 9.

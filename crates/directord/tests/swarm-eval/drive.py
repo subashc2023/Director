@@ -56,6 +56,15 @@ IDLE_FOR = 30  # seconds the whole tree must stay idle before the next message
 STALL = 15 * 60  # seconds without any change before the driver gives up
 ASK_GRACE = 90  # seconds an ask may wait with nobody working before the driver stops
 
+# The account's context limits (plans/compact-at-tokens.md): on the eval's 1M windows the
+# defaults warn at 300K and compact at 750K, past what the repo's manager reaches (213K to 263K
+# in runs 1 to 8). These warn at 100K and 150K and compact at 200K, so it compacts once.
+CONTEXT = {
+    "context_warn_tokens": 100_000,
+    "context_warn_every_percent": 5,
+    "context_compact_tokens": 200_000,
+}
+
 MESSAGES = [
     """I'm handing you ledgerlite, a Python accounting library, at {repo} on the machine \
 {machine}. Its test suite fails.
@@ -486,6 +495,7 @@ def start(args):
         "cap": args.cap,
         "messages": args.messages,
         "recall_package": args.recall_package,
+        "context": CONTEXT,
         "sent": 0,
         "sent_at": [],
         "done_at": [],
@@ -505,7 +515,7 @@ def start(args):
         "/models/tiers",
         {tier: model(name) for tier, name in state["tiers"].items()},
     )
-    api.call("PATCH", "/director", {"allowance": int(args.allowance * NANOS)})
+    api.call("PATCH", "/director", {"allowance": int(args.allowance * NANOS), **CONTEXT})
     save_state(args.run, state)
     say(f"run {args.run}: server {state['server_pid']}, machine {state['machine_pid']}")
     drive(api, args.run, state)
