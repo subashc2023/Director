@@ -1941,7 +1941,8 @@ pub struct History {
 /// summary, then the request the cut fell inside of (`kept_request`), then the entries from the
 /// first one kept. A reply from before the newest compaction or system entry went with another
 /// system prompt, tools or conversation before it, so its native content is as
-/// `Native::after_prefix_change` leaves it. Notices are left out, and so are replies that said
+/// `Native::after_prefix_change` leaves it, and a kept tool result goes without its context note
+/// (`compaction::without_context_note`). Notices are left out, and so are replies that said
 /// nothing and called nothing. A context entry goes at the start of the user message it follows,
 /// unless a newer system entry already holds what it says.
 pub fn history(conn: &Connection, session: i64) -> rusqlite::Result<History> {
@@ -1967,7 +1968,8 @@ pub fn history(conn: &Connection, session: i64) -> rusqlite::Result<History> {
     let prefix_changed = system_id.max(compaction_id);
 
     let mut rows = conn.prepare_cached(&format!(
-        "{PATH} SELECT id, kind, text, tool_calls, reasoning_details, tool_call_id, provider
+        "{PATH} SELECT id, kind, text, tool_calls, reasoning_details, tool_call_id, provider,
+                context_note_tokens
          FROM chat_entries WHERE id IN path AND id >= ?2 AND kind NOT IN {NOT_MESSAGES}
          ORDER BY id"
     ))?;
@@ -1977,9 +1979,13 @@ pub fn history(conn: &Connection, session: i64) -> rusqlite::Result<History> {
         let kind: String = row.get("kind")?;
         if kind != "context" {
             let mut message = message_from_row(row, &kind)?;
+            let noted = row.get::<_, Option<u32>>("context_note_tokens")?.is_some();
             match &mut message {
                 Some(Message::Assistant { native, .. }) if id < prefix_changed => {
                     *native = native.take().map(Native::after_prefix_change);
+                }
+                Some(Message::Tool { content, .. }) if noted && id < compaction_id => {
+                    compaction::without_context_note(content);
                 }
                 Some(Message::User(user)) => user.files = entry_files(conn, id)?,
                 _ => {}
@@ -3654,6 +3660,54 @@ mod tests {
         // No call since the compaction: the estimate is what is now sent, the kept reply most of
         // it.
         assert!((25_000..26_000).contains(&estimate), "{estimate}");
+    }
+
+    /// A result a compaction kept is sent without its context note, which asked for it.
+    #[tokio::test]
+    async fn a_kept_result_goes_without_its_context_note() {
+        let db = open().await;
+        let (before, after) = db
+            .call(|conn| {
+                insert_user(conn, S, "q1", None)?; // 1
+                refresh_context(conn, S, chat_context(&["/w"]), ALL)?; // 2: system
+                let calling = reply(None, vec![call("c")]);
+                insert_assistant(conn, S, None, "openrouter", None, &calling)?; // 3
+                let (text, level) =
+                    compaction::context_note(100_000, 1_000_000, 120_000, &[100_000], None)
+                        .expect("a note at the last level");
+                let note = StepNote {
+                    text,
+                    level: Some(level),
+                };
+                set_step_note(conn, S, Some(&note))?;
+                insert_tool_result(conn, S, &call("c"), &Outcome::ok("r".into()), None)?; // 4
+                let before = history(conn, S)?;
+                let new = NewCompaction {
+                    text: "Summary.".into(),
+                    first_kept: 3,
+                    tokens_before: 120_000,
+                    context: chat_context(&["/w"]),
+                    unread: None,
+                };
+                let summary_call = reply(Some("Summary."), vec![]);
+                insert_compaction(conn, S, None, "openrouter", None, &summary_call, &new)?; // 5, 6
+                Ok((before, history(conn, S)?))
+            })
+            .await
+            .unwrap();
+        let result = |history: &History| {
+            history.messages.iter().find_map(|message| match message {
+                Message::Tool { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+        };
+        let noted = result(&before).unwrap();
+        assert!(noted.starts_with("r\n\n[Context: 100k of"), "{noted}");
+        assert!(
+            noted.ends_with("then compact with context_compact.]"),
+            "{noted}"
+        );
+        assert_eq!(result(&after).as_deref(), Some("r"));
     }
 
     #[tokio::test]

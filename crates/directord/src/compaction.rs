@@ -593,6 +593,15 @@ pub fn context_note(
     Some((note, level))
 }
 
+/// `text`, a tool result that ends with a context note (`context_note`), without it: how a result
+/// a compaction kept is sent, since the compaction made the note's count wrong and its advice
+/// done, and the note would ask for another.
+pub fn without_context_note(text: &mut String) {
+    if let Some(at) = text.rfind("\n\n[Context: ") {
+        text.truncate(at);
+    }
+}
+
 /// `context_compact`'s result when it is scheduled (`tools::Tool::Compact`).
 pub const COMPACT_SCHEDULED: &str = "Compaction scheduled: once this step's tool results are in, \
                                      everything but the newest part of the conversation is \

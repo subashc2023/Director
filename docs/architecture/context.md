@@ -124,7 +124,9 @@ writes no summary is stored as an empty reply, which no request sends, so it cou
 At each of the account's warning levels (by default 300,000 tokens or half the window, whichever
 comes first, then every tenth of the window), the first tool result of the step that reaches it
 says how full the context is (`compaction::context_note`), once. The result keeps the level
-(`context_note_tokens`), and a compaction starts the levels over. Only a chat that sends
+(`context_note_tokens`), and a compaction starts the levels over; a result it kept is sent
+without its note (`compaction::without_context_note`), whose count and advice it ended. Only a
+chat that sends
 `context_compact` and may run it is told.
 
 Settings → Director sets the levels, the share that compacts and how.
