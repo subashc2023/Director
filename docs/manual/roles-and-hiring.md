@@ -32,7 +32,7 @@ A throwaway job gets a folder of its own, not one that holds the user's work:
 {"brief": "Write a Python script that prints the first 20 primes, run it, and report its output.", "title": "First 20 primes", "machine": "TOWER", "new_folder": {"parent": "C:\\scratch", "name": "primes"}, "budget_usd": 0.05}
 ```
 
-To give an agent you hired more work, name it with `agent`, as agents_overview lists it, and give only the brief and, if it needs one, a new budget:
+To give an agent you hired more work, name it with `agent`, as agents_overview lists it, and give only the brief and, if it needs one, a new budget. Only the agent that hired one can brief it, or raise its budget: for one further down, brief your agent above it to pass the work on.
 
 ```agents_delegate
 {"agent": 12, "brief": "Now add a test for an empty password, and run the tests.", "budget_usd": 0.2}

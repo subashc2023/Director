@@ -425,12 +425,27 @@ impl Chat {
         };
         let not_yours =
             move || format!("agent {id} isn't one you hired; agents_overview lists yours");
-        let Some(hire) = self
+        let (hire, below) = self
             .db
-            .call(move |conn| agents::hire(conn, session, id))
-            .await?
-        else {
-            return Ok(Err(not_yours()));
+            .call(move |conn| {
+                Ok(match agents::hire(conn, session, id)? {
+                    Some(hire) => (Some(hire), None),
+                    None => (None, agents::hired_below(conn, session, id)?),
+                })
+            })
+            .await?;
+        let Some(hire) = hire else {
+            // In the swarm eval the Director briefed its manager's workers nine times, in parallel.
+            return Ok(Err(match below {
+                Some((hired_by, own)) if hired_by.id == own.id => format!(
+                    "agent {id} isn't one you hired: {own} hired it, so brief {own} to pass it on"
+                ),
+                Some((hired_by, own)) => format!(
+                    "agent {id} isn't one you hired: {hired_by} hired it, below your {own}, so \
+                     brief {own} to pass it on"
+                ),
+                None => not_yours(),
+            }));
         };
         // A hire's budget is for its lifetime, and its hirer's may be an allowance, renewed with
         // each message: what a new budget gives is the room past what the hire has spent, so that
@@ -3179,7 +3194,10 @@ mod tests {
         );
         assert_eq!(
             got[1].1,
-            format!("agent {theirs} isn't one you hired; agents_overview lists yours")
+            format!(
+                "agent {theirs} isn't one you hired: manager #{manager} (hired) hired it, so \
+                 brief manager #{manager} (hired) to pass it on"
+            )
         );
         until(&h, worker, &["user", "assistant"]).await;
         let ChatEntry::User { text, from, .. } = &h.transcript_of(worker).await[0] else {
@@ -3345,7 +3363,10 @@ mod tests {
         assert!(said[3].contains("runs on its own machine"), "{}", said[3]);
         assert_eq!(
             said[4],
-            format!("agent {theirs} isn't one you hired; agents_overview lists yours")
+            format!(
+                "agent {theirs} isn't one you hired: manager #{manager} (hired) hired it, so \
+                 brief manager #{manager} (hired) to pass it on"
+            )
         );
         assert!(
             said[5].contains("with agent, give only brief, budget_usd, folders and model or tier"),

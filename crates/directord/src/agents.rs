@@ -877,6 +877,38 @@ mod checked {
     }
 }
 
+/// Of agent `id` below `hirer` but not its own hire: the agent that hired it, and the one of
+/// `hirer`'s own agents above it, which can pass a brief on (the same one, a level down). `None`
+/// for one outside `hirer`'s tree, of which nothing is said.
+pub fn hired_below(
+    conn: &Connection,
+    hirer: i64,
+    id: i64,
+) -> rusqlite::Result<Option<(AgentRef, AgentRef)>> {
+    let Some((_, Some(parent))) = agent(conn, id)? else {
+        return Ok(None);
+    };
+    if parent == hirer {
+        return Ok(None);
+    }
+    let Some((hired_by, mut above)) = agent(conn, parent)? else {
+        return Ok(None);
+    };
+    let mut own = hired_by.clone();
+    // Up the tree, which has no cycles, to the agent `hirer` hired.
+    while let Some(next) = above {
+        if next == hirer {
+            return Ok(Some((hired_by, own)));
+        }
+        let Some((next_agent, next_above)) = agent(conn, next)? else {
+            return Ok(None);
+        };
+        own = next_agent;
+        above = next_above;
+    }
+    Ok(None)
+}
+
 /// The first paragraph of the answer in agent `id`'s newest report to `hirer`, else the report's
 /// own first line ("… stopped without a final answer: …"), cut at `LAST_REPORT_CHARS`.
 fn newest_report(conn: &Connection, id: i64, hirer: i64) -> rusqlite::Result<Option<String>> {
@@ -1528,6 +1560,35 @@ mod tests {
             finish_reason: FinishReason::Stop,
             call_ms: None,
         }
+    }
+
+    /// An agent below a hirer's own names who hired it and which of the hirer's to brief; the
+    /// hirer's own hire, one above it and one in another tree name no one.
+    #[tokio::test]
+    async fn an_agent_hired_below_names_its_hirer_and_the_hirers_own_above_it() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let found = db
+            .call(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO chat_sessions (id, title, model, role, budget_nanos)
+                         VALUES (1, 'Boss', 'm', 'foreman', 10), (6, 'Other', 'm', 'foreman', 10);
+                     INSERT INTO chat_sessions (id, title, model, role, budget_nanos, parent_id)
+                         VALUES (2, 'Repo', 'm', 'manager', 5, 1), (3, 'Docs', 'm', 'manager', 5, 2),
+                                (4, 'Fix', 'm', 'worker', 5, 3), (5, 'Test', 'm', 'worker', 5, 2);",
+                )?;
+                let ids = |found: Option<(AgentRef, AgentRef)>| found.map(|(a, b)| (a.id, b.id));
+                Ok([
+                    ids(hired_below(conn, 1, 5)?),
+                    ids(hired_below(conn, 1, 4)?),
+                    ids(hired_below(conn, 1, 2)?),
+                    ids(hired_below(conn, 2, 1)?),
+                    ids(hired_below(conn, 6, 4)?),
+                    ids(hired_below(conn, 1, 99)?),
+                ])
+            })
+            .await
+            .unwrap();
+        assert_eq!(found, [Some((2, 2)), Some((3, 2)), None, None, None, None]);
     }
 
     /// A worker's report is its final answer, or says how it stopped; it waits while the worker
