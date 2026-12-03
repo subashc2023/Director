@@ -73,7 +73,8 @@ Read at a checkpoint, in one round trip to the computer holding the folders (`Op
 last compaction.
 
 **When.** Before a call whose context is past the account's share of the model's window
-(`compaction::ContextLimits`, 75% by default), or within the reply limit (at least 16,384 tokens)
+(`compaction::ContextLimits`, 75% by default) or its number of tokens (50,000 to 10 million; the
+default, 10 million, leaves it to the share), or within the reply limit (at least 16,384 tokens)
 of the window; once a turn when a provider refuses a call as too long; when the model asks
 (`context_compact`, after the step's tool results are in); and by hand
 (`POST /api/sessions/:id/compact`, with an optional focus).

@@ -34,6 +34,7 @@ const WARN_TOKENS_K = { min: 10, max: 10000 };
 const WARN_PERCENT = { min: 10, max: 90 };
 const WARN_EVERY_PERCENT = { min: 5, max: 50 };
 const COMPACT_PERCENT = { min: 50, max: 100 };
+const COMPACT_TOKENS_K = { min: 50, max: 10000 };
 
 /** A setting on a row: its name, and a hint where one is needed, on the left; its control on the right. */
 function Row({ id, label, hint, children }: { id?: string; label: string; hint?: string | null; children: ReactNode }) {
@@ -178,7 +179,7 @@ export function DirectorSettings() {
       </section>
       <section>
         <h3>Context</h3>
-        <p className="muted small">The first warning comes at whichever is reached first.</p>
+        <p className="muted small">Each comes at whichever is reached first.</p>
         <NumberRow
           label="Warn at"
           unit="k tokens"
@@ -205,7 +206,15 @@ export function DirectorSettings() {
         />
         <NumberRow
           label="Compact at"
-          unit="%"
+          unit="k tokens"
+          shown={String(settings.data.context_compact_tokens / 1000)}
+          field={{ ...integer, ...COMPACT_TOKENS_K }}
+          parse={whole(COMPACT_TOKENS_K, 1000)}
+          save={(tokens) => director.save({ context_compact_tokens: tokens })}
+        />
+        <NumberRow
+          label="Or at"
+          unit="% of the window"
           shown={String(settings.data.context_compact_percent)}
           field={{ ...integer, ...COMPACT_PERCENT }}
           parse={whole(COMPACT_PERCENT)}
