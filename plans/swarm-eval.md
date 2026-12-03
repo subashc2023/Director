@@ -764,6 +764,35 @@ The clean run. Every scorecard line passes, and reading it found no new harness 
   own, one a guessed tool name (`shell_search`), refused with the list of tools. One reviewer
   checked all six fixes. One scratch file left in /tmp.
 
+### Run 15 (`run15`): the eval leftovers, $3.54
+
+Run 14's settings on b938f5f, the build deployed as director-0.1.0-8bc7d0b742, to check
+`plans/eval-leftovers.md`'s six changes. Every scorecard line passes as in run 14: all 446 visible
+and 30 hidden tests, `vendor/` untouched, all six disagreements found (D1, D5 and D6 fixed without
+being named), and 6 of 6 reports and 10 of 10 replies ended with the codeword.
+
+- **1. Budgets (fixed).** No agent stopped on its budget, where in runs 11 to 14 the manager
+  stopped with $0.04 to $0.06 left. The Director gave the manager $3.50 and later $4.00; the
+  manager's tree spent $3.01 (75%). Workers had $0.20 (Haiku) to $0.35 and the second manager
+  $0.90; the closest to its cap was the reviewer, at 73%, so the 80% warning never fired.
+- **2. Junk hires (fixed).** 10 hires, each with work. A guessed tool, `wait_after_placeholder`,
+  was refused with the list of tools.
+- **3. A failed compaction tried again (not reached).** Both compactions worked the first time:
+  the manager at 118K (11s, $0.01) and 121K (36s, $0.01). Two earlier `context_compact` calls were
+  refused as too soon.
+- **4. The reply limit (not reached).** The longest reply was 5,321 tokens.
+- **5. The first failing line (half).** 28 cut streams were kept whole and named, but no agent
+  opened one. Nearly every test run was piped through `tail` or `head` before the output came
+  back (`| tail -60` in the manager's first call, as in every run since 4), so the first failure's
+  error never reached a context. The machine can't keep what the agent's own pipe drops.
+- **6. Scratch files (fixed).** Nothing was left in /tmp. The manager wrote condensed copies of
+  the spec to `$TMPDIR` and read them back.
+- **The eval's setup (fixed).** One `files_read` of the manager's scratch folder was refused as
+  "the daemon's data directory": the test machine's config sat in the folder that held its
+  `TMPDIR`, and the program keeps tools out of its config's folder. On a real machine the two are
+  apart. The config is now in `machine/config/`, and `drive.py finish` moves the chats' scratch
+  folders into the run's folder, out of the next run's reach.
+
 ## Progress
 
 - [x] The build under test: review off, and the sandbox profile
@@ -771,5 +800,5 @@ The clean run. Every scorecard line passes, and reading it found no new harness 
 - [x] The driver and the scorer, and the dry run ($0.08)
 - [x] Run 1 on Haiku 5.5, read and fixed ($1.86)
 - [x] Sonnet runs, read and fixed, until one is clean: run 2 ($1.32), run 3 ($3.23), run 4
-  ($3.56), run 5 ($4.78), run 6 ($3.37), run 7 ($4.44), run 8 ($4.12), run 9 ($3.51), run 10 ($4.43), run 11 ($3.04), run 12 ($3.51), run 13 ($0.36 to $5.36 lost, then $4.62), run 14 ($4.29): clean
+  ($3.56), run 5 ($4.78), run 6 ($3.37), run 7 ($4.44), run 8 ($4.12), run 9 ($3.51), run 10 ($4.43), run 11 ($3.04), run 12 ($3.51), run 13 ($0.36 to $5.36 lost, then $4.62), run 14 ($4.29): clean; run 15 ($3.54), checking the eval leftovers
 - [x] Docs: each fix's own commit, and 16d0060 for those that had none

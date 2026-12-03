@@ -49,6 +49,9 @@ DATA = os.path.join(EVAL, "data")
 BASELINE = os.path.join(EVAL, "baseline")
 CORPUS = os.path.join(EVAL, "corpus")
 ACCOUNT = os.path.join(EVAL, "account.json")
+# The test machine's config (machine.sh), and its chats' scratch folders in its TMPDIR.
+MACHINE_CONFIG = os.path.join(EVAL, "machine", "config", "machine.json")
+SCRATCH = os.path.join(EVAL, "machine", "tmp", "director-scratch")
 NANOS = 1_000_000_000
 
 POLL = 3  # seconds between looks at the tree
@@ -603,6 +606,9 @@ def finish(args):
     state["tmp_left"] = take_tmp_leftovers(state.get("tmp_before", []), directory)
     if state["tmp_left"]:
         say(f"moved what the run left in /tmp to {directory}/tmp-left: {', '.join(state['tmp_left'])}")
+    # The chats' scratch folders, kept for reading and out of the next run's reach.
+    if os.path.isdir(SCRATCH):
+        shutil.move(SCRATCH, os.path.join(directory, "scratch"))
     save_state(args.run, state)
     say(f"finished {args.run}: spent ${state['spent']:.2f}; next: score.py {args.run}")
 
@@ -638,14 +644,15 @@ def baseline(args):
         json.dump({"email": fields["email"], "password": fields["password"]}, f)
     os.chmod(ACCOUNT, 0o600)
     # The machine, sharing only the eval's repo.
-    machine_dir = os.path.join(EVAL, "machine")
-    os.makedirs(machine_dir, exist_ok=True)
+    # In a folder of its own: the program keeps tools out of its config's folder, so one that
+    # held the machine's TMPDIR would refuse the file tools the chats' scratch folders.
+    os.makedirs(os.path.dirname(MACHINE_CONFIG), exist_ok=True)
     with open(args.machine_config) as f:
         config = json.load(f)
     config["roots"] = [REPO]
-    with open(os.path.join(machine_dir, "machine.json"), "w") as f:
+    with open(MACHINE_CONFIG, "w") as f:
         json.dump(config, f, indent=2)
-    os.chmod(os.path.join(machine_dir, "machine.json"), 0o600)
+    os.chmod(MACHINE_CONFIG, 0o600)
     os.makedirs(REPO, exist_ok=True)
     # Nothing the account did before: its chats, agent types, notes and memory runs.
     pid = start_server(BASELINE, os.path.join(EVAL, "baseline-server.log"))
