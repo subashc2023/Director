@@ -234,10 +234,11 @@ user's judgment and the Spend page, and reverted if not. A toss-up keeps the cur
 
 Phase 1:
 
-- [ ] The wiki clause only where the wiki is
-- [ ] `models_pick` and `track_record`: the text, the record, the tool, the modules
-- [ ] Two built-in types
-- [ ] Agent slots in the environment
+- [x] The wiki clause only where the wiki is
+- [x] `models_pick` and `track_record`: the text, the record, then the tool with its modules (one
+  commit, since either alone leaves dead code)
+- [x] Two built-in types
+- [x] Agent slots in the environment
 - [ ] A task or two by hand, then the deploy
 - [ ] Memory reads, after a month
 
