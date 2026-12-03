@@ -63,7 +63,8 @@
     .agent-card,
     .team-card,
     .rail-peek,
-    .tl-tip
+    .tl-tip,
+    .onboarding
   ) {
   border-radius: var(--radius);
 }
