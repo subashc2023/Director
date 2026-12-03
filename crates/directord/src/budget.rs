@@ -234,6 +234,22 @@ pub fn own(conn: &Connection, id: i64) -> rusqlite::Result<Option<(UsdNanos, Usd
     .transpose()
 }
 
+/// What session `id`'s tree has spent since it began, whatever its budget counts: for a chat the
+/// user started, the spend of every message, which its allowance forgets. `None` without a budget.
+pub fn in_all(conn: &Connection, id: i64) -> rusqlite::Result<Option<UsdNanos>> {
+    let agent = conn
+        .query_row(
+            "SELECT id, title, role FROM chat_sessions
+             WHERE id = ?1 AND budget_nanos IS NOT NULL AND role IS NOT NULL",
+            [id],
+            sessions::agent_from_row,
+        )
+        .optional()?;
+    agent
+        .map(|agent| cap(conn, agent, 0, false).map(|cap| cap.spent))
+        .transpose()
+}
+
 /// The budgets that cap session `id`'s calls: its own, then each above it, each with what its
 /// tree has spent and holds. Empty for a plain chat, which has no budget and no agent above it.
 fn chain(conn: &Connection, id: i64) -> rusqlite::Result<Vec<Cap>> {
@@ -513,7 +529,8 @@ mod tests {
 
     /// A chat with the Director (allowance 10) and the worker it hired (budget 8): the chat's
     /// allowance counts its tree's calls and reviews since the user's newest message anywhere in
-    /// it, which a report from the worker isn't; the worker's budget counts all of its own.
+    /// it, which a report from the worker isn't; the worker's budget counts all of its own. What
+    /// each tree spent in all counts every call and review.
     #[tokio::test]
     async fn an_allowance_counts_from_the_users_newest_message_in_the_tree_and_a_budget_from_the_start()
      {
@@ -572,6 +589,8 @@ mod tests {
                 let after_report = both(conn)?;
                 message(2, None, "2026-01-01T00:00:04.000Z")?;
                 let after_message_to_worker = both(conn)?;
+                assert_eq!(in_all(conn, 1)?, Some(usd(9)));
+                assert_eq!(in_all(conn, 2)?, Some(usd(6)));
                 Ok((before, after_message, after_report, after_message_to_worker))
             })
             .await

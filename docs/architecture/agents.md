@@ -65,7 +65,8 @@ or a manager, or briefs one the hirer hired. It returns at once.
 
 **`agents_overview`** shows:
 
-- the hirer's budget;
+- the hirer's budget; for a chat the user started, also what its tree spent across all of the
+  user's messages (`budget::in_all`), which the allowance forgets;
 - the account's machines, and those shared with its team for models only, named `gufo (Ana)`,
   which `agents_delegate`'s `on` takes;
 - the models it may hire with: its own, the tiers' and the account's pinned ones, each once, with
@@ -79,7 +80,7 @@ Director, every agent of the account and each manager the user started, in tree 
 has:
 
 - its folders, and what it is doing (an ask names who holds it);
-- its budget and spend, and when it was last active;
+- its budget and spend, the spend of the agents below it included, and when it was last active;
 - its last report's first paragraph (600 characters at most);
 - how full its context is (its newest call's tokens since its last compaction), and the share of
   its last 20 calls' prompt read from the cache;

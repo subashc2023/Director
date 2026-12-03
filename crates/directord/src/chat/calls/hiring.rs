@@ -935,7 +935,7 @@ impl Chat {
             _ => agents::Scope::Below(session),
         };
         let busy = self.lock().busy();
-        let (own, machines, shared, (pins, tiers), board) = self
+        let ((own, in_all), machines, shared, (pins, tiers), board) = self
             .db
             .call(move |conn| {
                 let machines: Vec<(i64, String, String)> = conn
@@ -949,7 +949,7 @@ impl Chat {
                 let shared = agents::shared_machines(conn, user, team.id)?;
                 let board = agents::board(conn, scope, &busy)?;
                 Ok((
-                    budget::of(conn, session)?,
+                    (budget::of(conn, session)?, budget::in_all(conn, session)?),
                     machines,
                     shared,
                     (pins::load(conn, user)?.pins, tiers::load(conn, user)?),
@@ -967,9 +967,10 @@ impl Chat {
                 "capped_by": own.capped_by.map(|agent| agent.to_string()),
             });
             // A chat the user started has an allowance (`budget`), spent since their last
-            // message.
+            // message; what the whole chat spent is the job's cost so far.
             if settings.parent.is_none() {
                 budget["renews"] = json!("with each message from the user");
+                budget["spent_in_all"] = json!(in_all.map(dollars));
             }
             budget
         });
@@ -3429,12 +3430,12 @@ mod tests {
         let got = results(&h.say("look").await);
         let seen: Value = serde_json::from_str(&got[0].1).unwrap();
         // The call that asked for it cost $0.0000125. A chat with the Director's budget is an
-        // allowance per message.
+        // allowance per message, and the overview says what the whole chat has spent too.
         assert_eq!(
             seen["your_budget"],
             json!({ "budget": "$0.10", "spent": "$0.0000125", "held_for_calls_in_flight": "$0.00",
                     "left": "$0.0999875", "capped_by": null,
-                    "renews": "with each message from the user" })
+                    "renews": "with each message from the user", "spent_in_all": "$0.0000125" })
         );
         assert_eq!(
             seen["machines"],
