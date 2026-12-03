@@ -15,11 +15,13 @@ use crate::agents;
 use crate::auth::UserId;
 use crate::budget;
 use crate::chat::engine::turn::Allowed;
+use crate::chat::engine::turn_call::SMALLEST_REPLY_TOKENS;
 use crate::chat::engine::turns::Start;
 use crate::chat::error::told;
 use crate::chat::{Chat, NOT_IN_TEAM, PAUSED_MEANWHILE};
 use crate::chat_completions::{CallOptions, ToolCall};
 use crate::chat_store::{self, TurnKind};
+use crate::compaction;
 use crate::inference::Route;
 use crate::machines::{self, OnMachine};
 use crate::money::UsdNanos;
@@ -83,6 +85,42 @@ impl Chat {
             store_result(&self.db, session, call, Outcome::error(why), None).await?;
         }
         Ok(())
+    }
+
+    /// Why a new hire's `budget` can't pay for its first call, if it can't: the brief's tokens at
+    /// its model's prompt price and the shortest reply a call is cut to (`SMALLEST_REPLY_TOKENS`,
+    /// or its own limit if less) at its reply price. The system prompt isn't counted, so a real
+    /// call costs more and no hire that could work is refused. A free or unpriced model has no
+    /// floor. Run 10 of the swarm eval hired a "placeholder" with $0.01, which paused before its
+    /// first call.
+    async fn budget_floor(
+        &self,
+        route: &Route,
+        model: &str,
+        brief: &str,
+        (budget, options): (UsdNanos, CallOptions),
+    ) -> Option<String> {
+        let prompt = compaction::tokens(brief.chars().count());
+        let reply = options
+            .max_output_tokens
+            .map_or(SMALLEST_REPLY_TOKENS, |set| set.min(SMALLEST_REPLY_TOKENS));
+        let floor = self
+            .inference
+            .worst_case(route, model, prompt, reply)
+            .await
+            .ok()?;
+        if budget >= floor {
+            return None;
+        }
+        // Up to the cent, as a person would give it.
+        const CENT: i64 = 10_000_000;
+        let shown = UsdNanos::from_nanos(floor.nanos().saturating_add(CENT - 1) / CENT * CENT)
+            .unwrap_or(floor);
+        Some(format!(
+            "budget_usd ${budget} can't pay for one call to {model}: its brief and shortest \
+             reply ({reply} tokens) can cost ${shown}. A budget is a cap, not a charge: what the \
+             hire doesn't spend stays yours"
+        ))
     }
 
     /// Hires `new` for agent `parent`: a chat in its account and team, with its tool settings,
@@ -266,6 +304,13 @@ impl Chat {
         } else {
             CallOptions::default()
         };
+        if !matches!(provider_def.base, Base::Harness(_))
+            && let Some(why) = self
+                .budget_floor(&route, &model, brief, (new.budget, options))
+                .await
+        {
+            return Ok(Err(why));
+        }
         let model_place = match model_machine.clone() {
             Some(on) => {
                 let team = team.id;
@@ -2914,6 +2959,42 @@ mod tests {
             "agent 99 isn't one you hired; agents_overview lists yours"
         );
         assert!(hired_by(&h, SESSION).await.is_empty());
+    }
+
+    /// Run 10 of the swarm eval hired a "placeholder" with $0.01, which paused before its first
+    /// call. At $5 per million reply tokens, 4,096 of them cost $0.02.
+    #[tokio::test]
+    async fn a_hire_whose_budget_cant_pay_for_one_call_is_refused() {
+        let short = json!({ "brief": "placeholder", "title": "x", "budget_usd": 0.01 });
+        let enough = json!({ "brief": "Help.", "title": "Help", "budget_usd": 0.03 });
+        let (short, enough) = (short.to_string(), enough.to_string());
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[
+                ("a", "agents_delegate", &short),
+                ("b", "agents_delegate", &enough),
+            ]),
+            text_reply("Done."),
+            text_reply("Noted."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        // The hirer's reply limit, which a hire on its model takes: the default.
+        h.db.call(|conn| conn.execute("UPDATE chat_sessions SET max_output_tokens = NULL", []))
+            .await
+            .unwrap();
+
+        let got = results(&h.say("hire").await);
+        assert_eq!(
+            got[0].1,
+            "budget_usd $0.01 can't pay for one call to vendor/model: its brief and shortest \
+             reply (4096 tokens) can cost $0.03. A budget is a cap, not a charge: what the hire \
+             doesn't spend stays yours"
+        );
+        assert!(got[0].2 && !got[1].2, "{got:?}");
+        assert_eq!(hired_by(&h, SESSION).await.len(), 1);
+        h.chat.wait_idle().await;
     }
 
     /// A hire's new folder is made on its machine after every other check, and is its only

@@ -120,7 +120,7 @@ pub(in crate::chat) fn call_options(session: i64, settings: &sessions::Settings)
 /// first often runs out before it says or does anything, and is dropped (`thought_too_long_note`),
 /// so the call would more likely be wasted than useful; at it, a reply has room to think and to
 /// write a tool call of a page or two.
-pub(super) const SMALLEST_REPLY_TOKENS: u32 = 4_096;
+pub(in crate::chat) const SMALLEST_REPLY_TOKENS: u32 = 4_096;
 
 /// The most tokens a summary call's reply may use, thinking included, where its model takes that
 /// many and its window has room (`summary_options`), and a chat's that sets no limit

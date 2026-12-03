@@ -49,7 +49,11 @@ An agent's budget covers its tree: its own calls and reviews, and every agent's 
   run 1). A parent may hand out more than it has: its agents then share what's left. A brief to
   a hire stopped for its budget that gives a budget no higher is refused, since the brief would
   start it only to stop it again (run 7); one without a budget goes, since the budget it stopped
-  for may have been one above it.
+  for may have been one above it. A new hire whose budget can't pay for its first call is refused
+  (`Chat::budget_floor`): the brief's tokens at its model's prompt price and the shortest reply a
+  call is cut to (4,096 tokens, or its own limit if less) at its reply price. The system prompt
+  isn't counted, so the floor is under any real call's cost. A free or unpriced model, and a
+  harness, have none (run 10's $0.01 "placeholder").
 - **An allowance.** A chat the user started counts only what its tree spent since the user's
   newest message anywhere in it (entries after that message, reviews from its time). So each
   message renews it, and a report doesn't. A new chat gets the account's allowance
