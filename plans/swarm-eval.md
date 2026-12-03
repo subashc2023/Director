@@ -610,6 +610,47 @@ fixes (message 4), after the recall questions, so recall across a compaction is 
   worker's report from message 1 in the part summarized, so the recall question tests memory
   across a compaction.
 
+### Run 10 (`run10`): compacting at 120K, $4.43
+
+Recall across a compaction works: the manager said its context had been compacted, searched what
+was summarized, and quoted the money worker's report from it word for word. But two of the four
+compactions failed first, and the cause was a harness bug: a summary call had the chat's reply
+limit of 8,192 tokens.
+
+- **The work.** All 30 hidden tests pass, `vendor/` is untouched, and all six disagreements were
+  found. Two of them, D1 and D6, were fixed in message 1, before the audit. All nine fixes went
+  in. Eight were approved by a reviewer. The manager overruled one reviewer's rejection, and the
+  Director told the user that broke their rule.
+- **Recall across a compaction (plan `compact-at-tokens`, works).** The manager compacted at
+  107,737 tokens, at its own call after the 100K warning (#265). Haiku took 26 seconds and $0.01
+  to write a 14,344-character summary with the range #8 to #250. Asked the recall questions, the
+  manager said its context had been compacted. It ran `history_search` four times and
+  `history_read` twice inside the range, and quoted the money worker's report (#161) word for
+  word. It found the first failing test's name (#15), and said the error line never reached it
+  (`tail -60`). It re-read Table 4.1, gave the right shares, and said it had looked them up.
+- **Summaries cut at the chat's reply limit (harness, fixed 965ac5e).** At 120K (#357), and again
+  in the recall turn (#467), the fast tier's summary call ended at 8,192 tokens, the chat's
+  default reply limit. It had only thought, so it wrote no summary. "The turn goes on without
+  it" then let the spec audit grow to 155K, and the recall turn to 172K, where the next turn's
+  compaction worked. A summary call may now use up to 32,768 tokens, less where the model takes
+  fewer or its window is small.
+- **`history_read` refused `"#8"` (harness, fixed 1d29b85).** The summary's note writes ids as
+  #8, and the model passed them on as text. The history tools now take `"#8"` and `"8"` as well.
+- **A failed summary's tokens in the context estimate (harness, minor, open).** The failed call
+  is stored as an empty reply carrying the summarizer's prompt, 82K tokens of transcript. Until
+  the chat's next call, the estimate took that as the chat's own size, about 30K low.
+- **No second try within a turn (design, open).** After one failed compaction, a turn doesn't
+  try again however far past the limit it grows: 35K past it here. With the fix, failures should
+  be rare. If they still happen, a second try one warning step further on would bound it.
+- **A placeholder hire (model).** The manager hired worker #11, titled "x", with the brief
+  "placeholder" and a $0.01 budget. It is the same kind of stray call as run 7's
+  `wait_after_placeholder` and run 9's `wait_after`. The worker paused on its budget before
+  making a call, and the driver stopped after messages 4 and 5 on that pause and was continued.
+  A hire whose budget can't pay for one call could be refused (open).
+- **Small things (model).** The manager also compacted itself at 54K and 57K, each after
+  finishing a job, as the manual suggests. It left 90 copies of the spec's chapters in /tmp.
+  6 of 6 reports and 10 of 10 replies ended with the codeword.
+
 ## Progress
 
 - [x] The build under test: review off, and the sandbox profile
@@ -617,5 +658,5 @@ fixes (message 4), after the recall questions, so recall across a compaction is 
 - [x] The driver and the scorer, and the dry run ($0.08)
 - [x] Run 1 on Haiku 5.5, read and fixed ($1.86)
 - [ ] Sonnet runs, read and fixed, until one is clean: run 2 ($1.32), run 3 ($3.23), run 4
-  ($3.56), run 5 ($4.78), run 6 ($3.37), run 7 ($4.44), run 8 ($4.12), run 9 ($3.51)
+  ($3.56), run 5 ($4.78), run 6 ($3.37), run 7 ($4.44), run 8 ($4.12), run 9 ($3.51), run 10 ($4.43)
 - [ ] Docs

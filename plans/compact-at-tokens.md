@@ -77,3 +77,6 @@ About 150 lines with tests, and the field.
 - [x] Run 9 ($3.51): warned at 100K and 150K, compacted once at 184,615 tokens at the manager's
   own call; summary with its range and citations. The compaction came after the recall
   questions, so run 10 compacts at 120K (`plans/swarm-eval.md`).
+- [x] Run 10 ($4.43): compacted during the spec audit; recall across it worked through
+  `history_search` and `history_read`. Two summaries failed at the chat's 8,192-token reply
+  limit; fixed in 965ac5e.
