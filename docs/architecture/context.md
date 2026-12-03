@@ -98,7 +98,8 @@ user message the cut fell inside of (word for word), and the entries kept.
   the entry says how it was made.
 - **Ids.** Each line of the transcript starts with its entry's id (`#1234`, as the history tools
   show it), and the summarizer ends each point with the ids it came from, so the agent can open
-  them without a search. A cached summary has none: its model never saw them.
+  them without a search. It keeps each report from an agent the chat hired (`agents::REPORT`)
+  as its agent, its finding and its id. A cached summary has none: its model never saw them.
 - **Reply limit.** Every summary call may use up to 32,768 tokens, thinking included
   (`SUMMARY_REPLY_TOKENS`), or less: the model's own most, an eighth of its window, and never
   less than the chat's own limit. When the model's most isn't known, the chat's limit stands.

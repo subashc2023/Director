@@ -88,8 +88,10 @@ through tools, so the agent can carry on from the summary alone. The conversatio
 it. A tool result marked as shortened was shortened for you only: the agent saw it whole, so \
 don't report it as cut off. Each line starts with its entry's id, as #1234: end each point of the \
 summary with the ids it came from, as (#1234, #1240), so the agent can read them again word for \
-word. When a <previous-summary> comes first, update it with what followed instead of starting \
-over, keeping its ids and moving finished work from In progress to Done.
+word. A message that starts \"Report from\" is the report of an agent the chat hired: keep each \
+one's agent, its finding in a line, and its id. When a <previous-summary> comes first, update it \
+with what followed instead of starting over, keeping its ids and moving finished work from In \
+progress to Done.
 
 ",
     summary_form!()
@@ -636,6 +638,13 @@ pub fn is_overflow(status: u16, message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The summary keeps the reports of the agents a chat hired, which it knows by how they start.
+    #[test]
+    fn the_summary_keeps_reports_by_how_they_start() {
+        let start = crate::agents::REPORT.trim_end();
+        assert!(SUMMARY_PROMPT.contains(&format!("starts \"{start}\" is the report")));
+    }
 
     /// A user message or reply of `tokens` tokens.
     fn starts(id: i64, tokens: usize) -> Item {
