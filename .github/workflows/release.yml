@@ -69,8 +69,10 @@ jobs:
             [[ $GITHUB_REF == refs/heads/main ]] || fail "run it on main, not $GITHUB_REF_NAME"
             sha=$(git rev-parse --verify --quiet "${COMMIT:-origin/main}^{commit}") || fail "no commit $COMMIT"
             git merge-base --is-ancestor "$sha" origin/main || fail "$sha isn't on main"
-            # CI's run of exactly this commit, pushed to main.
-            passed=$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?head_sha=$sha&branch=main&event=push&status=success" --jq .total_count)
+            # CI's run of exactly this commit, pushed to main. Its result is read from the run, not
+            # asked for with `status=success`: GitHub's filter missed a passed run for over 10 minutes.
+            passed=$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?head_sha=$sha&branch=main&event=push" \
+              --jq '[.workflow_runs[] | select(.conclusion == "success")] | length')
             [[ $passed -gt 0 ]] || fail "CI hasn't passed on $sha"
           else
             sha=$PR_HEAD
