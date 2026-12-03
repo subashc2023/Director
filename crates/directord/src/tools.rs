@@ -1532,7 +1532,7 @@ fn agents_specs() -> Vec<ToolSpec> {
                     },
                     "agent": {
                         "type": "integer",
-                        "description": "One of your agents, from agents_overview, to brief instead of hiring a new one. Then give only brief and budget_usd, folders to move it to others on its machine, and a model or tier to move it to another model (a harness worker stays on its harness): an agent is a role, its model is rented, so switch the model rather than hire another agent for the same job."
+                        "description": "An agent you hired yourself (agents_overview gives you as its hired_by), to brief instead of hiring a new one; for one further down, brief the agent you hired above it, to pass the work on. Then give only brief and budget_usd, folders to move it to others on its machine, and a model or tier to move it to another model (a harness worker stays on its harness): an agent is a role, its model is rented, so switch the model rather than hire another agent for the same job."
                     },
                     "type": {
                         "type": "string",
