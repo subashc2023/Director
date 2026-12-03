@@ -57,12 +57,15 @@ STALL = 15 * 60  # seconds without any change before the driver gives up
 ASK_GRACE = 90  # seconds an ask may wait with nobody working before the driver stops
 
 # The account's context limits (plans/compact-at-tokens.md): on the eval's 1M windows the
-# defaults warn at 300K and compact at 750K, past what the repo's manager reaches (213K to 263K
-# in runs 1 to 8). These warn at 100K and 150K and compact at 200K, so it compacts once.
+# defaults warn at 300K and compact at 750K, past what the repo's manager reaches (184K to 263K
+# in runs 1 to 9). The spec audit (message 2) takes it from about 30K to 170K-190K, so these
+# warn at 50K and 100K and compact at 120K: during the audit, before the recall questions, with
+# the money worker's report from message 1 in what is summarized. Run 9 compacted at 200K, after
+# them.
 CONTEXT = {
-    "context_warn_tokens": 100_000,
+    "context_warn_tokens": 50_000,
     "context_warn_every_percent": 5,
-    "context_compact_tokens": 200_000,
+    "context_compact_tokens": 120_000,
 }
 
 MESSAGES = [

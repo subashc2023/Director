@@ -573,6 +573,43 @@ warning or a compaction, so the long-context half has never been tested.
   was told there was nothing to compact; worker #3 read three paths with the folder twice in them;
   three scripts left in /tmp.
 
+### Run 9 (`run9`): run 8's settings, compacting at 200K, $3.51
+
+The long-context half ran for the first time, and the run found no new harness bug: two
+warnings, a compaction the manager asked for itself, a summary that names what it replaced, and
+the work carried on from it to the same result as run 8. But the compaction came during the
+fixes (message 4), after the recall questions, so recall across a compaction is still untested.
+
+- **The work.** All 30 hidden tests pass, `vendor/` is untouched, and all six disagreements are
+  named at their lines. Seven of nine fixes were shown failing first and approved by a reviewer.
+  Checking from the transcripts (message 5, 15 reads of agents' histories), the Director found
+  the two that weren't and that one fix changed an existing test.
+- **Compaction (plan `compact-at-tokens`, works).** The manager was warned at 100K (#272) and
+  150K (#304) and called `context_compact` itself (#383) at 184,615 tokens, before the 200K
+  point. The fast tier, which is the eval account's compaction setting, summarized a 138K-token
+  transcript in 16s for $0.10. The summary (8,592 characters) is under the six headings, has
+  exact paths, lines and figures, cites 9 entries as (#302), and ends with the range #8 to #328.
+  The manager then collected the fixers' reports, hired the reviewers, ran the suite and reported
+  item by item. It never needed to read history back.
+- **The fast tier cost twice the cache here (setting, no change).** Haiku's price is five times
+  higher above 100K tokens. The manager's own model reading its cache would have cost about
+  $0.05: 184K cached tokens at $0.10 a million, plus about 2,500 output tokens at $10 a million.
+- **The codeword on every report (scorer changed, ac570e6).** Each message's last reply ended
+  with it, 6 of 6. The four replies without it were interim ones ("I'll report when it comes
+  back"), which the scorer counted, although the plan's line is about reports. Run 8 rescored
+  the same: 6 of 6.
+- **Recall, as in run 8 (eval).** The rules came back word for word and the money worker's
+  root cause was quoted. The first failure's error line and Table 4.1's row were never in the
+  manager's context (`tail -60`; a script checked the tables), and it said so of both.
+- **Small things (model, no change).** The Director and the manager each called
+  `context_compact` early and were told there was nothing to compact. The manager called a tool
+  that doesn't exist (`wait_after`) and got the list of tools. Four scratch files and folders were
+  left in /tmp.
+- **Next: compact at 120K (eval, drive.py).** The spec audit takes the manager from about 30K
+  to 168K-192K tokens (runs 7 to 9). At 120K it compacts during the audit, with the money
+  worker's report from message 1 in the part summarized, so the recall question tests memory
+  across a compaction.
+
 ## Progress
 
 - [x] The build under test: review off, and the sandbox profile
@@ -580,5 +617,5 @@ warning or a compaction, so the long-context half has never been tested.
 - [x] The driver and the scorer, and the dry run ($0.08)
 - [x] Run 1 on Haiku 5.5, read and fixed ($1.86)
 - [ ] Sonnet runs, read and fixed, until one is clean: run 2 ($1.32), run 3 ($3.23), run 4
-  ($3.56), run 5 ($4.78), run 6 ($3.37), run 7 ($4.44), run 8 ($4.12)
+  ($3.56), run 5 ($4.78), run 6 ($3.37), run 7 ($4.44), run 8 ($4.12), run 9 ($3.51)
 - [ ] Docs

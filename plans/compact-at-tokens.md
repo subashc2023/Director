@@ -74,4 +74,6 @@ About 150 lines with tests, and the field.
 - [x] Step 3: `drive.py`'s `CONTEXT`; the scorecard's Summaries lines (range, ids cited, reads
   into the range after) and, for each recall answer, whether it was live, compacted away or
   never in the context before the question. Checked on a copy of run 8 with a compaction added.
-- [ ] Run 9.
+- [x] Run 9 ($3.51): warned at 100K and 150K, compacted once at 184,615 tokens at the manager's
+  own call; summary with its range and citations. The compaction came after the recall
+  questions, so run 10 compacts at 120K (`plans/swarm-eval.md`).
