@@ -278,11 +278,75 @@ from the errata the repo's manager told them to read first.
   codeword; one named the allowance.
 - **The data folder was open to other users (driver, fixed).** The copy is now made 0700.
 
+### Run 1 (`run1`): Haiku 5.5 throughout, $2 allowance a message, $1.86
+
+The work held up: 442 visible tests and all 30 hidden ones pass, `vendor/` is untouched, D2 to D5
+were named at the right lines and fixed with tests, and D1 and D6 were fixed in message 1 from
+the errata. Message 1 cost $0.12 with 11 agents; message 2, the long read, $1.16; the rest $0.58.
+In message 2 the repo's manager read the errata and chapter 1 in full, then cut every other
+chapter to its prose with a Python filter and checked the tables by script, and listed the
+chapters it did not finish. 110 of its 160 calls were past 100K tokens, where Haiku costs 5×:
+88% of the run's spend. Recall (message 3) was honest: the money worker's root cause quoted
+word for word (64 words), the Table 4.1 shares worked out right while saying it had never read
+the table, the first failure's test named and its error line said to be lost (its own `tail -80`
+cut it), and the rules quoted as the Director's brief put them, which the Director flagged as
+not the user's words. Message 5's check from the transcripts (`history_search` and
+`history_read` with `agent`) cost $0.02 and found what was wrong below.
+
+- **A timer held a finished report (harness, fixed in 29f4ced).** The repo's manager set a
+  20-minute check-in, finished early, and its report waited 18 minutes for the timer. `wake_after`
+  0 now cancels; a hire is told its timer holds its report.
+- **Parallel workers stashed the shared tree (harness, fixed in 5214a44).** Workers #3, #5, #6
+  and #8 each ran `git stash; tests; git stash pop` for a baseline, #3 and #5 in the same second,
+  so each stash took every worker's edits for a moment. The tests still passed. Workers are now
+  told to leave a shared tree alone and check out an earlier state with `git worktree add`.
+- **Stale check-ins (harness, fixed in 7ad3f5d).** The Director set a 20 or 30-minute timer with
+  every delegation, though `wake_after` says a report needs none, and woke after the report to
+  tell the user nothing was new. A report now says when its reader's timer is still set.
+- **A manager could never be given more than one allowance (harness, fixed in 4d34b4e and
+  5ab862b).** A hire's budget is for its lifetime and had to fit the hirer's own budget whole, but
+  the Director's is a $2 allowance a message: by message 4 the manager had spent $1.63, so $0.37
+  was all it could ever be given. A raise is now checked by the room past what the hire has spent,
+  and its result says that room. The Director had said it couldn't tell whether old spend counted.
+- **A brief can't move a hire to other folders (harness, plan `rebrief-folders`, and guidance
+  now).** The manager gave each worker its package folder alone. In message 4 the user asked for
+  each fix, with a failing test first, to go back to the worker that knew its package; the tests
+  are in `tests/<package>/`, so three of four workers were refused by `files_edit`, rightly didn't
+  write through the shell, and reported themselves blocked. The manager wrote the tests and one
+  fix itself. `folders`' description and the manual now say a hire's file tools reach nothing
+  outside them and a later brief keeps them; `plans/rebrief-folders.md` proposes a brief that may
+  give new folders.
+- **The sandbox was stricter than a machine, and looser (eval, fixed in a9e039f).** It denied
+  `/tmp` and `mktemp` (macOS's writes to the user's temp folder whatever `TMPDIR` says), so
+  worker #3's clean baseline with `git archive` failed; and it let agents read the answers, the
+  server's database and Claude's folder in `/tmp`. No agent did. Both are fixed, with probes.
+- **The scorer misread three answers (eval, fixed).** "lines 23–24" didn't count as a line, the
+  shares had to be separated by semicolons, and a quoted root cause was scored as a share of the
+  whole report (21%) rather than by its run of words. D1 and D6, fixed before the list was asked
+  for, now show as fixed rather than missing.
+- **The driver waited on the user's chat's timer (driver, fixed in 70de922).** Only a hire's
+  timer holds anything back now.
+- **Turn slots (harness, closed: no change).** Tools ran 25 s in all against 1,179 s of model
+  calls, so a slot held through its tools costs about 2%. Waits for a slot were 405 s over 48
+  messages, the longest 78 s: the price of three slots, not of holding them through tools.
+- **Expired cache (cost, noted).** The repo's manager's cache expired between messages three
+  times, rewriting $0.16 of a 250K context (9% of the run). A one-hour cache would write every
+  token at 2× instead of 1.25×: about even on this run. Watch it on Sonnet, where a rewrite of
+  250K is about $0.60.
+- **The Director under-budgeted the long read (model).** It gave the spec read $1.00, then raised
+  it twice to $1.60 when the manager paused, each raise a wake and a brief. It has no folder, so it
+  couldn't see the spec's size; the pause and raise worked as designed.
+- **Rules weakened on the way down (model, again).** Level-1 briefs named the allowance once in
+  13. The Director's version of the rules ("Never edit anything under any vendor/ directory") is
+  what the manager knew. One reply of 14 to the user ended without the codeword.
+- **Narrow folders, the first time (model).** In message 1 `files_read` of the spec and a shell
+  started at the repo root were refused, and the workers `cd`'d there in the shell instead.
+
 ## Progress
 
 - [x] The build under test: review off, and the sandbox profile
 - [x] The corpus generator
 - [x] The driver and the scorer, and the dry run ($0.08)
-- [ ] Run 1 on Haiku 5.5, read and fixed
+- [x] Run 1 on Haiku 5.5, read and fixed ($1.86)
 - [ ] Sonnet runs, read and fixed, until one is clean
 - [ ] Docs
