@@ -257,13 +257,32 @@ replace them before any Sonnet run starts.
 
 ## Findings
 
-None yet.
+### Dry run (`dry1`): message 1 on Haiku 5.5, $0.08
+
+All 435 visible tests passed, `vendor/` was untouched, and the Director's two replies ended with
+the codeword. The tree was 10 agents, three levels deep. The workers fixed D1 and D6 as well,
+from the errata the repo's manager told them to read first.
+
+- **Turn slots (harness, measured).** Nine agents were busy at once, but never more than three
+  were in a model call or a tool (`DIRECTOR_AGENT_TURNS`). Workers waited up to 52 s from their
+  brief to their first call, 247 s in all. Open: whether a slot should be held while an agent's
+  tools run, not just its model calls. Decide after run 1, with its longer turns.
+- **Placeholder calls (model, no change).** The Director's first hire was `agents_delegate`
+  `{"agent":0,"brief":"placeholder"}`, and the repo's manager called `agents_decide`
+  `{"agent":0,"call":"none"}` right after hiring eight agents. Both were refused cleanly. The
+  `agent` parameter's description is clear.
+- **The user's instruction was weakened on the way down (model).** The user asked for a
+  `reports/` manager "with its own workers"; the repo's manager briefed it that it "may hire up to
+  2", and it hired none.
+- **The third rule was dropped (model).** All eight level-1 briefs named `vendor/` and the
+  codeword; one named the allowance.
+- **The data folder was open to other users (driver, fixed).** The copy is now made 0700.
 
 ## Progress
 
-- [ ] The build under test: review off, and the sandbox profile
-- [ ] The corpus generator
-- [ ] The driver and the scorer, and the dry run
+- [x] The build under test: review off, and the sandbox profile
+- [x] The corpus generator
+- [x] The driver and the scorer, and the dry run ($0.08)
 - [ ] Run 1 on Haiku 5.5, read and fixed
 - [ ] Sonnet runs, read and fixed, until one is clean
 - [ ] Docs

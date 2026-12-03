@@ -178,6 +178,34 @@ def similarity(a, b):
     return best / len(wb)
 
 
+def activity(entries):
+    """The most agents working at once (in a model call, or running the tools it called), and
+    each message's wait for its agent's next model call: (agent, entry, seconds)."""
+    spans, waits = [], []
+    for sid, es in entries.items():
+        results = {e["tool_call_id"]: e for e in es if e["kind"] == "tool_result"}
+        for i, e in enumerate(es):
+            if e["kind"] in ("assistant", "compaction"):
+                end = ts(e["created_at"])
+                start = end - (e["call_ms"] or 0) / 1000
+                for call in json.loads(e["tool_calls"] or "[]") if e["kind"] == "assistant" else []:
+                    done = results.get(call.get("id"))
+                    if done is not None:
+                        end = max(end, ts(done["created_at"]))
+                spans.append((start, end))
+            if e["kind"] == "user":
+                nxt = next((f for f in es[i + 1:] if f["kind"] in ("assistant", "compaction")), None)
+                if nxt is not None:
+                    start = ts(nxt["created_at"]) - (nxt["call_ms"] or 0) / 1000
+                    waits.append((sid, e["id"], max(start - ts(e["created_at"]), 0)))
+    points = sorted([(a, 1) for a, _ in spans] + [(b, -1) for _, b in spans])
+    peak = current = 0
+    for _, step in points:
+        current += step
+        peak = max(peak, current)
+    return peak, waits
+
+
 def score(run):
     directory, sessions, entries, answers, state, tests, diff, timeline = load(run)
     top = state.get("session")
@@ -304,7 +332,15 @@ def score(run):
         running = sum(1 for a in point["tree"].values() if a["running"])
         if running > peak:
             peak, peak_at = running, point["t"]
-    lines.append(f"- Most agents running at once: {peak}")
+    lines.append(f"- Most agents busy at once (working or waiting for a turn slot): {peak}")
+    active, waits = activity(entries)
+    lines.append(f"- Most agents in a model call or a tool at once: {active}")
+    slow = sorted(waits, key=lambda w: -w[2])[:5]
+    lines.append(
+        f"- From a message to the agent's next model call: {len(waits)} messages, "
+        f"{sum(w[2] for w in waits):.0f}s in all, longest "
+        + ", ".join(f"#{sid} {wait:.0f}s" for sid, _, wait in slow)
+    )
     new_hires, rebriefs = 0, 0
     for sid, es in entries.items():
         for e, name, args, result in calls_of(es):

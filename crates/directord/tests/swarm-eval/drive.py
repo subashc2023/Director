@@ -429,6 +429,7 @@ def start(args):
     if os.path.exists(DATA):
         shutil.rmtree(DATA)
     shutil.copytree(BASELINE, DATA)
+    os.chmod(DATA, 0o700)
     reset_repo()
     state = {
         "run": args.run,
