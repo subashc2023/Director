@@ -36,6 +36,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 ROOT = os.path.realpath(os.path.join(HERE, "..", "..", "..", ".."))
@@ -293,6 +294,11 @@ def spent_usd():
 # ---------------------------------------------------------------------------------------------
 
 
+def when(iso):
+    """Seconds since the epoch of an API timestamp."""
+    return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+
+
 def tree_state(sessions):
     """Each agent's state, for the timeline."""
     return {
@@ -316,7 +322,7 @@ def wait_idle(api, run, state):
     timeline = open(os.path.join(run_dir(run), "timeline.jsonl"), "a")
     quiet_since = None
     last, last_change = None, time.time()
-    ask_since = {}
+    ask_since, pause_since = {}, {}
     while True:
         sessions = api.call("GET", "/sessions")
         now = time.time()
@@ -325,7 +331,11 @@ def wait_idle(api, run, state):
             timeline.write(json.dumps({"t": round(now, 1), "tree": tree}) + "\n")
             timeline.flush()
             last, last_change = tree, now
-        working = [s for s in sessions if s["running"] or s["timer"] or s["jobs"]]
+        # A hire's timer holds its report back, so it is work to come. The user's own chat's is
+        # not: to the user it is idle, and they would send the next message.
+        working = [
+            s for s in sessions if s["running"] or s["jobs"] or (s["timer"] and s["parent_id"])
+        ]
         asking = [s for s in sessions if s["awaiting_approval"]]
         paused = [s for s in sessions if s["paused"]]
         spent = spent_usd()
@@ -336,7 +346,14 @@ def wait_idle(api, run, state):
                 except RuntimeError:
                     pass
             return f"the spend cap: ${spent:.2f} of ${state['cap']:.2f}"
-        if paused:
+        # A hire's pause tells its hirer, who may raise its budget: only one nobody acts on, or
+        # the user's own chat's, stops the driver.
+        for s in paused:
+            pause_since.setdefault((s["id"], s["paused"]), now)
+        for key in list(pause_since):
+            if key not in {(s["id"], s["paused"]) for s in paused}:
+                del pause_since[key]
+        if paused and not working and now - min(pause_since.values()) > ASK_GRACE:
             return "paused: " + ", ".join(f"#{s['id']} {s['paused']}" for s in paused)
         for s in asking:
             ask_since.setdefault((s["id"], s["awaiting_approval"]), now)
@@ -356,7 +373,12 @@ def wait_idle(api, run, state):
                 return None
         else:
             quiet_since = None
-        if now - last_change > STALL:
+        # A hire's timer is work to come, however far off: the stall counts from its time.
+        due = max(
+            (when(s["timer"]["due_at"]) for s in sessions if s["timer"] and s["parent_id"]),
+            default=0,
+        )
+        if now - max(last_change, due) > STALL:
             return f"no change for {STALL // 60} minutes"
         if int(now) % 60 < POLL:
             say(
