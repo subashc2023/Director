@@ -416,11 +416,6 @@ impl Chat {
         let (Some(user), Some(own)) = (settings.user, settings.budget) else {
             return Ok(Err(format!("not run: {NOT_IN_TEAM}")));
         };
-        if budget.is_some_and(|budget| budget > own) {
-            return Ok(Err(format!(
-                "budget_usd is more than your own budget of ${own}"
-            )));
-        }
         let not_yours =
             move || format!("agent {id} isn't one you hired; agents_overview lists yours");
         let Some(hire) = self
@@ -430,6 +425,23 @@ impl Chat {
         else {
             return Ok(Err(not_yours()));
         };
+        // A hire's budget is for its lifetime, and its hirer's may be an allowance, renewed with
+        // each message: what a new budget gives is the room past what the hire has spent, so that
+        // is what must fit in the hirer's own. Each call is still checked against every budget
+        // above it (`budget::reserve`).
+        if let Some(budget) = budget {
+            let spent = self
+                .db
+                .call(move |conn| budget::own(conn, id))
+                .await?
+                .map_or(UsdNanos::ZERO, |(_, spent)| spent);
+            if budget.checked_sub(spent).is_none_or(|room| room > own) {
+                return Ok(Err(format!(
+                    "budget_usd is more than your own budget of ${own} past the ${spent} it has \
+                     spent"
+                )));
+            }
+        }
         let switched = match model.is_some() || tier.is_some() {
             true => match self
                 .switch_model(session, settings, hire, (model, tier))
@@ -3113,6 +3125,51 @@ mod tests {
             usd(20_000_000)
         );
         assert!(h.transcript_of(theirs).await.is_empty());
+        h.chat.wait_idle().await;
+    }
+
+    /// A hire's budget is for its lifetime and the foreman's is an allowance: a raise is checked by
+    /// the room it gives past what the hire has spent, so a hire that has spent most of one
+    /// allowance can still be given the next.
+    #[tokio::test]
+    async fn a_raise_counts_from_what_the_hire_has_spent() {
+        let mut h = harness(vec![]).await;
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 80_000_000).await;
+        h.db.call(move |conn| {
+            conn.execute(
+                "INSERT INTO tool_spend (session_id, call_id, provider, calls, cost_nanos)
+                 VALUES (?1, 'x', 'openrouter', 1, 70000000)",
+                [worker],
+            )
+        })
+        .await
+        .unwrap();
+        let raise = |usd: f64| json!({ "brief": "More.", "agent": worker, "budget_usd": usd });
+        let (over, fits) = (raise(0.171).to_string(), raise(0.17).to_string());
+        h.fake = FakeEndpoint::start(vec![
+            vendor_model_prices(),
+            calls_reply(&[
+                ("a", "agents_delegate", &over),
+                ("b", "agents_delegate", &fits),
+            ]),
+            text_reply("Done."),
+            text_reply("Done."),
+            text_reply("Done."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+
+        let got = results(&h.say("raise it").await);
+        assert_eq!(
+            got[0].1,
+            "budget_usd is more than your own budget of $0.10 past the $0.07 it has spent"
+        );
+        assert!(got[1].1.contains("with a budget of $0.17"), "{}", got[1].1);
+        assert_eq!(
+            agent_budget(&h, worker).await.unwrap().budget,
+            usd(170_000_000)
+        );
         h.chat.wait_idle().await;
     }
 

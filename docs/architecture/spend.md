@@ -43,8 +43,10 @@ calls.
 
 An agent's budget covers its tree: its own calls and reviews, and every agent's below it.
 
-- **A hire's budget** is for its lifetime, no larger than its hirer's at the hire. A parent may
-  hand out more than it has: its agents then share what's left.
+- **A hire's budget** is for its lifetime, no larger than its hirer's at the hire. A raise in a
+  brief may give room past what the hire has spent up to the hirer's own budget, so a manager
+  that outlives one of the Director's allowances can be given the next (`plans/swarm-eval.md`,
+  run 1). A parent may hand out more than it has: its agents then share what's left.
 - **An allowance.** A chat the user started counts only what its tree spent since the user's
   newest message anywhere in it (entries after that message, reviews from its time). So each
   message renews it, and a report doesn't. A new chat gets the account's allowance

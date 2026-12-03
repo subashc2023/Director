@@ -1576,7 +1576,7 @@ fn agents_specs() -> Vec<ToolSpec> {
                     "budget_usd": {
                         "type": "number",
                         "exclusiveMinimum": 0,
-                        "description": "What it and the agents it hires may spend, in dollars, at most your own budget. Needed to hire; with agent, its new budget."
+                        "description": "What it and the agents it hires may spend in all, in dollars, at most your own budget past what it has spent. Needed to hire; with agent, its new budget."
                     }
                 },
                 "required": ["brief"],
