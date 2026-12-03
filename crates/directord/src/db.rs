@@ -147,6 +147,11 @@ const MIGRATIONS: &[&str] = &[
     // in its system prompt.
     "ALTER TABLE chat_sessions ADD COLUMN rules TEXT
          CHECK (rules IS NULL OR (parent_id IS NULL AND length(rules) BETWEEN 1 AND 4000));",
+    // 76: the context size in tokens at which an account's chats compact by themselves, besides
+    // the share of the window (`plans/compact-at-tokens.md`); the most, 10M, leaves the share
+    // to decide.
+    "ALTER TABLE director_settings ADD COLUMN context_compact_tokens INTEGER NOT NULL
+         DEFAULT 10000000 CHECK (context_compact_tokens BETWEEN 50000 AND 10000000);",
 ];
 
 /// A migration's step that SQL can't do, run right after that migration's SQL, in its
@@ -1537,9 +1542,10 @@ mod tests {
                 &db,
                 "SELECT unattended_turns || ' ' || context_warn_tokens || ' '
                         || context_warn_percent || ' ' || context_warn_every_percent || ' '
-                        || context_compact_percent FROM director_settings"
+                        || context_compact_percent || ' ' || context_compact_tokens
+                 FROM director_settings"
             ),
-            ["100 300000 50 10 75"]
+            ["100 300000 50 10 75 10000000"]
         );
         // Each range's edges hold and the values just outside them don't, and only a tool
         // result carries a level.
@@ -1549,6 +1555,7 @@ mod tests {
             ("context_warn_percent", 10, 90),
             ("context_warn_every_percent", 5, 50),
             ("context_compact_percent", 50, 100),
+            ("context_compact_tokens", 50_000, 10_000_000),
         ] {
             let to = |value: i64| format!("UPDATE director_settings SET {column} = {value}");
             assert!(set(&to(low)).is_ok() && set(&to(high)).is_ok(), "{column}");
