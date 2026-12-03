@@ -612,6 +612,9 @@ fn project_blocks(context: &ChatContext) -> Vec<String> {
 fn chat_blocks(context: &ChatContext) -> Vec<String> {
     let snapshot = &context.snapshot;
     let mut lines = vec![computer_line(snapshot), folders_line(snapshot)];
+    if let Some(scratch) = &snapshot.scratch {
+        lines.push(scratch_line(scratch));
+    }
     if !snapshot.tools {
         lines.push(tools_line(snapshot));
     }
@@ -755,6 +758,15 @@ fn folders_line(snapshot: &ContextSnapshot) -> String {
             format!("- Folders: {}", folders.join(", "))
         }
     }
+}
+
+/// Where the chat keeps what it doesn't keep: not the temp folder every program shares.
+fn scratch_line(scratch: &str) -> String {
+    format!(
+        "- Scratch folder: {scratch}, yours alone, for files you don't keep (scripts, test \
+         output, copies) instead of /tmp. Commands and Python get it as their temp folder, and it \
+         is deleted a week after its last use"
+    )
 }
 
 /// What the model is told of its tools: that it has none, or which of those the request still
@@ -944,6 +956,10 @@ pub struct ContextSnapshot {
     pub os: String,
     /// The chat's folders, as stored; shell commands start in the first.
     pub folders: Vec<String>,
+    /// Its scratch folder, as its machine made it (`Op::LoadContext`'s answer); `null` when it
+    /// has no folders, its machine is older, or it was written before scratch folders.
+    #[serde(default)]
+    pub scratch: Option<String>,
     /// Whether any tool is offered.
     pub tools: bool,
     /// The tools the system entry froze that are off now (their toolset hidden, or no folder for

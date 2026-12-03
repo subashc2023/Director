@@ -242,6 +242,15 @@ impl Machines {
         }
     }
 
+    /// With this computer's chats' scratch folders in `root`, not its temp folder's: a test's.
+    #[cfg(test)]
+    pub fn with_scratch_in(mut self, root: std::path::PathBuf) -> Self {
+        if let Some(shared) = self.this_computer.as_mut().and_then(Arc::get_mut) {
+            shared.scratch = director_machine::scratch::Scratch::in_root(root);
+        }
+        self
+    }
+
     /// The chats to wake, each after a message its background command's end queued: `None` once
     /// taken, by the one chat that wakes them.
     pub fn take_woken(&self) -> Option<mpsc::UnboundedReceiver<i64>> {

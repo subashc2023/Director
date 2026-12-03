@@ -88,8 +88,9 @@ model_machine_id: number | null,
  */
 effort: Effort | null, 
 /**
- * Most tokens each of its replies may use, thinking included; `null`: 8,192. A reply that
- * reaches it is cut off. A change applies from the session's next model call.
+ * Most tokens each of its replies may use, thinking included; `null`: 32,768, or less by its
+ * model, and 8,192 where the model's own most isn't known. A reply that reaches it is cut
+ * off. A change applies from the session's next model call.
  */
 max_output_tokens: number | null, 
 /**

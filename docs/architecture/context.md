@@ -19,7 +19,7 @@ stable first (`context::system_parts`). An empty part is left out.
 | Director's | The base rules (held to a size by a test), the role (a hire's type text, then Director's own lines, which don't name the hirer; their report asks what was filed in the wiki only of a chat offered `wiki_write`) and the papercuts line | Every chat of its kind |
 | The account's | The user's standing instructions (the agents note), their machines (the stored facts and each one's About line, `context::machines_block`), the other notes the chat is told ([wiki](wiki.md#the-directors-notes)) and, for a chat with the `notes` tools, the list of memory pages (`context::memory_block`, [wiki](wiki.md#memory)) | The account's chats of that kind |
 | The project's | The folders' instruction files, and the skills and types read from them | Agents of one kind in one folder |
-| The chat's | Its computer, OS, folders, hirer and the date; a manager's notes (`.director/notes.md` in its first folder, read with `Op::ReadText`, or why they couldn't be read); its task list (`tasks::told`, as at the checkpoint, when it has one and is offered `tasks_update`); the wiki's index; the team wiki's skills and the team's and built-in types it can hire | This chat |
+| The chat's | Its computer, OS, folders, scratch folder ([machines](machines.md#scratch-folders)), hirer and the date; a manager's notes (`.director/notes.md` in its first folder, read with `Op::ReadText`, or why they couldn't be read); its task list (`tasks::told`, as at the checkpoint, when it has one and is offered `tasks_update`); the wiki's index; the team wiki's skills and the team's and built-in types it can hire | This chat |
 
 - **Breaks.** The entry records where each part begins (`breaks`), which the calls send apart:
   on Claude, each part but the last is cached at its end.
@@ -106,7 +106,10 @@ user message the cut fell inside of (word for word), and the entries kept.
   A model that thinks first over a long conversation can spend 8,192 tokens before it writes.
 
 **Limits.** A conversation compacting can't bring under the share still goes, up to the reply's
-room.
+room. One whose compaction failed goes on too, and is tried again once it grows by a warning step
+(`ContextLimits::retry_at`, a tenth of the window by default), since warnings stop at the share
+and the model isn't told again; the notice says at about how many tokens. Past the room a failed
+compaction stops the turn.
 
 **The window** is the provider's (Anthropic's list, OpenRouter's catalog, the catalog entry
 OpenAI's model is priced as), else assumed to be 128,000 tokens. Ollama cuts long prompts itself

@@ -11,7 +11,7 @@ use crate::auth::UserId;
 use crate::chat::calls::tool_calls::on_harness;
 use crate::chat::engine::prompt::{request_head, tool_chars};
 use crate::chat::engine::turn_call::{
-    call_options, callable, read_request, request_messages, with_files,
+    call_options, callable, read_request, request_messages, with_default_reply_limit, with_files,
 };
 use crate::chat::error::SessionError;
 use crate::chat::owned::{Mine, Readable};
@@ -220,6 +220,7 @@ impl Chat {
             .db
             .call(move |conn| read_request(conn, id, inference.keys()))
             .await?;
+        let settings = with_default_reply_limit(&self.inference, settings).await;
         if let Err(why) = &settings.model_machine {
             return Err(SessionError::NotConfigured(*why));
         }
@@ -378,6 +379,7 @@ impl Chat {
             .db
             .call(move |conn| sessions::settings(conn, id))
             .await?;
+        let settings = with_default_reply_limit(&self.inference, settings).await;
         let window = match callable(&settings) {
             Ok(route) => self.inference.context_window(&route, &settings.model).await,
             Err(_) => None,

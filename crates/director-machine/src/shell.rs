@@ -7,6 +7,8 @@
 //!   started, through a Job Object on Windows and a process group elsewhere. So does the command
 //!   ending: nothing it left running in the background outlives it.
 //! - **Limits:** at most 4 run at once on a machine.
+//! - **Output:** each stream's first and last `KEPT_BYTES`; a longer one goes whole, up to
+//!   `MAX_WHOLE_BYTES`, to a file in the chat's scratch folder, which the cut names.
 //!
 //! Known limit: on Windows the process joins its job just after it starts, before PowerShell has
 //! loaded, so it can't have started anything yet; on Unix a process group's id could in theory be
@@ -28,6 +30,33 @@ use crate::process::{self, Tree};
 
 /// A command's timeout when the model gives none, and the longest it may give, in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
+
+/// Where a command runs: `dir`, a folder `fs_scope` allowed, and with the chat's scratch folder
+/// (`scratch`) as its temp folder, when it has one.
+#[derive(Clone, Copy, Debug)]
+pub struct At<'a> {
+    pub dir: &'a Path,
+    pub scratch: Option<&'a Path>,
+}
+
+impl<'a> From<&'a Path> for At<'a> {
+    fn from(dir: &'a Path) -> Self {
+        At { dir, scratch: None }
+    }
+}
+
+/// `command` with `scratch` as its temp folder: `TMPDIR` (`TEMP` and `TMP` on Windows), which
+/// Python's `tempfile` and most tools use.
+pub(crate) fn temp_in(command: &mut std::process::Command, scratch: Option<&Path>) {
+    let Some(scratch) = scratch else {
+        return;
+    };
+    if cfg!(windows) {
+        command.env("TEMP", scratch).env("TMP", scratch);
+    } else {
+        command.env("TMPDIR", scratch);
+    }
+}
 pub const MAX_TIMEOUT_SECS: u64 = 600;
 /// Most shells running at once on one machine.
 const MAX_RUNNING: usize = 4;
@@ -36,6 +65,10 @@ const MAX_COMMAND_CHARS: usize = 20_000;
 /// Bytes of each stream kept from its start and from its end; both streams' together stay under
 /// `MAX_OUTPUT_CHARS`.
 const KEPT_BYTES: usize = 4_500;
+/// The most of a stream kept in its file in the scratch folder once it's cut (`Captured::whole`).
+const MAX_WHOLE_BYTES: usize = 64 << 20;
+/// The folder in a chat's scratch folder that holds its cut streams.
+const OUTPUT: &str = "output";
 /// How often a running command is checked for its end, a Stop or its timeout.
 const CHECK_EVERY: Duration = Duration::from_millis(50);
 /// How long the output is still read once the command's tree is killed. On Unix, a process it
@@ -144,7 +177,13 @@ impl Shells {
 
 /// Runs `call` in `dir`, a folder `fs_scope` allowed, as tool call `call_id`. Blocks until the
 /// command ends, times out or is stopped. A non-zero exit code is an error result.
-pub(crate) fn run(call: &ShellCall, dir: &Path, shells: &Shells, call_id: &str) -> Outcome {
+pub(crate) fn run<'a>(
+    call: &ShellCall,
+    at: impl Into<At<'a>>,
+    shells: &Shells,
+    call_id: &str,
+) -> Outcome {
+    let at = at.into();
     let stopped = Arc::new(AtomicBool::new(false));
     {
         let mut state = shells.lock();
@@ -163,7 +202,7 @@ pub(crate) fn run(call: &ShellCall, dir: &Path, shells: &Shells, call_id: &str) 
         }
         running.insert(call_id.to_owned(), Arc::clone(&stopped));
     }
-    let outcome = run_tree(call, dir, &stopped);
+    let outcome = run_tree(call, at, call_id, &stopped);
     shells.lock().running.remove(call_id);
     outcome
 }
@@ -177,8 +216,8 @@ pub(crate) enum Ended {
     Lost(io::Error),
 }
 
-fn run_tree(call: &ShellCall, dir: &Path, stopped: &AtomicBool) -> Outcome {
-    let ran = match spawn(&call.command, dir) {
+fn run_tree(call: &ShellCall, at: At<'_>, call_id: &str, stopped: &AtomicBool) -> Outcome {
+    let ran = match spawn(&call.command, at, call_id) {
         Ok(spawned) => spawned.finish(call.timeout, stopped),
         Err(why) => return Outcome::error(why),
     };
@@ -234,21 +273,24 @@ pub(crate) struct Spawned {
 pub(crate) struct Ran {
     pub ended: Ended,
     pub took: Duration,
-    /// Each stream it wrote to, as `stdout:\n…` and `stderr:\n…` (its start and end when long),
-    /// or `(no output)`; then a note when something it started held its output open.
+    /// Each stream it wrote to, as `stdout:\n…` and `stderr:\n…` (its start and end when long,
+    /// and the file in the scratch folder that holds it whole), or `(no output)`; then a note when
+    /// something it started held its output open.
     pub output: String,
     /// The shell it ran in, for messages.
     pub label: &'static str,
 }
 
-/// Starts `command` in a shell in `dir`, a folder `fs_scope` allowed, with the allowed
-/// environment and no input, in a process tree that can be killed whole. Why not, for the model.
-pub(crate) fn spawn(command_line: &str, dir: &Path) -> Result<Spawned, String> {
+/// Starts `command` in a shell `at` a folder `fs_scope` allowed, with the allowed environment and
+/// no input, in a process tree that can be killed whole, as call `call_id`: a stream too long to
+/// keep whole goes to a file named for it in the scratch folder. Why not, for the model.
+pub(crate) fn spawn(command_line: &str, at: At<'_>, call_id: &str) -> Result<Spawned, String> {
     let (program, label, args) = shell_for(command_line);
     let mut command = process::sandboxed(&program);
+    temp_in(&mut command, at.scratch);
     command
         .args(args)
-        .current_dir(dir)
+        .current_dir(at.dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -265,8 +307,12 @@ pub(crate) fn spawn(command_line: &str, dir: &Path) -> Result<Spawned, String> {
             return Err(format!("couldn't start {label} stoppably: {err}"));
         }
     };
-    let stdout = capture(child.stdout.take());
-    let stderr = capture(child.stderr.take());
+    let whole = |stream: &str| {
+        at.scratch
+            .map(|scratch| scratch.join(OUTPUT).join(whole_name(call_id, stream)))
+    };
+    let stdout = capture(child.stdout.take(), whole("stdout"));
+    let stderr = capture(child.stderr.take(), whole("stderr"));
     Ok(Spawned {
         child,
         tree,
@@ -388,28 +434,120 @@ fn format_seconds(elapsed: Duration) -> String {
     format!("{:.1} s", elapsed.as_secs_f64())
 }
 
-/// One stream's output: its first and last `KEPT_BYTES`, and how much there was.
+/// The file a cut stream of call `call_id` goes to: `<call>-<stream>.txt`, the call's id kept to
+/// what is safe in a file name.
+fn whole_name(call_id: &str, stream: &str) -> String {
+    let call: String = call_id
+        .chars()
+        .take(64)
+        .map(
+            |c| match c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                true => c,
+                false => '_',
+            },
+        )
+        .collect();
+    format!("{call}-{stream}.txt")
+}
+
+/// One stream's output: its first and last `KEPT_BYTES`, and how much there was. Once it's longer
+/// than both, the whole of it goes to a file too (`whole`), up to `MAX_WHOLE_BYTES`.
 #[derive(Default)]
 struct Captured {
     head: Vec<u8>,
     tail: Vec<u8>,
     total: usize,
+    whole: Option<Whole>,
+}
+
+/// A stream's file in the scratch folder.
+struct Whole {
+    path: PathBuf,
+    /// Whether it was opened (or tried), once the stream was cut.
+    started: bool,
+    /// Open from then on; none when that failed, a write failed, or it's full.
+    file: Option<std::fs::File>,
+    /// How much of the stream it holds.
+    written: usize,
+}
+
+impl Whole {
+    /// Adds `bytes` to the file, opening it first when it isn't. What fails or doesn't fit is
+    /// left out, and the file holds only the stream's start.
+    fn write(&mut self, bytes: &[u8]) {
+        use std::io::Write;
+        if !self.started {
+            self.started = true;
+            let opened = self
+                .path
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::File::create(&self.path));
+            self.file = opened.ok();
+        }
+        let Some(file) = &mut self.file else {
+            return;
+        };
+        let fits = &bytes[..bytes.len().min(MAX_WHOLE_BYTES - self.written)];
+        match file.write_all(fits) {
+            Ok(()) => self.written += fits.len(),
+            Err(_) => self.file = None,
+        }
+        if self.written == MAX_WHOLE_BYTES {
+            self.file = None;
+        }
+    }
 }
 
 impl Captured {
+    /// A stream whose whole goes to `path` once it's cut; none keeps only its start and end.
+    fn new(whole: Option<PathBuf>) -> Self {
+        Self {
+            whole: whole.map(|path| Whole {
+                path,
+                started: false,
+                file: None,
+                written: 0,
+            }),
+            ..Self::default()
+        }
+    }
+
     fn text(&self) -> String {
         let head = String::from_utf8_lossy(&self.head);
         let left_out = self.total - self.head.len() - self.tail.len();
         if left_out == 0 {
             return format!("{head}{}", String::from_utf8_lossy(&self.tail));
         }
+        let kept = match &self.whole {
+            Some(whole) if whole.written == self.total => {
+                format!(": the whole stream is in {}", whole.path.display())
+            }
+            Some(whole) if whole.written > 0 => format!(
+                ": its first {} bytes are in {}",
+                whole.written,
+                whole.path.display()
+            ),
+            _ => String::new(),
+        };
         format!(
-            "{head}\n[{left_out} bytes left out]\n{}",
+            "{head}\n[{left_out} bytes left out{kept}]\n{}",
             String::from_utf8_lossy(&self.tail)
         )
     }
 
     fn add(&mut self, mut bytes: &[u8]) {
+        if let Some(whole) = &mut self.whole {
+            let cut = self.total + bytes.len() > 2 * KEPT_BYTES;
+            if cut && !whole.started {
+                // Nothing is cut yet: the start and end so far are all of it.
+                whole.write(&self.head);
+                whole.write(&self.tail);
+            }
+            if cut && whole.written == self.total {
+                whole.write(bytes);
+            }
+        }
         self.total += bytes.len();
         let room = KEPT_BYTES - self.head.len();
         if room > 0 {
@@ -444,8 +582,9 @@ impl Reader {
     }
 }
 
-fn capture(pipe: Option<impl Read + Send + 'static>) -> Reader {
-    let captured = Arc::new(Mutex::new(Captured::default()));
+/// Reads `pipe` on a thread of its own; once it's cut, its whole goes to `whole` too.
+fn capture(pipe: Option<impl Read + Send + 'static>, whole: Option<PathBuf>) -> Reader {
+    let captured = Arc::new(Mutex::new(Captured::new(whole)));
     let filled = Arc::clone(&captured);
     let thread = std::thread::spawn(move || {
         let Some(mut pipe) = pipe else {
@@ -618,7 +757,9 @@ pub(crate) mod tests {
         let running: Vec<_> = (0..MAX_RUNNING)
             .map(|i| {
                 let (shells, dir) = (Arc::clone(&shells), dir.path().to_path_buf());
-                std::thread::spawn(move || run(&call(long, 60), &dir, &shells, &format!("c{i}")))
+                std::thread::spawn(move || {
+                    run(&call(long, 60), dir.as_path(), &shells, &format!("c{i}"))
+                })
             })
             .collect();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -664,15 +805,17 @@ pub(crate) mod tests {
         );
     }
 
+    /// A command that prints "line 1" to "line 5000", more than a stream keeps.
+    const MANY: &str = if cfg!(windows) {
+        "1..5000 | ForEach-Object { \"line $_\" }"
+    } else {
+        "i=1; while [ $i -le 5000 ]; do echo \"line $i\"; i=$((i+1)); done"
+    };
+
     #[test]
     fn long_output_keeps_its_start_and_end() {
         let dir = tempfile::tempdir().unwrap();
-        let many = if cfg!(windows) {
-            "1..5000 | ForEach-Object { \"line $_\" }"
-        } else {
-            "i=1; while [ $i -le 5000 ]; do echo \"line $i\"; i=$((i+1)); done"
-        };
-        let ran = run(&call(many, 60), dir.path(), &Shells::default(), "c1");
+        let ran = run(&call(MANY, 60), dir.path(), &Shells::default(), "c1");
         assert!(!ran.is_error, "{}", ran.output);
         // PowerShell ends lines with CRLF; the tool passes output on as written.
         let output = ran.output.replace("\r\n", "\n");
@@ -680,6 +823,55 @@ pub(crate) mod tests {
         assert!(output.contains("line 5000"), "the end is kept");
         assert!(output.contains("bytes left out]"));
         assert!(!output.contains("line 2500\n"));
+    }
+
+    #[test]
+    fn a_cut_stream_is_kept_whole_in_the_scratch_folder_and_a_short_one_isnt() {
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        let at = At {
+            dir: dir.path(),
+            scratch: Some(&scratch),
+        };
+        let ran = run(&call(MANY, 60), at, &Shells::default(), "toolu/01");
+        assert!(!ran.is_error, "{}", ran.output);
+        let file = scratch.join(OUTPUT).join("toolu_01-stdout.txt");
+        let named = format!("bytes left out: the whole stream is in {}]", file.display());
+        assert!(ran.output.contains(&named), "{}", ran.output);
+        let whole = std::fs::read_to_string(&file)
+            .unwrap()
+            .replace("\r\n", "\n");
+        assert!(whole.starts_with("line 1\n"), "{whole}");
+        assert!(whole.contains("\nline 2500\n") && whole.ends_with("\nline 5000\n"));
+
+        let ran = run(&call("echo short", 60), at, &Shells::default(), "c2");
+        assert!(!ran.output.contains("left out"), "{}", ran.output);
+        assert!(!scratch.join(OUTPUT).join("c2-stdout.txt").exists());
+    }
+
+    #[test]
+    fn a_cut_streams_file_starts_once_its_cut_and_holds_at_most_its_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(OUTPUT).join("c1-stdout.txt");
+        let mut captured = Captured::new(Some(path.clone()));
+        captured.add(&[b'a'; 2 * KEPT_BYTES]);
+        assert!(!path.exists(), "nothing is cut yet");
+        captured.add(b"b");
+        let named = format!(
+            "[1 bytes left out: the whole stream is in {}]",
+            path.display()
+        );
+        assert!(captured.text().contains(&named));
+        let size = |path: &Path| std::fs::metadata(path).unwrap().len();
+        assert_eq!(size(&path), 2 * KEPT_BYTES as u64 + 1);
+        captured.add(&vec![b'c'; MAX_WHOLE_BYTES]);
+        let named = format!(
+            ": its first {MAX_WHOLE_BYTES} bytes are in {}]",
+            path.display()
+        );
+        assert!(captured.text().contains(&named));
+        assert_eq!(size(&path), MAX_WHOLE_BYTES as u64);
     }
 
     /// Whether a process with this id runs.

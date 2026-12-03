@@ -203,8 +203,9 @@ pub struct Session {
     /// The thinking level its model calls ask for; `null`: the model's default. A change applies
     /// from the session's next model call.
     pub effort: Option<Effort>,
-    /// Most tokens each of its replies may use, thinking included; `null`: 8,192. A reply that
-    /// reaches it is cut off. A change applies from the session's next model call.
+    /// Most tokens each of its replies may use, thinking included; `null`: 32,768, or less by its
+    /// model, and 8,192 where the model's own most isn't known. A reply that reaches it is cut
+    /// off. A change applies from the session's next model call.
     pub max_output_tokens: Option<u32>,
     /// The folders its file tools work in, on `machine_id`, as that machine's OS resolved them
     /// when they were set; the first is where relative paths start. Empty: none, and no file
@@ -313,7 +314,7 @@ pub struct NewSession {
     /// `null` or left out: the model's default.
     #[ts(optional = nullable)]
     pub effort: Option<Effort>,
-    /// At least 1; `null` or left out: the default (8,192).
+    /// At least 1; `null` or left out: the default, from the model (`Session`).
     #[ts(optional = nullable)]
     pub max_output_tokens: Option<u32>,
     /// The folders to work in, as for `SessionUpdate::folders`; left out: none.
@@ -378,7 +379,7 @@ pub struct SessionUpdate {
     #[serde(default, with = "present")]
     #[ts(optional, as = "Option<Option<Effort>>")]
     pub effort: Option<Option<Effort>>,
-    /// Left out: unchanged. `null`: the default (8,192). At least 1; the daemon doesn't check it
+    /// Left out: unchanged. `null`: the default, from the model. At least 1; the daemon doesn't check it
     /// against the model's own limit, so a model call it's too large for fails with the
     /// provider's message.
     #[serde(default, with = "present")]
@@ -577,6 +578,10 @@ pub struct Settings {
     /// The user's rules for every agent in its tree, as the root holds them (`set_rules`), which
     /// its system prompt tells word for word; `None` when the user set none.
     pub rules: Option<String>,
+    /// Its scratch folder's name on its machine (`director_machine::scratch`): this server's
+    /// random id (`this_server`) and the session's, which its file tools, commands and Python
+    /// are sent (`Op::Run`'s `scratch`).
+    pub scratch: Option<String>,
 }
 
 /// The context limits of a session owned by `user`.
@@ -1506,7 +1511,8 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                     m.os AS machine_os, s.model_machine_id, s.user_id, s.team_id, s.role,
                     s.budget_nanos, s.parent_id, s.agent_type,
                     (SELECT autopilot FROM chat_sessions WHERE id = {ROOT}) AS autopilot,
-                    (SELECT rules FROM chat_sessions WHERE id = {ROOT}) AS rules
+                    (SELECT rules FROM chat_sessions WHERE id = {ROOT}) AS rules,
+                    (SELECT random_id FROM this_server) || '-' || s.id AS scratch
              FROM chat_sessions s LEFT JOIN machines m ON m.id = s.machine_id
              WHERE s.id = ?1"
         ),
@@ -1550,6 +1556,7 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                 compactor: Compactor::default(),
                 autopilot: row.get("autopilot")?,
                 rules: row.get("rules")?,
+                scratch: row.get("scratch")?,
             };
             Ok((
                 settings,

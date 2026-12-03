@@ -183,7 +183,7 @@ impl Chat {
         &self,
         (who, team, user): (Who, Option<i64>, Option<UserId>),
         machine: Option<&OnMachine>,
-        folders: &[String],
+        (folders, scratch): (&[String], Option<&str>),
         offered: Vec<ToolSpec>,
         this_computer: bool,
     ) -> rusqlite::Result<(ChatContext, Option<String>)> {
@@ -248,8 +248,12 @@ impl Chat {
             .extend(types.more.into_iter().chain(skills.more));
         let (mut folder_types, mut folder_skills, mut unread) = (Vec::new(), Vec::new(), None);
         if !folders.is_empty() {
-            match self.load_folders(machine, folders, this_computer).await {
+            match self
+                .load_folders(machine, (folders, scratch), this_computer)
+                .await
+            {
                 Ok(loaded) => {
+                    context.snapshot.scratch = loaded.scratch;
                     for file in loaded.instructions {
                         context.add_instructions(file.path, file.text, file.cut);
                     }
@@ -296,7 +300,7 @@ impl Chat {
         let loaded = self
             .load_folders(
                 settings.machine.as_ref(),
-                &settings.folders,
+                (&settings.folders, settings.scratch.as_deref()),
                 settings.this_computer,
             )
             .await;
@@ -330,7 +334,7 @@ impl Chat {
             .read_context(
                 (who, settings.team.map(|team| team.id), settings.user),
                 settings.machine.as_ref(),
-                &settings.folders,
+                (&settings.folders, settings.scratch.as_deref()),
                 offered_tools(settings, self.inference.keys()),
                 settings.this_computer,
             )
@@ -768,6 +772,44 @@ mod tests {
         assert_eq!(
             kinds(&h.full_transcript_of(SESSION).await),
             ["user", "system", "assistant", "user", "system", "assistant"]
+        );
+    }
+
+    /// Every run of the swarm eval left files in /tmp. A chat's own scratch folder, which its
+    /// machine makes and names, is in its prompt, and its file tools write there.
+    #[tokio::test]
+    async fn a_chats_scratch_folder_is_named_in_its_prompt_and_its_file_tools_reach_it() {
+        // Its folder is `ws`, beside the scratch folders' root in the test's files.
+        let path = format!(
+            "../{}/abcdef012345-{SESSION}/note.txt",
+            director_machine::scratch::ROOT
+        );
+        let write = json!({ "path": path, "content": "x" }).to_string();
+        let h = harness(vec![
+            calls_reply(&[("w", "files_write", &write)]),
+            text_reply("done"),
+        ])
+        .await;
+        h.db.call(|conn| conn.execute("UPDATE this_server SET random_id = 'abcdef012345'", []))
+            .await
+            .unwrap();
+        give_folder(&h).await;
+        let entries = h.say("first").await;
+
+        let scratch = dunce::canonicalize(h.files.path())
+            .unwrap()
+            .join(director_machine::scratch::ROOT)
+            .join(format!("abcdef012345-{SESSION}"));
+        let prompt = h.request_messages(0)[0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let line = format!("\n- Scratch folder: {}, yours alone,", scratch.display());
+        assert!(prompt.contains(&line), "{prompt}");
+        assert!(!results(&entries)[0].2, "{:?}", results(&entries));
+        assert_eq!(
+            std::fs::read_to_string(scratch.join("note.txt")).unwrap(),
+            "x"
         );
     }
 

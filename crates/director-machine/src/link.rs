@@ -843,7 +843,7 @@ fn describe(op: &Op) -> String {
         Op::Run { tool, .. } | Op::McpCall { tool, .. } => format!("ran {tool}"),
         Op::Cancel { .. } => "stopped a call".to_owned(),
         Op::Forget { call_ids } => format!("forgot {} ended job(s)", call_ids.len()),
-        Op::LoadContext { folders } => format!("read context in {} folder(s)", folders.len()),
+        Op::LoadContext { folders, .. } => format!("read context in {} folder(s)", folders.len()),
         Op::Model { call } => describe_call(call),
         Op::Harness { launch, .. } => format!("ran {}", launch.kind().label()),
         Op::HarnessWrite { .. } => "wrote to a harness".to_owned(),
@@ -964,6 +964,7 @@ mod tests {
                 arguments: r#"{"command":"echo ran"}"#.to_owned(),
                 ask: false,
                 approved: true,
+                scratch: None,
             };
             protocol::serve(op, &shared)
         };
@@ -1057,6 +1058,7 @@ mod tests {
                     arguments: r#"{"path":"a.txt","content":"x"}"#.to_owned(),
                     ask: false,
                     approved: true,
+                    scratch: None,
                 },
                 &shared,
             )
@@ -1099,6 +1101,7 @@ mod tests {
                 arguments: r#"{"command":"sleep 60"}"#.to_owned(),
                 ask: false,
                 approved: true,
+                scratch: None,
             },
             &shared,
         );
@@ -1258,6 +1261,7 @@ mod tests {
                 .to_string(),
             ask: false,
             approved: true,
+            scratch: None,
         };
         assert!(matches!(protocol::serve(job, &shared), Answer::Ran(_)));
         let deadline = Instant::now() + Duration::from_secs(30);

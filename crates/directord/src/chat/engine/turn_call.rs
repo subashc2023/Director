@@ -120,12 +120,13 @@ pub(in crate::chat) fn call_options(session: i64, settings: &sessions::Settings)
 /// first often runs out before it says or does anything, and is dropped (`thought_too_long_note`),
 /// so the call would more likely be wasted than useful; at it, a reply has room to think and to
 /// write a tool call of a page or two.
-pub(super) const SMALLEST_REPLY_TOKENS: u32 = 4_096;
+pub(in crate::chat) const SMALLEST_REPLY_TOKENS: u32 = 4_096;
 
 /// The most tokens a summary call's reply may use, thinking included, where its model takes that
-/// many and its window has room (`summary_options`). A chat's own limit, 8,192 tokens unless set,
-/// is too few for a model that thinks first over a long conversation: in the swarm eval's run 10
-/// the fast tier thought through all 8,192 and wrote no summary.
+/// many and its window has room (`summary_options`), and a chat's that sets no limit
+/// (`default_reply_limit`). 8,192 is too few for a model that thinks first over a long
+/// conversation: in the swarm eval's run 10 the fast tier thought through all 8,192 and wrote no
+/// summary, and a manager writing five briefs in one reply was cut (run 8).
 pub(super) const SUMMARY_REPLY_TOKENS: u32 = 32_768;
 
 /// A summary call's `options`: a reply limit of `SUMMARY_REPLY_TOKENS`, or less where the model
@@ -145,6 +146,39 @@ pub(super) fn summary_options(
         .min(window / 8)
         .max(options.output_limit());
     with_reply_limit(options, limit)
+}
+
+/// A chat's `options` with the reply limit its calls get when it sets none: a summary call's
+/// (`summary_options`), so 32,768 tokens or less where its model takes fewer or its `window` is
+/// small, and `DEFAULT_MAX_OUTPUT_TOKENS` when the model's most isn't known. A limit it sets is
+/// kept.
+pub(in crate::chat) fn default_reply_limit(
+    options: CallOptions,
+    window: u32,
+    max_output: Option<u32>,
+) -> CallOptions {
+    match options.max_output_tokens {
+        Some(_) => options,
+        None => summary_options(options, window, max_output),
+    }
+}
+
+/// `settings` with the reply limit its calls get (`default_reply_limit`), from its model's window
+/// and most on its route; unchanged when it sets one or can't be called now.
+pub(in crate::chat) async fn with_default_reply_limit(
+    inference: &Inference,
+    mut settings: sessions::Settings,
+) -> sessions::Settings {
+    if settings.options.max_output_tokens.is_some() {
+        return settings;
+    }
+    let Ok(route) = callable(&settings) else {
+        return settings;
+    };
+    let window = window_of(inference, &route, &settings.model).await;
+    let most = inference.max_output(&route, &settings.model).await;
+    settings.options = default_reply_limit(settings.options, window, most);
+    settings
 }
 
 /// `options` with the reply limit `Turn::reserve` gave: unchanged when it is already theirs.
@@ -2499,6 +2533,67 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_chat_that_sets_no_reply_limit_gets_one_from_its_model() {
+        let limit = |set, window, most| {
+            let options = CallOptions {
+                max_output_tokens: set,
+                ..CallOptions::default()
+            };
+            default_reply_limit(options, window, most).output_limit()
+        };
+        assert_eq!(limit(None, 1_000_000, Some(128_000)), 32_768, "Sonnet 5.5");
+        assert_eq!(
+            limit(None, 200_000, Some(64_000)),
+            25_000,
+            "an eighth of 200K"
+        );
+        assert_eq!(limit(None, 64_000, None), 8_192, "the model's most unknown");
+        assert_eq!(
+            limit(None, 32_000, Some(64_000)),
+            8_192,
+            "never less than 8,192"
+        );
+        assert_eq!(limit(Some(1_000), 1_000_000, Some(128_000)), 1_000, "set");
+        assert_eq!(
+            limit(Some(100_000), 1_000_000, Some(128_000)),
+            100_000,
+            "set"
+        );
+    }
+
+    /// Run 8 of the swarm eval: a manager writing five briefs in one reply was cut at 8,192.
+    #[tokio::test]
+    async fn a_turn_sends_its_models_default_reply_limit() {
+        let catalog = Reply::json(
+            200,
+            json!({ "data": [{
+                "id": "vendor/model", "name": "Vendor Model", "context_length": 200_000,
+                "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] },
+                "pricing": { "prompt": "0.000001", "completion": "0.000005" },
+                "supported_parameters": ["tools"],
+                "top_provider": { "max_completion_tokens": 64_000 },
+            }] }),
+        );
+        let mut h = harness(vec![catalog, text_reply("ok"), text_reply("again")]).await;
+        read_prices_from_the_fake(&mut h);
+        h.say("first").await;
+        let sent = |call: usize| h.fake.seen()[call].body["max_completion_tokens"].clone();
+        assert_eq!(sent(1), json!(25_000), "an eighth of its window");
+
+        h.db.call(|conn| {
+            conn.execute(
+                "UPDATE chat_sessions SET max_output_tokens = 1000 WHERE id = ?1",
+                [SESSION],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        h.say("second").await;
+        assert_eq!(sent(2), json!(1_000), "the chat's own");
+    }
+
     /// Run 10 of the swarm eval: the fast tier thought through the chat's 8,192 tokens and wrote
     /// nothing. Its model's own most, from the catalog, gives the summary room.
     #[tokio::test]
@@ -2584,6 +2679,74 @@ mod tests {
         );
     }
 
+    /// Run 10 of the swarm eval: after one failed compaction, a turn grew 35K tokens past its
+    /// compaction point without another try. It tries again one warning step further on.
+    #[tokio::test]
+    async fn a_failed_compaction_is_tried_again_one_warning_step_on() {
+        // A search whose call reported `prompt` tokens, which the next estimate starts from.
+        let search = |id: &str, prompt: u32| {
+            Reply::json(
+                200,
+                json!({
+                    "model": "vendor/model-answered",
+                    "choices": [{ "index": 0, "finish_reason": "tool_calls", "message": {
+                        "role": "assistant", "content": null,
+                        "tool_calls": [{ "id": id, "type": "function", "function":
+                            { "name": "history_search", "arguments": SEARCH } }],
+                    } }],
+                    "usage": { "prompt_tokens": prompt, "completion_tokens": 20 },
+                }),
+            )
+        };
+        // An unknown window, 128,000: compacting at 50,000, a warning step of 12,800. The first
+        // reply is longer than what a compaction keeps.
+        let long = "a".repeat(100_000);
+        let h = harness(vec![
+            text_reply_with_tokens(&long, 60_000, 0),
+            calls_reply(&[("c1", "history_search", SEARCH)]),
+            search("a", 65_000),
+            search("b", 75_000),
+            text_reply("Summary of it."),
+            text_reply("done"),
+        ])
+        .await;
+        let user = h.user.0;
+        h.db.call(move |conn| {
+            conn.execute(
+                "INSERT INTO director_settings (user_id, context_compact_tokens) \
+                 VALUES (?1, 50000)",
+                [user],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        h.say("first").await;
+        let entries = h.say("second").await;
+
+        let notices: Vec<&str> = entries
+            .iter()
+            .filter(|entry| matches!(entry, ChatEntry::Notice { .. }))
+            .map(notice_text)
+            .collect();
+        assert_eq!(notices.len(), 1, "{:?}", kinds(&entries));
+        assert!(
+            notices[0].ends_with("The turn goes on, and tries again at about 73k tokens."),
+            "{}",
+            notices[0]
+        );
+        let summary_asked = |call: usize| {
+            h.request_messages(call).last().unwrap()["content"] == compaction::CACHED_PROMPT
+        };
+        assert!(summary_asked(1), "the first try");
+        assert!(!summary_asked(3), "at 65K, under the step: no try");
+        assert!(summary_asked(4), "at 75K, past it: tried again");
+        assert_eq!(kinds(&entries).last(), Some(&"assistant"));
+        assert!(kinds(&entries).contains(&"compaction"));
+        assert_eq!(h.fake.seen().len(), 6);
+        assert_valid(&entries);
+    }
+
     #[tokio::test]
     async fn a_cached_compaction_that_calls_a_tool_stores_no_summary_and_says_so() {
         let long = "a".repeat(100_000);
@@ -2603,7 +2766,7 @@ mod tests {
         assert_eq!(
             notice_text(&entries[4]),
             "The conversation wasn't compacted: the model called history_search instead of \
-             writing the summary. The turn goes on without it."
+             writing the summary. The turn goes on, and tries again at about 112k tokens."
         );
         // Its cost counts; the call isn't kept, so nothing waits for a result.
         let ChatEntry::Assistant {

@@ -80,6 +80,11 @@ os: string,
  */
 folders: Array<string>, 
 /**
+ * Its scratch folder, as its machine made it (`Op::LoadContext`'s answer); `null` when it
+ * has no folders, its machine is older, or it was written before scratch folders.
+ */
+scratch: string | null, 
+/**
  * Whether any tool is offered.
  */
 tools: boolean, 

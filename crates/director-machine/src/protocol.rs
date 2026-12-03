@@ -22,6 +22,7 @@ use crate::jobs::{Job, Jobs, StartCall};
 use crate::kernels::{self, Kernels};
 use crate::lock::{Challenge, Lock, LockState};
 use crate::mcp_servers::Calls;
+use crate::scratch::Scratch;
 use crate::service_files;
 use crate::shell::{self, ShellCall, Shells};
 use crate::terminal::{self, Terminals};
@@ -238,6 +239,12 @@ pub enum Op {
         arguments: String,
         ask: bool,
         approved: bool,
+        /// The chat's scratch folder's name (`scratch`): its file tools reach that folder too,
+        /// after `folders`, and its commands get it as their temp folder. `None` from a server
+        /// that has none to give. (This and `Python`'s `code` and `scratch` are boxed, which keeps
+        /// the op as small as it was.)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scratch: Option<Box<str>>,
     },
     /// Stop: kills the shell or background command running for this tool call, with everything
     /// it started, tells the MCP server running it to cancel it, interrupts the Python cell, or
@@ -262,8 +269,13 @@ pub enum Op {
     },
     /// A chat's project instructions and skills, for its system prompt: the `AGENTS.md` (else
     /// `CLAUDE.md`) in each of its `folders` (stored resolved) and their parents within what this
-    /// machine shares, and the skills in the folders themselves (`context`).
-    LoadContext { folders: Vec<String> },
+    /// machine shares, and the skills in the folders themselves (`context`); with `scratch`, as for
+    /// `Run`, the path of the chat's scratch folder, made now.
+    LoadContext {
+        folders: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scratch: Option<String>,
+    },
     /// A call to the model server the machine offers (`models`), answered with `Head`, body
     /// frames and `End`, or with `Refused` when it offers none (`serve`'s answer).
     Model { call: ModelCall },
@@ -306,10 +318,13 @@ pub enum Op {
         call_id: String,
         owner: String,
         folders: Vec<String>,
-        code: String,
+        code: Box<str>,
         timeout_secs: u64,
         ask: bool,
         approved: bool,
+        /// As for `Run`: the kernel, when it starts, gets it as its temp folder.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scratch: Option<Box<str>>,
     },
     /// Ends chat `owner`'s kernel and terminal, because the chat was archived or deleted.
     /// Answered `Forgot`. The op keeps its wire name, from when `kernels` was `sessions`.
@@ -468,6 +483,8 @@ pub struct Shared {
     pub kernels: Kernels,
     /// The chats' terminals, which outlive a call too.
     pub terminals: Terminals,
+    /// The chats' scratch folders.
+    pub scratch: Scratch,
 }
 
 impl Shared {
@@ -487,6 +504,15 @@ impl Shared {
             harness_runs: Runs::default(),
             kernels: Kernels::default(),
             terminals: Terminals::default(),
+            scratch: Scratch::default(),
+        }
+    }
+
+    /// With the chats' scratch folders in `root`, not the temp folder's: a test's.
+    pub fn scratch_in(self, root: PathBuf) -> Self {
+        Self {
+            scratch: Scratch::in_root(root),
+            ..self
         }
     }
 
@@ -621,6 +647,7 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
     // runs past the lock's window.
     shared.kernels.reap(now);
     shared.terminals.reap(now);
+    shared.scratch.sweep_if_due(now);
     end_if_locked(shared, now);
     if needs_unlock(&op)
         && serving
@@ -641,7 +668,11 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
             arguments,
             ask,
             approved,
+            scratch,
         } => {
+            // A scratch folder that can't be made is left out: the call runs without it.
+            let scratch = scratch.and_then(|name| shared.scratch.folder(&name).ok());
+            let scratch = scratch.as_deref();
             let call = match parse_call(&tool, &arguments) {
                 Ok(call) => call,
                 Err(why) => return Answer::Refused(why),
@@ -656,18 +687,19 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
                 Call::Shell(shell) => Place::Folder(&shell.cwd),
                 Call::Start(start) => Place::Folder(&start.cwd),
             };
-            let scoped = match gate(roots, data_dir, &folders, place, (ask, approved)) {
+            let reach = (folders.as_slice(), scratch);
+            let scoped = match gate(roots, data_dir, reach, place, (ask, approved)) {
                 Ok(scoped) => scoped,
                 Err(answer) => return *answer,
             };
+            let at = shell::At {
+                dir: scoped.path(),
+                scratch,
+            };
             Answer::Ran(match call {
                 Call::File(file) => file.run(&scoped, data_dir),
-                Call::Shell(shell) => shell::run(&shell, scoped.path(), &shared.shells, &call_id),
-                Call::Start(start) => {
-                    shared
-                        .jobs
-                        .start(&start, scoped.path(), &shared.shells, &call_id)
-                }
+                Call::Shell(shell) => shell::run(&shell, at, &shared.shells, &call_id),
+                Call::Start(start) => shared.jobs.start(&start, at, &shared.shells, &call_id),
             })
         }
         // Answered above.
@@ -680,7 +712,16 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
         Op::HarnessWrite { harness, line } => {
             Answer::Written(shared.harness_runs.write(harness, line))
         }
-        Op::LoadContext { folders } => Answer::Context(context::load(&folders, data_dir, roots)),
+        Op::LoadContext { folders, scratch } => {
+            let mut loaded = context::load(&folders, data_dir, roots);
+            if let (Ok(loaded), Some(name)) = (&mut loaded, scratch) {
+                match shared.scratch.folder(&name) {
+                    Ok(dir) => loaded.scratch = Some(dir.to_string_lossy().into_owned()),
+                    Err(why) => loaded.skipped.push(why),
+                }
+            }
+            Answer::Context(loaded)
+        }
         Op::Python {
             call_id,
             owner,
@@ -689,6 +730,7 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
             timeout_secs,
             ask,
             approved,
+            scratch,
         } => {
             if !serving.limits.shell {
                 return Answer::Refused(SHELL_OFF.to_owned());
@@ -705,21 +747,21 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
                     kernels::MAX_TIMEOUT_SECS
                 ));
             }
-            let dir = match gate(
-                roots,
-                data_dir,
-                &folders,
-                Place::Folder("."),
-                (ask, approved),
-            ) {
+            let scratch = scratch.and_then(|name| shared.scratch.folder(&name).ok());
+            let reach = (folders.as_slice(), scratch.as_deref());
+            let dir = match gate(roots, data_dir, reach, Place::Folder("."), (ask, approved)) {
                 Ok(dir) => dir,
                 Err(answer) => return *answer,
             };
             let timeout = Duration::from_secs(timeout_secs);
+            let at = shell::At {
+                dir: dir.path(),
+                scratch: reach.1,
+            };
             Answer::Ran(
                 shared
                     .kernels
-                    .python((&owner, &call_id), dir.path(), &code, timeout, now),
+                    .python((&owner, &call_id), at, &code, timeout, now),
             )
         }
         Op::Terminal {
@@ -746,7 +788,7 @@ pub fn serve(op: Op, shared: &Shared) -> Answer {
             let dir = match gate(
                 roots,
                 data_dir,
-                &folders,
+                (&folders, None),
                 Place::Folder("."),
                 (ask, approved),
             ) {
@@ -829,7 +871,8 @@ enum Place<'a> {
 
 /// The checks every op that runs something passes before it does, in this order: every one of the
 /// chat's `folders` is still shared here (a server can't widen what this machine serves), `place`
-/// resolves inside them and, for a folder, is one, then the asks. Unless `approved`, a protected
+/// resolves inside them or the chat's scratch folder (`scratch`, made here, never the first, and
+/// only beside folders of its own) and, for a folder, is one, then the asks. Unless `approved`, a protected
 /// path (a name that usually holds secrets, or inside `.git`) answers `NeedsApproval`, which only
 /// the user may allow, and else a tool whose policy asks (`ask`) answers `PolicyAsks`, which
 /// whoever decides the agent's asks may allow. So a call that can't run is refused without asking
@@ -837,7 +880,7 @@ enum Place<'a> {
 fn gate(
     roots: &Roots,
     data_dir: &Path,
-    folders: &[String],
+    (folders, scratch): (&[String], Option<&Path>),
     place: Place<'_>,
     (ask, approved): (bool, bool),
 ) -> Result<fs_scope::ScopedPath, Box<Answer>> {
@@ -847,9 +890,15 @@ fn gate(
     {
         return Err(Box::new(Answer::Refused(folders::not_shared(folder))));
     }
+    let mut reach = folders.to_vec();
+    if !folders.is_empty()
+        && let Some(scratch) = scratch.and_then(Path::to_str)
+    {
+        reach.push(scratch.to_owned());
+    }
     let scoped = match place {
-        Place::Write(path) => fs_scope::resolve_for_writing(folders, data_dir, path),
-        Place::Read(path) | Place::Folder(path) => fs_scope::resolve(folders, data_dir, path),
+        Place::Write(path) => fs_scope::resolve_for_writing(&reach, data_dir, path),
+        Place::Read(path) | Place::Folder(path) => fs_scope::resolve(&reach, data_dir, path),
     }
     .map_err(|why| Box::new(Answer::Refused(why)))?;
     if matches!(place, Place::Folder(_)) && !scoped.path().is_dir() {
@@ -1059,10 +1108,11 @@ pub(crate) mod tests {
             call_id: "py".to_owned(),
             owner: "chat-1".to_owned(),
             folders: vec![ws.to_str().unwrap().to_owned()],
-            code: code.to_owned(),
+            code: code.into(),
             timeout_secs: 30,
             ask,
             approved: false,
+            scratch: None,
         }
     }
 
@@ -1221,6 +1271,91 @@ pub(crate) mod tests {
         }
     }
 
+    /// Runs `tool` with `arguments` in chat folder `ws`, with scratch folder `scratch`.
+    fn in_scratch(ws: &Path, scratch: &str, tool: &str, arguments: serde_json::Value) -> Op {
+        Op::Run {
+            call_id: "c1".to_owned(),
+            folders: vec![ws.to_str().unwrap().to_owned()],
+            tool: tool.to_owned(),
+            arguments: arguments.to_string(),
+            ask: false,
+            approved: false,
+            scratch: Some(scratch.into()),
+        }
+    }
+
+    /// The chat's scratch folder is one more of its folders, never the first, and its commands'
+    /// temp folder; another chat's isn't reachable, and the context answer names it.
+    #[test]
+    fn a_chats_scratch_folder_is_its_own_after_its_folders_and_its_commands_temp_folder() {
+        let (root, ws, mut data) = tree();
+        data.scratch = Scratch::in_root(root.path().join(crate::scratch::ROOT));
+        let mine = data.scratch.folder("s-1").unwrap();
+        let theirs = data.scratch.folder("s-2").unwrap();
+        let ran = |op| match serve(op, &data) {
+            Answer::Ran(outcome) => outcome,
+            other => panic!("{other:?}"),
+        };
+        let note = mine.join("note.txt");
+        let written = ran(in_scratch(
+            &ws,
+            "s-1",
+            "write_file",
+            serde_json::json!({ "path": note.to_str().unwrap(), "content": "x" }),
+        ));
+        assert!(!written.is_error && note.is_file(), "{written:?}");
+        // A relative path is still the first folder's.
+        let relative = ran(in_scratch(
+            &ws,
+            "s-1",
+            "write_file",
+            serde_json::json!({ "path": "rel.txt", "content": "x" }),
+        ));
+        assert!(!relative.is_error && ws.join("rel.txt").is_file());
+        let other = theirs.join("note.txt");
+        let refused = serve(
+            in_scratch(
+                &ws,
+                "s-1",
+                "write_file",
+                serde_json::json!({ "path": other.to_str().unwrap(), "content": "x" }),
+            ),
+            &data,
+        );
+        assert!(matches!(refused, Answer::Refused(_)), "{refused:?}");
+        assert!(!other.exists());
+        #[cfg(unix)]
+        {
+            let echoed = ran(in_scratch(
+                &ws,
+                "s-1",
+                "shell",
+                serde_json::json!({ "command": "pwd; echo \"$TMPDIR\"" }),
+            ));
+            let lines: Vec<&str> = echoed.output.lines().collect();
+            assert!(lines.contains(&ws.to_str().unwrap()), "{lines:?}");
+            assert!(lines.contains(&mine.to_str().unwrap()), "{lines:?}");
+        }
+        let load = |scratch: &str| match serve(
+            Op::LoadContext {
+                folders: vec![ws.to_str().unwrap().to_owned()],
+                scratch: Some(scratch.to_owned()),
+            },
+            &data,
+        ) {
+            Answer::Context(Ok(loaded)) => loaded,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(load("s-1").scratch.as_deref(), mine.to_str());
+        let bad = load("../s-2");
+        assert_eq!(bad.scratch, None);
+        assert!(
+            bad.skipped.iter().any(|why| why.contains("scratch")),
+            "{:?}",
+            bad.skipped
+        );
+    }
+
     fn write(ws: &Path, path: &str, ask: bool, approved: bool) -> Op {
         Op::Run {
             call_id: "c1".to_owned(),
@@ -1229,6 +1364,7 @@ pub(crate) mod tests {
             arguments: serde_json::json!({ "path": path, "content": "x" }).to_string(),
             ask,
             approved,
+            scratch: None,
         }
     }
 
@@ -1382,6 +1518,7 @@ pub(crate) mod tests {
                 arguments: r#"{"path":"a"}"#.to_owned(),
                 ask: false,
                 approved: true,
+                scratch: None,
             },
         };
         assert_eq!(
@@ -1410,6 +1547,7 @@ pub(crate) mod tests {
             },
             Op::LoadContext {
                 folders: vec!["/w".to_owned()],
+                scratch: None,
             },
             Op::MakeFolder {
                 parent: "/w".to_owned(),
@@ -1423,10 +1561,11 @@ pub(crate) mod tests {
                 call_id: "c3".to_owned(),
                 owner: "chat-1".to_owned(),
                 folders: vec!["/w".to_owned()],
-                code: "1 + 1".to_owned(),
+                code: "1 + 1".into(),
                 timeout_secs: 120,
                 ask: false,
                 approved: false,
+                scratch: None,
             },
             Op::EndSessions {
                 owner: "chat-1".to_owned(),
@@ -1617,6 +1756,7 @@ pub(crate) mod tests {
                     cut: false,
                 }],
                 skipped: vec!["/w/x: no".to_owned()],
+                scratch: Some("/tmp/director-scratch/s-1".to_owned()),
             })),
             Answer::Context(Err("no".to_owned())),
             Answer::Made(Ok("/w/repo".to_owned())),
@@ -1642,6 +1782,7 @@ pub(crate) mod tests {
             arguments: arguments.to_string(),
             ask: false,
             approved: true,
+            scratch: None,
         };
         let shell = || run("shell", serde_json::json!({ "command": "echo ran" }));
         let read = || run("read_file", serde_json::json!({ "path": "a.txt" }));
@@ -1727,6 +1868,7 @@ pub(crate) mod tests {
                     arguments: r#"{"command":"echo ran"}"#.to_owned(),
                     ask: false,
                     approved: true,
+                    scratch: None,
                 },
                 Op::McpCall {
                     call_id: "c3".to_owned(),
@@ -1737,6 +1879,7 @@ pub(crate) mod tests {
                 },
                 Op::LoadContext {
                     folders: vec![ws_str.clone()],
+                    scratch: None,
                 },
                 Op::MakeFolder {
                     parent: ws_str.clone(),
@@ -1851,6 +1994,7 @@ pub(crate) mod tests {
             arguments: serde_json::json!({ "command": command }).to_string(),
             ask: false,
             approved: true,
+            scratch: None,
         };
         for lock_now in [true, false] {
             let _ = fs::remove_file(ws.join("started.txt"));
@@ -1910,6 +2054,7 @@ pub(crate) mod tests {
             arguments: serde_json::json!({ "command": sleep }).to_string(),
             ask,
             approved,
+            scratch: None,
         }
     }
 
@@ -2121,6 +2266,7 @@ pub(crate) mod tests {
                 write(&ws, "a.txt", false, true),
                 Op::LoadContext {
                     folders: vec![ws_str.clone()],
+                    scratch: None,
                 },
                 Op::MakeFolder {
                     parent: ws_str.clone(),

@@ -139,7 +139,8 @@ the turn at once.
 - per turn, 200 model calls and 2 hours, checked before each call; a message starts a new turn
   with fresh limits;
 - 64 tool calls per reply;
-- per call, the session's reply length (8,192 output tokens unless it sets one), and 120 s per
+- per call, the session's reply length (unless it sets one, 32,768 output tokens or less by its
+  model, [providers](providers.md#reply-length)), and 120 s per
   8,192 tokens of it, at most 30 minutes; a reply that reaches it was writing its last call, which
   doesn't run: its result says the arguments were cut off (`chat_store::cut_call`). One that
   reaches it while thinking, saying and doing nothing, isn't sent back on later calls; once a

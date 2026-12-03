@@ -18,6 +18,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use ts_rs::TS;
 
+use crate::chat_store::{self, StepNote};
 use crate::ledger::SPEND;
 use crate::money::{UsdNanos, money_from_nanos};
 use crate::sessions::{self, AgentRef, DOWN};
@@ -261,6 +262,54 @@ pub fn in_all(conn: &Connection, id: i64) -> rusqlite::Result<Option<UsdNanos>> 
     agent
         .map(|agent| cap(conn, agent, 0, false).map(|cap| cap.spent))
         .transpose()
+}
+
+/// The share of a hire's budget, in percent, past which it is told so (`note`).
+pub const NOTE_PERCENT: i64 = 80;
+
+/// What a hire whose tree has spent `NOTE_PERCENT` of its budget is told on the first tool result
+/// of its next step, once per budget (a raise is a new one): so a job that needs more ends its
+/// turn with a report, not mid-step when a call no longer fits (`plans/swarm-eval.md`, runs 11
+/// to 14). `None` under the share, once told, and for a chat without a budget or one the user
+/// started, whose allowance their next message renews.
+pub fn note(conn: &Connection, id: i64) -> rusqlite::Result<Option<StepNote>> {
+    let hired = conn
+        .query_row(
+            "SELECT parent_id IS NOT NULL FROM chat_sessions WHERE id = ?1",
+            [id],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?;
+    if hired != Some(true) {
+        return Ok(None);
+    }
+    let Some((budget, spent)) = own(conn, id)? else {
+        return Ok(None);
+    };
+    let most = i128::from(budget.nanos()) * i128::from(NOTE_PERCENT);
+    if budget.nanos() <= 0
+        || i128::from(spent.nanos()) * 100 < most
+        || chat_store::budget_told(conn, id, budget)?
+    {
+        return Ok(None);
+    }
+    // To the cent, as a person would say it.
+    let about = |amount: UsdNanos| {
+        const CENT: i64 = 10_000_000;
+        UsdNanos::from_nanos(amount.nanos().saturating_add(CENT / 2) / CENT * CENT)
+            .unwrap_or(amount)
+    };
+    Ok(Some(StepNote {
+        text: format!(
+            "[Your budget: ${} of ${} spent. If the job needs more than what's left, finish the \
+             step you're on and end your turn with what's done, what's left, and about what it \
+             needs.]",
+            about(spent),
+            about(budget)
+        ),
+        level: None,
+        budget: Some(budget),
+    }))
 }
 
 /// What session `id`'s own calls have cost since it began (its model calls, their reviews and
@@ -625,5 +674,96 @@ mod tests {
         assert_eq!(after_report, (usd(5), usd(6)));
         // The user's word to an agent in the tree is a message in it too.
         assert_eq!(after_message_to_worker, (usd(0), usd(6)));
+    }
+
+    /// Runs 11 to 14 of the swarm eval: a manager stopped cold with a few cents left. Past 80% a
+    /// hire is told once per budget; a raise is a new one; the user's own chat isn't told.
+    #[tokio::test]
+    async fn a_hire_past_most_of_its_budget_is_told_once_per_budget() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let told = db
+            .call(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO chat_sessions (id, title, model, role, budget_nanos)
+                         VALUES (1, 'Foreman', 'm', 'foreman', 10000000000);
+                     INSERT INTO chat_sessions (id, title, model, role, budget_nanos, parent_id)
+                         VALUES (2, 'Manager', 'm', 'manager', 2000000000, 1);",
+                )?;
+                let spend = |nanos: i64| {
+                    conn.execute(
+                        "INSERT INTO chat_entries
+                             (session_id, kind, model, provider, tool_calls, cost_nanos)
+                         VALUES (2, 'assistant', 'm', 'openrouter', '[]', ?1)",
+                        [nanos],
+                    )
+                };
+                spend(1_590_000_000)?;
+                let under = text_of(conn, 2)?;
+                spend(30_000_000)?;
+                let past = note(conn, 2)?;
+                // Its next step's first result takes the note.
+                chat_store::set_step_note(conn, 2, past.as_ref())?;
+                let call = crate::chat_completions::ToolCall {
+                    id: "c".into(),
+                    name: "files_read".into(),
+                    arguments: "{}".into(),
+                };
+                chat_store::insert_tool_result(
+                    conn,
+                    2,
+                    &call,
+                    &director_machine::Outcome::ok("r".into()),
+                    None,
+                )?;
+                let again = text_of(conn, 2)?;
+                conn.execute(
+                    "UPDATE chat_sessions SET budget_nanos = 3000000000 WHERE id = 2",
+                    [],
+                )?;
+                let raised = text_of(conn, 2)?;
+                spend(800_000_000)?;
+                let past_the_raise = text_of(conn, 2)?;
+                // The user's chat spent all of its allowance.
+                conn.execute(
+                    "INSERT INTO chat_entries
+                         (session_id, kind, model, provider, tool_calls, cost_nanos)
+                     VALUES (1, 'assistant', 'm', 'openrouter', '[]', 9000000000)",
+                    [],
+                )?;
+                let users = text_of(conn, 1)?;
+                Ok((
+                    under,
+                    past.map(|n| (n.text, n.budget)),
+                    again,
+                    raised,
+                    past_the_raise,
+                    users,
+                ))
+            })
+            .await
+            .unwrap();
+        let (under, past, again, raised, past_the_raise, users) = told;
+        assert_eq!(under, None, "$1.59 of $2: under 80%");
+        assert_eq!(
+            past,
+            Some((
+                "[Your budget: $1.62 of $2.00 spent. If the job needs more than what's left, \
+                 finish the step you're on and end your turn with what's done, what's left, and \
+                 about what it needs.]"
+                    .into(),
+                Some(usd(2_000_000_000))
+            ))
+        );
+        assert_eq!(again, None, "told once");
+        assert_eq!(raised, None, "$1.62 of $3: under 80%");
+        assert!(
+            past_the_raise.is_some_and(|text| text.starts_with("[Your budget: $2.42 of $3.00")),
+            "a raise is told again"
+        );
+        assert_eq!(users, None, "an allowance isn't told");
+    }
+
+    fn text_of(conn: &Connection, id: i64) -> rusqlite::Result<Option<String>> {
+        note(conn, id).map(|note| note.map(|note| note.text))
     }
 }
