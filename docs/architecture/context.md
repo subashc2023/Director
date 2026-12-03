@@ -113,7 +113,9 @@ OpenAI's model is priced as), else assumed to be 128,000 tokens. Ollama cuts lon
 at its own `num_ctx`, unseen.
 
 **The estimate** is the newest call's reported tokens since the last compaction, plus characters
-÷ 4 of what came after, plus its files' estimates ([chat](chat.md#files)).
+÷ 4 of what came after, plus its files' estimates ([chat](chat.md#files)). A reply that said and
+called nothing doesn't count as that call: a summary call that wrote nothing is stored as one,
+with the summarizer's prompt as its tokens (`chat_store::reported_since`).
 
 **Spend.** Every call a compaction makes counts in the spend, and is held against the budget first
 ([spend](spend.md#budgets-and-the-hold)): the summary call on the `compaction` entry, the calls
