@@ -25,7 +25,7 @@ use director_machine::mcp_servers;
 use director_machine::protocol::McpServer;
 use director_machine::shell::{self, ShellCall};
 use director_machine::terminal;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Value, json};
 use ts_rs::TS;
 
@@ -657,15 +657,46 @@ impl CompactArguments {
 struct HistorySearchArguments {
     pattern: String,
     limit: Option<usize>,
+    #[serde(default, deserialize_with = "some_id")]
     agent: Option<i64>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HistoryReadArguments {
+    #[serde(deserialize_with = "id")]
     from: i64,
     limit: Option<usize>,
+    #[serde(default, deserialize_with = "some_id")]
     agent: Option<i64>,
+}
+
+/// An entry's or an agent's id, as a number or as the tools and summaries show it: `#1234`. A
+/// summary's note names its range as "entries #8 to #328", and models pass `"#8"` on (the swarm
+/// eval's run 10).
+fn id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Id {
+        Number(i64),
+        Text(String),
+    }
+    match Id::deserialize(deserializer)? {
+        Id::Number(id) => Ok(id),
+        Id::Text(text) => text
+            .trim()
+            .strip_prefix('#')
+            .unwrap_or(text.trim())
+            .parse()
+            .map_err(|_| {
+                de::Error::custom(format!("{text:?} is not an id, such as 1234 or \"#1234\""))
+            }),
+    }
+}
+
+/// `id`, for one that may be left out.
+fn some_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
+    id(deserializer).map(Some)
 }
 
 /// The arguments of any wiki tool: each takes the ones its spec names (`WikiArguments::check`),
@@ -3139,6 +3170,23 @@ mod tests {
                 agent: Some(7),
             })
         );
+        // Ids as the tools and summaries show them (run 10 passed "#8").
+        assert_eq!(
+            Tool::parse("history_read", r##"{"from":"#12","agent":"#7"}"##),
+            Tool::parse("history_read", r#"{"from":12,"agent":7}"#)
+        );
+        assert_eq!(
+            Tool::parse("history_read", r#"{"from":"12"}"#),
+            Tool::parse("history_read", r#"{"from":12}"#)
+        );
+        let Ok(Tool::HistorySearch { agent, .. }) =
+            Tool::parse("history_search", r##"{"pattern":"x","agent":"#7"}"##)
+        else {
+            panic!("a history_search")
+        };
+        assert_eq!(agent, Some(7));
+        let refused = Tool::parse("history_read", r#"{"from":"eight"}"#).unwrap_err();
+        assert!(refused.contains(r#""eight" is not an id"#), "{refused}");
         // Big enough to pass the length check, too big to compile within the size limit.
         let huge = json!({ "pattern": "(?:a{999}){999}" }).to_string();
         for (name, arguments, expected) in [
