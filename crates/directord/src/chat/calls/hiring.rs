@@ -469,6 +469,28 @@ impl Chat {
             }
             None => UsdNanos::ZERO,
         };
+        // A hire stopped for its own budget starts its turn on a brief, and stops again at once
+        // unless the brief raises it: in the swarm eval a manager "raised" a worker to the budget
+        // it had. A brief without budget_usd may go: the budget it stopped for may be one above
+        // it, which has been raised or renewed since.
+        let stopped = self
+            .db
+            .call(move |conn| {
+                Ok(match sessions::paused(conn, id)? {
+                    Some(Paused::Budget) => budget::own(conn, id)?,
+                    _ => None,
+                })
+            })
+            .await?;
+        if let (Some((current, spent)), Some(given)) = (stopped, budget)
+            && given <= current
+        {
+            return Ok(Err(format!(
+                "agent {id} is stopped for its budget, and budget_usd ${given} doesn't raise its \
+                 ${current}, of which it has spent ${spent}: give more, by more than its stop said \
+                 its next call was short"
+            )));
+        }
         // Before the model, which is stored as it is switched: a refusal here changes nothing.
         let moved = match folders {
             Some(raw) => {
@@ -3288,6 +3310,77 @@ mod tests {
         assert_eq!(line(manager)["spent_itself"], "$0.02");
         assert_eq!(line(worker)["spent"], "$0.005");
         assert_eq!(line(worker).get("spent_itself"), None);
+    }
+
+    /// A brief to a hire stopped for its budget that gives a budget no higher is refused, since
+    /// the hire would stop again at once; a raise starts it, and so does a brief without a budget
+    /// (the budget short may have been one above it, raised or renewed since).
+    #[tokio::test]
+    async fn a_brief_to_a_hire_stopped_for_its_budget_must_raise_it() {
+        let mut h = harness(vec![]).await;
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 80_000_000).await;
+        h.db.call(move |conn| {
+            conn.execute(
+                "INSERT INTO tool_spend (session_id, call_id, provider, calls, cost_nanos)
+                 VALUES (?1, 'x', 'openrouter', 1, 70000000)",
+                [worker],
+            )?;
+            sessions::pause(conn, worker, Paused::Budget)
+        })
+        .await
+        .unwrap();
+        let brief = |budget: Option<f64>| {
+            let mut brief = json!({ "brief": "Go on.", "agent": worker });
+            if let Some(usd) = budget {
+                brief["budget_usd"] = json!(usd);
+            }
+            brief.to_string()
+        };
+        let (lower, same, raised) = (brief(Some(0.075)), brief(Some(0.08)), brief(Some(0.15)));
+        h.fake = FakeEndpoint::start(vec![
+            vendor_model_prices(),
+            calls_reply(&[
+                ("a", "agents_delegate", &lower),
+                ("b", "agents_delegate", &same),
+                ("c", "agents_delegate", &raised),
+            ]),
+            text_reply("Done."),
+            text_reply("Done."),
+            text_reply("Done."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+
+        let got = results(&h.say("go on").await);
+        let refused = |given: &str| {
+            format!(
+                "agent {worker} is stopped for its budget, and budget_usd ${given} doesn't raise \
+                 its $0.08, of which it has spent $0.07: give more, by more than its stop said its \
+                 next call was short"
+            )
+        };
+        assert_eq!(got[0].1, refused("0.075"));
+        assert_eq!(got[1].1, refused("0.08"));
+        assert!(got[2].1.starts_with("Briefed worker"), "{}", got[2].1);
+        until(&h, worker, &["user", "assistant"]).await;
+        h.chat.wait_idle().await;
+
+        // Stopped again, a brief without a budget goes.
+        h.db.call(move |conn| sessions::pause(conn, worker, Paused::Budget))
+            .await
+            .unwrap();
+        h.fake = FakeEndpoint::start(vec![
+            calls_reply(&[("d", "agents_delegate", &brief(None))]),
+            text_reply("Done."),
+            text_reply("Done."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        let got = results(&h.say("go on again").await);
+        let last = &got.last().unwrap().1;
+        assert!(last.starts_with("Briefed worker"), "{last}");
+        h.chat.wait_idle().await;
     }
 
     /// A hire's budget is for its lifetime and the foreman's is an allowance: a raise is checked by
