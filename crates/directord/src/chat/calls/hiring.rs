@@ -429,19 +429,23 @@ impl Chat {
         // each message: what a new budget gives is the room past what the hire has spent, so that
         // is what must fit in the hirer's own. Each call is still checked against every budget
         // above it (`budget::reserve`).
-        if let Some(budget) = budget {
-            let spent = self
-                .db
-                .call(move |conn| budget::own(conn, id))
-                .await?
-                .map_or(UsdNanos::ZERO, |(_, spent)| spent);
-            if budget.checked_sub(spent).is_none_or(|room| room > own) {
-                return Ok(Err(format!(
-                    "budget_usd is more than your own budget of ${own} past the ${spent} it has \
-                     spent"
-                )));
+        let spent = match budget {
+            Some(budget) => {
+                let spent = self
+                    .db
+                    .call(move |conn| budget::own(conn, id))
+                    .await?
+                    .map_or(UsdNanos::ZERO, |(_, spent)| spent);
+                if budget.checked_sub(spent).is_none_or(|room| room > own) {
+                    return Ok(Err(format!(
+                        "budget_usd is more than your own budget of ${own} past the ${spent} it \
+                         has spent"
+                    )));
+                }
+                spent
             }
-        }
+            None => UsdNanos::ZERO,
+        };
         let switched = match model.is_some() || tier.is_some() {
             true => match self
                 .switch_model(session, settings, hire, (model, tier))
@@ -494,7 +498,7 @@ impl Chat {
                     .map(|now_on| format!(", now on {now_on}"))
                     .unwrap_or_default();
                 let new_budget = budget
-                    .map(|budget| format!(", with a budget of ${budget}"))
+                    .map(|budget| new_budget(budget, spent))
                     .unwrap_or_default();
                 let result = format!(
                     "Briefed {agent}{new_model}{new_budget}. Its report comes back to you as a \
@@ -1165,6 +1169,20 @@ impl Chat {
             overview["agents_not_listed"] = json!(left_out.join(", "));
         }
         Ok(Outcome::ok(overview.to_string()))
+    }
+}
+
+/// What a brief's result says of the hire's new `budget`: a budget is for the hire's lifetime,
+/// so past what it has `spent` is what it may still spend.
+fn new_budget(budget: UsdNanos, spent: UsdNanos) -> String {
+    match budget.checked_sub(spent) {
+        _ if spent == UsdNanos::ZERO => format!(", with a budget of ${budget}"),
+        Some(left) if left > UsdNanos::ZERO => {
+            format!(", with a budget of ${budget} in all: ${left} past the ${spent} it has spent")
+        }
+        _ => format!(
+            ", with a budget of ${budget} in all, which the ${spent} it has spent already uses up"
+        ),
     }
 }
 
@@ -3165,12 +3183,36 @@ mod tests {
             got[0].1,
             "budget_usd is more than your own budget of $0.10 past the $0.07 it has spent"
         );
-        assert!(got[1].1.contains("with a budget of $0.17"), "{}", got[1].1);
+        assert_eq!(
+            got[1].1,
+            format!(
+                "Briefed worker #{worker} (hired), with a budget of $0.17 in all: $0.10 past the \
+                 $0.07 it has spent. Its report comes back to you as a message when its turn ends."
+            )
+        );
         assert_eq!(
             agent_budget(&h, worker).await.unwrap().budget,
             usd(170_000_000)
         );
         h.chat.wait_idle().await;
+    }
+
+    #[test]
+    fn a_new_budget_says_what_is_left_past_the_spend() {
+        use super::new_budget;
+        let usd = |nanos| crate::money::UsdNanos::from_nanos(nanos).unwrap();
+        assert_eq!(
+            new_budget(usd(500_000_000), usd(0)),
+            ", with a budget of $0.50"
+        );
+        assert_eq!(
+            new_budget(usd(2_000_000_000), usd(1_630_000_000)),
+            ", with a budget of $2.00 in all: $0.37 past the $1.63 it has spent"
+        );
+        assert_eq!(
+            new_budget(usd(1_000_000_000), usd(1_200_000_000)),
+            ", with a budget of $1.00 in all, which the $1.20 it has spent already uses up"
+        );
     }
 
     /// A brief with a model or a tier moves the hire onto it before the brief goes out, so its next
