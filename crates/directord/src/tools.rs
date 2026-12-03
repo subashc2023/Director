@@ -1528,7 +1528,7 @@ fn agents_specs() -> Vec<ToolSpec> {
                 "properties": {
                     "brief": {
                         "type": "string",
-                        "description": "Everything the agent needs: the job, where, how to check it, and what to report. 1 to 20,000 characters."
+                        "description": "Everything the agent needs: the job, where, how to check it, and what to report. Pass on the user's rules for it in their own words, apart from yours. 1 to 20,000 characters."
                     },
                     "agent": {
                         "type": "integer",
