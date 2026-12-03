@@ -55,9 +55,14 @@ pub fn set(conn: &Connection, session: i64, minutes: u32, note: &str) -> rusqlit
     Ok(Set { due_at, replaced })
 }
 
+/// Ends every `set_result`.
+const END_TURN: &str = " End your turn now rather than wait in it: a message, such as a hire's \
+                        report, wakes you before the timer does.";
+
 /// What `wake_after` answers once `set` has set a timer `minutes` from now: "Timer set: you'll be
-/// woken at 14:05 UTC (in 10 minutes), replacing the one for 13:50 UTC." For a `hired` chat it
-/// adds that its report waits for the timer (`Chat::report`).
+/// woken at 14:05 UTC (in 10 minutes), replacing the one for 13:50 UTC.", and to end the turn: a
+/// manager that set one and then waited in the shell held its turn slot from its own workers. For
+/// a `hired` chat it adds that its report waits for the timer (`Chat::report`).
 pub fn set_result(minutes: u32, set: &Set, hired: bool) -> String {
     let unit = if minutes == 1 { "minute" } else { "minutes" };
     let replacing = match &set.replaced {
@@ -71,7 +76,7 @@ pub fn set_result(minutes: u32, set: &Set, hired: bool) -> String {
         ""
     };
     format!(
-        "Timer set: you'll be woken at {} UTC (in {minutes} {unit}){replacing}.{waits}",
+        "Timer set: you'll be woken at {} UTC (in {minutes} {unit}){replacing}.{waits}{END_TURN}",
         clock(&set.due_at)
     )
 }
@@ -226,16 +231,16 @@ mod tests {
                 text,
                 format!(
                     "Timer set: you'll be woken at {} UTC (in 1 minute), replacing the one for \
-                     {} UTC.",
+                     {} UTC.{END_TURN}",
                     &second.due_at[11..16],
                     &first.due_at[11..16]
                 )
             );
 
-            assert!(set_result(1, &second, true).ends_with(
+            assert!(set_result(1, &second, true).ends_with(&format!(
                 "UTC. Until then you count as working: your report reaches the agent that hired \
-                 you only after it fires, so cancel it (minutes 0) if you finish first."
-            ));
+                 you only after it fires, so cancel it (minutes 0) if you finish first.{END_TURN}"
+            )));
 
             assert!(cancel(conn, id)?);
             assert!(!cancel(conn, id)?);

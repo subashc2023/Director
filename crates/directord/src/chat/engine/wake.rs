@@ -682,7 +682,8 @@ mod tests {
         let timer = timer_of(&h, SESSION).await.expect("the timer is set");
         assert_eq!(timer.note, "Check CI run 4821.");
         let set = format!(
-            "Timer set: you'll be woken at {} UTC (in 10 minutes).",
+            "Timer set: you'll be woken at {} UTC (in 10 minutes). End your turn now rather than \
+             wait in it: a message, such as a hire's report, wakes you before the timer does.",
             &timer.due_at[11..16]
         );
         assert_eq!(results(&entries), [("w".to_owned(), set, false)]);
@@ -959,7 +960,7 @@ mod tests {
             })
             .collect();
         assert!(
-            results[0].ends_with("your report reaches the agent that hired you only after it fires, so cancel it (minutes 0) if you finish first."),
+            results[0].contains("your report reaches the agent that hired you only after it fires, so cancel it (minutes 0) if you finish first."),
             "{results:?}"
         );
         assert_eq!(results[1], "Timer cancelled.");
