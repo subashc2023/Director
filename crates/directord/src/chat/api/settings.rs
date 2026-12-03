@@ -1048,7 +1048,10 @@ mod tests {
         h.chat.wait_for_turn(id).await;
 
         let first = system_prompts(&h, id).await.remove(0);
-        assert!(first.contains(context::STARTED_MANAGER_PROMPT), "{first}");
+        assert!(
+            first.contains(&context::started_manager_lines(true)),
+            "{first}"
+        );
         assert!(!first.contains(context::FOREMAN_PROMPT), "{first}");
         assert!(first.contains("<note name=\"environment\"") && !first.contains("name=\"memory\""));
         let frozen =

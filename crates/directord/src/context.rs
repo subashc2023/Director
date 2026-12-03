@@ -80,15 +80,29 @@ Tell the user what you hired and why, and what came back.";
 
 /// What a manager the user started (a chat with folders, `sessions::top_role`) is told after the
 /// manager type's text, in place of a hire's lines (`hired_lines`): nobody hired it, and it
-/// answers the user here.
-pub const STARTED_MANAGER_PROMPT: &str = "\
-The user started this chat for you to own its folders, and talks with you here; no agent hired \
-you. Agents you hire may ask you to decide on a tool call: answer with agents_decide, allowing \
-only what their brief needs and you would do yourself, and passing to the user what is \
-irreversible, outward-facing, spends money, touches secrets or is outside what the user asked \
-for. Your budget is an allowance that each message from the user renews. End each turn by \
-telling the user what was done, how it was checked, what you filed in the team's wiki, and what \
-is left.";
+/// answers the user here. `wiki`: the chat is offered `wiki_write` (`report`).
+pub fn started_manager_lines(wiki: bool) -> String {
+    format!(
+        "The user started this chat for you to own its folders, and talks with you here; no agent \
+         hired you. Agents you hire may ask you to decide on a tool call: answer with \
+         agents_decide, allowing only what their brief needs and you would do yourself, and \
+         passing to the user what is irreversible, outward-facing, spends money, touches secrets \
+         or is outside what the user asked for. Your budget is an allowance that each message \
+         from the user renews. End each turn by telling the user {}.",
+        report(wiki)
+    )
+}
+
+/// What a report says. What was filed in the team's wiki is asked only of a chat offered
+/// `wiki_write`, so an agent without the wiki isn't asked for what it can't do. Whether it's
+/// offered is the same for every agent of one type, so the fixed part still is.
+fn report(wiki: bool) -> &'static str {
+    if wiki {
+        "what was done, how it was checked, what you filed in the team's wiki, and what is left"
+    } else {
+        "what was done, how it was checked, and what is left"
+    }
+}
 
 /// Told to every chat offered `wiki_write`, after its role: where to complain, so what gets in an
 /// agent's way reaches whoever fixes Director (director/papercuts).
@@ -98,24 +112,24 @@ papercuts/<short-name> in the team's wiki saying what you were doing, what went 
 would have helped. If one on the same thing exists, add to it.";
 
 /// Director's own lines for an agent of `role`, after its type's text (`as_kind`: " as a
-/// committer", or nothing for the plain role): its job, and the report. A type's text can't change
-/// them. They don't name the hirer, so every agent of one type has the same fixed part; the chat's
-/// part does ("Hired by").
-fn hired_lines(role: Role, as_kind: &str) -> String {
+/// committer", or nothing for the plain role): its job, and the report (`wiki`: it's offered
+/// `wiki_write`). A type's text can't change them. They don't name the hirer, so every agent of one
+/// type has the same fixed part; the chat's part does ("Hired by").
+fn hired_lines(role: Role, as_kind: &str, wiki: bool) -> String {
+    let report = report(wiki);
     match role {
         Role::Manager => format!(
             "You were hired{as_kind} to own this chat's folders across briefs. Agents you hire may \
              ask you to decide on a tool call: answer with agents_decide, allowing only what their \
              brief needs and you would do yourself, and passing up to the agent that hired you \
              what is irreversible, outward-facing, spends money, touches secrets or is outside \
-             your brief. End each turn with a short report for the agent that hired you: what was \
-             done, how it was checked, what you filed in the team's wiki, and what is left."
+             your brief. End each turn with a short report for the agent that hired you: \
+             {report}."
         ),
         Role::Worker | Role::Foreman => format!(
             "You were hired{as_kind} for one job: the brief. You can't ask the user \
              anything; if you're blocked or need a decision, stop and say so in your report. \
-             End with a short report: what you did, how you checked it, what you filed in the \
-             team's wiki, and what is left."
+             End with a short report: {report}."
         ),
     }
 }
@@ -404,33 +418,34 @@ pub fn system_parts(context: &ChatContext) -> SystemParts {
 /// hire's), and for a chat offered `wiki_write`, the papercuts.
 fn fixed_blocks(context: &ChatContext) -> Vec<String> {
     let snapshot = &context.snapshot;
+    let wiki = context
+        .tool_specs
+        .iter()
+        .any(|tool| tool.name == "wiki_write");
     let mut blocks = vec![BASE_PROMPT.to_owned()];
     let role = match snapshot.role {
         Some(Role::Foreman) => Some(FOREMAN_PROMPT.to_owned()),
         Some(Role::Manager) if snapshot.hired_by.is_none() => Some(format!(
-            "{}\n\n{STARTED_MANAGER_PROMPT}",
-            agent_types::untyped_prompt(Role::Manager)
+            "{}\n\n{}",
+            agent_types::untyped_prompt(Role::Manager),
+            started_manager_lines(wiki)
         )),
         Some(role) => {
-            let (body, lines) = hire_text(role, snapshot.hired_as.as_ref());
+            let (body, lines) = hire_text(role, snapshot.hired_as.as_ref(), wiki);
             Some(format!("{body}\n\n{lines}"))
         }
         None => None,
     };
     blocks.extend(role);
-    if context
-        .tool_specs
-        .iter()
-        .any(|tool| tool.name == "wiki_write")
-    {
+    if wiki {
         blocks.push(PAPERCUTS_PROMPT.to_owned());
     }
     blocks
 }
 
 /// What a hired agent of `role` is told of its role: its type's text (one hired before types: the
-/// plain role's), then Director's own lines (`hired_lines`).
-pub fn hire_text(role: Role, hired_as: Option<&HiredAs>) -> (String, String) {
+/// plain role's), then Director's own lines (`hired_lines`; `wiki`: it's offered `wiki_write`).
+pub fn hire_text(role: Role, hired_as: Option<&HiredAs>, wiki: bool) -> (String, String) {
     let (body, as_kind) = match hired_as {
         Some(kind) if kind.name != plain_name(role) => {
             (kind.prompt.clone(), format!(" as a {}", kind.name))
@@ -438,7 +453,7 @@ pub fn hire_text(role: Role, hired_as: Option<&HiredAs>) -> (String, String) {
         Some(kind) => (kind.prompt.clone(), String::new()),
         None => (agent_types::untyped_prompt(role), String::new()),
     };
-    (body, hired_lines(role, &as_kind))
+    (body, hired_lines(role, &as_kind, wiki))
 }
 
 /// The account's part: the user's standing instructions (the agents note), their machines, then
@@ -1232,6 +1247,29 @@ mod tests {
         let role = prompt.find(FOREMAN_PROMPT).expect("the role");
         let papercuts = prompt.find(PAPERCUTS_PROMPT).expect("the papercuts line");
         assert!(role < papercuts, "{prompt}");
+    }
+
+    /// A report asks what was filed in the team's wiki only of a chat offered `wiki_write`: a hire
+    /// or a manager the user started.
+    #[test]
+    fn only_a_chat_with_the_wiki_reports_what_it_filed_there() {
+        let filed = "what you filed in the team's wiki";
+        for role in [Role::Worker, Role::Manager] {
+            let mut chat = context(&["C:\\w"], true);
+            chat.snapshot.role = Some(role);
+            let prompt = system_text(&chat);
+            assert!(
+                prompt.contains("what is left") && !prompt.contains(filed),
+                "{prompt}"
+            );
+            chat.tool_specs.push(ToolSpec {
+                name: "wiki_write".into(),
+                description: String::new(),
+                parameters: serde_json::json!({}),
+            });
+            let prompt = system_text(&chat);
+            assert!(prompt.contains(filed), "{prompt}");
+        }
     }
 
     /// A chat that keeps the notes is told them after its role, the agents note first, then the

@@ -192,7 +192,7 @@ impl Chat {
                     .map(|(note, page)| (*note, page.text.clone()))
                     .collect();
                 let owned = machines::prompt_facts(conn, user)?;
-                let (papercuts, wiki, hires) = (
+                let (writes_wiki, wiki, hires) = (
                     has("wiki_write"),
                     has("wiki_read"),
                     agents::hires(Some(role)),
@@ -214,7 +214,7 @@ impl Chat {
                     .filter(|kind| kind.source == agent_types::BUILT_IN)
                     .and_then(|kind| agent_types::built_in_file(&kind.name))
                     .map(str::to_owned);
-                let fixed = fixed_pieces(role, kind.as_ref(), papercuts);
+                let fixed = fixed_pieces(role, kind.as_ref(), writes_wiki);
                 let yours = yours_pieces(told, &written, &context);
                 Ok(Ok(PromptView {
                     kind: query.kind,
@@ -235,8 +235,8 @@ impl Chat {
 }
 
 /// Director's part, piece by piece: the base rules, the role (a type's text, then Director's own
-/// lines for a hire), and the papercuts line for a chat offered `wiki_write`.
-fn fixed_pieces(role: Role, kind: Option<&AgentType>, papercuts: bool) -> Vec<PromptPiece> {
+/// lines for a hire), and the papercuts line for a chat offered `wiki_write` (`writes_wiki`).
+fn fixed_pieces(role: Role, kind: Option<&AgentType>, writes_wiki: bool) -> Vec<PromptPiece> {
     let mut pieces = vec![piece(
         "Base rules",
         PieceSource::BuiltIn,
@@ -251,7 +251,7 @@ fn fixed_pieces(role: Role, kind: Option<&AgentType>, papercuts: bool) -> Vec<Pr
             None,
         )),
         Some(kind) => {
-            let (body, lines) = context::hire_text(role, Some(&kind.hired_as()));
+            let (body, lines) = context::hire_text(role, Some(&kind.hired_as()), writes_wiki);
             let (source, page) = match kind.source.strip_prefix("wiki:") {
                 Some(page) => (PieceSource::TypePage, page.to_owned()),
                 None => (
@@ -263,7 +263,7 @@ fn fixed_pieces(role: Role, kind: Option<&AgentType>, papercuts: bool) -> Vec<Pr
             pieces.push(piece("Hire", PieceSource::BuiltIn, &lines, None));
         }
     }
-    if papercuts {
+    if writes_wiki {
         pieces.push(piece(
             "Papercuts",
             PieceSource::BuiltIn,
