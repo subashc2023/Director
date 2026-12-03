@@ -73,7 +73,19 @@ pub(super) async fn harness_with(
     limits: TurnLimits,
     max_turns: usize,
 ) -> Harness {
-    harness_at(script, limits, max_turns, false).await
+    harness_at(script, limits, max_turns, false, false).await
+}
+
+/// `harness`, with the sentinel's reviews off (`Chat::with_review_off`).
+pub(super) async fn harness_review_off(script: Vec<Reply>) -> Harness {
+    harness_at(
+        script,
+        retrying_after(Duration::ZERO),
+        TurnSlots::DEFAULT.server,
+        false,
+        true,
+    )
+    .await
 }
 
 /// `harness`, with its database in a file, as a server's is: `Db::read` then runs on read
@@ -84,6 +96,7 @@ pub(super) async fn harness_on_file(script: Vec<Reply>) -> Harness {
         retrying_after(Duration::ZERO),
         TurnSlots::DEFAULT.server,
         true,
+        false,
     )
     .await
 }
@@ -93,6 +106,7 @@ async fn harness_at(
     limits: TurnLimits,
     max_turns: usize,
     on_file: bool,
+    review_off: bool,
 ) -> Harness {
     let fake = FakeEndpoint::start(script).await;
     let keys = Keys::detached(&[
@@ -109,21 +123,24 @@ async fn harness_at(
     };
     let data_dir = dunce::canonicalize(files.path().join("data")).unwrap();
     let machines = Arc::new(Machines::new(db.clone(), Some(data_dir.into())));
-    let chat = Arc::new(
-        Chat::new(
-            db.clone(),
-            inference_at(&fake, keys, Arc::clone(&machines)),
-            machines,
-            Arc::new(crate::files::FileStore::scratch()),
-            TurnSlots {
-                server: max_turns,
-                ..TurnSlots::DEFAULT
-            },
-            crate::storage::Limits::DEFAULT,
-        )
-        .with_limits(limits)
-        .with_web(Web::allowing_loopback(web::FETCH_TIMEOUT)),
-    );
+    let chat = Chat::new(
+        db.clone(),
+        inference_at(&fake, keys, Arc::clone(&machines)),
+        machines,
+        Arc::new(crate::files::FileStore::scratch()),
+        TurnSlots {
+            server: max_turns,
+            ..TurnSlots::DEFAULT
+        },
+        crate::storage::Limits::DEFAULT,
+    )
+    .with_limits(limits)
+    .with_web(Web::allowing_loopback(web::FETCH_TIMEOUT));
+    let chat = Arc::new(if review_off {
+        chat.with_review_off()
+    } else {
+        chat
+    });
     let user = db
         .call(|conn| {
             let user = insert_user(conn, "ann@example.com");

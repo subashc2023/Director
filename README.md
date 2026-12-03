@@ -177,6 +177,7 @@ Daemon settings are environment variables:
 | `DIRECTOR_AGENT_TURNS`      | `3`                          | Of a team's, turns agents started; fewer than `DIRECTOR_TEAM_TURNS`, so yours never wait behind agents. |
 | `DIRECTOR_CHAT_STORAGE_MB`  | `2000`                       | What each account's chats may hold, hires' included, in decimal MB (at least 10). The server owner's aren't limited. |
 | `DIRECTOR_WIKI_STORAGE_MB`  | `128`                        | What each org's wiki may hold, its teams' pages and their history, in MB (at least 1).  |
+| `DIRECTOR_REVIEW`           | `on`                         | `off` runs allowed calls unreviewed, for an eval in a sandbox (`plans/swarm-eval.md`). Debug builds only; a release ignores it. |
 | `RUST_LOG`                  | `info`                       | Log filter, e.g. `info,directord::http=warn` to leave out the line each request logs.   |
 | `OPENROUTER_API_KEY`        | unset                        | OpenRouter inference key: model calls, and the key spend in Settings → Providers. Or Settings. |
 | `OPENROUTER_MANAGEMENT_KEY` | unset                        | OpenRouter management key, read-only: the credit balance. Or Settings.                  |

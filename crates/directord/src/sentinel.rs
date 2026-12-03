@@ -1040,6 +1040,8 @@ impl NewReview {
 pub struct Sentinel {
     http: Client,
     inference: Arc<Inference>,
+    /// Reviews are off (`turn_off`): an allowed call runs unreviewed.
+    off: bool,
 }
 
 impl Sentinel {
@@ -1047,7 +1049,23 @@ impl Sentinel {
         Self {
             http: chat_completions::http_client(),
             inference,
+            off: false,
         }
+    }
+
+    /// Turns reviews off, for an eval in a sandbox (`DIRECTOR_REVIEW=off`, which only a debug
+    /// build reads): a call of Director's own tools that its policy allows then runs unreviewed,
+    /// unless a hardline rule denies it. Nothing else changes: a call its policy asks about is
+    /// asked, or reviewed under Autopilot; a protected name asks the user; and a Claude Code or
+    /// Codex worker's commands are reviewed.
+    pub fn turn_off(&mut self) {
+        self.off = true;
+    }
+
+    /// What a call its policy allows is reviewed under, given what the rules make of it: `None`
+    /// when reviews are off and no hardline rule denies it, so it runs unreviewed.
+    pub fn for_allowed(&self, ruled: Rule) -> Option<Rule> {
+        (!self.off || matches!(ruled, Rule::Hardline(_))).then_some(ruled)
     }
 
     /// Reviews `call` in session `session` with `settings`, given what the rules make of it

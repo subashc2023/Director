@@ -271,6 +271,12 @@ impl Chat {
         self.streams.load(Ordering::Relaxed)
     }
 
+    /// The same, with the sentinel's reviews off (`Sentinel::turn_off`).
+    pub fn with_review_off(mut self) -> Self {
+        self.env.sentinel.turn_off();
+        self
+    }
+
     /// The same, with other turn limits, so a test can reach one quickly.
     #[cfg(test)]
     fn with_limits(mut self, limits: TurnLimits) -> Self {

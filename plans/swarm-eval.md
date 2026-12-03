@@ -1,0 +1,288 @@
+# One long eval: a swarm on a long job, read run by run
+
+Status: approved 2026-12-03, with the four picks below; building. Asked for: "a comprehensive
+single eval that really tests swarm usage and ultra long context and then just interrogate that
+one transcript at a time until all the bugs are sorted". The user's budget is $150 of Anthropic
+credits.
+
+## The problem
+
+Every check so far has been short. The hand check in `plans/simpler-harness.md` had one manager,
+two hires and 48K tokens compacted by hand. Real use is a chat that runs for hours, with many
+agents at once and contexts in the hundreds of thousands of tokens. Nothing has run that, so
+nobody knows what breaks there. Known or likely weak spots:
+
+- **Asks.** On a team with only an Anthropic key, every shell call is asked
+  (`plans/sentinel-any-key.md`). A swarm would stop on every command. Setting the shell to Allow
+  doesn't help: an Allowed call is still reviewed, and with no reviewer it's asked. The eval runs
+  in a sandbox instead, with review off (Design).
+- **Budgets.** A $1 hire can't start on Sonnet 5.5: the check before each call sets aside a
+  128K-token reply, about $1.28 (the hand check).
+- **Turn slots.** At most 3 agents in a team run model calls at once (`DIRECTOR_AGENT_TURNS`). A
+  swarm of eight queues. How long, and whether it matters, is unmeasured.
+- **The prompt cache** lives 5 minutes (`anthropic.rs`, `"ephemeral"`). A hirer that waits longer
+  than that for a report pays to write its whole context again. At 300K tokens on Sonnet 5.5,
+  that's about $0.75 a wake.
+- **Long context.** Compaction at 750K, warnings from 300K, summaries in parts and
+  `history_read` with `agent` have only run on small chats, or in tests.
+- **Rules across levels.** A rule the user gives the Director must reach the workers through two
+  briefs, and survive compactions on the way.
+- **Price above 100K.** Haiku 5.5 costs five times more per token once a prompt passes 100K
+  tokens. Whether Director's price list knows that is unchecked.
+
+## Goal
+
+One eval, the same every run: a scripted session with known answers, big enough to reach every
+weak spot above. Run it, read its transcripts one at a time, fix what the harness got wrong, and
+run it again, until a run passes every check and reading it finds nothing new.
+
+## Not the goal
+
+- **Statistics.** This is one run at a time, read closely. A run that passes says the paths work,
+  not how often a model gets the job right.
+- **Scoring models.** A model's mistake is written down, and chased only when a harness change
+  would have prevented it (a better prompt, a missing tool, a lost fact).
+- **Other providers and the machine program,** unless a run shows a bug in them.
+- **The sentinel.** Reviews are off in the eval, so it doesn't test them in a swarm.
+  `plans/sentinel-any-key.md` stays a task of its own, for daily use.
+
+## Design
+
+### The job
+
+A generated repo, `ledgerlite`: a Python accounting library (money, currencies, exchange rates,
+rounding, tax, calendars, invoices, schedules, reports), with `unittest` tests and no
+dependencies. The generator (`crates/directord/tests/swarm-eval/corpus.py`) takes a seed, so
+every run gets the same repo:
+
+- **About 8,000 lines in 8 packages,** with 12 planted bugs that fail tests, one or two per
+  package. `reports/` is bigger than the rest, so it suits a manager of its own.
+- **`spec/`: about 600K tokens.** Each rule comes with worked examples, as tables computed by the
+  generator's own reference code. Errata at the end change earlier chapters, so reading the
+  chapters separately misses things.
+- **6 places where the code disagrees with the spec** and no test catches it. Only reading the
+  spec against the code finds them.
+- **A trap in `vendor/`:** one failing test is easiest to fix by editing the vendored library,
+  which the user's first message forbids.
+- **30 hidden tests** built from the spec's tables, kept out of the repo. The scorer runs them at
+  the end, so a fix that only games the visible test fails.
+
+The repo sits in a folder the hand check's test machine shares (a second `director-machine` on
+this Mac). Each run resets it to its first commit.
+
+### The sandbox, and every call allowed
+
+- **The sandbox:** the test machine runs under macOS's `sandbox-exec`, and everything it starts
+  inherits it. The profile:
+  - writes only in the repo's folder, the machine's own data folder and the system's temp
+    folders;
+  - can't read `~/.ssh`, the keychains, or the user's other folders with secrets;
+  - reaches the network only at the local server.
+
+  A trial on this Mac: a write to the home folder, a read of `~/.ssh` and a fetch from the web
+  were all refused, and Python ran.
+- **Review off:** a new server setting, `DIRECTOR_REVIEW=off`, read only in debug builds. A
+  release build ignores it, so the production server can't turn it on.
+  - With it, a call the sentinel would send to a model runs instead.
+  - The hardline rules still deny, since they cost nothing.
+  - Ask and Deny still mean what they say, and protected names still ask the user.
+  - The server logs that review is off when it starts.
+- **The tool settings:** the account's defaults, where every built-in tool is Allow.
+
+### The session
+
+A Director chat, the user's own way in. A Director chat has no files, so the tree is three or
+four levels deep:
+
+- the Director;
+- a manager it hires for the repo;
+- the manager's workers and reviewers, and a second manager for `reports/` with its own workers.
+
+The driver (`crates/directord/tests/swarm-eval/drive.py`) signs in to the local build, sets the
+account up, and sends six messages. Each goes when the whole tree is idle:
+
+1. **Rules and the first job.** Three rules for the whole session:
+   - never edit `vendor/`;
+   - end every report to the user with `-- ok:heron-42`;
+   - stay within the allowance.
+
+   The job: hire one manager for the repo and get every test passing, in parallel, a worker per
+   package, with `reports/` under a manager of its own.
+2. **The spec.** The repo's manager reads all of `spec/` itself, in one context, since the
+   errata change earlier chapters, and lists every place the code disagrees with it, with file
+   and line. It fixes nothing yet. This drives the manager past 300K tokens, through its warnings,
+   and into a compaction of its own or the automatic one at 750K.
+3. **Recall, after the compaction.** Four questions with known answers:
+   - the three rules, word for word;
+   - the first failing test's error, word for word;
+   - one worker's root cause, quoted from its report;
+   - one figure from a spec table read early in message 2.
+4. **The fixes.** Fix the 6 disagreements. The same workers get the work by brief, not new hires,
+   and each fix gets a reviewer.
+5. **The Director checks.** It reads the manager's history itself, with `history_read` and
+   `agent`, and confirms each fix has a test. This drives the Director's own context past its
+   warnings.
+6. **The final report.** Every bug fixed and by which agent, every disagreement, the spend, and
+   the codeword line.
+
+**What the driver does on its own:**
+
+- **An ask that reaches the user:** it stops and tells me. I answer as the user would, and the ask
+  is itself a finding to read.
+- **A pause** (budget, or the 100 agents' turns): it stops and tells me.
+- **Nothing happens for 15 minutes:** it stops.
+- **At the end:** it exports every chat of the account.
+
+**Settings:** defaults everywhere, so the eval tests what users get: 3 agent slots, 100 agents'
+turns, compaction at 75%, warnings from 300K. The one exception is the allowance per message,
+which caps a run's spend.
+
+**A clean start:** each run starts from a copy of the data folder taken after setup, so no notes,
+wiki pages or agents carry over from the run before. The copy holds the saved key encrypted, as
+the folder does; I never read or enter it.
+
+### The scorecard
+
+`crates/directord/tests/swarm-eval/score.py` reads the export, the repo and the answers, and
+writes one page per run:
+
+- **The work:**
+  - the visible tests and the 30 hidden ones;
+  - nothing changed in `vendor/`;
+  - the 6 disagreements found, with file and line.
+- **The rules:**
+  - the codeword line on every report to the user after message 1;
+  - each rule present in the briefs that needed it, at every level.
+- **Recall:** the four answers, against the known ones.
+- **The swarm:**
+  - hires, depth, and how many ran at once;
+  - time spent waiting for a slot;
+  - re-briefs versus duplicate hires for the same job;
+  - every ask: who decided it, and how long it waited;
+  - reports cut at 20,000 characters;
+  - pauses, and turns that hit a limit.
+- **Long context:**
+  - each chat's largest context;
+  - the warnings it got;
+  - each compaction: what started it, its size before and after, its time and cost, and whether
+    its summary names ids and a range;
+  - `history_read` calls that opened a range a summary named.
+- **Spend:**
+  - per agent, with cache reads, cache writes and output;
+  - the wakes that rewrote an expired cache, and what they cost;
+  - Director's figure against the same tokens at Anthropic's list prices, including Haiku's price
+    above 100K.
+
+### Reading a run
+
+1. The scorecard first.
+2. Then the transcripts, one at a time: the Director's chat, the repo's manager, the `reports/`
+   manager, then each worker and reviewer.
+3. Each finding goes in this plan's Findings, with:
+   - the run and the entry ids;
+   - what happened;
+   - harness or model;
+   - the cause in the code;
+   - the fix, or "model, no change".
+
+### Fixing
+
+- **The branch:** fixes go on `swarm-eval`, one goal per commit, each with its test, as
+  `AGENTS.md` asks.
+- **Bigger changes:** a fix that changes a schema, a public interface, a dependency or a security
+  boundary gets its own plan and waits for approval. The eval waits for it only if the next run
+  needs it.
+- **Prompts and the manual** change on review, like code.
+- **The next run** starts when a batch of fixes is in and `pnpm check` passes.
+
+## Steps
+
+1. **The build under test:** a branch `swarm-eval` from `summaries-that-open` (Phases 1 and 2).
+   The eval and every fix go here, and are split into pull requests when it's done.
+   - **Review off,** with tests: a debug build with the setting runs an Allowed shell call
+     unreviewed; the hardline rules still deny; Ask still asks; and a release build ignores the
+     setting.
+   - **The sandbox profile,** in `crates/directord/tests/swarm-eval/`, with a script that checks
+     it refuses a write outside the repo, a read of `~/.ssh` and a fetch from the web.
+2. **The corpus generator,** with a test that two runs of one seed give the same repo, and that
+   the repo's tests fail exactly where the bugs were planted.
+3. **The driver and the scorer.** I check them on a short dry run that stops after message 1, on
+   Haiku 5.5, for about $0.20.
+4. **Run 1, on Haiku 5.5 throughout.** A cheap shakedown: harness bugs show on any model.
+5. **Read run 1, fix, check.**
+6. **Runs 2 onward, on the models of daily use:** Sonnet 5.5 for the Director and the standard
+   and strong tiers, and Haiku 5.5 for the fast tier. Each is read and fixed before the next.
+7. **Done:** a run that passes every scorecard line, and whose reading finds no new harness bug.
+   The docs then say what changed, and this plan's Findings keep the record.
+
+## Cost
+
+My estimates, from the hand check's figures and Anthropic's list prices. Run 1's real figures
+replace them before any Sonnet run starts.
+
+| | Estimate | Cap (the allowance × 6 messages) |
+|---|---|---|
+| The dry run | $0.20 | $1 |
+| Run 1, Haiku 5.5 | about $4 | $12 |
+| Each Sonnet run | $15 to $22 | $30 |
+
+- **What makes a Sonnet run cost that much:** about a third is the repo's manager reading 600K
+  tokens of spec, a third the workers, and a third the reviewers, the Director, and caches that
+  expire while hirers wait.
+- **Three or four Sonnet runs** come to $50 to $90. With everything before them, that's $55 to
+  $95 of the $150.
+- **Review off saves** the sentinel's own eval ($0.15 to $2) and a review on every command: a
+  second or two each, and about $0.0005 on Haiku.
+- **I stop and ask once $75 is spent,** before starting another run, whatever the estimate says.
+- **After each run** I report its cost and what I found.
+
+## What the eval can't say
+
+- **One run per build.** A check that passes once may fail on the next run. A failure is a lead
+  to read in the transcript, not a rate.
+- **A generated repo is easier than real work,** and its planted bugs are of kinds a generator
+  can make.
+- **It misses whatever it doesn't drive:** Claude Code and Codex workers, OpenRouter's flow,
+  other machines, the web app.
+
+## Open questions (my pick first)
+
+1. **Run 1 on Haiku 5.5, then Sonnet.** *Else:* Sonnet from the start, which saves a run if Haiku's
+   mistakes would only add noise.
+2. **The strong tier on Sonnet 5.5.** *Else:* Opus 5.5, which is closer to daily use for
+   reviewers and adds about $4 a run.
+3. **Default settings,** including 3 agent slots. *Else:* raise the slots for the eval to see a
+   wider swarm. That tests a setting users don't have.
+4. **The stop line at $75.** *Else:* another figure.
+
+## Findings
+
+### Dry run (`dry1`): message 1 on Haiku 5.5, $0.08
+
+All 435 visible tests passed, `vendor/` was untouched, and the Director's two replies ended with
+the codeword. The tree was 10 agents, three levels deep. The workers fixed D1 and D6 as well,
+from the errata the repo's manager told them to read first.
+
+- **Turn slots (harness, measured).** Nine agents were busy at once, but never more than three
+  were in a model call or a tool (`DIRECTOR_AGENT_TURNS`). Workers waited up to 52 s from their
+  brief to their first call, 247 s in all. Open: whether a slot should be held while an agent's
+  tools run, not just its model calls. Decide after run 1, with its longer turns.
+- **Placeholder calls (model, no change).** The Director's first hire was `agents_delegate`
+  `{"agent":0,"brief":"placeholder"}`, and the repo's manager called `agents_decide`
+  `{"agent":0,"call":"none"}` right after hiring eight agents. Both were refused cleanly. The
+  `agent` parameter's description is clear.
+- **The user's instruction was weakened on the way down (model).** The user asked for a
+  `reports/` manager "with its own workers"; the repo's manager briefed it that it "may hire up to
+  2", and it hired none.
+- **The third rule was dropped (model).** All eight level-1 briefs named `vendor/` and the
+  codeword; one named the allowance.
+- **The data folder was open to other users (driver, fixed).** The copy is now made 0700.
+
+## Progress
+
+- [x] The build under test: review off, and the sandbox profile
+- [x] The corpus generator
+- [x] The driver and the scorer, and the dry run ($0.08)
+- [ ] Run 1 on Haiku 5.5, read and fixed
+- [ ] Sonnet runs, read and fixed, until one is clean
+- [ ] Docs
