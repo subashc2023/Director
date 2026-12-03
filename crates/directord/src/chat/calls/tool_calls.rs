@@ -52,9 +52,10 @@ pub(in crate::chat) async fn answer_pending(
     // The note goes on its call's result, whichever way it is stored. An approved call is the
     // first left: the calls before it were answered before it waited.
     let approved_id = approved.map(str::to_owned);
-    let (pending, settings) = db
+    let (pending, settings, cut) = db
         .call(move |conn| {
             let pending = chat_store::unanswered_calls(conn, session)?;
+            let cut = chat_store::cut_call(conn, session)?;
             let noted = pending
                 .first()
                 .is_some_and(|(index, call)| match &approved_id {
@@ -64,7 +65,7 @@ pub(in crate::chat) async fn answer_pending(
             if noted {
                 chat_store::set_step_note(conn, session, note.as_ref())?;
             }
-            Ok((pending, sessions::settings(conn, session)?))
+            Ok((pending, sessions::settings(conn, session)?, cut))
         })
         .await?;
     let answered = answer_each(
@@ -73,7 +74,7 @@ pub(in crate::chat) async fn answer_pending(
         stop,
         approved,
         denials,
-        (&pending, &settings),
+        (&pending, &settings, cut.as_deref()),
     )
     .await;
     // Unless a result took it: the first call waits for a decision, or a database error came.
@@ -92,7 +93,7 @@ async fn answer_each(
     stop: &watch::Receiver<Option<StopReason>>,
     approved: Option<&str>,
     denials: &mut u32,
-    (pending, settings): (&[(usize, ToolCall)], &sessions::Settings),
+    (pending, settings, cut): (&[(usize, ToolCall)], &sessions::Settings, Option<&str>),
 ) -> rusqlite::Result<bool> {
     let db = &chat.db;
     let mut locked = false;
@@ -106,6 +107,15 @@ async fn answer_each(
             skip(db, session, call, &why).await?;
         } else if *index >= MAX_TOOL_CALLS_PER_REPLY {
             let why = format!("not run: at most {MAX_TOOL_CALLS_PER_REPLY} tool calls per reply");
+            skip(db, session, call, &why).await?;
+        } else if cut == Some(call.id.as_str()) {
+            // In the swarm eval, workers writing a long script had it cut to `{}` and were told
+            // only that `path` was missing.
+            let why = format!(
+                "not run: your reply reached its {}-token limit while writing this call, so its \
+                 arguments were cut off. Send less in one call, such as a long file in parts.",
+                settings.options.output_limit()
+            );
             skip(db, session, call, &why).await?;
         } else {
             let is_approved = approved == Some(call.id.as_str());

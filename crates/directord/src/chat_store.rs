@@ -1120,6 +1120,31 @@ pub fn all_entries(
 /// result yet, oldest first, each with its position in that reply. Each turn answers its calls
 /// before the next starts, so no older entry can be missing results. (Another branch can end in
 /// unanswered calls; they are repaired if that branch is continued.)
+/// The id of the last call of `session`'s newest reply with calls, when that reply hit its token
+/// limit (a `CUT_AT_LIMIT` notice follows it): the call it was writing, whose arguments may be
+/// cut off.
+pub fn cut_call(conn: &Connection, session: i64) -> rusqlite::Result<Option<String>> {
+    let newest: Option<(i64, String, bool)> = conn
+        .query_row(
+            &format!(
+                "{PATH} SELECT id, tool_calls,
+                        EXISTS (SELECT 1 FROM chat_entries n
+                                WHERE n.id IN path AND n.kind = 'notice' AND n.id > a.id
+                                  AND n.text = ?2)
+                 FROM chat_entries a
+                 WHERE id IN path AND kind = 'assistant' AND tool_calls <> '[]'
+                 ORDER BY id DESC LIMIT 1"
+            ),
+            params![session, CUT_AT_LIMIT],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    Ok(match newest {
+        Some((_, calls, true)) => parse_tool_calls(&calls)?.pop().map(|call| call.id),
+        _ => None,
+    })
+}
+
 pub fn unanswered_calls(
     conn: &Connection,
     session: i64,

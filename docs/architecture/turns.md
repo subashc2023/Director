@@ -140,7 +140,8 @@ the turn at once.
   with fresh limits;
 - 64 tool calls per reply;
 - per call, the session's reply length (8,192 output tokens unless it sets one), and 120 s per
-  8,192 tokens of it, at most 30 minutes;
+  8,192 tokens of it, at most 30 minutes; a reply that reaches it was writing its last call, which
+  doesn't run: its result says the arguments were cut off (`chat_store::cut_call`);
 - the model's window, kept by compaction ([context](context.md#compaction)), never by cutting
   history silently;
 - the account's storage, checked before each call: at the limit the turn ends with a notice

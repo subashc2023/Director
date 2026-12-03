@@ -637,8 +637,8 @@ mod tests {
     use super::*;
     use crate::chat::test_support::{
         SEARCH, SESSION, assert_valid, brief_by_hand, calls_reply, harness, harness_limited, hire,
-        kinds, make_foreman, notice_text, paused_of, read_prices_from_the_fake, reply, team_of,
-        text_reply, unattended_of, until, vendor_model_prices,
+        kinds, make_foreman, notice_text, paused_of, read_prices_from_the_fake, reply, results,
+        team_of, text_reply, unattended_of, until, vendor_model_prices,
     };
     use crate::chat::{TURN_LIMITS, TurnLimits};
     use crate::chat_store::ChatEntry;
@@ -770,6 +770,43 @@ mod tests {
         assert_eq!(cost.map(UsdNanos::nanos), Some(12_500));
         assert!(notice_text(&entries[2]).contains("token limit"));
         assert!(notice_text(&entries[3]).contains("empty reply"));
+    }
+
+    /// A reply cut at its token limit was writing its last call, whose arguments are cut off: it
+    /// doesn't run, and its result says why. The calls before it are whole, and run.
+    #[tokio::test]
+    async fn a_call_cut_off_at_the_token_limit_is_not_run_and_says_why() {
+        let calls = json!([
+            { "id": "c1", "type": "function",
+              "function": { "name": "history_search", "arguments": r#"{"pattern":"x"}"# } },
+            { "id": "c2", "type": "function",
+              "function": { "name": "history_search", "arguments": "{}" } },
+        ]);
+        let h = harness(vec![
+            reply(
+                json!({ "role": "assistant", "content": null, "tool_calls": calls }),
+                "length",
+            ),
+            text_reply("Done."),
+        ])
+        .await;
+        let entries = h.say("go").await;
+        let got = results(&entries);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(
+            !got[0].2 && got[0].1.starts_with("Nothing in this conversation"),
+            "{got:?}"
+        );
+        assert_eq!(
+            got[1],
+            (
+                "c2".to_owned(),
+                "not run: your reply reached its 8192-token limit while writing this call, so \
+                 its arguments were cut off. Send less in one call, such as a long file in parts."
+                    .to_owned(),
+                true
+            )
+        );
     }
 
     /// Past the turns an account allows (100 by default) in a tree since your last word in it, an agent's message
