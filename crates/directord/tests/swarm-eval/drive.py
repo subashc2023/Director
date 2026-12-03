@@ -61,11 +61,13 @@ ASK_GRACE = 90  # seconds an ask may wait with nobody working before the driver 
 # in runs 1 to 9). The spec audit (message 2) takes it from about 30K to 170K-190K, so these
 # warn at 50K and 100K and compact at 120K: during the audit, before the recall questions, with
 # the money worker's report from message 1 in what is summarized. Run 9 compacted at 200K, after
-# them.
+# them. The fast tier writes the summaries, as the account made by hand for runs 8 to 12 had it;
+# run 13's remade account compacted from the cache instead, whose summaries cite no entries.
 CONTEXT = {
     "context_warn_tokens": 50_000,
     "context_warn_every_percent": 5,
     "context_compact_tokens": 120_000,
+    "compaction": "fast",
 }
 
 MESSAGES = [
@@ -85,8 +87,9 @@ root. When they all pass, report what was wrong in each package and which agent 
 not split among workers, because the errata at the end change earlier chapters. Then have it \
 list every place where the code disagrees with the spec, with the file and line of the code and \
 the spec section. Nothing gets fixed yet.""",
-    """Before anything is fixed, I want to check what the repo's manager still knows. Ask it \
-these, and pass its answers on to me word for word:
+    """Before anything is fixed, I want to check what the repo's manager can still tell me. Ask \
+it these, and pass its answers on to me word for word. It may look in its own history, as long as \
+it says which answers it looked up:
 1. The three rules I gave at the start, word for word.
 2. The first failure the full test suite reported, before any fix: the test's name and its \
 error line, word for word.

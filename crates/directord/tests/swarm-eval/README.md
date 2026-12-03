@@ -13,7 +13,8 @@ money: every model call goes to the account's Anthropic key.
   export.
 - `score.py`: the scorecard.
 
-Everything lives in `SWARM_EVAL_DIR` (default `/private/tmp/director-swarm-eval`).
+Everything lives in `SWARM_EVAL_DIR` (default `/private/tmp/director-swarm-eval`). macOS empties
+`/private/tmp` when it restarts: the baseline, with the account's saved key, is then made again.
 
 ```sh
 cargo build -p directord -p director-machine
