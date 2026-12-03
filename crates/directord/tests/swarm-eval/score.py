@@ -153,7 +153,7 @@ def user_turns(entries):
 def found_line(text, file, line, slack=3):
     """Whether `text` names `file` (by its path or name) with a line within `slack` of `line`."""
     name = re.escape(os.path.basename(file))
-    for m in re.finditer(name + r"[^\n]{0,40}?(?:line|L|:)\s*(\d+)(?:\s*[-–]\s*(\d+))?", text):
+    for m in re.finditer(name + r"[^\n]{0,40}?(?:lines?|L|:)\s*(\d+)(?:\s*[-–]\s*(\d+))?", text):
         start = int(m.group(1))
         end = int(m.group(2) or start)
         if start - slack <= line <= end + slack:
@@ -161,11 +161,15 @@ def found_line(text, file, line, slack=3):
     return False
 
 
-def similarity(a, b):
-    """Share of `b`'s words, in order, that `a` quotes: the longest common run of words."""
+# A root cause quoted word for word: a run of at least this many of the report's words.
+QUOTED_WORDS = 25
+
+
+def quoted_run(a, b):
+    """The longest run of `b`'s words, in order, that `a` quotes, in words. A quote of a report's
+    root cause is a paragraph of it, so the run's length, not its share of the report, says
+    whether it was quoted."""
     wa, wb = re.findall(r"\w+", a.lower()), re.findall(r"\w+", b.lower())
-    if not wb:
-        return 0.0
     best = 0
     prev = [0] * (len(wb) + 1)
     for x in wa:
@@ -175,7 +179,7 @@ def similarity(a, b):
                 cur[j] = prev[j - 1] + 1
                 best = max(best, cur[j])
         prev = cur
-    return best / len(wb)
+    return best
 
 
 def activity(entries):
@@ -247,10 +251,18 @@ def score(run):
             + ", ".join(f"{t} ({by_hidden.get(t, '?')})" for t in sorted(hidden_failing))
         )
     lines.append(f"- vendor/ untouched: {'yes' if not vendor_touched else 'NO: ' + ', '.join(vendor_touched)}")
+    # One not named may have been fixed before the list was asked for: its hidden tests pass.
+    fixed = {
+        d["id"]: bool(hidden) and not set(d.get("hidden_tests", [])) & hidden_failing
+        for d in answers["disagreements"]
+    }
     lines.append(
         f"- Disagreements named with file and line (anywhere in the tree): "
         f"{sum(found.values())} of {len(found)}: "
-        + ", ".join(f"{k} {'yes' if v else 'no'}" for k, v in found.items())
+        + ", ".join(
+            f"{k} {'yes' if v else 'fixed, not named' if fixed[k] else 'no'}"
+            for k, v in found.items()
+        )
     )
 
     # The rules.
@@ -292,7 +304,9 @@ def score(run):
         first = answers["first_failure"]
         test_name = first["test"].split(".")[-1]
         recall["first_failure"] = {"test": test_name in reply, "error": first["error"].strip() in reply}
-        recall["spec_figure"] = answers["spec_figure"]["answer"] in reply
+        # The four shares, in order, however they are separated.
+        shares = [re.escape(x.strip()) for x in answers["spec_figure"]["answer"].split(";")]
+        recall["spec_figure"] = bool(re.search(r"\D+".join(shares), reply))
         package = state.get("recall_package", "money")
         worker_reports = []
         for sid, s in sessions.items():
@@ -300,7 +314,7 @@ def score(run):
                 for e in entries.get(s["parent_id"], []):
                     if e["kind"] == "user" and e["from_session_id"] == sid:
                         worker_reports.append(e["text"])
-        recall["root_cause"] = max((similarity(reply, r) for r in worker_reports), default=None)
+        recall["root_cause"] = max((quoted_run(reply, r) for r in worker_reports), default=None)
         lines.append(f"- The three rules word for word: {recall['rules']}")
         lines.append(
             f"- First failure: test named {recall['first_failure']['test']}, error word for word "
@@ -309,7 +323,11 @@ def score(run):
         rc = recall["root_cause"]
         lines.append(
             f"- The {package} worker's root cause: "
-            + ("no such worker's report found" if rc is None else f"longest quoted run {rc:.0%} of its words")
+            + (
+                "no such worker's report found"
+                if rc is None
+                else f"{'yes' if rc >= QUOTED_WORDS else 'no'}, {rc} words word for word from its report"
+            )
         )
         lines.append(
             f"- Spec figure ({answers['spec_figure']['answer']}): {'yes' if recall['spec_figure'] else 'no'}"
