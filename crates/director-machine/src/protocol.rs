@@ -508,6 +508,14 @@ impl Shared {
         }
     }
 
+    /// With the chats' scratch folders in `root`, not the temp folder's: a test's.
+    pub fn scratch_in(self, root: PathBuf) -> Self {
+        Self {
+            scratch: Scratch::in_root(root),
+            ..self
+        }
+    }
+
     /// What is served now, or why nothing is.
     pub fn serving(&self) -> Result<Arc<Serving>, String> {
         self.serving

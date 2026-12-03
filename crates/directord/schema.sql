@@ -1,6 +1,6 @@
 -- The schema a new database has. `cargo test` writes this file
 -- (db.rs, `schema_sql_is_what_a_new_database_has`); don't edit it.
--- user_version 77
+-- user_version 78
 
 CREATE TABLE projects (
         id         INTEGER PRIMARY KEY,
@@ -861,3 +861,8 @@ CREATE TRIGGER chat_sessions_unshare AFTER UPDATE OF team_id ON chat_sessions
      BEGIN
          UPDATE chat_sessions SET shared_at = NULL WHERE id = NEW.id;
      END;
+
+CREATE TABLE this_server (
+         id        INTEGER PRIMARY KEY CHECK (id = 1),
+         random_id TEXT NOT NULL CHECK (length(random_id) = 12)
+     ) STRICT;

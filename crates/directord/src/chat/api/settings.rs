@@ -270,12 +270,13 @@ impl Chat {
             &mcp,
             searches(self.inference.keys(), Some(team)),
         );
-        // Folders on this computer passed its check above, so the account may use it.
+        // Folders on this computer passed its check above, so the account may use it. The chat
+        // has no id yet, so no scratch folder: its next checkpoint names it.
         let (context, unread) = self
             .read_context(
                 ((role, None, None), Some(team.id), Some(user)),
                 machine.as_ref(),
-                &folders,
+                (&folders, None),
                 offered,
                 true,
             )
@@ -1691,7 +1692,8 @@ mod tests {
             dunce::canonicalize(remote.join("data")).unwrap(),
             director_machine::folders::Roots::Under(vec![dunce::canonicalize(&remote).unwrap()]),
             limits,
-        );
+        )
+        .scratch_in(remote.join(director_machine::scratch::ROOT));
         let machines = Arc::clone(&h.chat.env.machines);
         let serving = tokio::spawn({
             let machines = Arc::clone(&machines);
@@ -1832,7 +1834,8 @@ mod tests {
         let shared = director_machine::protocol::Shared::new(
             dunce::canonicalize(remote.join("data")).unwrap(),
             director_machine::folders::Roots::Under(vec![dunce::canonicalize(&remote).unwrap()]),
-        );
+        )
+        .scratch_in(remote.join(director_machine::scratch::ROOT));
         let laptop_task = tokio::spawn({
             let machines = Arc::clone(&machines);
             async move { machines.serve_in_process(laptop, shared, None, None).await }

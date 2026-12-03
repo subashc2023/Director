@@ -347,7 +347,7 @@ async fn written_files(
             arguments: serde_json::json!({ "path": path }).to_string(),
             ask: false,
             approved: false,
-            scratch: None,
+            scratch: settings.scratch.as_deref().map(Into::into),
         };
         let Ok(Answer::Ran(outcome)) = env
             .machines
@@ -828,7 +828,7 @@ async fn machine_tool(
                 timeout_secs: python.timeout.as_secs(),
                 ask,
                 approved,
-                scratch: None,
+                scratch: settings.scratch.as_deref().map(Into::into),
             },
             (None, None, Some(sent)) => Op::Terminal {
                 call_id: call.id.clone(),
@@ -848,7 +848,7 @@ async fn machine_tool(
                 arguments: call.arguments.clone(),
                 ask,
                 approved,
-                scratch: None,
+                scratch: settings.scratch.as_deref().map(Into::into),
             },
         };
         let started = Instant::now();

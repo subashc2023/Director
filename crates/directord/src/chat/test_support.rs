@@ -122,7 +122,9 @@ async fn harness_at(
         false => Db::open_in_memory().unwrap(),
     };
     let data_dir = dunce::canonicalize(files.path().join("data")).unwrap();
-    let machines = Arc::new(Machines::new(db.clone(), Some(data_dir.into())));
+    let scratch = files.path().join(director_machine::scratch::ROOT);
+    let machines =
+        Arc::new(Machines::new(db.clone(), Some(data_dir.into())).with_scratch_in(scratch));
     let chat = Chat::new(
         db.clone(),
         inference_at(&fake, keys, Arc::clone(&machines)),
@@ -908,7 +910,8 @@ pub(super) async fn on_machine(
     let shared = director_machine::protocol::Shared::new(
         dunce::canonicalize(remote.join("data")).unwrap(),
         director_machine::folders::Roots::Under(vec![dunce::canonicalize(&remote).unwrap()]),
-    );
+    )
+    .scratch_in(remote.join(director_machine::scratch::ROOT));
     let machines = Arc::clone(&h.chat.env.machines);
     tokio::spawn({
         let machines = Arc::clone(&machines);

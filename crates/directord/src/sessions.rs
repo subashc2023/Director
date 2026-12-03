@@ -578,6 +578,10 @@ pub struct Settings {
     /// The user's rules for every agent in its tree, as the root holds them (`set_rules`), which
     /// its system prompt tells word for word; `None` when the user set none.
     pub rules: Option<String>,
+    /// Its scratch folder's name on its machine (`director_machine::scratch`): this server's
+    /// random id (`this_server`) and the session's, which its file tools, commands and Python
+    /// are sent (`Op::Run`'s `scratch`).
+    pub scratch: Option<String>,
 }
 
 /// The context limits of a session owned by `user`.
@@ -1507,7 +1511,8 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                     m.os AS machine_os, s.model_machine_id, s.user_id, s.team_id, s.role,
                     s.budget_nanos, s.parent_id, s.agent_type,
                     (SELECT autopilot FROM chat_sessions WHERE id = {ROOT}) AS autopilot,
-                    (SELECT rules FROM chat_sessions WHERE id = {ROOT}) AS rules
+                    (SELECT rules FROM chat_sessions WHERE id = {ROOT}) AS rules,
+                    (SELECT random_id FROM this_server) || '-' || s.id AS scratch
              FROM chat_sessions s LEFT JOIN machines m ON m.id = s.machine_id
              WHERE s.id = ?1"
         ),
@@ -1551,6 +1556,7 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                 compactor: Compactor::default(),
                 autopilot: row.get("autopilot")?,
                 rules: row.get("rules")?,
+                scratch: row.get("scratch")?,
             };
             Ok((
                 settings,

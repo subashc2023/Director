@@ -157,6 +157,14 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE chat_entries ADD COLUMN budget_note_nanos INTEGER
          CHECK (budget_note_nanos IS NULL
                 OR (kind = 'tool_result' AND budget_note_nanos > 0));",
+    // 78: a random id this server makes once, which with a chat's id names the chat's scratch
+    // folder on its machine (`sessions::Settings::scratch`), so two servers' chats on one machine
+    // (a test's, an eval's) never share one (`plans/eval-leftovers.md`, 6).
+    "CREATE TABLE this_server (
+         id        INTEGER PRIMARY KEY CHECK (id = 1),
+         random_id TEXT NOT NULL CHECK (length(random_id) = 12)
+     ) STRICT;
+     INSERT INTO this_server (id, random_id) VALUES (1, lower(hex(randomblob(6))));",
 ];
 
 /// A migration's step that SQL can't do, run right after that migration's SQL, in its

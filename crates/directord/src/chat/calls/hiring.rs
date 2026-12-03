@@ -3023,7 +3023,8 @@ mod tests {
         let shared = director_machine::protocol::Shared::new(
             dunce::canonicalize(remote.join("data")).unwrap(),
             director_machine::folders::Roots::Under(vec![dunce::canonicalize(&remote).unwrap()]),
-        );
+        )
+        .scratch_in(remote.join(director_machine::scratch::ROOT));
         let machines = Arc::clone(&h.chat.env.machines);
         let serving = tokio::spawn({
             let machines = Arc::clone(&machines);
@@ -3709,7 +3710,8 @@ mod tests {
         let shared = director_machine::protocol::Shared::new(
             dunce::canonicalize(remote.join("data")).unwrap(),
             director_machine::folders::Roots::Under(vec![dunce::canonicalize(&remote).unwrap()]),
-        );
+        )
+        .scratch_in(remote.join(director_machine::scratch::ROOT));
         let machines = Arc::clone(&h.chat.env.machines);
         tokio::spawn({
             let machines = Arc::clone(&machines);
@@ -4068,7 +4070,8 @@ mod tests {
         let shared = director_machine::protocol::Shared::new(
             dunce::canonicalize(remote.join("data")).unwrap(),
             director_machine::folders::Roots::Under(vec![root.clone()]),
-        );
+        )
+        .scratch_in(remote.join(director_machine::scratch::ROOT));
         let serving = tokio::spawn({
             let machines = Arc::clone(&machines);
             async move { machines.serve_in_process(laptop, shared, None, None).await }

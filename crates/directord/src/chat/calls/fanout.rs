@@ -355,7 +355,7 @@ impl Chat {
             arguments,
             ask: false,
             approved: false,
-            scratch: None,
+            scratch: settings.scratch.as_deref().map(Into::into),
         };
         let machine = settings.machine.as_ref().map(|machine| machine.id);
         let why = match self

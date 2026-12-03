@@ -92,12 +92,13 @@ impl Chat {
     }
 
     /// `folders`' instruction files, skills and agent types, as the computer holding them reads
-    /// them (`Op::LoadContext`), or why they can't be read. `this_computer`: whether the
-    /// session's account may use this computer's disk (`Settings::this_computer`).
+    /// them (`Op::LoadContext`), and the path of scratch folder `scratch` (`Settings::scratch`)
+    /// as it makes it, or why they can't be read. `this_computer`: whether the session's account
+    /// may use this computer's disk (`Settings::this_computer`).
     pub(super) async fn load_folders(
         &self,
         machine: Option<&OnMachine>,
-        folders: &[String],
+        (folders, scratch): (&[String], Option<&str>),
         this_computer: bool,
     ) -> Result<LoadedContext, String> {
         let name = machine.map_or("this computer", |machine| &machine.name);
@@ -106,7 +107,7 @@ impl Chat {
         }
         let op = Op::LoadContext {
             folders: folders.to_vec(),
-            scratch: None,
+            scratch: scratch.map(str::to_owned),
         };
         let answer = self
             .env
