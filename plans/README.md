@@ -69,6 +69,7 @@ deploy is a tag and a GitHub release (docs/hosting.md), not a commit to the plan
 | [restart-gap](restart-gap.md) | done | architecture/turns.md (stopping the daemon); docs/hosting.md (upgrades) |
 | [robust-tools](robust-tools.md) | done, except the real Tavily search, which waits for the owner's OK | architecture/tools.md; architecture/sentinel.md; architecture/machines.md (kernels and terminals); docs/machines.md |
 | [scheduled-agents](scheduled-agents.md) | done; deployed as director-0.1.0-7ef1364a16 (schema 67) | the map (principle 8); architecture/agents.md (scheduled runs); architecture/notifications.md; README; the manual's limits.md |
+| [sentinel-any-key](sentinel-any-key.md) | active: proposed, waiting for approval | architecture/sentinel.md; machines (Reviewing), once built |
 | [security-gaps](security-gaps.md) | done; deployed as director-0.1.0-73f1844db5 | architecture/sentinel.md (what it doesn't see); architecture/security.md; architecture/machines.md (the lock); hosting (cookies, HSTS, nginx); machines (Reviewing, Protected names, The lock) |
 | [self-fix-loop](self-fix-loop.md) | done through step 5; step 7, the paid run, waits for the owner's OK | architecture/wiki.md (the manual: self-fix) |
 | [settings-overhaul](settings-overhaul.md) | done | architecture/web-app.md (Settings) |
