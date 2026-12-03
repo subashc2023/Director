@@ -54,6 +54,13 @@ An agent's budget covers its tree: its own calls and reviews, and every agent's 
   call is cut to (4,096 tokens, or its own limit if less) at its reply price. The system prompt
   isn't counted, so the floor is under any real call's cost. A free or unpriced model, and a
   harness, have none (run 10's $0.01 "placeholder").
+- **The budget note.** Once a hire's tree has spent 80% of its own budget (`budget::note`), the
+  first tool result of its next step ends with what it spent of what, and asks it to finish the
+  step it's on and report what's done, what's left and about what it needs, rather than stop
+  mid-step when a call no longer fits (`plans/swarm-eval.md`, runs 11 to 14). Once per budget: the
+  result keeps the budget (`budget_note_nanos`), and a raise is a new one. A chat the user started
+  isn't told, since their next message renews its allowance. The tool's description and the
+  manual say a budget is a cap, not a charge, so give room.
 - **An allowance.** A chat the user started counts only what its tree spent since the user's
   newest message anywhere in it (entries after that message, reviews from its time). So each
   message renews it, and a report doesn't. A new chat gets the account's allowance

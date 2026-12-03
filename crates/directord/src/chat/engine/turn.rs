@@ -544,7 +544,7 @@ pub(super) async fn drive_turn(
         // calls send `context_compact` (`specs`, as its branch froze them) and may run it (its
         // `context` toolset isn't off now).
         let compacts = |tools: &[ToolSpec]| tools.iter().any(|spec| spec.name == "context_compact");
-        let note = if compacts(&specs) && compacts(&offered_tools(&settings, inference.keys())) {
+        let context = if compacts(&specs) && compacts(&offered_tools(&settings, inference.keys())) {
             let told = db
                 .call(move |conn| chat_store::context_told(conn, session))
                 .await?;
@@ -553,10 +553,20 @@ pub(super) async fn drive_turn(
                 |(text, level)| chat_store::StepNote {
                     text,
                     level: Some(level),
+                    budget: None,
                 },
             )
         } else {
             None
+        };
+        // A hire that has spent most of its budget is told so, once per budget.
+        let spent = match settings.parent {
+            Some(_) => db.call(move |conn| budget::note(conn, session)).await?,
+            None => None,
+        };
+        let note = match context {
+            Some(context) => Some(context.and(spent)),
+            None => spent,
         };
         let denials = &mut stats.denials_in_a_row;
         let replied = (None, note, Some(reply_limit));
@@ -624,6 +634,7 @@ async fn begin_turn(
             let told = allowed.hired.then(|| chat_store::StepNote {
                 text: allowed.told(),
                 level: None,
+                budget: None,
             });
             let approved = (Some(allowed.call_id.as_str()), told, None);
             if !answer_pending(chat, session, stop, approved, denials).await? {

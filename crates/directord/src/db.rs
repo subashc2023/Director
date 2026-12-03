@@ -152,6 +152,11 @@ const MIGRATIONS: &[&str] = &[
     // to decide.
     "ALTER TABLE director_settings ADD COLUMN context_compact_tokens INTEGER NOT NULL
          DEFAULT 10000000 CHECK (context_compact_tokens BETWEEN 50000 AND 10000000);",
+    // 77: the budget a hire was told it had spent most of, on the tool result the note ended
+    // (`plans/eval-leftovers.md`, 1): it is told once per budget, and again after a raise.
+    "ALTER TABLE chat_entries ADD COLUMN budget_note_nanos INTEGER
+         CHECK (budget_note_nanos IS NULL
+                OR (kind = 'tool_result' AND budget_note_nanos > 0));",
 ];
 
 /// A migration's step that SQL can't do, run right after that migration's SQL, in its
@@ -357,12 +362,12 @@ impl Db {
         conn.busy_timeout(Duration::from_secs(5))?;
         migrate(&mut conn, MIGRATIONS, BACKFILLS)?;
         conn.pragma_update(None, "foreign_keys", true)?;
-        // The note each running step's first tool result ends with, and a context note's level
-        // (`chat_store::set_step_note`). A temporary table is this connection's own and never on
+        // The note each running step's first tool result ends with, a context note's level and a
+        // budget note's budget (`chat_store::set_step_note`). A temporary table is this connection's own and never on
         // disk, so a crash leaves no note behind, and no migration is needed.
         conn.execute_batch(
             "CREATE TEMP TABLE step_notes (session_id INTEGER PRIMARY KEY, note TEXT NOT NULL,
-                                           tokens INTEGER)
+                                           tokens INTEGER, budget_nanos INTEGER)
              STRICT;",
         )?;
         Ok(Self {
@@ -1565,6 +1570,7 @@ mod tests {
             );
         }
         assert!(set("UPDATE chat_entries SET context_note_tokens = 64000").is_err());
+        assert!(set("UPDATE chat_entries SET budget_note_nanos = 1").is_err());
         assert!(
             set(
                 "INSERT INTO chat_entries (session_id, kind, text, tool_call_id, tool_name,
