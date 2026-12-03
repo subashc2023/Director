@@ -199,7 +199,9 @@ Archiving stops a tree too, without pausing it ([chat](chat.md#star-rename-archi
   lost to a dropped link or a restart. `jobs::reconcile` takes each once, and a new link's first
   report loses the jobs the machine had said started that it no longer names.
 - **Its hirer waits.** A hire that waits on a timer or a job doesn't report, and its hirer counts
-  it as working, until the turn its wake starts ends with nothing to wait for.
+  it as working, until the turn its wake starts ends with nothing to wait for. A hire paused for
+  its budget reports at once, waiting or not, as do its agents' reports: no wake starts its next
+  turn, so only its hirer can let it go on.
 - **Ending them.** Stop, archive and delete cancel the tree's timers and stop its jobs. This
   computer's jobs end with the server, and startup reports them lost. A session lists its timer
   and running jobs (`Session::timer`, `Session::jobs`); `DELETE /api/sessions/:id/timer` and

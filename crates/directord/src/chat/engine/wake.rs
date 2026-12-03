@@ -184,9 +184,11 @@ impl Chat {
     /// agent's report wakes it, and it reports when that turn ends. An agent that waits to be
     /// woken (`sessions::waiting`) counts as working, so it doesn't report either: it does when
     /// the turn its wake starts ends with nothing to wait for. So does one whose ask is held above
-    /// this agent (`agents::waits_above`): it reports once that is decided. A session that waits
-    /// on an ask an agent holds returns that agent instead, whose chat its ask was queued in when
-    /// the wait began (`agents::wait`).
+    /// this agent (`agents::waits_above`): it reports once that is decided. An agent paused for
+    /// its budget (`Paused::Budget`) reports at once, waiting or not: no wake or report starts its
+    /// next turn, so only its hirer can let it go on. A session that waits on an ask an agent
+    /// holds returns that agent instead, whose chat its ask was queued in when the wait began
+    /// (`agents::wait`).
     pub(in crate::chat) async fn report(&self, id: i64) -> rusqlite::Result<Option<i64>> {
         let holder = self
             .db
@@ -199,6 +201,11 @@ impl Chat {
             .db
             .call(move |conn| match agents::agent(conn, id)? {
                 Some((agent, Some(parent))) => {
+                    // In the swarm eval a manager out of budget, its check-in timer set, reached
+                    // its hirer 14 minutes late, when the timer fired.
+                    if sessions::paused(conn, id)? == Some(Paused::Budget) {
+                        return Ok(Some((agent, parent, Vec::new(), false)));
+                    }
                     let hired = agents::hired_by(conn, id)?;
                     let mut waiting = sessions::waiting(conn, id)?;
                     for child in &hired {
@@ -482,6 +489,36 @@ mod tests {
             .unwrap();
         h.chat.wake(SESSION).await.unwrap();
         assert_eq!(kinds(&h.transcript().await), ["user", "notice"]);
+    }
+
+    #[tokio::test]
+    async fn a_manager_out_of_budget_reports_at_once_though_it_and_its_worker_wait_on_timers() {
+        let mut h = harness(vec![vendor_model_prices(), text_reply("Noted.")]).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        // Less than one call's worst case.
+        let manager = hire(&h, SESSION, "manager", 1_000_000).await;
+        let worker = hire(&h, manager, "worker", 1_000_000).await;
+        h.db.call(move |conn| {
+            timers::set(conn, manager, 15, "Check on the worker.")?;
+            timers::set(conn, worker, 5, "Check CI.")
+        })
+        .await
+        .unwrap();
+
+        brief_by_hand(&h, manager, SESSION).await;
+        h.chat.wait_idle().await;
+        assert_eq!(paused_of(&h, manager).await, Some(Paused::Budget));
+        let (report, from) = message_at(&h, SESSION, 0).await;
+        assert!(
+            report.starts_with(&format!(
+                "Manager #{manager} (hired) stopped without a final answer: Stopped: the next \
+                 call could cost up to $"
+            )),
+            "{report}"
+        );
+        assert_eq!(from, Some(manager));
+        assert_eq!(kinds(&h.transcript().await), ["user", "assistant"]);
     }
 
     #[tokio::test]
