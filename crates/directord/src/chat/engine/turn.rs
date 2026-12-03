@@ -10,8 +10,8 @@ use super::live::Live;
 use super::prompt::offered_tools;
 use super::slots::Slot;
 use super::turn_call::{
-    Called, Compacted, Turn, call_options, callable, cut_reply, head_tokens, hours_or_minutes,
-    read_request, request_messages, window_of,
+    Called, Compacted, SMALLEST_REPLY_TOKENS, Turn, call_options, callable, cut_reply, head_tokens,
+    hours_or_minutes, read_request, request_messages, window_of, with_reply_limit,
 };
 use super::turns::{Start, StopReason, TurnState, stop_asked, stop_reason};
 use crate::budget;
@@ -380,21 +380,23 @@ pub(super) async fn drive_turn(
                 Delta::Text(more) => live.text.push_str(more),
             });
         };
+        let output_limit = settings.options.output_limit();
+        let least = output_limit.min(SMALLEST_REPLY_TOKENS);
+        let model = (&route, settings.model.as_str());
+        let reply_limit = match turn
+            .reserve(&settings, model, estimate, (output_limit, least))
+            .await?
+        {
+            Ok(reply_limit) => reply_limit,
+            Err(why) => return notice(db, session, why).await,
+        };
         let call = Call {
             model: &settings.model,
-            options: call_options(session, &settings),
+            options: with_reply_limit(call_options(session, &settings), reply_limit),
             messages: &messages,
             tools: &specs,
             on_delta: &on_delta,
         };
-        let output_limit = settings.options.output_limit();
-        let model = (&route, settings.model.as_str());
-        if let Err(why) = turn
-            .reserve(&settings, model, estimate, output_limit)
-            .await?
-        {
-            return notice(db, session, why).await;
-        }
         let (reply, cut) = match turn.call_model(&route, &call).await? {
             Called::Replied(reply) => (reply, false),
             Called::Cut { cost } => (cut_reply(&live.borrow(), &settings.model, cost), true),
@@ -486,7 +488,7 @@ pub(super) async fn drive_turn(
             // report.
             let nudge = thought_too_long && !nudged;
             nudged |= nudge;
-            let limit = settings.options.output_limit();
+            let limit = reply_limit;
             // Messages sent meanwhile begin the next round, as a new message would: with fresh
             // limits. With none, the turn ends, and nothing more is queued for it.
             let more = db
@@ -533,7 +535,8 @@ pub(super) async fn drive_turn(
             None
         };
         let denials = &mut stats.denials_in_a_row;
-        if !answer_pending(chat, session, stop, (None, note), denials).await? {
+        let replied = (None, note, Some(reply_limit));
+        if !answer_pending(chat, session, stop, replied, denials).await? {
             return Ok(());
         }
     }
@@ -598,7 +601,7 @@ async fn begin_turn(
                 text: allowed.told(),
                 level: None,
             });
-            let approved = (Some(allowed.call_id.as_str()), told);
+            let approved = (Some(allowed.call_id.as_str()), told, None);
             if !answer_pending(chat, session, stop, approved, denials).await? {
                 return Ok(false);
             }

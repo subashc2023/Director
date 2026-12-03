@@ -619,6 +619,19 @@ impl Inference {
         .await
     }
 
+    /// As `worst_case`, by the length of the reply (`pricing::Worst`).
+    pub async fn worst(
+        &self,
+        route: &Route,
+        model: &str,
+        prompt_tokens: u32,
+    ) -> Result<pricing::Worst, Unpriced> {
+        self.priced(route, model, pricing::Worst::FREE, |priced| {
+            pricing::Worst::of(priced, prompt_tokens)
+        })
+        .await
+    }
+
     /// The weakest thinking level `model` on `route` takes, as the price list says
     /// (`ModelSummary::efforts`): `None` when it doesn't say, or the list can't be read, and the
     /// model then thinks at its default.

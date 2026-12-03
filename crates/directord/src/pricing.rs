@@ -188,29 +188,71 @@ pub fn list_prices(model: &PricedModel) -> Option<ListPrices> {
 /// completion price. Rounded up to the nanodollar. `None` when a price it needs is variable, or
 /// the sum is past what a `UsdNanos` holds.
 pub fn worst_case(model: &PricedModel, prompt_tokens: u32, output_tokens: u32) -> Option<UsdNanos> {
-    let base = &model.summary.prices;
-    let (prompt_price, completion_price, write_price) = match model
-        .tiers
-        .iter()
-        .rev()
-        .find(|tier| prompt_tokens > tier.above_prompt_tokens)
-    {
-        Some(tier) => (tier.prompt, tier.completion, tier.cache_write),
-        None => (base.prompt, base.completion, base.cache_write),
+    Worst::of(model, prompt_tokens)?.with_reply(output_tokens)
+}
+
+/// A call's worst case (`worst_case`) for a known prompt, by the length of its reply.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Worst {
+    /// The prompt's part, in nanodollars times a million.
+    prompt: i128,
+    /// Each reply token's, in nanodollars per million tokens.
+    reply: i128,
+}
+
+impl Worst {
+    /// A free provider's: nothing.
+    pub const FREE: Self = Self {
+        prompt: 0,
+        reply: 0,
     };
-    let per_million = |price: Price| match price {
-        Price::PerMillionTokens { usd_nanos } => Some(i128::from(usd_nanos.nanos())),
-        Price::Variable => None,
-    };
-    let prompt_per_million = match write_price {
-        Some(write) => per_million(prompt_price)?.max(per_million(write)?),
-        None => per_million(prompt_price)?,
-    };
-    let nanos_times_million = prompt_per_million * i128::from(prompt_tokens)
-        + per_million(completion_price)? * i128::from(output_tokens);
-    // Catalog prices are never negative, so this rounds up.
-    let nanos = (nanos_times_million + 999_999) / 1_000_000;
-    UsdNanos::from_nanos(i64::try_from(nanos).ok()?).ok()
+
+    /// A call to `model` with a prompt of about `prompt_tokens`. `None` when a price it needs is
+    /// variable.
+    pub fn of(model: &PricedModel, prompt_tokens: u32) -> Option<Self> {
+        let base = &model.summary.prices;
+        let (prompt_price, completion_price, write_price) = match model
+            .tiers
+            .iter()
+            .rev()
+            .find(|tier| prompt_tokens > tier.above_prompt_tokens)
+        {
+            Some(tier) => (tier.prompt, tier.completion, tier.cache_write),
+            None => (base.prompt, base.completion, base.cache_write),
+        };
+        let per_million = |price: Price| match price {
+            Price::PerMillionTokens { usd_nanos } => Some(i128::from(usd_nanos.nanos())),
+            Price::Variable => None,
+        };
+        let prompt_per_million = match write_price {
+            Some(write) => per_million(prompt_price)?.max(per_million(write)?),
+            None => per_million(prompt_price)?,
+        };
+        Some(Self {
+            prompt: prompt_per_million * i128::from(prompt_tokens),
+            reply: per_million(completion_price)?,
+        })
+    }
+
+    /// The most the call costs with a reply of up to `output_tokens`, rounded up to the
+    /// nanodollar. `None` past what a `UsdNanos` holds.
+    pub fn with_reply(self, output_tokens: u32) -> Option<UsdNanos> {
+        let nanos_times_million = self.prompt + self.reply * i128::from(output_tokens);
+        // Catalog prices are never negative, so this rounds up.
+        let nanos = (nanos_times_million + 999_999) / 1_000_000;
+        UsdNanos::from_nanos(i64::try_from(nanos).ok()?).ok()
+    }
+
+    /// The longest reply whose worst case is within `most`: 0 when the prompt alone isn't, and
+    /// `u32::MAX` when replies are free.
+    pub fn reply_within(self, most: UsdNanos) -> u32 {
+        let room = i128::from(most.nanos()) * 1_000_000 - self.prompt;
+        match (room, self.reply) {
+            (..0, _) => 0,
+            (_, 0) => u32::MAX,
+            (room, reply) => u32::try_from(room / reply).unwrap_or(u32::MAX),
+        }
+    }
 }
 
 /// OpenRouter's catalog, read when first needed and again once it is an hour old.
@@ -545,6 +587,21 @@ mod tests {
         let mut variable_write = model("a/m", vec![]);
         variable_write.summary.prices.cache_write = Some(Price::Variable);
         assert_eq!(worst_case(&variable_write, 10, 1), None);
+    }
+
+    #[test]
+    fn the_longest_reply_within_a_sum_is_the_one_whose_worst_case_fits_it() {
+        // 1000 prompt tokens at $1.25/M are $0.00125; each reply token is $5/M.
+        let worst = Worst::of(&model("a/m", vec![]), 1_000).unwrap();
+        assert_eq!(worst.reply_within(usd(2_250_000).unwrap()), 200);
+        // Short of a whole token's price, the reply is a token shorter.
+        assert_eq!(worst.reply_within(usd(2_249_999).unwrap()), 199);
+        for tokens in [0, 1, 199, 4_096, 128_000] {
+            let fits = worst.with_reply(tokens).unwrap();
+            assert_eq!(worst.reply_within(fits), tokens);
+        }
+        assert_eq!(worst.reply_within(usd(1_249_999).unwrap()), 0);
+        assert_eq!(Worst::FREE.reply_within(UsdNanos::ZERO), u32::MAX);
     }
 
     fn catalog_reply() -> Reply {

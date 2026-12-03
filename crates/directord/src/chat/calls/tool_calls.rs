@@ -44,7 +44,7 @@ pub(in crate::chat) async fn answer_pending(
     chat: &Arc<Chat>,
     session: i64,
     stop: &watch::Receiver<Option<StopReason>>,
-    (approved, note): (Option<&str>, Option<chat_store::StepNote>),
+    (approved, note, limit): (Option<&str>, Option<chat_store::StepNote>, Option<u32>),
     denials: &mut u32,
 ) -> rusqlite::Result<bool> {
     let db = &chat.db;
@@ -74,7 +74,14 @@ pub(in crate::chat) async fn answer_pending(
         stop,
         approved,
         denials,
-        (&pending, &settings, cut.as_deref()),
+        (
+            &pending,
+            &settings,
+            cut.as_deref().map(|call| Cut {
+                call,
+                limit: limit.unwrap_or(settings.options.output_limit()),
+            }),
+        ),
     )
     .await;
     // Unless a result took it: the first call waits for a decision, or a database error came.
@@ -86,6 +93,14 @@ pub(in crate::chat) async fn answer_pending(
     Ok(answered)
 }
 
+/// The call a reply was writing when it reached its token limit (`chat_store::cut_call`), and
+/// that limit: the call's own, which its budget may have cut (`Turn::reserve`).
+#[derive(Clone, Copy)]
+struct Cut<'a> {
+    call: &'a str,
+    limit: u32,
+}
+
 /// `answer_pending`'s calls, `pending` with the session's `settings`, answered in order.
 async fn answer_each(
     chat: &Arc<Chat>,
@@ -93,7 +108,7 @@ async fn answer_each(
     stop: &watch::Receiver<Option<StopReason>>,
     approved: Option<&str>,
     denials: &mut u32,
-    (pending, settings, cut): (&[(usize, ToolCall)], &sessions::Settings, Option<&str>),
+    (pending, settings, cut): (&[(usize, ToolCall)], &sessions::Settings, Option<Cut<'_>>),
 ) -> rusqlite::Result<bool> {
     let db = &chat.db;
     let mut locked = false;
@@ -108,13 +123,13 @@ async fn answer_each(
         } else if *index >= MAX_TOOL_CALLS_PER_REPLY {
             let why = format!("not run: at most {MAX_TOOL_CALLS_PER_REPLY} tool calls per reply");
             skip(db, session, call, &why).await?;
-        } else if cut == Some(call.id.as_str()) {
+        } else if let Some(Cut { limit, .. }) = cut.filter(|cut| cut.call == call.id) {
             // In the swarm eval, workers writing a long script had it cut to `{}` and were told
             // only that `path` was missing.
             let why = format!(
                 "not run: your reply reached its {}-token limit while writing this call, so its \
                  arguments were cut off. Send less in one call, such as a long file in parts.",
-                settings.options.output_limit()
+                limit
             );
             skip(db, session, call, &why).await?;
         } else {

@@ -115,6 +115,24 @@ pub(in crate::chat) fn call_options(session: i64, settings: &sessions::Settings)
     }
 }
 
+/// The shortest a call's reply limit is cut to so that its budget can pay for it
+/// (`Turn::reserve`), unless the session's own limit is shorter. Below it, a reply that thinks
+/// first often runs out before it says or does anything, and is dropped (`thought_too_long_note`),
+/// so the call would more likely be wasted than useful; at it, a reply has room to think and to
+/// write a tool call of a page or two.
+pub(super) const SMALLEST_REPLY_TOKENS: u32 = 4_096;
+
+/// `options` with the reply limit `Turn::reserve` gave: unchanged when it is already theirs.
+pub(super) fn with_reply_limit(options: CallOptions, limit: u32) -> CallOptions {
+    match limit == options.output_limit() {
+        true => options,
+        false => CallOptions {
+            max_output_tokens: Some(limit),
+            ..options
+        },
+    }
+}
+
 /// What a turn's model calls work with: where they are stored, made and shown, and when they
 /// stop.
 pub(super) struct Turn<'a> {
@@ -223,20 +241,22 @@ impl Turn<'_> {
 
     /// Holds the most the next model call can cost against the session's budget, when it has
     /// one (`budget::reserve`): a call to `model` on `route` with a prompt of about
-    /// `prompt_tokens` and a reply of up to `output_tokens`. Storing the call's reply, or the
-    /// turn's end, lets go of it. `Err` with the notice when the call can't be made: the
-    /// account's chats are full (`storage::chats_stopped`; nothing is paused, so each turn an
-    /// agent's message starts ends here at once), or what it could cost isn't known, or doesn't
-    /// fit what is left. The session is then paused (`Paused::Budget`), so no agent's message
-    /// starts its next turn, unless only what other calls in flight hold is short: their agents'
+    /// `prompt_tokens` and a reply of up to `most` tokens, or as many as what is left can pay
+    /// for (`budget::room`), but not under `least`. `Ok` with that reply limit, which the call
+    /// must use. Storing the call's reply, or the turn's end, lets go of the hold. `Err` with the
+    /// notice when the call can't be made: the account's chats are full
+    /// (`storage::chats_stopped`; nothing is paused, so each turn an agent's message starts ends
+    /// here at once), or what it could cost isn't known, or even a reply of `least` doesn't fit
+    /// what is left. The session is then paused (`Paused::Budget`), so no agent's message starts
+    /// its next turn, unless only what other calls in flight hold is short: their agents'
     /// reports, once they land, start it again.
     pub(super) async fn reserve(
         &self,
         settings: &sessions::Settings,
         (route, model): (&Route, &str),
         prompt_tokens: u32,
-        output_tokens: u32,
-    ) -> rusqlite::Result<Result<(), String>> {
+        (most, least): (u32, u32),
+    ) -> rusqlite::Result<Result<u32, String>> {
         // Every call, a plain chat's and a compaction's included, stops while the account's chats
         // are full: after the step's results are stored, so nothing is left running.
         let (limits, session) = (self.chat.storage, self.session);
@@ -248,38 +268,39 @@ impl Turn<'_> {
             return Ok(Err(why));
         }
         if settings.budget.is_none() {
-            return Ok(Ok(()));
+            return Ok(Ok(most));
         }
-        let worst = self
-            .inference
-            .worst_case(route, model, prompt_tokens, output_tokens)
-            .await;
+        let least = least.min(most);
         let session = self.session;
-        let worst = match worst {
-            Ok(worst) => worst,
-            Err(why) => {
-                self.db
-                    .call(move |conn| sessions::pause(conn, session, Paused::Budget))
-                    .await?;
-                return Ok(Err(format!(
-                    "Stopped: what a call to {model} could cost isn't known, so this chat's \
-                     budget can't hold it: {why}."
-                )));
-            }
+        let by_reply = match self.inference.worst(route, model, prompt_tokens).await {
+            Ok(by_reply) => by_reply,
+            Err(why) => return self.unpriced(model, &why.to_string()).await.map(Err),
         };
         let held = self
             .db
             .call(move |conn| {
                 let tx = conn.transaction()?;
+                // In one step with the hold, so the room can't change between them.
+                let reply = match budget::room(&tx, session)? {
+                    Some(room) => by_reply.reply_within(room).clamp(least, most),
+                    None => most,
+                };
+                let Some(worst) = by_reply.with_reply(reply) else {
+                    return Ok(None);
+                };
                 let held = budget::reserve(&tx, session, worst)?;
                 if held.as_ref().is_err_and(|short| !short.held_up) {
                     sessions::pause(&tx, session, Paused::Budget)?;
                 }
                 tx.commit()?;
-                Ok(held)
+                Ok(Some((reply, worst, held)))
             })
             .await?;
-        Ok(held.map_err(|short| {
+        let Some((reply, worst, held)) = held else {
+            let why = "it is past the most a cost can be";
+            return self.unpriced(model, why).await.map(Err);
+        };
+        Ok(held.map(|()| reply).map_err(|short| {
             // A chat the user started has an allowance per message (`budget`), which their next
             // message renews, unless one call can cost more than all of it.
             let allowance = short.allowance;
@@ -301,12 +322,29 @@ impl Turn<'_> {
                 }
                 false => format!("left. Raise the {kind}, then send a message to go on."),
             };
+            let shortened = match reply < most {
+                true => format!(" with its reply cut to {reply} tokens"),
+                false => String::new(),
+            };
             format!(
-                "Stopped: the next call could cost up to ${worst}, and {whose} of ${}{per} has \
-                 ${} {what_next}",
+                "Stopped: the next call could cost up to ${worst}{shortened}, and {whose} of \
+                 ${}{per} has ${} {what_next}",
                 short.budget, short.left
             )
         }))
+    }
+
+    /// Pauses the session (`Paused::Budget`): what a call to `model` could cost isn't known, as
+    /// `why` says. The notice for it.
+    async fn unpriced(&self, model: &str, why: &str) -> rusqlite::Result<String> {
+        let session = self.session;
+        self.db
+            .call(move |conn| sessions::pause(conn, session, Paused::Budget))
+            .await?;
+        Ok(format!(
+            "Stopped: what a call to {model} could cost isn't known, so this chat's budget can't \
+             hold it: {why}."
+        ))
     }
 
     /// The branch's context size as the next call would send it (`chat_store::context_estimate`),
@@ -492,17 +530,19 @@ impl Turn<'_> {
         if prompt_tokens > compaction::threshold(by.window, output_limit) {
             return Ok(None);
         }
+        let least = output_limit.min(SMALLEST_REPLY_TOKENS);
         let held = self
             .reserve(
                 &settings,
                 (&by.route, &by.model),
                 prompt_tokens,
-                output_limit,
+                (output_limit, least),
             )
             .await?;
-        if let Err(why) = held {
-            return Ok(Some(Err(Compacted::Refused(why))));
-        }
+        let reply_limit = match held {
+            Ok(reply_limit) => reply_limit,
+            Err(why) => return Ok(Some(Err(Compacted::Refused(why)))),
+        };
         let mut messages = request_messages(&head, history);
         messages.push(Message::User(request.into()));
         let on_delta = |delta: Delta<'_>| {
@@ -513,7 +553,7 @@ impl Turn<'_> {
         };
         let call = Call {
             model: &by.model,
-            options: by.options,
+            options: with_reply_limit(by.options, reply_limit),
             messages: &messages,
             tools: &head.tools,
             on_delta: &on_delta,
@@ -691,7 +731,8 @@ impl Turn<'_> {
                 settings,
                 (&by.route, &by.model),
                 prompt_tokens,
-                output_tokens,
+                // One reply per result, none of them shorter.
+                (output_tokens, output_tokens),
             )
             .await?;
         if let Err(why) = held {
@@ -761,17 +802,19 @@ impl Turn<'_> {
         let prompt_chars = compaction::SUMMARY_PROMPT.chars().count() + request.chars().count();
         let prompt_tokens = compaction::tokens(prompt_chars);
         let output_limit = by.options.output_limit();
+        let least = output_limit.min(SMALLEST_REPLY_TOKENS);
         let held = self
             .reserve(
                 settings,
                 (&by.route, &by.model),
                 prompt_tokens,
-                output_limit,
+                (output_limit, least),
             )
             .await?;
-        if let Err(why) = held {
-            return Ok(Err(Compacted::Refused(why)));
-        }
+        let reply_limit = match held {
+            Ok(reply_limit) => reply_limit,
+            Err(why) => return Ok(Err(Compacted::Refused(why))),
+        };
         let messages = [
             Message::System(compaction::SUMMARY_PROMPT.to_owned()),
             Message::User(request.into()),
@@ -784,7 +827,7 @@ impl Turn<'_> {
         };
         let call = Call {
             model: &by.model,
-            options: by.options,
+            options: with_reply_limit(by.options, reply_limit),
             messages: &messages,
             tools: &[],
             on_delta: &on_delta,
@@ -2717,6 +2760,57 @@ mod tests {
             "{notice}"
         );
         assert_eq!(h.fake.seen().len(), 3, "no summary call");
+    }
+
+    #[tokio::test]
+    async fn a_hire_whose_budget_cant_pay_its_reply_limit_runs_with_the_reply_it_can_pay_for() {
+        // Priced as Claude Sonnet 5.5 is: $2 and $10 per million tokens.
+        let prices = Reply::json(
+            200,
+            json!({ "data": [{
+                "id": "vendor/model",
+                "name": "Vendor Model",
+                "context_length": 1_000_000,
+                "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] },
+                "pricing": { "prompt": "0.000002", "completion": "0.00001" },
+                "supported_parameters": ["tools"],
+            }] }),
+        );
+        let mut h = harness(vec![prices, text_reply("Done.")]).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 10_000_000_000).await;
+        // Its hirer's reply limit of 128,000 tokens, which alone could cost $1.28.
+        let (paid, short) = (
+            hire(&h, SESSION, "worker", 1_000_000_000).await,
+            hire(&h, SESSION, "worker", 40_000_000).await,
+        );
+        h.db.call(|conn| conn.execute("UPDATE chat_sessions SET max_output_tokens = 128000", []))
+            .await
+            .unwrap();
+
+        brief_by_hand(&h, paid, SESSION).await;
+        h.chat.wait_for_turn(paid).await;
+        assert_eq!(kinds(&h.transcript_of(paid).await), ["user", "assistant"]);
+        // $1 less the prompt's price, at $10 per million: just under 100,000 tokens.
+        let limit = h.fake.seen()[1].body["max_completion_tokens"]
+            .as_u64()
+            .unwrap();
+        assert!((90_000..100_000).contains(&limit), "{limit}");
+        assert_eq!(agent_budget(&h, paid).await.unwrap().spent, usd(12_500));
+
+        // $0.04 can't pay for the shortest reply a budget cuts to: it stops before its call.
+        brief_by_hand(&h, short, SESSION).await;
+        h.chat.wait_for_turn(short).await;
+        let entries = h.transcript_of(short).await;
+        assert_eq!(kinds(&entries), ["user", "notice"]);
+        let notice = notice_text(&entries[1]);
+        assert!(
+            notice.contains(&format!(
+                " with its reply cut to {SMALLEST_REPLY_TOKENS} tokens, and this chat's budget \
+                 of $0.04 has $0.04 left. Raise the budget"
+            )),
+            "{notice}"
+        );
     }
 
     #[tokio::test]

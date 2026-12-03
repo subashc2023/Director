@@ -55,7 +55,7 @@ An agent's budget covers its tree: its own calls and reviews, and every agent's 
 
 **Before each model call** of an agent, compaction's included:
 
-1. **The worst case** (`Inference::worst_case`): the prompt's estimate at the dearer of the prompt
+1. **The worst case** (`pricing::Worst`): the prompt's estimate at the dearer of the prompt
    and cache-write prices, at the tier it falls in, plus the reply limit at the completion price.
    A free provider's call costs nothing.
 2. **The check and the hold** are one transaction on the writer
@@ -63,6 +63,14 @@ An agent's budget covers its tree: its own calls and reviews, and every agent's 
    tree has spent (calls, reviews and what its tools paid services), what it holds, and the worst
    case must fit. The worst case is then held (`chat_sessions.reserved_nanos`). So of two
    siblings that each fit alone but not together, one call runs and the other is refused.
+   **A reply limit the budget can't pay for is cut** (`Turn::reserve`): to the longest reply
+   whose worst case fits what the tightest budget has left (`budget::room`), in the same
+   transaction, but not below 4,096 tokens (`SMALLEST_REPLY_TOKENS`, or the chat's own limit if
+   that is less), under which a reply that thinks first often runs out before it acts. A hire
+   on its hirer's model takes the hirer's reply limit, so a $1 hire under a 128,000-token limit
+   at $10 per million would otherwise never make a call. A reply cut short at that limit is
+   told the limit it had. The summaries of long tool results in a compaction aren't cut: each
+   is short already.
 3. **The reply's real cost** takes the hold's place when it is stored. The turn's end, and
    startup, let go of whatever is left.
 

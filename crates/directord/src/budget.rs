@@ -86,27 +86,10 @@ pub fn decide(chain: &[Cap], worst: UsdNanos) -> Result<(), Short> {
 /// the one writer connection the check and the hold are then one step, so two calls can't both
 /// take the last of a budget.
 pub fn reserve(conn: &Connection, id: i64, worst: UsdNanos) -> rusqlite::Result<Result<(), Short>> {
-    let chain = chain(conn, id)?;
+    let chain = chain_for_call(conn, id)?;
     if chain.is_empty() {
         return Ok(Ok(()));
     }
-    // The call takes the place of what the chat held, in every tree the chat is in: a chat has
-    // one call in flight at most.
-    let held = money_from_nanos(conn.query_row(
-        "SELECT reserved_nanos FROM chat_sessions WHERE id = ?1",
-        [id],
-        |row| row.get(0),
-    )?)?;
-    let chain: Vec<Cap> = chain
-        .into_iter()
-        .map(|cap| Cap {
-            reserved: cap
-                .reserved
-                .checked_sub(held)
-                .expect("a tree holds at least what one of its chats holds"),
-            ..cap
-        })
-        .collect();
     if let Err(short) = decide(&chain, worst) {
         return Ok(Err(short));
     }
@@ -115,6 +98,36 @@ pub fn reserve(conn: &Connection, id: i64, worst: UsdNanos) -> rusqlite::Result<
         params![id, worst.nanos()],
     )?;
     Ok(Ok(()))
+}
+
+/// The most session `id`'s next model call can hold (`reserve`): the least that its budget and
+/// every budget above it have left. `None` for a chat with no budget.
+pub fn room(conn: &Connection, id: i64) -> rusqlite::Result<Option<UsdNanos>> {
+    Ok(chain_for_call(conn, id)?.iter().map(Cap::left).min())
+}
+
+/// `chain`, less what session `id` holds: its next call takes the place of that, in every tree
+/// the chat is in, as a chat has one call in flight at most.
+fn chain_for_call(conn: &Connection, id: i64) -> rusqlite::Result<Vec<Cap>> {
+    let chain = chain(conn, id)?;
+    if chain.is_empty() {
+        return Ok(chain);
+    }
+    let held = money_from_nanos(conn.query_row(
+        "SELECT reserved_nanos FROM chat_sessions WHERE id = ?1",
+        [id],
+        |row| row.get(0),
+    )?)?;
+    Ok(chain
+        .into_iter()
+        .map(|cap| Cap {
+            reserved: cap
+                .reserved
+                .checked_sub(held)
+                .expect("a tree holds at least what one of its chats holds"),
+            ..cap
+        })
+        .collect())
 }
 
 /// Paid work a tool did for a call, beside the chat's own model calls (`tool_spend`, migration
