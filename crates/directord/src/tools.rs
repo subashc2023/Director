@@ -2200,9 +2200,12 @@ const MAX_SCAN_BYTES: usize = 64 << 20;
 /// the rest from it on.
 const SNIPPET_CHARS: usize = 240;
 const SNIPPET_BEFORE: usize = 80;
-/// Characters of one entry `history_read` shows, and of everything it returns.
-const ENTRY_SHOWN_CHARS: usize = 20_000;
-const READ_SHOWN_CHARS: usize = 40_000;
+/// Characters of everything `history_read` returns: under the cut every tool's output gets, by
+/// room for its last line, so a page ends at a whole entry and says where to read on.
+const READ_SHOWN_CHARS: usize = director_machine::MAX_OUTPUT_CHARS - 100;
+/// Characters of one entry `history_read` shows: under a page by room for its first line and
+/// the note of what is cut.
+const ENTRY_SHOWN_CHARS: usize = READ_SHOWN_CHARS - 200;
 
 /// What `history_search` answers before the conversation's first compaction.
 pub const NOTHING_COMPACTED: &str =
@@ -2327,7 +2330,8 @@ pub async fn history_read(
             minute(&entry.created_at),
             cut(&searchable(entry), ENTRY_SHOWN_CHARS)
         );
-        let len = text.chars().count();
+        // With the blank line before it.
+        let len = text.chars().count() + 2;
         if i == limit || (!shown.is_empty() && chars + len > READ_SHOWN_CHARS) {
             next = Some(entry.id);
             break;
@@ -2410,6 +2414,49 @@ fn cut(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Long entries fill a page only as far as the cut on every tool's output: the page ends at a
+    /// whole entry and says where to read on, and an entry longer than a page is cut alone.
+    #[tokio::test]
+    async fn a_history_page_ends_at_a_whole_entry_under_the_output_cut() {
+        let db = Db::open_in_memory().unwrap();
+        db.call(|conn| {
+            conn.execute(
+                "INSERT INTO chat_sessions (id, title, model) VALUES (1, 'test', 'm')",
+                [],
+            )?;
+            for text in ["a".repeat(8_000), "b".repeat(8_000), "c".repeat(8_000)] {
+                chat_store::insert_user(conn, 1, &text, None)?;
+            }
+            chat_store::insert_user(conn, 1, &"d".repeat(30_000), None)
+        })
+        .await
+        .unwrap();
+        let read = |from| {
+            let db = db.clone();
+            async move { history_read(&db, 1, from, 10, None).await.unwrap().output }
+        };
+        let two = read(1).await;
+        assert!(
+            two.ends_with("bbbb\n\n(Read on with from 3.)"),
+            "{}",
+            &two[two.len() - 80..]
+        );
+        let one = read(4).await;
+        assert!(
+            one.chars().count() < director_machine::MAX_OUTPUT_CHARS,
+            "{}",
+            one.len()
+        );
+        assert!(
+            one.ends_with(&format!(
+                "dddd… [{} more characters]\n\n(That is the newest entry.)",
+                30_000 - ENTRY_SHOWN_CHARS
+            )),
+            "{}",
+            &one[one.len() - 80..]
+        );
+    }
 
     #[test]
     fn parses_valid_calls() {
