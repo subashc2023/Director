@@ -83,7 +83,7 @@ deploy is a tag and a GitHub release (docs/hosting.md), not a commit to the plan
 | [summaries](summaries.md) | done; deployed as director-0.1.0-b5c3361db4; the live runs' prompt fixes followed in their own pull requests | architecture/chat.md (titles and labels); README (`DIRECTOR_SUMMARY_MODEL`) |
 | [superagent](superagent.md) | done | architecture/agents.md; architecture/tools.md; architecture/context.md (recall); architecture/wiki.md |
 | [rebrief-folders](rebrief-folders.md) | active: approved and built 2026-12-03 | architecture/agents.md (Re-briefing with folders); the manual's roles-and-hiring.md |
-| [swarm-eval](swarm-eval.md) | active: approved 2026-12-03, building | this plan's Findings; `crates/directord/tests/swarm-eval/` |
+| [swarm-eval](swarm-eval.md) | active: built on swarm-eval | this plan's Findings; `crates/directord/tests/swarm-eval/` |
 | [team-view](team-view.md) | done; deployed as director-0.1.0-74833ea788 | architecture/agents.md (the team view, hiring); architecture/chat.md (star, rename, archive and delete); architecture/turns.md (event streams: `call_ms`); architecture/tools.md (toolsets: `tasks_update`); architecture/sentinel.md (`screen_nanos`); architecture/web-app.md |
 | [the-company](the-company.md) | done | the map (how an ask moves up); architecture/tools.md (asks go up); architecture/agents.md |
 | [thinking-levels](thinking-levels.md) | done | architecture/providers.md (thinking) |

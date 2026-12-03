@@ -1,6 +1,7 @@
 # One long eval: a swarm on a long job, read run by run
 
-Status: approved 2026-12-03, with the four picks below; building. Asked for: "a comprehensive
+Status: approved 2026-12-03, with the four picks below; built 2026-12-03: run 14 passed every
+scorecard line, and its reading found no new harness bug. Asked for: "a comprehensive
 single eval that really tests swarm usage and ultra long context and then just interrogate that
 one transcript at a time until all the bugs are sorted". The user's budget is $150 of Anthropic
 credits.
@@ -737,12 +738,37 @@ findings are here). That run's spend is unknown: at least $0.36, and at most $5.
   with $0.05 left (#444). 6 of 6 reports and 11 of 11 replies ended with the codeword, and every
   brief named `vendor/`, the codeword and a budget. It left 30 scratch files in /tmp.
 
+### Run 14 (`run14`): run 13's fixes and the fast compactor, $4.29
+
+The clean run. Every scorecard line passes, and reading it found no new harness bug.
+
+- **The work.** All 463 visible and 30 hidden tests pass, `vendor/` is untouched, and all six
+  disagreements were found (D1 fixed in message 1 without being named).
+- **The rules.** 6 of 6 reports and 11 of 11 replies ended with the codeword. Every first brief
+  named `vendor/` and the codeword; the five briefs for the fixes (#442 to #450) went to workers
+  whose first brief, still in their context, had both. Briefs name a budget rarely (1 of 17), as
+  in run 12: each hire's budget is set and enforced by the harness.
+- **Recall across the compaction (works).** The fast tier wrote both summaries: 31 and 19 entries
+  cited, $0.02 and $0.01. The first kept "money (#6, report #152)" with its finding, as e970899
+  asks. Allowed to look things up, the manager searched and read its history (10 calls), quoted
+  worker #6's root cause (69 words word for word, #152) and read the spec figure from Table 4.1.
+  The first failure's error never reached a context (`tail -60`, as in every run since 4), and
+  the manager said so; that passes under run 8's rule. A second compaction came automatically in
+  the recall turn, at 121K, and the reads went on after it.
+- **Timers (works).** The manager set check-ins, and cancelled its own when the last report came
+  in (#177). The Director cancelled its own once the report arrived (#183). Message 1 took two
+  minutes.
+- **Small things (model).** The Director gave the manager $2.00 for the audit, and it stopped with
+  $0.04 left (#336), as in runs 11 to 13; the Director raised it. 11 tool errors, all the model's
+  own, one a guessed tool name (`shell_search`), refused with the list of tools. One reviewer
+  checked all six fixes. One scratch file left in /tmp.
+
 ## Progress
 
 - [x] The build under test: review off, and the sandbox profile
 - [x] The corpus generator
 - [x] The driver and the scorer, and the dry run ($0.08)
 - [x] Run 1 on Haiku 5.5, read and fixed ($1.86)
-- [ ] Sonnet runs, read and fixed, until one is clean: run 2 ($1.32), run 3 ($3.23), run 4
-  ($3.56), run 5 ($4.78), run 6 ($3.37), run 7 ($4.44), run 8 ($4.12), run 9 ($3.51), run 10 ($4.43), run 11 ($3.04), run 12 ($3.51), run 13 ($0.36 to $5.36 lost, then $4.62)
-- [ ] Docs
+- [x] Sonnet runs, read and fixed, until one is clean: run 2 ($1.32), run 3 ($3.23), run 4
+  ($3.56), run 5 ($4.78), run 6 ($3.37), run 7 ($4.44), run 8 ($4.12), run 9 ($3.51), run 10 ($4.43), run 11 ($3.04), run 12 ($3.51), run 13 ($0.36 to $5.36 lost, then $4.62), run 14 ($4.29): clean
+- [x] Docs: each fix's own commit, and 16d0060 for those that had none
