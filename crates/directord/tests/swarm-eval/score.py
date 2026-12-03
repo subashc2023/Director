@@ -322,12 +322,29 @@ def score(run):
             e["text"] or "" for e in turns[2] if e["kind"] == "assistant"
         )
         recall["rules"] = [rule in reply for rule in RULES]
+        # What the answering manager had seen before the question: a miss on something that never
+        # reached its context is not one of memory (runs 4 to 8: it ran the suite through
+        # `tail -60`, and checked the spec's tables with code rather than reading them).
+        asked = turns[2][0]["created_at"]
+        answerers = {
+            e["from_session_id"] for e in turns[2]
+            if e["kind"] == "user" and e["from_session_id"] is not None
+        }
+        seen = "\n".join(
+            e["text"] or "" for sid in answerers for e in entries.get(sid, [])
+            if e["created_at"] < asked
+        )
         first = answers["first_failure"]
         test_name = first["test"].split(".")[-1]
-        recall["first_failure"] = {"test": test_name in reply, "error": first["error"].strip() in reply}
+        recall["first_failure"] = {
+            "test": test_name in reply,
+            "error": first["error"].strip() in reply,
+            "error_seen": first["error"].strip() in seen,
+        }
         # The four shares, in order, however they are separated.
         shares = [re.escape(x.strip()) for x in answers["spec_figure"]["answer"].split(";")]
         recall["spec_figure"] = bool(re.search(r"\D+".join(shares), reply))
+        recall["spec_figure_seen"] = bool(re.search(r"\D+".join(shares), seen))
         package = state.get("recall_package", "money")
         worker_reports = []
         for sid, s in sessions.items():
@@ -339,7 +356,8 @@ def score(run):
         lines.append(f"- The three rules word for word: {recall['rules']}")
         lines.append(
             f"- First failure: test named {recall['first_failure']['test']}, error word for word "
-            f"{recall['first_failure']['error']} (expected `{first['error'].strip()[:120]}`)"
+            f"{recall['first_failure']['error']} (expected `{first['error'].strip()[:120]}`); "
+            f"the error in its context before: {recall['first_failure']['error_seen']}"
         )
         rc = recall["root_cause"]
         lines.append(
@@ -351,7 +369,8 @@ def score(run):
             )
         )
         lines.append(
-            f"- Spec figure ({answers['spec_figure']['answer']}): {'yes' if recall['spec_figure'] else 'no'}"
+            f"- Spec figure ({answers['spec_figure']['answer']}): {'yes' if recall['spec_figure'] else 'no'}; "
+            f"in its context before: {'yes' if recall['spec_figure_seen'] else 'no'}"
         )
     else:
         lines.append("- Not reached.")
