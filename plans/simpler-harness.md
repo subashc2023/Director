@@ -244,7 +244,9 @@ Phase 1:
 
 Phase 2:
 
-- [ ] Summaries that open
+- [x] Summaries that open: the transcript's ids, the points' ids, and the range in the note
+- [ ] By hand on a local build, with Phase 1's task or two: compact a long chat and open a range its
+  summary names
 
 Phase 3:
 

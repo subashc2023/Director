@@ -431,7 +431,7 @@ impl Turn<'_> {
         let (context, unread) = self.chat.settings_context(session, settings).await?;
         let tools = &context.tool_specs;
         if tools.iter().any(|tool| tool.name == "history_search") {
-            text.push_str(compaction::RECALL_NOTE);
+            text.push_str(&compaction::recall_note(source.replaced));
         }
         let new = NewCompaction {
             text,
@@ -1598,14 +1598,14 @@ mod tests {
         assert_eq!(summary_call[0]["content"], compaction::SUMMARY_PROMPT);
         assert_eq!(
             summary_call[1]["content"],
-            "<conversation>\n[User]: first\n</conversation>"
+            "<conversation>\n#1 [User]: first\n</conversation>"
         );
         assert!(h.fake.seen()[1].body.get("tools").is_none());
         // Then the call it made room for: the summary, the request the cut fell inside of, and
         // what was kept.
         let after = h.request_messages(2);
-        // The summary ends saying the rest can still be found (`compaction::RECALL_NOTE`).
-        let summary = format!("Summary of it.{}", compaction::RECALL_NOTE);
+        // The summary ends saying where the rest can still be found (`compaction::recall_note`).
+        let summary = format!("Summary of it.{}", compaction::recall_note(Some((1, 1))));
         assert_eq!(
             after[1]["content"],
             compaction::summary_message(&summary).as_str()
@@ -1738,7 +1738,7 @@ mod tests {
 
         assert_eq!(kinds(&h.full_transcript_of(SESSION).await), COMPACTED);
         assert_eq!(h.fake.seen().len(), 4);
-        let summary = format!("Summary.{}", compaction::RECALL_NOTE);
+        let summary = format!("Summary.{}", compaction::recall_note(Some((1, 1))));
         assert_eq!(
             h.request_messages(3)[1]["content"],
             compaction::summary_message(&summary).as_str()
@@ -1800,8 +1800,9 @@ mod tests {
                     .starts_with("there is no entry #999 in this conversation"),
             "{missing:?}"
         );
-        // The summary the model was sent says the tools are there.
-        let summary = format!("Summary.{}", compaction::RECALL_NOTE);
+        // The summary the model was sent says the tools are there, and which entries it replaced:
+        // from the first to "next".
+        let summary = format!("Summary.{}", compaction::recall_note(Some((1, 6))));
         assert_eq!(
             h.request_messages(4)[1]["content"],
             compaction::summary_message(&summary).as_str()
@@ -1940,7 +1941,7 @@ mod tests {
             compaction::SUMMARY_PROMPT
         );
         let first = bodies[5]["messages"][1]["content"].as_str().unwrap();
-        assert!(first.starts_with("<conversation>\n[User]: Go.\n[Assistant]: On it.\n"));
+        assert!(first.starts_with("<conversation>\n#1 [User]: Go.\n#3 [Assistant]: On it.\n"));
         assert_eq!(
             first
                 .matches("[Tool result, shortened; the agent saw it whole] shell_run: Short.")
@@ -1949,7 +1950,7 @@ mod tests {
         );
         let second = bodies[6]["messages"][1]["content"].as_str().unwrap();
         assert!(second.starts_with("<previous-summary>\nPart one.\n</previous-summary>\n\n"));
-        assert!(second.ends_with("[User]: next\n</conversation>"));
+        assert!(second.ends_with("\n#50 [User]: next\n</conversation>"));
         let whole = |part: &str| part.matches(&"r".repeat(6_000)).count();
         assert_eq!(
             whole(first) + whole(second),
@@ -1971,7 +1972,7 @@ mod tests {
             &format!(
                 "Summary.\n\n(Summarized in 2 parts, with 3 long tool results shortened first, so \
                  some detail may be missing.){}",
-                compaction::RECALL_NOTE
+                compaction::recall_note(Some((1, 50)))
             )
         );
         // The calls before the last are paid for as a tool's work; the last, on the entry.
@@ -2369,9 +2370,9 @@ mod tests {
         let body = h.fake.seen()[1].body.clone();
         assert_eq!(body["model"], "vendor/fast");
         assert_eq!(body["messages"][0]["content"], compaction::SUMMARY_PROMPT);
-        let result = format!("\n[Tool result] shell_run: {}\n", "r".repeat(10_000));
+        let result = format!(" [Tool result] shell_run: {}\n", "r".repeat(10_000));
         let request = body["messages"][1]["content"].as_str().unwrap();
-        assert!(request.starts_with("<conversation>\n[User]: first\n[Assistant]: ok\n"));
+        assert!(request.starts_with("<conversation>\n#1 [User]: first\n#3 [Assistant]: ok\n"));
         assert!(request.contains(&result), "the result, whole");
         assert!(body.get("tools").is_none());
         // The tier's model at its default thinking level and reply limit.
@@ -2471,7 +2472,7 @@ mod tests {
         assert_eq!(summary_call[0]["content"], compaction::SUMMARY_PROMPT);
         assert_eq!(
             summary_call[1]["content"],
-            "<conversation>\n[User]: first\n</conversation>"
+            "<conversation>\n#1 [User]: first\n</conversation>"
         );
     }
 

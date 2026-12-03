@@ -1126,13 +1126,13 @@ fn history_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "history_read".into(),
-            description: "Read this conversation's own messages, replies, tool calls and results in full, oldest first, from an entry id that history_search gave; or, with agent, that agent's. Each entry is cut at 20,000 characters, 40,000 in all, and the result says which id to read from next.".into(),
+            description: "Read this conversation's own messages, replies, tool calls and results in full, oldest first, from an entry id that history_search or a summary gave; or, with agent, that agent's. Each entry is cut at 20,000 characters, 40,000 in all, and the result says which id to read from next.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "from": {
                         "type": "integer",
-                        "description": "The entry to start at, as history_search lists it: #1234 is 1234."
+                        "description": "The entry to start at, as history_search or a summary names it: #1234 is 1234."
                     },
                     "limit": {
                         "type": "integer",
