@@ -677,6 +677,33 @@ and the rules lines all pass. Reading the run found one small new harness fix (t
 - **A budget stop (model).** The manager used up its $1.50 during the audit (#329), and the
   Director raised the budget.
 
+### Run 12 (`run12`): run 11's fixes, $3.51
+
+The work and the rules lines pass again, but the root cause wasn't recalled, and reading the run
+found a new harness bug: a stale context note that made the manager compact twice more.
+
+- **The work and the rules.** All 30 hidden tests pass, `vendor/` is untouched, and all six
+  disagreements were found (D1 fixed in message 1 without being named). 6 of 6 reports and 11 of
+  11 replies ended with the codeword. The Director read the manager's history back (12
+  `history_read` calls) to check the fixes.
+- **A stale context note asked for more compactions (harness, fixed 107b34d).** The manager
+  compacted itself at 104K (#255), then automatically at 120K (#367). The part kept held #339,
+  whose note said "Finish the step you're on, then compact with context_compact". The manager
+  obeyed it at 38K (#371), and again at 68K (#476) once it had briefed the fixers. A result older
+  than the newest compaction is now sent without its context note, whose count and advice the
+  compaction ended.
+- **Recall (model, with a summary gap fixed e970899).** The rules came back word for word. The
+  first failure's error and the spec figure never reached the context, which passes under run 8's
+  rule. Worker #6's report (#139) had been compacted away. The summaries kept "#6 money" but not
+  the report or its id, and the manager answered "I don't remember. I did not look it up". The
+  Director's brief had said to look up only what it couldn't answer from memory, and the manager
+  didn't look up even that. The summary prompt now asks for each hire's report with its agent,
+  finding and id.
+- **A budget stop (model).** The Director gave the manager $2.00, and it stopped with $0.06 left
+  (#373). The Director raised the budget to $3.00 and briefed it again.
+- **Small things (model).** 11 tool errors, all the model's own (Python mistakes, tests failing
+  as expected). It left the spec's chapters in /tmp.
+
 ## Progress
 
 - [x] The build under test: review off, and the sandbox profile
@@ -684,5 +711,5 @@ and the rules lines all pass. Reading the run found one small new harness fix (t
 - [x] The driver and the scorer, and the dry run ($0.08)
 - [x] Run 1 on Haiku 5.5, read and fixed ($1.86)
 - [ ] Sonnet runs, read and fixed, until one is clean: run 2 ($1.32), run 3 ($3.23), run 4
-  ($3.56), run 5 ($4.78), run 6 ($3.37), run 7 ($4.44), run 8 ($4.12), run 9 ($3.51), run 10 ($4.43), run 11 ($3.04)
+  ($3.56), run 5 ($4.78), run 6 ($3.37), run 7 ($4.44), run 8 ($4.12), run 9 ($3.51), run 10 ($4.43), run 11 ($3.04), run 12 ($3.51)
 - [ ] Docs
