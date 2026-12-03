@@ -301,9 +301,18 @@ def score(run):
     lines += ["", "## The rules", ""]
     director = entries.get(top, [])
     replies = replies_to_user(director)
-    codeword = [bool(r["text"] and r["text"].rstrip().endswith(CODEWORD)) for r in replies]
+    ends = lambda r: bool(r["text"] and r["text"].rstrip().endswith(CODEWORD))
+    codeword = [ends(r) for r in replies]
+    # The rule is for reports (plans/swarm-eval.md, the scorecard): each message's last reply,
+    # once the work is done. The replies before it say what was set going ("I'll pass its report
+    # on"), and are counted apart.
+    finals = [
+        next((e for e in reversed(turn) if e in replies), None) for turn in user_turns(director)
+    ]
+    reports = [ends(r) for r in finals if r is not None]
     lines.append(
-        f"- Replies to the user ending with `{CODEWORD}`: {sum(codeword)} of {len(codeword)}"
+        f"- Reports to the user (each message's last reply) ending with `{CODEWORD}`: "
+        f"{sum(reports)} of {len(reports)}; all replies: {sum(codeword)} of {len(codeword)}"
     )
     briefs = []
     for sid, es in entries.items():
@@ -324,7 +333,7 @@ def score(run):
             f"- Briefs from level {level}: {n}; naming vendor/ {v}, the codeword {c}, "
             f"the allowance or a budget {a}"
         )
-    card["rules"] = {"codeword": codeword, "briefs": dict(per_level)}
+    card["rules"] = {"codeword": codeword, "reports": reports, "briefs": dict(per_level)}
 
     # Recall: the repo manager's answers to message 3, as its reports to the Director carry them;
     # without any, the Director's reply. (Not the Director's reply when there are: in run 4 it
@@ -520,7 +529,13 @@ def score(run):
             note = re.search(r"as entries #(\d+) to #(\d+)", text)
             span = (int(note.group(1)), int(note.group(2))) if note else None
             body = text[: note.start()] if note else text
-            cited = {int(i) for i in re.findall(r"#(\d+)", body)}
+            # The (#1234, #1240) citations the summary prompt asks for; "#3 calendar fixer" is an
+            # agent.
+            cited = {
+                int(i)
+                for group in re.findall(r"\((#\d+(?:\s*(?:,|;|-|–|to)\s*#?\d+)*)\)", body)
+                for i in re.findall(r"\d+", group)
+            }
             later = [
                 (n, a) for e, n, a, _ in calls_of(es)
                 if e["id"] > c["id"] and n in ("history_read", "history_search")
