@@ -2008,10 +2008,6 @@ mod tests {
         for (path, says) in [
             ("director/roles-and-hiring", depth.clone()),
             ("director/roles-and-hiring", unattended.clone()),
-            (
-                "director/roles-and-hiring",
-                format!("over the last {} days", agents::TRACK_DAYS),
-            ),
             ("director/limits", depth),
             ("director/limits", unattended),
             (

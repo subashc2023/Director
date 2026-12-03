@@ -918,7 +918,7 @@ impl Chat {
             _ => agents::Scope::Below(session),
         };
         let busy = self.lock().busy();
-        let (own, machines, shared, (pins, tiers, record), board) = self
+        let (own, machines, shared, (pins, tiers), board) = self
             .db
             .call(move |conn| {
                 let machines: Vec<(i64, String, String)> = conn
@@ -935,11 +935,7 @@ impl Chat {
                     budget::of(conn, session)?,
                     machines,
                     shared,
-                    (
-                        pins::load(conn, user)?.pins,
-                        tiers::load(conn, user)?,
-                        agents::track_record(conn, user)?,
-                    ),
+                    (pins::load(conn, user)?.pins, tiers::load(conn, user)?),
                     board,
                 ))
             })
@@ -1131,31 +1127,12 @@ impl Chat {
                 line
             })
             .collect();
-        // How each type did on each model lately, for choosing the next hire's.
-        let record: Vec<Value> = record
-            .iter()
-            .map(|done| {
-                // A share of a valid amount is one too.
-                let each = UsdNanos::from_nanos(done.spent.nanos() / i64::from(done.hired.max(1)))
-                    .expect("a share of an amount");
-                json!({
-                    "type": done.kind,
-                    "provider": done.provider,
-                    "model": done.model,
-                    "hired": done.hired,
-                    "reports": done.reports,
-                    "without_a_final_answer": done.without_an_answer,
-                    "average_cost_per_hire": dollars(each),
-                })
-            })
-            .collect();
         let mut overview = json!({
             "your_budget": budget,
             "machines": listed,
             "models": models,
             "tiers": listed_tiers,
             "agents": agents,
-            format!("track_record_last_{}_days", agents::TRACK_DAYS): record,
         });
         let mut left_out = Vec::new();
         if board.idle_left_out > 0 {
@@ -2277,8 +2254,6 @@ mod tests {
             .map(|m| &m["model"])
             .collect();
         assert_eq!(listed, [&json!("vendor/model"), &json!("vendor/fast")]);
-        // Called before the hires: nothing done yet.
-        assert_eq!(overview["track_record_last_30_days"], json!([]));
     }
 
     /// A hire of a type is told the type's text, gets only the tools it allows of the hirer's, and

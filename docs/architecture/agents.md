@@ -72,9 +72,6 @@ or a manager, or briefs one the hirer hired. It returns at once.
   list prices per million tokens and windows (the budget check counts the dearer prices of long
   prompts and cache writes);
 - the tiers;
-- the account's track record over 30 days (`agents::track_record`): for each type on each model,
-  the agents hired, their reports, those without a final answer, and the average each spent
-  itself;
 - its agents, as the board.
 
 **The board** (`agents::board`) is every agent below the caller and, for a chat with the

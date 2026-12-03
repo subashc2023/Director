@@ -423,8 +423,8 @@ mod tests {
     }
 
     /// A tool's paid work (`tool_spend`): a search, a service's own supply, and a fan-out's calls
-    /// to a provider. Both count in the ledger, the chat's spend, its budget and its hirer's
-    /// track record, and stay in the ledger once the chat is deleted.
+    /// to a provider. Both count in the ledger, the chat's spend and its budget, and stay in the
+    /// ledger once the chat is deleted.
     #[tokio::test]
     async fn a_tools_paid_work_counts_wherever_spend_is_added_up_and_outlives_its_chat() {
         let db = Db::open_in_memory().unwrap();
@@ -479,8 +479,6 @@ mod tests {
             // 16,000,300 of the worker's 17,000,000, and of the foreman's 20,000,000 above it.
             let worst = UsdNanos::from_nanos(1_000_000).unwrap();
             assert!(crate::budget::reserve(conn, 2, worst)?.is_err());
-            let record = crate::agents::track_record(conn, ada)?;
-            assert_eq!(record[0].spent.nanos(), 16_000_300);
             crate::sessions::delete(conn, ada, 1).map(drop)
         })
         .await

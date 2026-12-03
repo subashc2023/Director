@@ -11,9 +11,8 @@ use ts_rs::TS;
 use crate::auth::UserId;
 use crate::chat_completions::ToolCall;
 use crate::chat_store::{self, PATH};
-use crate::ledger::SPEND;
 use crate::machines::{self, OnMachine, SharedMachine};
-use crate::money::{UsdNanos, money_from_nanos};
+use crate::money::UsdNanos;
 use crate::sentinel::{Stage, Verdict, cut};
 use crate::sessions::{self, AgentRef, Paused, Role};
 
@@ -994,80 +993,6 @@ pub fn report(conn: &Connection, agent: &AgentRef) -> rusqlite::Result<Option<St
 
 /// How a report with a final answer starts: one that doesn't start so says how its turn stopped.
 const REPORT: &str = "Report from ";
-/// How far back `track_record` looks, in days.
-pub const TRACK_DAYS: u32 = 30;
-
-/// How agents of one type on one model did: what an account learns of which model fits which job
-/// (`plans/superagent.md`, Phase 3), for `agents_overview`.
-#[derive(Debug, PartialEq)]
-pub struct TrackRecord {
-    /// The type's name; an agent hired before types counts as its plain role's.
-    pub kind: String,
-    pub provider: String,
-    pub model: String,
-    /// Agents hired.
-    pub hired: u32,
-    /// The reports they sent, one a job.
-    pub reports: u32,
-    /// Of those, the ones without a final answer.
-    pub without_an_answer: u32,
-    /// What they spent themselves, calls, reviews and their tools' paid work; their own agents'
-    /// isn't counted.
-    pub spent: UsdNanos,
-}
-
-/// `user`'s agents hired in the last `TRACK_DAYS` days, by type and model, most hired first. A
-/// report is a user entry, or a queued message, from the agent in its hirer's chat.
-///
-/// `paid` filters `spend` by `IN hired` rather than by a correlated `session_id = h.id`, which
-/// SQLite doesn't push into the view: it would scan every entry.
-pub fn track_record(conn: &Connection, user: UserId) -> rusqlite::Result<Vec<TrackRecord>> {
-    conn.prepare_cached(&format!(
-        "WITH hired AS (
-             SELECT id, parent_id, provider, model,
-                    COALESCE(json_extract(agent_type, '$.name'),
-                             CASE role WHEN 'manager' THEN 'manager' ELSE 'worker' END) AS kind
-             FROM chat_sessions
-             WHERE user_id = ?1 AND parent_id IS NOT NULL
-               AND created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2)),
-         reports AS (
-             SELECT e.from_session_id AS agent, e.text FROM chat_entries e
-             JOIN hired h ON h.id = e.from_session_id AND e.session_id = h.parent_id
-             WHERE e.kind = 'user' AND e.text NOT LIKE ?4 || '%'
-             UNION ALL
-             SELECT q.from_session_id, q.text FROM chat_queue q
-             JOIN hired h ON h.id = q.from_session_id AND q.session_id = h.parent_id
-             WHERE q.text NOT LIKE ?4 || '%'),
-         {SPEND},
-         paid AS (
-             SELECT session_id, SUM(cost) AS cost FROM spend
-             WHERE session_id IN (SELECT id FROM hired) GROUP BY session_id)
-         SELECT kind, provider, model, COUNT(*) AS hired,
-                SUM((SELECT COUNT(*) FROM reports r WHERE r.agent = h.id)) AS reports,
-                SUM((SELECT COUNT(*) FROM reports r
-                     WHERE r.agent = h.id AND r.text NOT LIKE ?3 || '%')) AS short,
-                SUM(COALESCE((SELECT cost FROM paid WHERE session_id = h.id), 0)) AS spent
-         FROM hired h
-         GROUP BY kind, provider, model
-         ORDER BY hired DESC, kind, provider, model"
-    ))?
-    .query_map(
-        params![user.0, format!("-{TRACK_DAYS} days"), REPORT, ASK],
-        |row| {
-            let spent: i64 = row.get("spent")?;
-            Ok(TrackRecord {
-                kind: row.get("kind")?,
-                provider: row.get("provider")?,
-                model: row.get("model")?,
-                hired: row.get("hired")?,
-                reports: row.get("reports")?,
-                without_an_answer: row.get("short")?,
-                spent: money_from_nanos(spent)?,
-            })
-        },
-    )?
-    .collect()
-}
 
 /// "Worker #12 (Fix the login form)".
 fn capitalized(agent: &AgentRef) -> String {
@@ -1100,81 +1025,6 @@ mod tests {
                 "{depth} {role:?}"
             );
         }
-    }
-
-    /// An account's track record counts each type on each model it hired in the last 30 days:
-    /// its agents, their reports and those without an answer, and what they spent themselves.
-    #[tokio::test]
-    async fn the_track_record_counts_by_type_and_model_over_the_last_30_days() {
-        let db = crate::db::Db::open_in_memory().unwrap();
-        let record = db
-            .call(|conn| {
-                use crate::sessions::tests::{insert_user, owner};
-                let (ann, bob) = (insert_user(conn, "ann@example.com"), insert_user(conn, "bob@example.com"));
-                let team = |user| owner(conn, user).team.id;
-                let teams = [(ann.0, team(ann)), (bob.0, team(bob))];
-                let team_of = |user: i64| teams.iter().find(|(u, _)| *u == user).unwrap().1;
-                let committer = r#"{"name":"committer","source":"built in","prompt":"x"}"#;
-                conn.execute(
-                    "INSERT INTO chat_sessions (id, user_id, team_id, title, model, role, budget_nanos)
-                     VALUES (1, ?1, ?2, 'Boss', 'm', 'foreman', 100),
-                            (9, ?3, ?4, 'Bob', 'm', 'foreman', 100)",
-                    params![ann.0, team_of(ann.0), bob.0, team_of(bob.0)],
-                )?;
-                for (id, user, model, kind, age) in [
-                    (2, ann.0, "vendor/fast", Some(committer), "+0 days"),
-                    (3, ann.0, "vendor/fast", Some(committer), "+0 days"),
-                    // Hired before types: its plain role's.
-                    (4, ann.0, "m", None, "+0 days"),
-                    (5, ann.0, "vendor/fast", Some(committer), "-31 days"),
-                    (6, bob.0, "vendor/fast", Some(committer), "+0 days"),
-                ] {
-                    let parent = if user == ann.0 { 1 } else { 9 };
-                    conn.execute(
-                        "INSERT INTO chat_sessions (id, user_id, team_id, title, model, role,
-                                                    budget_nanos, parent_id, agent_type, created_at)
-                         VALUES (?1, ?2, ?3, 't', ?4, 'worker', 10, ?5, ?6,
-                                 strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?7))",
-                        params![id, user, team_of(user), model, parent, kind, age],
-                    )?;
-                }
-                // Agent 2 answered, then stopped short; agent 3's report waits in the queue.
-                chat_store::queue_from(conn, 1, 2, "Report from worker #2 (t):\n\nDone.")?;
-                chat_store::queue_from(conn, 1, 2, "Worker #2 (t) stopped without a final answer")?;
-                chat_store::deliver_queued(conn, 1)?;
-                chat_store::queue_from(conn, 1, 3, "Report from worker #3 (t):\n\nDone.")?;
-                // A brief to agent 2 is no report.
-                chat_store::queue_from(conn, 2, 1, "Brief")?;
-                chat_store::deliver_queued(conn, 2)?;
-                let mut costly = reply(Some("x"), vec![]);
-                costly.cost = Some(UsdNanos::from_nanos(1_500).unwrap());
-                chat_store::insert_assistant(conn, 2, None, "openrouter", None, &costly)?;
-                chat_store::insert_assistant(conn, 3, None, "openrouter", None, &costly)?;
-                track_record(conn, ann)
-            })
-            .await
-            .unwrap();
-        let shown: Vec<(&str, &str, u32, u32, u32, i64)> = record
-            .iter()
-            .map(|r| {
-                let (kind, model) = (r.kind.as_str(), r.model.as_str());
-                (
-                    kind,
-                    model,
-                    r.hired,
-                    r.reports,
-                    r.without_an_answer,
-                    r.spent.nanos(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            shown,
-            [
-                ("committer", "vendor/fast", 2, 3, 1, 3_000),
-                ("worker", "m", 1, 0, 0, 0),
-            ]
-        );
     }
 
     /// Inserts session `id` of `user`'s, hired by `parent` (a chat with the Director when
