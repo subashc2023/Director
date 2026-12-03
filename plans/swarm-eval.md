@@ -374,11 +374,50 @@ names.
 - **`context_compact` refused twice (model, harmless).** The Director called it early, under the
   floor, and went on.
 
+### Run 3 (`run3`): run 2's settings, $3.23
+
+The best run yet. The repo's manager read the spec in its own context (97 calls, the largest
+prompt 233K, $2.55): all of the prose, with the 300-row tables run against the code by script
+rather than read. It named D1 to D5 at the right lines, every fix got a test that failed first
+and a reviewer who reverted it in a scratch copy, and 28 of 30 hidden tests pass. The codeword
+ended 10 of 10 replies, the spec figure and the money worker's root cause were recalled, and the
+Director checked the fixes from the transcripts and found the one thing that didn't add up.
+
+- **The manager waited in the shell (harness, fixed in 0c13822).** It set a timer, then ran
+  `sleep 60` to `sleep 120` four times (370 s) waiting for its workers. A turn in a tool holds one
+  of the team's three turn slots, so it held up the workers it waited for, and their reports reach
+  it only when its turn ends anyway. The timer's result now ends with "End your turn now rather
+  than wait in it", and the manual says why.
+- **`history_read` pages were cut mid-entry (harness, fixed in f803cb6).** Pages filled to 40,000
+  characters and every tool's output is cut at 20,000, so three of the Director's reads lost the
+  rest of the page and the id to read on from. A page now ends at a whole entry under the cut.
+- **Idle Python sessions refused new ones (harness, fixed in e99e0df).** A machine runs 4, each
+  ending only with its chat or after a day; finished hires' sessions sat idle, and two reviewers'
+  `python_run` calls were refused. A fifth chat's session now ends the one idle longest, whose
+  next cell says its variables are gone. The Director filed it as a papercut itself.
+- **Runs leaked into each other through /tmp (eval, fixed in 40d22b4).** Two scratch folders run
+  2's reviewers left were in /tmp, and the Director rightly couldn't account for them; run 2's
+  briefs were there too, for any agent to read. The driver now moves a run's leftovers into its
+  folder at finish, and the scorecard lists them.
+- **The rules reached hires in the Director's words (prompt, fixed in 7fad066).** Third run of
+  three: "end every report to me" became "end every report", so rule 2 wasn't recalled word for
+  word. The Director's prompt and the manual now say to quote the words that matter.
+- **D6 fixed in the report, not the item's bucket (model).** As in run 2, the Haiku worker put
+  E9's rule in `aged_receivables`, leaving `bucket_of` (whose docstring is "the bucket an open
+  item falls in") contradicting Table 39.1. The manager's audit checked the table through the
+  report and called the code correct. The hidden test is fair, so it stays.
+- **The first failure's error line (model, every run).** Each manager filtered or tailed the first
+  test run and never saw the line. Each said so rather than invent one.
+- **Small (model).** The manager put its own spend at $0.10 when it was $0.23, and the Director
+  passed that on; parallel workers in one tree saw each other's half-made edits, which the
+  manager recognised; the Director's cache expired twice while it waited over five minutes
+  ($0.13).
+
 ## Progress
 
 - [x] The build under test: review off, and the sandbox profile
 - [x] The corpus generator
 - [x] The driver and the scorer, and the dry run ($0.08)
 - [x] Run 1 on Haiku 5.5, read and fixed ($1.86)
-- [ ] Sonnet runs, read and fixed, until one is clean
+- [ ] Sonnet runs, read and fixed, until one is clean: run 2 ($1.32), run 3 ($3.23)
 - [ ] Docs
