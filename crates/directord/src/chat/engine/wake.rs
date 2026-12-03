@@ -223,9 +223,12 @@ impl Chat {
         let wakes = self
             .db
             .call(move |conn| {
-                let Some(text) = agents::report(conn, &agent)? else {
+                let Some(mut text) = agents::report(conn, &agent)? else {
                     return Ok(false);
                 };
+                if let Some(timer) = timers::pending(conn, parent)? {
+                    text.push_str(&timers::still_set(&timer));
+                }
                 chat_store::queue_from(conn, parent, agent.id, &text)?;
                 Ok(sessions::paused(conn, agent.id)? != Some(Paused::Stopped))
             })
@@ -865,6 +868,34 @@ mod tests {
         assert_eq!(message_at(&h, manager, 2).await, (report, Some(worker)));
         let report = format!("Report from manager #{manager} (hired):\n\nAll green.");
         assert_eq!(message_at(&h, SESSION, 0).await, (report, Some(manager)));
+    }
+
+    /// A report that reaches an agent whose own timer is still set ends by saying so, and how to
+    /// cancel it: a timer set to check on a hire is stale once the hire's report is in.
+    #[tokio::test]
+    async fn a_report_to_an_agent_whose_timer_is_set_says_so() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            text_reply("All tests pass."),
+            text_reply("Noted."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let set =
+            h.db.call(|conn| timers::set(conn, SESSION, 30, "Check on my worker."))
+                .await
+                .unwrap();
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        brief_by_hand(&h, worker, SESSION).await;
+        until(&h, SESSION, &["user", "assistant"]).await;
+        h.chat.wait_idle().await;
+        let report = format!(
+            "Report from worker #{worker} (hired):\n\nAll tests pass.\n\nYour timer for {} UTC \
+             is still set. If it was for this report, cancel it with wake_after 0.",
+            &set.due_at[11..16]
+        );
+        assert_eq!(message_at(&h, SESSION, 0).await, (report, Some(worker)));
     }
 
     /// A chat shows its timer, in its state and in the list; `DELETE …/timer` cancels it, and

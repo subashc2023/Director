@@ -85,6 +85,16 @@ pub fn cancel_result(cancelled: bool) -> &'static str {
     }
 }
 
+/// What a report to a chat whose timer is still set ends with (`Chat::report`): a timer set to
+/// check on a hire is stale once its report is in.
+pub fn still_set(timer: &Timer) -> String {
+    format!(
+        "\n\nYour timer for {} UTC is still set. If it was for this report, cancel it with \
+         wake_after 0.",
+        clock(&timer.due_at)
+    )
+}
+
 /// "14:05" of "2026-11-17T14:05:09.123Z".
 fn clock(at: &str) -> &str {
     at.get(11..16).unwrap_or(at)
