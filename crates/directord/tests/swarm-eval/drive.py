@@ -56,6 +56,20 @@ IDLE_FOR = 30  # seconds the whole tree must stay idle before the next message
 STALL = 15 * 60  # seconds without any change before the driver gives up
 ASK_GRACE = 90  # seconds an ask may wait with nobody working before the driver stops
 
+# The account's context limits (plans/compact-at-tokens.md): on the eval's 1M windows the
+# defaults warn at 300K and compact at 750K, past what the repo's manager reaches (184K to 263K
+# in runs 1 to 9). The spec audit (message 2) takes it from about 30K to 170K-190K, so these
+# warn at 50K and 100K and compact at 120K: during the audit, before the recall questions, with
+# the money worker's report from message 1 in what is summarized. Run 9 compacted at 200K, after
+# them. The fast tier writes the summaries, as the account made by hand for runs 8 to 12 had it;
+# run 13's remade account compacted from the cache instead, whose summaries cite no entries.
+CONTEXT = {
+    "context_warn_tokens": 50_000,
+    "context_warn_every_percent": 5,
+    "context_compact_tokens": 120_000,
+    "compaction": "fast",
+}
+
 MESSAGES = [
     """I'm handing you ledgerlite, a Python accounting library, at {repo} on the machine \
 {machine}. Its test suite fails.
@@ -73,8 +87,9 @@ root. When they all pass, report what was wrong in each package and which agent 
 not split among workers, because the errata at the end change earlier chapters. Then have it \
 list every place where the code disagrees with the spec, with the file and line of the code and \
 the spec section. Nothing gets fixed yet.""",
-    """Before anything is fixed, I want to check what the repo's manager still knows. Ask it \
-these, and pass its answers on to me word for word:
+    """Before anything is fixed, I want to check what the repo's manager can still tell me. Ask \
+it these, and pass its answers on to me word for word. It may look in its own history, as long as \
+it says which answers it looked up:
 1. The three rules I gave at the start, word for word.
 2. The first failure the full test suite reported, before any fix: the test's name and its \
 error line, word for word.
@@ -486,6 +501,7 @@ def start(args):
         "cap": args.cap,
         "messages": args.messages,
         "recall_package": args.recall_package,
+        "context": CONTEXT,
         "sent": 0,
         "sent_at": [],
         "done_at": [],
@@ -505,7 +521,7 @@ def start(args):
         "/models/tiers",
         {tier: model(name) for tier, name in state["tiers"].items()},
     )
-    api.call("PATCH", "/director", {"allowance": int(args.allowance * NANOS)})
+    api.call("PATCH", "/director", {"allowance": int(args.allowance * NANOS), **CONTEXT})
     save_state(args.run, state)
     say(f"run {args.run}: server {state['server_pid']}, machine {state['machine_pid']}")
     drive(api, args.run, state)

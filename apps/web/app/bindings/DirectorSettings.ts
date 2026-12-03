@@ -36,9 +36,10 @@ unattended_turns: number,
  * The account's `compaction::ContextLimits`: a chat is first warned that its context is
  * filling up at the smaller of `context_warn_tokens` and `context_warn_percent` of its
  * model's window, then every `context_warn_every_percent` of it, and compacts by itself at
- * `context_compact_percent`, or sooner when the reply needs the room.
+ * the smaller of `context_compact_tokens` and `context_compact_percent` of the window, or
+ * sooner when the reply needs the room.
  */
-context_warn_tokens: number, context_warn_percent: number, context_warn_every_percent: number, context_compact_percent: number, 
+context_warn_tokens: number, context_warn_percent: number, context_warn_every_percent: number, context_compact_percent: number, context_compact_tokens: number, 
 /**
  * How a chat compacts: its own model from the cache, or the account's fast tier.
  */

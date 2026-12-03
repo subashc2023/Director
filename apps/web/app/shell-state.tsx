@@ -195,6 +195,7 @@ function useDirector(): Director {
           context_warn_percent: update.context_warn_percent ?? current.context_warn_percent,
           context_warn_every_percent: update.context_warn_every_percent ?? current.context_warn_every_percent,
           context_compact_percent: update.context_compact_percent ?? current.context_compact_percent,
+          context_compact_tokens: update.context_compact_tokens ?? current.context_compact_tokens,
           compaction: update.compaction ?? current.compaction,
           memory: update.memory ?? current.memory,
         });

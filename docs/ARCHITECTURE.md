@@ -246,6 +246,10 @@ For people running Director: [hosting.md](hosting.md) (a server), [machines.md](
 (linking a computer) and [machine-isolation.md](machine-isolation.md) (running it as its own
 user).
 
+The swarm eval drives a whole agent tree through one long job on a local build, with long
+context and compaction: [its README](../crates/directord/tests/swarm-eval/README.md), and what
+each run found and changed in [`plans/swarm-eval.md`](../plans/swarm-eval.md).
+
 ## Not built
 
 Each becomes a module in `directord` (or its own crate once a second binary needs it), with its

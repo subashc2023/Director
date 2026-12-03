@@ -242,6 +242,42 @@ impl Chat {
             .await?;
         Ok(wakes.then_some(parent))
     }
+
+    /// Session `id`'s timer, when it alone holds the report the session's turn would send
+    /// (`report`): the session is a hire, runs no command in the background, and none of its own
+    /// hires is working or waiting.
+    pub(in crate::chat) async fn held_by_timer(
+        &self,
+        id: i64,
+    ) -> rusqlite::Result<Option<timers::Timer>> {
+        let found = self
+            .db
+            .call(move |conn| {
+                let Some(timer) = timers::pending(conn, id)? else {
+                    return Ok(None);
+                };
+                if !matches!(agents::agent(conn, id)?, Some((_, Some(_))))
+                    || sessions::running_job(conn, id)?
+                {
+                    return Ok(None);
+                }
+                let hired = agents::hired_by(conn, id)?;
+                for child in &hired {
+                    if sessions::waiting(conn, child.id)?
+                        || agents::waits_above(conn, child.id, id)?
+                    {
+                        return Ok(None);
+                    }
+                }
+                Ok(Some((timer, hired)))
+            })
+            .await?;
+        let Some((timer, hired)) = found else {
+            return Ok(None);
+        };
+        let turns = self.lock();
+        Ok((!hired.iter().any(|child| turns.is_busy(child.id))).then_some(timer))
+    }
 }
 
 #[cfg(test)]
@@ -869,6 +905,7 @@ mod tests {
             vendor_model_prices(),
             wake_call("w", 5, "Check CI."),
             text_reply("Waiting for CI."),
+            text_reply("I'll check CI then."),
             text_reply("Waiting on my worker."),
             text_reply("CI is green."),
             text_reply("All green."),
@@ -883,7 +920,15 @@ mod tests {
         h.chat.wait_idle().await;
         assert_eq!(
             kinds(&h.transcript_of(worker).await),
-            ["user", "assistant", "tool_result", "assistant"]
+            [
+                "user",
+                "assistant",
+                "tool_result",
+                "assistant",
+                "user",
+                "assistant"
+            ],
+            "told its timer holds its report, it leaves it set"
         );
         brief_by_hand(&h, manager, SESSION).await;
         h.chat.wait_idle().await;
@@ -1006,6 +1051,39 @@ mod tests {
         assert_eq!(message_at(&h, SESSION, 0).await, (report, Some(worker)));
     }
 
+    /// A hire that ends its turn with its report held by its own timer alone is told so, once, as
+    /// a message from itself: one that is done cancels the timer, and its report goes at once.
+    #[tokio::test]
+    async fn a_hire_whose_timer_alone_holds_its_report_is_told_and_cancels_it() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            wake_call("w", 20, "Check on workers."),
+            text_reply("All tests pass."),
+            wake_call("c", 0, ""),
+            text_reply("Done: all tests pass."),
+            text_reply("Noted."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        brief_by_hand(&h, worker, SESSION).await;
+        until(&h, SESSION, &["user", "assistant"]).await;
+        h.chat.wait_idle().await;
+        let (note, from) = message_at(&h, worker, 4).await;
+        assert!(
+            note.starts_with("Your timer for ")
+                && note.contains(
+                    "UTC (\"Check on workers.\") is still set, so your report waits until it fires."
+                ),
+            "{note}"
+        );
+        assert_eq!(from, Some(worker), "a message from itself");
+        assert_eq!(timer_of(&h, worker).await, None);
+        let report = format!("Report from worker #{worker} (hired):\n\nDone: all tests pass.");
+        assert_eq!(message_at(&h, SESSION, 0).await, (report, Some(worker)));
+    }
+
     /// The × on a hire's timer, while no turn runs there, has it report its last turn now, which
     /// wakes its foreman: it no longer waits for anything.
     #[tokio::test]
@@ -1014,6 +1092,7 @@ mod tests {
             vendor_model_prices(),
             wake_call("w", 5, "Check CI."),
             text_reply("Waiting for CI."),
+            text_reply("I'll check CI then."),
             text_reply("Noted."),
         ])
         .await;
@@ -1029,7 +1108,7 @@ mod tests {
         assert_eq!(status, StatusCode::NO_CONTENT);
         until(&h, SESSION, &["user", "assistant"]).await;
         h.chat.wait_idle().await;
-        let report = format!("Report from worker #{worker} (hired):\n\nWaiting for CI.");
+        let report = format!("Report from worker #{worker} (hired):\n\nI'll check CI then.");
         assert_eq!(message_at(&h, SESSION, 0).await, (report, Some(worker)));
     }
 
@@ -1041,6 +1120,7 @@ mod tests {
             vendor_model_prices(),
             wake_call("w", 5, "Check CI."),
             text_reply("Waiting for CI."),
+            text_reply("I'll check CI then."),
         ])
         .await;
         read_prices_from_the_fake(&mut h);
@@ -1054,7 +1134,7 @@ mod tests {
         h.chat.stop(h.mine(worker).await).await.unwrap();
         h.chat.wait_idle().await;
         assert_eq!(timer_of(&h, worker).await, None);
-        let report = format!("Report from worker #{worker} (hired):\n\nWaiting for CI.");
+        let report = format!("Report from worker #{worker} (hired):\n\nI'll check CI then.");
         assert_eq!(queued_of(&h, SESSION).await, [(report, Some(worker))]);
         assert!(h.transcript().await.is_empty(), "the foreman wasn't woken");
     }

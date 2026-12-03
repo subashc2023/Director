@@ -11,6 +11,7 @@ import {
   Network,
   NotebookPen,
   Plug,
+  ScrollText,
   SquareTerminal,
   Terminal,
   Trophy,
@@ -39,6 +40,7 @@ const TOOLSET_ICONS: Partial<Record<string, LucideIcon>> = {
   python: Code,
   terminal: Terminal,
   tasks: ListChecks,
+  rules: ScrollText,
 };
 
 /** A toolset's icon: Plug for an MCP server, and the wrench for an id the table above doesn't know yet. */

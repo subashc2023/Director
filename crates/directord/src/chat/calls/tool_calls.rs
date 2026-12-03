@@ -634,6 +634,27 @@ async fn daemon_tool(
             chat.list_changed();
             Ok(CallStep::Answered)
         }
+        // Director's own bookkeeping too. Each agent's next message is a checkpoint, which
+        // writes its fresh system prompt (`chat_store::is_checkpoint`).
+        Tool::Rules(rules) => {
+            store_run(db, session, call, move |tx| {
+                if let Err(why) = sessions::set_rules(tx, session, rules.as_deref())? {
+                    return Ok(Outcome::error(why.to_owned()));
+                }
+                let hired = sessions::tree(tx, session)?.len() - 1;
+                Ok(Outcome::ok(match rules {
+                    Some(_) => format!(
+                        "Set. From its next message on, every agent in this chat is told these \
+                         rules word for word: you, the {hired} hired so far, and any hired later."
+                    ),
+                    None => "Cleared: from its next message on, no agent in this chat is told \
+                             rules."
+                        .to_owned(),
+                }))
+            })
+            .await?;
+            Ok(CallStep::Answered)
+        }
         // A URL the conversation doesn't hold may carry what the model put in it: only the user
         // may allow it (`Ask::Protected`).
         Tool::WebFetch(fetch) => {

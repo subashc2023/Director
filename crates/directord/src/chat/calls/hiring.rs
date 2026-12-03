@@ -2166,7 +2166,8 @@ mod tests {
                     "context_compact",
                     "web_fetch",
                     "llm_map",
-                    "tasks_update"
+                    "tasks_update",
+                    "rules_set"
                 ]
                 .map(String::from)
             )
@@ -2482,8 +2483,8 @@ mod tests {
         assert_eq!(
             session["hidden_toolsets"],
             json!([
-                "agents", "context", "history", "llm", "notes", "python", "tasks", "terminal",
-                "wake", "web", "wiki"
+                "agents", "context", "history", "llm", "notes", "python", "rules", "tasks",
+                "terminal", "wake", "web", "wiki"
             ])
         );
         assert_eq!(
@@ -3708,9 +3709,16 @@ mod tests {
         // `seen` holds the fake's lock: let go of it before the next await.
         let system: Vec<String> = {
             let seen = h.fake.seen();
+            // The worker's, where the brief is a message to it: the hirer's next call has it too,
+            // in its own call's arguments.
             let briefed = seen
                 .iter()
-                .find(|req| req.body.to_string().contains("Add the tests."))
+                .find(|req| {
+                    let messages = req.body["messages"].as_array().into_iter().flatten();
+                    messages.into_iter().any(|message| {
+                        message["role"] == "user" && message.to_string().contains("Add the tests.")
+                    })
+                })
                 .expect("the worker's call after the brief");
             briefed.body["messages"]
                 .as_array()

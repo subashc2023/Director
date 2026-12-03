@@ -26,6 +26,11 @@ when it runs what it's given:
 A command Claude Code or Codex asks about is reviewed the same way
 ([machines](machines.md#harness-workers)).
 
+In a debug build, `DIRECTOR_REVIEW=off` skips the review of an allowed call, for the swarm eval,
+whose machine runs in a sandbox (`plans/swarm-eval.md`). A hardline rule still denies, a call set
+to ask still asks, and a protected name still asks the user. A release build ignores it and says
+so at start.
+
 ## The stages
 
 1. **An allowance.** The user chose Run anyway on the reviewer's denial of the same call (same

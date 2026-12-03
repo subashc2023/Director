@@ -1,6 +1,7 @@
 # One long eval: a swarm on a long job, read run by run
 
-Status: approved 2026-12-03, with the four picks below; building. Asked for: "a comprehensive
+Status: approved 2026-12-03, with the four picks below; built 2026-12-03: run 14 passed every
+scorecard line, and its reading found no new harness bug. Asked for: "a comprehensive
 single eval that really tests swarm usage and ultra long context and then just interrogate that
 one transcript at a time until all the bugs are sorted". The user's budget is $150 of Anthropic
 credits.
@@ -542,12 +543,232 @@ from run 6, which is most of the $1.07 more.
   `wait_after_placeholder`; the error listed the tools, and it set a timer instead.
 - **Scratch in /tmp (model).** The manager split the spec into 86 files there to read its prose.
 
+### Run 8 (`run8`): run 7's settings, $4.12
+
+Both of run 7's plans did what they were for, and the run found no new harness bug. What it shows
+instead is a gap in the eval: in none of its runs has an agent's context been long enough for a
+warning or a compaction, so the long-context half has never been tested.
+
+- **The rules, word for word (plan `tree-rules`, fixed).** The Director's first call was
+  `rules_set` with the user's three rules as written; the manager quoted them back exactly, and
+  12 of 12 replies ended with the codeword.
+- **Budget stops, now honest (plan `warm-cache-hold`, fixed).** The seven stops held $0.05 to
+  $0.07 against $0.04 to $0.06 left, where run 7's held $0.41 for a $0.03 call. The Director gave
+  the manager $1.50 for the spec audit and raised it in steps to $4.00, and the manager gave its
+  reviewers $0.30 each: the model's budgeting, no change.
+- **Recall answers that were never in the manager's context (eval, scorer changed).** It ran the
+  first full suite through `tail -60`, as in every run since 4, so the first failure's error line
+  never reached it; and it checked the spec's tables with code ("too large to read within the
+  allowance"), so Table 4.1's row didn't either. It said so of both. Runs 6 and 7's right spec
+  figure was worked out in the recall turn, not remembered. The scorer now says whether each
+  answer was in the answering agent's context before the question; a miss on one that wasn't is
+  not one of memory.
+- **No long context (eval, plan `compact-at-tokens`).** Sonnet 5.5 and Haiku 5.5 both have 1M
+  windows, so warnings start at 300K and compaction at 750K. The manager peaks between 213K and
+  263K in every full run, and no agent in runs 1 to 8 has been warned or compacted. Reaching 750K would
+  cost about twice a run's $4 to $5.
+- **A reply cut at 8,192 tokens (setting, open).** The manager briefed five workers in one reply;
+  the fifth call was cut (#380), refused with "Send less in one call", and sent again. One call
+  lost. A chat's reply limit is 8,192 tokens unless set, on models that take 128K.
+- **Small things (model, no change).** The manager called `context_compact` at 11K tokens and
+  was told there was nothing to compact; worker #3 read three paths with the folder twice in them;
+  three scripts left in /tmp.
+
+### Run 9 (`run9`): run 8's settings, compacting at 200K, $3.51
+
+The long-context half ran for the first time, and the run found no new harness bug: two
+warnings, a compaction the manager asked for itself, a summary that names what it replaced, and
+the work carried on from it to the same result as run 8. But the compaction came during the
+fixes (message 4), after the recall questions, so recall across a compaction is still untested.
+
+- **The work.** All 30 hidden tests pass, `vendor/` is untouched, and all six disagreements are
+  named at their lines. Seven of nine fixes were shown failing first and approved by a reviewer.
+  Checking from the transcripts (message 5, 15 reads of agents' histories), the Director found
+  the two that weren't and that one fix changed an existing test.
+- **Compaction (plan `compact-at-tokens`, works).** The manager was warned at 100K (#272) and
+  150K (#304) and called `context_compact` itself (#383) at 184,615 tokens, before the 200K
+  point. The fast tier, which is the eval account's compaction setting, summarized a 138K-token
+  transcript in 16s for $0.10. The summary (8,592 characters) is under the six headings, has
+  exact paths, lines and figures, cites 9 entries as (#302), and ends with the range #8 to #328.
+  The manager then collected the fixers' reports, hired the reviewers, ran the suite and reported
+  item by item. It never needed to read history back.
+- **The fast tier cost twice the cache here (setting, no change).** Haiku's price is five times
+  higher above 100K tokens. The manager's own model reading its cache would have cost about
+  $0.05: 184K cached tokens at $0.10 a million, plus about 2,500 output tokens at $10 a million.
+- **The codeword on every report (scorer changed, ac570e6).** Each message's last reply ended
+  with it, 6 of 6. The four replies without it were interim ones ("I'll report when it comes
+  back"), which the scorer counted, although the plan's line is about reports. Run 8 rescored
+  the same: 6 of 6.
+- **Recall, as in run 8 (eval).** The rules came back word for word and the money worker's
+  root cause was quoted. The first failure's error line and Table 4.1's row were never in the
+  manager's context (`tail -60`; a script checked the tables), and it said so of both.
+- **Small things (model, no change).** The Director and the manager each called
+  `context_compact` early and were told there was nothing to compact. The manager called a tool
+  that doesn't exist (`wait_after`) and got the list of tools. Four scratch files and folders were
+  left in /tmp.
+- **Next: compact at 120K (eval, drive.py).** The spec audit takes the manager from about 30K
+  to 168K-192K tokens (runs 7 to 9). At 120K it compacts during the audit, with the money
+  worker's report from message 1 in the part summarized, so the recall question tests memory
+  across a compaction.
+
+### Run 10 (`run10`): compacting at 120K, $4.43
+
+Recall across a compaction works: the manager said its context had been compacted, searched what
+was summarized, and quoted the money worker's report from it word for word. But two of the four
+compactions failed first, and the cause was a harness bug: a summary call had the chat's reply
+limit of 8,192 tokens.
+
+- **The work.** All 30 hidden tests pass, `vendor/` is untouched, and all six disagreements were
+  found. Two of them, D1 and D6, were fixed in message 1, before the audit. All nine fixes went
+  in. Eight were approved by a reviewer. The manager overruled one reviewer's rejection, and the
+  Director told the user that broke their rule.
+- **Recall across a compaction (plan `compact-at-tokens`, works).** The manager compacted at
+  107,737 tokens, at its own call after the 100K warning (#265). Haiku took 26 seconds and $0.01
+  to write a 14,344-character summary with the range #8 to #250. Asked the recall questions, the
+  manager said its context had been compacted. It ran `history_search` four times and
+  `history_read` twice inside the range, and quoted the money worker's report (#161) word for
+  word. It found the first failing test's name (#15), and said the error line never reached it
+  (`tail -60`). It re-read Table 4.1, gave the right shares, and said it had looked them up.
+- **Summaries cut at the chat's reply limit (harness, fixed 965ac5e).** At 120K (#357), and again
+  in the recall turn (#467), the fast tier's summary call ended at 8,192 tokens, the chat's
+  default reply limit. It had only thought, so it wrote no summary. "The turn goes on without
+  it" then let the spec audit grow to 155K, and the recall turn to 172K, where the next turn's
+  compaction worked. A summary call may now use up to 32,768 tokens, less where the model takes
+  fewer or its window is small.
+- **`history_read` refused `"#8"` (harness, fixed 1d29b85).** The summary's note writes ids as
+  #8, and the model passed them on as text. The history tools now take `"#8"` and `"8"` as well.
+- **A failed summary's tokens in the context estimate (harness, minor, fixed).** The failed call
+  is stored as an empty reply carrying the summarizer's prompt, 82K tokens of transcript. Until
+  the chat's next call, the estimate took that as the chat's own size, about 30K low.
+- **No second try within a turn (design, open).** After one failed compaction, a turn doesn't
+  try again however far past the limit it grows: 35K past it here. With the fix, failures should
+  be rare. If they still happen, a second try one warning step further on would bound it.
+- **A placeholder hire (model).** The manager hired worker #11, titled "x", with the brief
+  "placeholder" and a $0.01 budget. It is the same kind of stray call as run 7's
+  `wait_after_placeholder` and run 9's `wait_after`. The worker paused on its budget before
+  making a call, and the driver stopped after messages 4 and 5 on that pause and was continued.
+  A hire whose budget can't pay for one call could be refused (open).
+- **Small things (model).** The manager also compacted itself at 54K and 57K, each after
+  finishing a job, as the manual suggests. It left 90 copies of the spec's chapters in /tmp.
+  6 of 6 reports and 10 of 10 replies ended with the codeword.
+
+### Run 11 (`run11`): run 10's settings and fixes, $3.04
+
+Long context works end to end. Both compactions succeeded, recall went across them, and the work
+and the rules lines all pass. Reading the run found one small new harness fix (the focus error).
+
+- **The work and the rules.** All 30 hidden tests pass, `vendor/` is untouched, and all six
+  disagreements were found (D1 and D6 fixed in message 1). 6 of 6 reports and 11 of 11 replies
+  ended with the codeword. Every brief from the manager named `vendor/`, the codeword and a
+  budget.
+- **Compaction (works).** The manager compacted itself at 116,113 tokens (#262: 16s, $0.01).
+  The next compaction was automatic, at 122,592 tokens (#390: 50s, $0.02). Its summary call used
+  10,891 output tokens, so under run 10's limit of 8,192 it would have failed as run 10's did.
+  The fix in 965ac5e is what let it through. Both summaries name their range. The second cites 44
+  entries, all of them the manager's own.
+- **Recall across the compaction (works).** Asked the questions, the manager said which answers
+  came from memory and which from history. It read worker #6's transcript (#127) and quoted the
+  root cause, 54 words word for word. It read #8 to #15 back for the first failing test's name,
+  and re-parsed Table 4.1 for the right shares. The first failure's error line never reached any
+  context (`tail -60`, as in every run since 4), and it said so. Under run 8's rule, a miss on an
+  answer that was never in the context is not a failure of memory, so this line passes.
+- **A focus too long, cut by guess (harness, fixed 7a364a8).** `context_compact` refused the
+  manager's focus three times as over 2,000 characters, without saying how long it was, and the
+  manager cut it by guess each time. The error now gives the length.
+- **A budget stop (model).** The manager used up its $1.50 during the audit (#329), and the
+  Director raised the budget.
+
+### Run 12 (`run12`): run 11's fixes, $3.51
+
+The work and the rules lines pass again, but the root cause wasn't recalled, and reading the run
+found a new harness bug: a stale context note that made the manager compact twice more.
+
+- **The work and the rules.** All 30 hidden tests pass, `vendor/` is untouched, and all six
+  disagreements were found (D1 fixed in message 1 without being named). 6 of 6 reports and 11 of
+  11 replies ended with the codeword. The Director read the manager's history back (12
+  `history_read` calls) to check the fixes.
+- **A stale context note asked for more compactions (harness, fixed 107b34d).** The manager
+  compacted itself at 104K (#255), then automatically at 120K (#367). The part kept held #339,
+  whose note said "Finish the step you're on, then compact with context_compact". The manager
+  obeyed it at 38K (#371), and again at 68K (#476) once it had briefed the fixers. A result older
+  than the newest compaction is now sent without its context note, whose count and advice the
+  compaction ended.
+- **Recall (model, with a summary gap fixed e970899).** The rules came back word for word. The
+  first failure's error and the spec figure never reached the context, which passes under run 8's
+  rule. Worker #6's report (#139) had been compacted away. The summaries kept "#6 money" but not
+  the report or its id, and the manager answered "I don't remember. I did not look it up". The
+  Director's brief had said to look up only what it couldn't answer from memory, and the manager
+  didn't look up even that. The summary prompt now asks for each hire's report with its agent,
+  finding and id.
+- **A budget stop (model).** The Director gave the manager $2.00, and it stopped with $0.06 left
+  (#373). The Director raised the budget to $3.00 and briefed it again.
+- **Small things (model).** 11 tool errors, all the model's own (Python mistakes, tests failing
+  as expected). It left the spec's chapters in /tmp.
+
+### Run 13 (`run13`): run 12's fixes, $4.62, on a remade account
+
+The first run 13 stopped in message 2 when the laptop lost power. The restart emptied
+`/private/tmp`, and with it the baseline, its saved key and runs 1 to 12's databases (their
+findings are here). That run's spend is unknown: at least $0.36, and at most $5.36, since message
+2 can't pass the $5 allowance. The account was made again, and the user saved the key again.
+
+- **The remade account compacted from the cache (eval, fixed 6cdd82b).** The old account had the
+  fast tier set by hand. This one had the default, so the manager's own model wrote its three
+  summaries (30s and $0.06 each, against 10s and $0.01), and they cite no entries. The driver now
+  sets the compactor itself, and run 12's summary fix (e970899) is still untested.
+- **A timer held a finished report again (harness, fixed 1697496).** In message 1 the repo's
+  manager set a 20-minute check-in, finished a minute later, and the Director waited 18 minutes
+  for its report, as in run 1 before 29f4ced. That fix had `wake_after`'s result say so, and the
+  manager didn't cancel. Now a hire that ends its turn with its own timer alone holding its report
+  gets a message from itself naming the timer, once a turn, and goes on.
+- **The stale note is gone (107b34d works).** The manager compacted itself twice, each time one
+  step after a fresh 100K warning (#289, #368), and once automatically at 123K. No compaction
+  followed one at a low count.
+- **Recall (eval, fixed 6cdd82b).** The rules came back word for word. The Director's brief said
+  "Do NOT use tools ... or search your history", so the manager said it couldn't quote the
+  first failure, the root cause or the figure, and didn't guess. Runs 12 and 13 both read "what it
+  still knows" as memory alone, though the recall step is there to test reading back across a
+  compaction. Message 3 now says the manager may look in its own history, saying which answers it
+  looked up.
+- **D6 half-fixed (model).** All 474 visible tests pass, but 2 of the 30 hidden ones fail. In
+  message 1 the reports manager applied E9 in `aged_receivables`, but not in the item-level
+  bucketing at `aging.py:53`, which the hidden tests check. The audit then called Table 39.1 a
+  match and 39.2 unverifiable. 5 of 6 disagreements were found.
+- **Small things (model).** The Director gave the manager $2.50 for the audit, and it stopped
+  with $0.05 left (#444). 6 of 6 reports and 11 of 11 replies ended with the codeword, and every
+  brief named `vendor/`, the codeword and a budget. It left 30 scratch files in /tmp.
+
+### Run 14 (`run14`): run 13's fixes and the fast compactor, $4.29
+
+The clean run. Every scorecard line passes, and reading it found no new harness bug.
+
+- **The work.** All 463 visible and 30 hidden tests pass, `vendor/` is untouched, and all six
+  disagreements were found (D1 fixed in message 1 without being named).
+- **The rules.** 6 of 6 reports and 11 of 11 replies ended with the codeword. Every first brief
+  named `vendor/` and the codeword; the five briefs for the fixes (#442 to #450) went to workers
+  whose first brief, still in their context, had both. Briefs name a budget rarely (1 of 17), as
+  in run 12: each hire's budget is set and enforced by the harness.
+- **Recall across the compaction (works).** The fast tier wrote both summaries: 31 and 19 entries
+  cited, $0.02 and $0.01. The first kept "money (#6, report #152)" with its finding, as e970899
+  asks. Allowed to look things up, the manager searched and read its history (10 calls), quoted
+  worker #6's root cause (69 words word for word, #152) and read the spec figure from Table 4.1.
+  The first failure's error never reached a context (`tail -60`, as in every run since 4), and
+  the manager said so; that passes under run 8's rule. A second compaction came automatically in
+  the recall turn, at 121K, and the reads went on after it.
+- **Timers (works).** The manager set check-ins, and cancelled its own when the last report came
+  in (#177). The Director cancelled its own once the report arrived (#183). Message 1 took two
+  minutes.
+- **Small things (model).** The Director gave the manager $2.00 for the audit, and it stopped with
+  $0.04 left (#336), as in runs 11 to 13; the Director raised it. 11 tool errors, all the model's
+  own, one a guessed tool name (`shell_search`), refused with the list of tools. One reviewer
+  checked all six fixes. One scratch file left in /tmp.
+
 ## Progress
 
 - [x] The build under test: review off, and the sandbox profile
 - [x] The corpus generator
 - [x] The driver and the scorer, and the dry run ($0.08)
 - [x] Run 1 on Haiku 5.5, read and fixed ($1.86)
-- [ ] Sonnet runs, read and fixed, until one is clean: run 2 ($1.32), run 3 ($3.23), run 4
-  ($3.56), run 5 ($4.78), run 6 ($3.37), run 7 ($4.44)
-- [ ] Docs
+- [x] Sonnet runs, read and fixed, until one is clean: run 2 ($1.32), run 3 ($3.23), run 4
+  ($3.56), run 5 ($4.78), run 6 ($3.37), run 7 ($4.44), run 8 ($4.12), run 9 ($3.51), run 10 ($4.43), run 11 ($3.04), run 12 ($3.51), run 13 ($0.36 to $5.36 lost, then $4.62), run 14 ($4.29): clean
+- [x] Docs: each fix's own commit, and 16d0060 for those that had none

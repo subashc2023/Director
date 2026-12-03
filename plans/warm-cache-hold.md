@@ -1,6 +1,7 @@
 # Hold a warm cache's part of a call at the cached price
 
-Status: proposed 2026-12-03, from the swarm eval's run 5 (`plans/swarm-eval.md`).
+Status: approved and built 2026-12-03 on the `swarm-eval` branch, not merged; from the swarm
+eval's run 5 (`plans/swarm-eval.md`).
 
 ## The problem
 
@@ -73,5 +74,7 @@ About 120 lines with tests.
 
 ## Progress
 
-- [ ] Approved
-- [ ] Built
+- [x] Approved 2026-12-03
+- [x] Built: `Worst::of` takes a cached part, `chat_store::warm_prompt` finds it, and
+  `Turn::reserve` holds it for a turn's calls and a compaction's cached summary. Tests in
+  `pricing`, `chat_store` and `turn_call`.

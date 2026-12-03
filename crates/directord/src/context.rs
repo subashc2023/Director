@@ -605,7 +605,8 @@ fn project_blocks(context: &ChatContext) -> Vec<String> {
     blocks
 }
 
-/// The chat's part: where it works, who hired it and the date, a manager's notes, its task list,
+/// The chat's part: where it works, who hired it and the date, the user's rules for its tree, a
+/// manager's notes, its task list,
 /// the team wiki's index, and the team's skills and the types it can hire (the wiki's and the built-in ones, under
 /// names its folders' don't take).
 fn chat_blocks(context: &ChatContext) -> Vec<String> {
@@ -619,6 +620,9 @@ fn chat_blocks(context: &ChatContext) -> Vec<String> {
     }
     lines.push(date_line(snapshot));
     let mut blocks = vec![format!("This chat:\n{}", lines.join("\n"))];
+    if let Some(rules) = &snapshot.rules {
+        blocks.push(rules_block(rules, crate::agents::hires(snapshot.role)));
+    }
     if let Some(notes) = &snapshot.manager_notes {
         blocks.push(manager_notes_block(
             notes,
@@ -637,6 +641,19 @@ fn chat_blocks(context: &ChatContext) -> Vec<String> {
     blocks.extend(skills_block(&snapshot.skills, true));
     blocks.extend(types_block(&snapshot.agent_types, false));
     blocks
+}
+
+/// The user's rules for every agent in the chat's tree, word for word, for an agent that does or
+/// doesn't hire (`hires`).
+pub fn rules_block(rules: &str, hires: bool) -> String {
+    let passed_on = match hires {
+        true => " Every agent you hire is told them as well, so a brief needn't repeat them.",
+        false => "",
+    };
+    format!(
+        "The user's rules for every agent in this chat, you included, in their own words. Keep \
+         them as written.{passed_on}\n<rules>\n{rules}\n</rules>"
+    )
 }
 
 /// The type name of an agent of `role` hired with no other.
@@ -692,6 +709,9 @@ pub fn reloaded(before: &ContextSnapshot, now: &ContextSnapshot) -> Vec<String> 
     }
     if before.manager_notes != now.manager_notes {
         names.push(format!("the notes in {MANAGER_NOTES}"));
+    }
+    if before.rules != now.rules {
+        names.push("the user's rules for every agent".to_owned());
     }
     let sha = |machines: &Option<MachinesRef>| machines.as_ref().map(|told| told.sha256.clone());
     if sha(&before.machines) != sha(&now.machines) {
@@ -914,6 +934,10 @@ pub struct ContextSnapshot {
     /// other chat, and on entries from before managers were told them.
     #[serde(default)]
     pub manager_notes: Option<ManagerNotes>,
+    /// The user's rules for every agent in the chat's tree, as its root holds them
+    /// (`sessions::set_rules`) and the prompt tells them word for word; `null` without any.
+    #[serde(default)]
+    pub rules: Option<String>,
     /// Where the chat's tools run: a machine's name, or the server (`THIS_COMPUTER`).
     pub computer: String,
     /// That computer's OS, as Rust names it (`windows`, `linux`, `macos`).

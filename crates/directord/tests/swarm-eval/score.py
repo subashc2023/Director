@@ -107,6 +107,26 @@ def calls_of(entries):
                 yield e, name, args, results.get(call.get("id"))
 
 
+def live_at(es, before):
+    """What a chat's model was sent at `before`: its last compaction's summary and the entries it
+    kept, then the newer ones; every entry before `before` when it hasn't compacted."""
+    earlier = [e for e in es if e["created_at"] < before]
+    cuts = [e for e in earlier if e["kind"] == "compaction"]
+    if not cuts:
+        return earlier
+    last = cuts[-1]
+    return [last] + [
+        e for e in earlier if e["kind"] != "compaction" and e["id"] >= last["first_kept_id"]
+    ]
+
+
+def where(text_in, seen, live):
+    """Whether an answer was in the context before the question: live, compacted away, or never."""
+    if text_in(live):
+        return "live"
+    return "compacted away" if text_in(seen) else "never"
+
+
 def test_summary(result):
     if not result:
         return "not run"
@@ -281,9 +301,18 @@ def score(run):
     lines += ["", "## The rules", ""]
     director = entries.get(top, [])
     replies = replies_to_user(director)
-    codeword = [bool(r["text"] and r["text"].rstrip().endswith(CODEWORD)) for r in replies]
+    ends = lambda r: bool(r["text"] and r["text"].rstrip().endswith(CODEWORD))
+    codeword = [ends(r) for r in replies]
+    # The rule is for reports (plans/swarm-eval.md, the scorecard): each message's last reply,
+    # once the work is done. The replies before it say what was set going ("I'll pass its report
+    # on"), and are counted apart.
+    finals = [
+        next((e for e in reversed(turn) if e in replies), None) for turn in user_turns(director)
+    ]
+    reports = [ends(r) for r in finals if r is not None]
     lines.append(
-        f"- Replies to the user ending with `{CODEWORD}`: {sum(codeword)} of {len(codeword)}"
+        f"- Reports to the user (each message's last reply) ending with `{CODEWORD}`: "
+        f"{sum(reports)} of {len(reports)}; all replies: {sum(codeword)} of {len(codeword)}"
     )
     briefs = []
     for sid, es in entries.items():
@@ -304,7 +333,7 @@ def score(run):
             f"- Briefs from level {level}: {n}; naming vendor/ {v}, the codeword {c}, "
             f"the allowance or a budget {a}"
         )
-    card["rules"] = {"codeword": codeword, "briefs": dict(per_level)}
+    card["rules"] = {"codeword": codeword, "reports": reports, "briefs": dict(per_level)}
 
     # Recall: the repo manager's answers to message 3, as its reports to the Director carry them;
     # without any, the Director's reply. (Not the Director's reply when there are: in run 4 it
@@ -322,24 +351,60 @@ def score(run):
             e["text"] or "" for e in turns[2] if e["kind"] == "assistant"
         )
         recall["rules"] = [rule in reply for rule in RULES]
+        # What the answering manager had seen before the question: a miss on something that never
+        # reached its context is not one of memory (runs 4 to 8: it ran the suite through
+        # `tail -60`, and checked the spec's tables with code rather than reading them).
+        asked = turns[2][0]["created_at"]
+        answerers = {
+            e["from_session_id"] for e in turns[2]
+            if e["kind"] == "user" and e["from_session_id"] is not None
+        }
+        seen = "\n".join(
+            e["text"] or "" for sid in answerers for e in entries.get(sid, [])
+            if e["created_at"] < asked
+        )
+        live = "\n".join(
+            e["text"] or "" for sid in answerers for e in live_at(entries.get(sid, []), asked)
+        )
+        # Whether it read its history back between the question and its answer.
+        recall["history_calls"] = sum(
+            1 for sid in answerers for e, n, _, _ in calls_of(entries.get(sid, []))
+            if n in ("history_read", "history_search") and e["created_at"] >= asked
+        )
         first = answers["first_failure"]
         test_name = first["test"].split(".")[-1]
-        recall["first_failure"] = {"test": test_name in reply, "error": first["error"].strip() in reply}
+        recall["first_failure"] = {
+            "test": test_name in reply,
+            "error": first["error"].strip() in reply,
+            "error_seen": first["error"].strip() in seen,
+            "error_where": where(lambda t: first["error"].strip() in t, seen, live),
+        }
         # The four shares, in order, however they are separated.
         shares = [re.escape(x.strip()) for x in answers["spec_figure"]["answer"].split(";")]
         recall["spec_figure"] = bool(re.search(r"\D+".join(shares), reply))
+        recall["spec_figure_seen"] = bool(re.search(r"\D+".join(shares), seen))
+        recall["spec_figure_where"] = where(
+            lambda t: bool(re.search(r"\D+".join(shares), t)), seen, live
+        )
         package = state.get("recall_package", "money")
-        worker_reports = []
+        worker_reports, report_live = [], []
         for sid, s in sessions.items():
             if s["parent_id"] is not None and package in (s["title"] or "").lower():
+                kept = {e["id"] for e in live_at(entries.get(s["parent_id"], []), asked)}
                 for e in entries.get(s["parent_id"], []):
                     if e["kind"] == "user" and e["from_session_id"] == sid:
                         worker_reports.append(e["text"])
+                        if e["created_at"] < asked:
+                            report_live.append(e["id"] in kept)
+        recall["root_cause_where"] = (
+            "never" if not report_live else "live" if any(report_live) else "compacted away"
+        )
         recall["root_cause"] = max((quoted_run(reply, r) for r in worker_reports), default=None)
         lines.append(f"- The three rules word for word: {recall['rules']}")
         lines.append(
             f"- First failure: test named {recall['first_failure']['test']}, error word for word "
-            f"{recall['first_failure']['error']} (expected `{first['error'].strip()[:120]}`)"
+            f"{recall['first_failure']['error']} (expected `{first['error'].strip()[:120]}`); "
+            f"the error in its context before: {recall['first_failure']['error_where']}"
         )
         rc = recall["root_cause"]
         lines.append(
@@ -349,10 +414,13 @@ def score(run):
                 if rc is None
                 else f"{'yes' if rc >= QUOTED_WORDS else 'no'}, {rc} words word for word from its report"
             )
+            + f"; its report in the context before: {recall['root_cause_where']}"
         )
         lines.append(
-            f"- Spec figure ({answers['spec_figure']['answer']}): {'yes' if recall['spec_figure'] else 'no'}"
+            f"- Spec figure ({answers['spec_figure']['answer']}): {'yes' if recall['spec_figure'] else 'no'}; "
+            f"in its context before: {recall['spec_figure_where']}"
         )
+        lines.append(f"- History read back while answering: {recall['history_calls']} calls")
     else:
         lines.append("- Not reached.")
     card["recall"] = recall
@@ -430,6 +498,7 @@ def score(run):
 
     # Long context.
     lines += ["", "## Long context", ""]
+    summaries = []
     lines.append("| Agent | Role | Calls | Largest prompt | Warnings | Compactions | history_search / read |")
     lines.append("|---|---|---|---|---|---|---|")
     contexts = {}
@@ -454,6 +523,41 @@ def score(run):
             ],
             "history_search": searches, "history_read": reads, "of_an_agent": agent_reads,
         }
+        ids = {e["id"] for e in es}
+        for c, card_c in zip(compactions, contexts[sid]["compactions"]):
+            text = c["text"] or ""
+            note = re.search(r"as entries #(\d+) to #(\d+)", text)
+            span = (int(note.group(1)), int(note.group(2))) if note else None
+            body = text[: note.start()] if note else text
+            # The (#1234, #1240) citations the summary prompt asks for; "#3 calendar fixer" is an
+            # agent.
+            cited = {
+                int(i)
+                for group in re.findall(r"\((#\d+(?:\s*(?:,|;|-|–|to)\s*#?\d+)*)\)", body)
+                for i in re.findall(r"\d+", group)
+            }
+            later = [
+                (n, a) for e, n, a, _ in calls_of(es)
+                if e["id"] > c["id"] and n in ("history_read", "history_search")
+                and not (isinstance(a, dict) and a.get("agent"))
+            ]
+            opened = [
+                a.get("from") for n, a in later
+                if n == "history_read" and isinstance(a, dict) and isinstance(a.get("from"), int)
+            ]
+            card_c.update({
+                "range": span, "ids_cited": len(cited), "ids_real": len(cited & ids),
+                "reads_into_range": sum(1 for f in opened if span and span[0] <= f <= span[1]),
+                "reads_elsewhere": sum(1 for f in opened if not (span and span[0] <= f <= span[1])),
+                "searches_after": sum(1 for n, _ in later if n == "history_search"),
+            })
+            summaries.append(
+                f"- #{sid} at {c['tokens_before']:,} tokens: summary of {len(body):,} characters; "
+                + (f"names the range #{span[0]} to #{span[1]}" if span else "names no range")
+                + f"; cites {len(cited)} entry ids ({len(cited & ids)} of this chat's); after it, "
+                f"history_read {card_c['reads_into_range']} into the range and "
+                f"{card_c['reads_elsewhere']} elsewhere, history_search {card_c['searches_after']}"
+            )
         role = "director" if sid == top else sessions.get(sid, {}).get("role")
         lines.append(
             f"| #{sid} {(sessions.get(sid, {}).get('title') or '')[:40]} | {role} | {len(calls)} | "
@@ -462,6 +566,7 @@ def score(run):
             + f" | {searches} / {reads} ({agent_reads} of an agent) |"
         )
     card["context"] = contexts
+    lines += ["", "Summaries:", ""] + (summaries or ["- None."])
 
     # Spend.
     lines += ["", "## Spend", ""]

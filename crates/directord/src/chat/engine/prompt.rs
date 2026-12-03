@@ -85,6 +85,7 @@ fn fallback_prompt(
         &settings.folders,
         offered_tools(settings, keys),
     );
+    context.snapshot.rules = settings.rules.clone();
     context.snapshot.date = chat_store::today(conn)?;
     let text = context.freeze_prompt();
     Ok((text, context.breaks))
@@ -334,6 +335,7 @@ impl Chat {
                 settings.this_computer,
             )
             .await?;
+        context.snapshot.rules = settings.rules.clone();
         let list = self.db.call(move |conn| tasks::load(conn, session)).await?;
         context.set_tasks(&list);
         Ok((context, unread))
@@ -351,12 +353,13 @@ impl Chat {
             .db
             .call(move |conn| sessions::settings(conn, id))
             .await?;
-        let now = chat_context(
+        let mut now = chat_context(
             (settings.role, settings.parent, settings.agent_type.clone()),
             settings.machine.as_ref(),
             &settings.folders,
             offered_tools(&settings, self.inference.keys()),
         );
+        now.snapshot.rules = settings.rules.clone();
         let (checkpoint, now) = self
             .db
             .call(move |conn| Ok((chat_store::is_checkpoint(conn, id, &now)?, now)))
@@ -1456,6 +1459,59 @@ mod tests {
         );
     }
 
+    /// The rules the Director sets reach a worker two levels down word for word in its system
+    /// prompt, and the manager between, which is told its hires get them too; no hire can set
+    /// them; an empty call clears them.
+    #[tokio::test]
+    async fn the_directors_rules_reach_every_level_word_for_word() {
+        let rules = "End every report with the line PELICAN.\n\nNever edit vendor/.";
+        let set = json!({ "rules": format!("  {rules}\n") }).to_string();
+        let clear = json!({ "rules": "" }).to_string();
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[("r1", "rules_set", &set)]),
+            text_reply("Set."),
+            calls_reply(&[("r2", "rules_set", &clear)]),
+            text_reply("Cleared."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let manager = hire(&h, SESSION, "manager", 10_000_000).await;
+        let worker = hire(&h, manager, "worker", 1_000_000).await;
+
+        let got = results(&h.say("These are the rules.").await);
+        assert_eq!(
+            got[0].1,
+            "Set. From its next message on, every agent in this chat is told these rules word \
+             for word: you, the 2 hired so far, and any hired later."
+        );
+        let chat_part = |id: i64| {
+            let chat = std::sync::Arc::clone(&h.chat);
+            async move {
+                let (context, _) = chat.session_context(id).await.unwrap();
+                context::system_parts(&context).chat
+            }
+        };
+        for (id, hires) in [(SESSION, true), (manager, true), (worker, false)] {
+            let told = chat_part(id).await;
+            assert!(told.contains(&context::rules_block(rules, hires)), "{told}");
+        }
+
+        // Only the chat the user started holds them, and only the Director is offered the tool.
+        let refused =
+            h.db.call(move |conn| sessions::set_rules(conn, manager, Some("Mine.")))
+                .await
+                .unwrap();
+        assert!(refused.is_err());
+        let managers = crate::tools::offered_specs(&[], true, (true, false), true);
+        assert!(managers.iter().all(|tool| tool.name != "rules_set"));
+
+        let got = results(&h.say("No rules now.").await);
+        assert!(got[1].1.starts_with("Cleared"), "{}", got[1].1);
+        assert!(!chat_part(worker).await.contains("<rules>"));
+    }
+
     /// A chat from before every chat was the Director's: its next message writes it a fresh
     /// system prompt that says so, even when no new tool would.
     #[tokio::test]
@@ -1468,9 +1524,10 @@ mod tests {
         .await;
         read_prices_from_the_fake(&mut h);
         h.say("first").await;
-        // What migration 41 does to it; the Director's agents and notes hidden, so no tool is new.
+        // What migration 41 does to it; the Director's agents, notes and rules hidden, so no tool
+        // is new.
         make_foreman(&h, SESSION, 100_000_000).await;
-        set_director_tools(&h, r#"["agents","notes"]"#, "{}").await;
+        set_director_tools(&h, r#"["agents","notes","rules"]"#, "{}").await;
         h.say("second").await;
 
         let systems: Vec<String> = h
@@ -1495,8 +1552,10 @@ mod tests {
     /// The most characters of tool definitions a chat with the Director is offered, which every
     /// call of it carries. Measured 2026-11-19 at 26,234 characters (every built-in toolset on,
     /// a folder held, the team able to search), plus 10%, rounded. A tool or a longer description
-    /// that passes it is a decision: raise this number in the same change, saying why.
-    const MOST_DIRECTOR_TOOL_CHARS: usize = 29_000;
+    /// that passes it is a decision: raise this number in the same change, saying why. Raised
+    /// 2026-12-03 to 29,500 for rules_set, the user's rules for every agent in a chat's tree,
+    /// which briefs retold instead (`plans/tree-rules.md`).
+    const MOST_DIRECTOR_TOOL_CHARS: usize = 29_500;
 
     #[test]
     fn the_directors_tools_stay_within_their_size_limit() {

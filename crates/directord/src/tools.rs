@@ -25,7 +25,7 @@ use director_machine::mcp_servers;
 use director_machine::protocol::McpServer;
 use director_machine::shell::{self, ShellCall};
 use director_machine::terminal;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Value, json};
 use ts_rs::TS;
 
@@ -38,7 +38,7 @@ use crate::fanout;
 use crate::machines::NewFolder;
 use crate::money::UsdNanos;
 use crate::notes::{self, NotesCall};
-use crate::sessions::Role;
+use crate::sessions::{self, Role};
 use crate::tasks::{self, Task};
 use crate::tiers::Tier;
 use crate::timers;
@@ -118,6 +118,30 @@ pub enum Tool {
     /// names where it is stored. Only Director's own database, so it is never reviewed or asked
     /// about.
     Tasks(Vec<Task>),
+    /// Sets the user's rules for every agent in the chat's tree (`sessions::set_rules`), word for
+    /// word, at most `sessions::MAX_RULES_CHARS`; `None` clears them. Only Director's own
+    /// database, as `Tasks` is.
+    Rules(Option<String>),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RulesArguments {
+    rules: String,
+}
+
+impl RulesArguments {
+    /// The rules as the user wrote them, less the blank lines and spaces around them.
+    fn check(self) -> Result<Tool, String> {
+        let rules = self.rules.trim();
+        if rules.chars().count() > sessions::MAX_RULES_CHARS {
+            return Err(format!(
+                "rules must be at most {} characters",
+                sessions::MAX_RULES_CHARS
+            ));
+        }
+        Ok(Tool::Rules((!rules.is_empty()).then(|| rules.to_owned())))
+    }
 }
 
 #[derive(Deserialize)]
@@ -615,12 +639,11 @@ struct CompactArguments {
 impl CompactArguments {
     fn check(self) -> Result<Tool, String> {
         let focus = self.focus.filter(|focus| !focus.trim().is_empty());
-        if focus
-            .as_ref()
-            .is_some_and(|focus| focus.chars().count() > compaction::MAX_FOCUS_CHARS)
-        {
+        let chars = focus.as_ref().map_or(0, |focus| focus.chars().count());
+        // Its length, so the next try fits: run 11's manager cut its focus three times by guess.
+        if chars > compaction::MAX_FOCUS_CHARS {
             return Err(format!(
-                "focus must be at most {} characters",
+                "focus must be at most {} characters; this one is {chars}",
                 compaction::MAX_FOCUS_CHARS
             ));
         }
@@ -633,15 +656,46 @@ impl CompactArguments {
 struct HistorySearchArguments {
     pattern: String,
     limit: Option<usize>,
+    #[serde(default, deserialize_with = "some_id")]
     agent: Option<i64>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HistoryReadArguments {
+    #[serde(deserialize_with = "id")]
     from: i64,
     limit: Option<usize>,
+    #[serde(default, deserialize_with = "some_id")]
     agent: Option<i64>,
+}
+
+/// An entry's or an agent's id, as a number or as the tools and summaries show it: `#1234`. A
+/// summary's note names its range as "entries #8 to #328", and models pass `"#8"` on (the swarm
+/// eval's run 10).
+fn id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Id {
+        Number(i64),
+        Text(String),
+    }
+    match Id::deserialize(deserializer)? {
+        Id::Number(id) => Ok(id),
+        Id::Text(text) => text
+            .trim()
+            .strip_prefix('#')
+            .unwrap_or(text.trim())
+            .parse()
+            .map_err(|_| {
+                de::Error::custom(format!("{text:?} is not an id, such as 1234 or \"#1234\""))
+            }),
+    }
+}
+
+/// `id`, for one that may be left out.
+fn some_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
+    id(deserializer).map(Some)
 }
 
 /// The arguments of any wiki tool: each takes the ones its spec names (`WikiArguments::check`),
@@ -881,6 +935,14 @@ const TOOLSETS: &[Toolset] = &[
         hirers_only: false,
         directors_only: false,
     },
+    // The chat's own tree, as `tasks` is.
+    Toolset {
+        id: "rules",
+        label: "Rules",
+        needs_folder: false,
+        hirers_only: false,
+        directors_only: true,
+    },
 ];
 
 /// What a client and the daemon know of a built-in tool besides its spec: a row of `TOOLS`.
@@ -965,6 +1027,7 @@ const TOOLS: &[ToolFacts] = &[
     tool("python_run", "python", "Run Python, keeping variables", WRITES, None),
     tool("terminal_send", "terminal", "Type into a terminal", WRITES, None),
     tool("tasks_update", "tasks", "Update the task list", WRITES, None),
+    tool("rules_set", "rules", "Set rules for every agent", WRITES, None),
 ];
 
 /// Built-in tool `name`'s row, if there is such a tool.
@@ -1107,6 +1170,7 @@ pub fn specs() -> Vec<ToolSpec> {
         python_specs,
         terminal_specs,
         tasks_specs,
+        rules_specs,
     ]
     .into_iter()
     .flat_map(|toolset_specs| toolset_specs())
@@ -1852,6 +1916,26 @@ fn terminal_specs() -> Vec<ToolSpec> {
     ]
 }
 
+/// The `rules` toolset's tools, in the order `TOOLSETS` lists them.
+fn rules_specs() -> Vec<ToolSpec> {
+    vec![ToolSpec {
+        name: "rules_set".into(),
+        description: "Set the user's rules for every agent in this chat, you included, at every level below you: each is told them word for word in its system prompt from its next message on, so a brief needn't repeat them. Use it when the user gives rules for all the agents, in the user's own words: change, shorten or add none, and leave out what is for this job alone, which goes in briefs. Replaces the rules set before, so give them all each time; an empty string clears them. At most 4,000 characters.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "rules": {
+                    "type": "string",
+                    "maxLength": sessions::MAX_RULES_CHARS,
+                    "description": "The rules, as the user wrote them."
+                }
+            },
+            "required": ["rules"],
+            "additionalProperties": false,
+        }),
+    }]
+}
+
 /// The `tasks` toolset's tools, in the order `TOOLSETS` lists them.
 fn tasks_specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
@@ -2148,6 +2232,10 @@ impl Tool {
             "tasks_update" => {
                 let args: TasksArguments = serde_json::from_str(arguments).map_err(invalid)?;
                 Ok(Tool::Tasks(tasks::check(args.tasks)?))
+            }
+            "rules_set" => {
+                let args: RulesArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                args.check()
             }
             _ if mcp_toolset(name).is_some() => {
                 match serde_json::from_str::<Value>(arguments).map_err(invalid)? {
@@ -2597,7 +2685,8 @@ mod tests {
                 "llm_map",
                 "python_run",
                 "terminal_send",
-                "tasks_update"
+                "tasks_update",
+                "rules_set"
             ]
         );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
@@ -3045,6 +3134,7 @@ mod tests {
                 ("python_run".to_owned(), Policy::Allow),
                 ("terminal_send".to_owned(), Policy::Allow),
                 ("tasks_update".to_owned(), Policy::Allow),
+                ("rules_set".to_owned(), Policy::Allow),
             ])
         );
     }
@@ -3079,6 +3169,33 @@ mod tests {
                 agent: Some(7),
             })
         );
+        // A focus too long says how long it is.
+        let focus = json!({ "focus": "f".repeat(compaction::MAX_FOCUS_CHARS + 500) }).to_string();
+        assert_eq!(
+            Tool::parse("context_compact", &focus),
+            Err(format!(
+                "focus must be at most {} characters; this one is {}",
+                compaction::MAX_FOCUS_CHARS,
+                compaction::MAX_FOCUS_CHARS + 500
+            ))
+        );
+        // Ids as the tools and summaries show them (run 10 passed "#8").
+        assert_eq!(
+            Tool::parse("history_read", r##"{"from":"#12","agent":"#7"}"##),
+            Tool::parse("history_read", r#"{"from":12,"agent":7}"#)
+        );
+        assert_eq!(
+            Tool::parse("history_read", r#"{"from":"12"}"#),
+            Tool::parse("history_read", r#"{"from":12}"#)
+        );
+        let Ok(Tool::HistorySearch { agent, .. }) =
+            Tool::parse("history_search", r##"{"pattern":"x","agent":"#7"}"##)
+        else {
+            panic!("a history_search")
+        };
+        assert_eq!(agent, Some(7));
+        let refused = Tool::parse("history_read", r#"{"from":"eight"}"#).unwrap_err();
+        assert!(refused.contains(r#""eight" is not an id"#), "{refused}");
         // Big enough to pass the length check, too big to compile within the size limit.
         let huge = json!({ "pattern": "(?:a{999}){999}" }).to_string();
         for (name, arguments, expected) in [
@@ -3163,6 +3280,7 @@ mod tests {
             "python_run" => r#"{"code":"1"}"#,
             "terminal_send" => r#"{"keys":["ls"]}"#,
             "tasks_update" => r#"{"tasks":[]}"#,
+            "rules_set" => r#"{"rules":"x"}"#,
             _ => "{}",
         }
     }
@@ -3216,6 +3334,23 @@ mod tests {
     }
 
     /// A task list is checked when parsed: its statuses and fields, and its sizes.
+    #[test]
+    fn rules_are_kept_as_written_less_the_space_around_them_and_empty_clears_them() {
+        let parse = |rules: &str| Tool::parse("rules_set", &json!({ "rules": rules }).to_string());
+        assert_eq!(
+            parse("\n  Never edit vendor/.\n\nAsk first.  \n"),
+            Ok(Tool::Rules(Some(
+                "Never edit vendor/.\n\nAsk first.".into()
+            )))
+        );
+        assert_eq!(parse(" \n"), Ok(Tool::Rules(None)));
+        assert_eq!(parse(&"é".repeat(4_000)).map(|_| ()), Ok(()));
+        assert_eq!(
+            parse(&"é".repeat(4_001)),
+            Err("rules must be at most 4000 characters".into())
+        );
+    }
+
     #[test]
     fn a_tasks_update_checks_statuses_fields_and_sizes_and_keeps_the_list() {
         let list = r#"{"tasks":[

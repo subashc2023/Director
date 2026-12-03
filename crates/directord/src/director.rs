@@ -95,7 +95,7 @@ pub fn context_limits(conn: &Connection, user: UserId) -> rusqlite::Result<Conte
     let stored = conn
         .query_row(
             "SELECT context_warn_tokens, context_warn_percent, context_warn_every_percent,
-                    context_compact_percent
+                    context_compact_percent, context_compact_tokens
              FROM director_settings WHERE user_id = ?1",
             [user.0],
             |row| {
@@ -104,6 +104,7 @@ pub fn context_limits(conn: &Connection, user: UserId) -> rusqlite::Result<Conte
                     warn_percent: row.get(1)?,
                     warn_every_percent: row.get(2)?,
                     compact_percent: row.get(3)?,
+                    compact_tokens: row.get(4)?,
                 })
             },
         )
@@ -157,11 +158,13 @@ pub struct DirectorSettings {
     /// The account's `compaction::ContextLimits`: a chat is first warned that its context is
     /// filling up at the smaller of `context_warn_tokens` and `context_warn_percent` of its
     /// model's window, then every `context_warn_every_percent` of it, and compacts by itself at
-    /// `context_compact_percent`, or sooner when the reply needs the room.
+    /// the smaller of `context_compact_tokens` and `context_compact_percent` of the window, or
+    /// sooner when the reply needs the room.
     pub context_warn_tokens: u32,
     pub context_warn_percent: u8,
     pub context_warn_every_percent: u8,
     pub context_compact_percent: u8,
+    pub context_compact_tokens: u32,
     /// How a chat compacts: its own model from the cache, or the account's fast tier.
     pub compaction: Compactor,
     /// Whether what each chat nobody hired taught is kept in memory pages once it goes quiet
@@ -192,7 +195,7 @@ pub struct DirectorUpdate {
     /// turns each tree has run already.
     #[ts(optional)]
     pub unattended_turns: Option<u32>,
-    /// 10,000 to 10,000,000. This and the three below apply from each chat's next model call.
+    /// 10,000 to 10,000,000. This and the four below apply from each chat's next model call.
     #[ts(optional)]
     pub context_warn_tokens: Option<u32>,
     /// 10 to 90.
@@ -204,6 +207,9 @@ pub struct DirectorUpdate {
     /// 50 to 100.
     #[ts(optional)]
     pub context_compact_percent: Option<u8>,
+    /// 50,000 to 10,000,000; the most leaves the share of the window to decide.
+    #[ts(optional)]
+    pub context_compact_tokens: Option<u32>,
     /// Applies from each chat's next compaction.
     #[ts(optional)]
     pub compaction: Option<Compactor>,
@@ -262,6 +268,7 @@ async fn update(
     let warn_percent = input.context_warn_percent;
     let every_percent = input.context_warn_every_percent;
     let compact_percent = input.context_compact_percent;
+    let compact_tokens = input.context_compact_tokens;
     check_range("context_warn_tokens", warn_tokens, &compaction::WARN_TOKENS)?;
     check_range(
         "context_warn_percent",
@@ -277,6 +284,11 @@ async fn update(
         "context_compact_percent",
         compact_percent,
         &compaction::COMPACT_PERCENT,
+    )?;
+    check_range(
+        "context_compact_tokens",
+        compact_tokens,
+        &compaction::COMPACT_TOKENS,
     )?;
     let hidden = input
         .hidden_toolsets
@@ -315,7 +327,8 @@ async fn update(
                      context_warn_every_percent = COALESCE(?9, context_warn_every_percent),
                      context_compact_percent = COALESCE(?10, context_compact_percent),
                      compaction = COALESCE(?11, compaction),
-                     memory = COALESCE(?12, memory)
+                     memory = COALESCE(?12, memory),
+                     context_compact_tokens = COALESCE(?13, context_compact_tokens)
                  WHERE user_id = ?1",
                 params![
                     user.0,
@@ -329,7 +342,8 @@ async fn update(
                     every_percent,
                     compact_percent,
                     compaction,
-                    memory
+                    memory,
+                    compact_tokens
                 ],
             )?;
             let settings = load(&tx, user)?;
@@ -354,6 +368,7 @@ pub fn load(conn: &Connection, user: UserId) -> rusqlite::Result<DirectorSetting
         context_warn_percent: context.warn_percent,
         context_warn_every_percent: context.warn_every_percent,
         context_compact_percent: context.compact_percent,
+        context_compact_tokens: context.compact_tokens,
         compaction: compactor(conn, user)?,
         memory: memory_on(conn, user)?,
     })
@@ -630,22 +645,36 @@ mod tests {
                 "context_warn_percent",
                 "context_warn_every_percent",
                 "context_compact_percent",
+                "context_compact_tokens",
             ]
             .map(|field| body[field].clone())
         };
         let (_, start) = send(&app, Method::GET, None).await;
         assert_eq!(
             limits(&start),
-            [json!(300_000), json!(50), json!(10), json!(75)]
+            [
+                json!(300_000),
+                json!(50),
+                json!(10),
+                json!(75),
+                json!(10_000_000)
+            ]
         );
 
         let set = json!({ "context_warn_tokens": 10_000, "context_warn_percent": 90,
-                          "context_warn_every_percent": 5, "context_compact_percent": 100 });
+                          "context_warn_every_percent": 5, "context_compact_percent": 100,
+                          "context_compact_tokens": 200_000 });
         let (status, body) = send(&app, Method::PATCH, Some(set)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
             limits(&body),
-            [json!(10_000), json!(90), json!(5), json!(100)]
+            [
+                json!(10_000),
+                json!(90),
+                json!(5),
+                json!(100),
+                json!(200_000)
+            ]
         );
         let (_, body) = send(
             &app,
@@ -655,7 +684,13 @@ mod tests {
         .await;
         assert_eq!(
             limits(&body),
-            [json!(10_000), json!(90), json!(5), json!(50)]
+            [
+                json!(10_000),
+                json!(90),
+                json!(5),
+                json!(50),
+                json!(200_000)
+            ]
         );
         let stored = db
             .call(move |conn| context_limits(conn, ada))
@@ -668,6 +703,7 @@ mod tests {
                 warn_percent: 90,
                 warn_every_percent: 5,
                 compact_percent: 50,
+                compact_tokens: 200_000,
             }
         );
 
@@ -680,6 +716,8 @@ mod tests {
             ("context_warn_every_percent", 51, "5 to 50"),
             ("context_compact_percent", 49, "50 to 100"),
             ("context_compact_percent", 101, "50 to 100"),
+            ("context_compact_tokens", 49_999, "50000 to 10000000"),
+            ("context_compact_tokens", 10_000_001, "50000 to 10000000"),
         ] {
             let (status, reply) = send(
                 &app,

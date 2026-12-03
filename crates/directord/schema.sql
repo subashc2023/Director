@@ -1,6 +1,6 @@
 -- The schema a new database has. `cargo test` writes this file
 -- (db.rs, `schema_sql_is_what_a_new_database_has`); don't edit it.
--- user_version 74
+-- user_version 76
 
 CREATE TABLE projects (
         id         INTEGER PRIMARY KEY,
@@ -341,7 +341,8 @@ CREATE TABLE director_settings (
         CHECK (context_warn_every_percent BETWEEN 5 AND 50), context_compact_percent INTEGER NOT NULL DEFAULT 75
         CHECK (context_compact_percent BETWEEN 50 AND 100), compaction TEXT NOT NULL DEFAULT 'cached'
         CHECK (compaction IN ('cached', 'fast')), memory INTEGER NOT NULL DEFAULT 1
-         CHECK (memory IN (0, 1)), memory_from TEXT) STRICT;
+         CHECK (memory IN (0, 1)), memory_from TEXT, context_compact_tokens INTEGER NOT NULL
+         DEFAULT 10000000 CHECK (context_compact_tokens BETWEEN 50000 AND 10000000)) STRICT;
 
 CREATE TABLE deleted_spend (
         team_id           INTEGER REFERENCES teams(id) ON DELETE SET NULL,
@@ -602,7 +603,8 @@ CREATE TABLE "chat_sessions" (
     , tasks TEXT
         CHECK (tasks IS NULL OR (json_valid(tasks) AND json_type(tasks) = 'array')), notified TEXT, schedule_id INTEGER
         REFERENCES schedules(id) ON DELETE SET NULL, shared_at TEXT
-         CHECK (shared_at IS NULL OR parent_id IS NULL)) STRICT;
+         CHECK (shared_at IS NULL OR parent_id IS NULL), rules TEXT
+         CHECK (rules IS NULL OR (parent_id IS NULL AND length(rules) BETWEEN 1 AND 4000))) STRICT;
 
 CREATE INDEX chat_sessions_by_awaiting ON chat_sessions (awaiting_with)
         WHERE awaiting_with IS NOT NULL;

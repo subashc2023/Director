@@ -164,6 +164,14 @@ older ones or Claude Code's).
   call waits.
 - **Races.** A wake that finds a turn starting or ending marks it, under the turns lock, to wake
   the chat again when it ends. A wake that finds nothing left queued makes no model call.
+- **The user's rules for every agent** (`plans/tree-rules.md`). The Director's `rules_set`
+  stores them on the chat the user started (`chat_sessions.rules`, at most 4,000 characters,
+  only where `parent_id` is null). Every agent's settings read its root's
+  (`sessions::Settings::rules`), and its system prompt's chat part tells them word for word
+  (`context::rules_block`), so they reach every level as the user wrote them. Briefs used to carry
+  them, and in runs 4 to 7 of the swarm eval each brief retold them for its hire, whatever the
+  manual and the brief's description said. They are in the context snapshot, so a change is a
+  checkpoint (`chat_store::checkpoint`): each agent's next message gets a fresh system prompt.
 
 ## Pausing
 
@@ -188,7 +196,9 @@ Archiving stops a tree too, without pausing it ([chat](chat.md#star-rename-archi
 - **Timers.** `wake_after` sets a chat's one timer (`chat_timers`), fired by `Chat::run_timers`
   (`chat/engine/wake.rs`); `minutes` 0 cancels it. A hire's result says its report waits for the
   timer, since a hire that set one as a check-in and finished early held its report until it
-  fired; and a report to a chat whose timer is still set ends by saying so (`timers::still_set`),
+  fired. That wasn't enough (run 13): a hire whose turn ends with its own timer alone holding its
+  report (`Chat::held_by_timer`) is told so once a turn, as a message from itself
+  (`timers::holds_report`), and goes on to cancel it or end its turn. A report to a chat whose timer is still set ends by saying so (`timers::still_set`),
   since the Director set a check-in with each hire and woke to stale ones
   (`plans/swarm-eval.md`, run 1).
 - **Background commands.** `shell_start` runs a command in the background on the chat's machine

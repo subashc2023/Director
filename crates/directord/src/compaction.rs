@@ -88,8 +88,10 @@ through tools, so the agent can carry on from the summary alone. The conversatio
 it. A tool result marked as shortened was shortened for you only: the agent saw it whole, so \
 don't report it as cut off. Each line starts with its entry's id, as #1234: end each point of the \
 summary with the ids it came from, as (#1234, #1240), so the agent can read them again word for \
-word. When a <previous-summary> comes first, update it with what followed instead of starting \
-over, keeping its ids and moving finished work from In progress to Done.
+word. A message that starts \"Report from\" is the report of an agent the chat hired: keep each \
+one's agent, its finding in a line, and its id. When a <previous-summary> comes first, update it \
+with what followed instead of starting over, keeping its ids and moving finished work from In \
+progress to Done.
 
 ",
     summary_form!()
@@ -124,8 +126,9 @@ pub fn threshold(window: u32, output_limit: u32) -> u32 {
 /// When a chat that can compact itself is warned that its context is filling up, and when it
 /// compacts by itself, by its model's window (`plans/compaction-warnings.md`): first at the
 /// smaller of `warn_tokens` and `warn_percent` of the window, then every `warn_every_percent` of
-/// it, each level once (`context_note`), below the point where it compacts by itself:
-/// `compact_percent` of the window, or sooner when the reply needs the room (`threshold`). A big
+/// it, each level once (`context_note`), below the point where it compacts by itself: the
+/// smaller of `compact_tokens` and `compact_percent` of the window, or sooner when the reply
+/// needs the room (`threshold`). A big
 /// window is warned at a size where any model's quality falls off; a small one, at a share that
 /// leaves it room to work before compacting. An account's own are in `director_settings`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,30 +137,37 @@ pub struct ContextLimits {
     pub warn_percent: u8,
     pub warn_every_percent: u8,
     pub compact_percent: u8,
+    pub compact_tokens: u32,
 }
 
-/// What an account may set each limit to (`director::DirectorUpdate`); migration 51's checks
-/// say the same.
+/// What an account may set each limit to (`director::DirectorUpdate`); migrations 51's and
+/// 76's checks say the same. The fewest tokens to compact at leave room for the newest
+/// `KEEP_RECENT_TOKENS` and a summary.
 pub const WARN_TOKENS: RangeInclusive<u32> = 10_000..=10_000_000;
 pub const WARN_PERCENT: RangeInclusive<u8> = 10..=90;
 pub const WARN_EVERY_PERCENT: RangeInclusive<u8> = 5..=50;
 pub const COMPACT_PERCENT: RangeInclusive<u8> = 50..=100;
+pub const COMPACT_TOKENS: RangeInclusive<u32> = 50_000..=10_000_000;
 
 impl ContextLimits {
     /// On a 1M window: warnings at 300K and every 100K, compacting at 750K. On 128K: at 64K and
-    /// every 12.8K, compacting at 96K. Migration 51's column defaults say the same.
+    /// every 12.8K, compacting at 96K. Migrations 51's and 76's column defaults say the same:
+    /// the most tokens to compact at, so the share decides on any window below 13.3M.
     pub const DEFAULT: ContextLimits = ContextLimits {
         warn_tokens: 300_000,
         warn_percent: 50,
         warn_every_percent: 10,
         compact_percent: 75,
+        compact_tokens: 10_000_000,
     };
 
     /// The context size at which a call to a model with `window` tokens and a reply limit of
     /// `output_limit` compacts first. A conversation compacting can't bring under it may still
     /// be sent up to `threshold`.
     pub fn compact_at(self, window: u32, output_limit: u32) -> u32 {
-        share(window, self.compact_percent).min(threshold(window, output_limit))
+        share(window, self.compact_percent)
+            .min(self.compact_tokens)
+            .min(threshold(window, output_limit))
     }
 
     /// The warning levels of a model with `window` tokens that compacts at `compact_at`, in
@@ -585,6 +595,15 @@ pub fn context_note(
     Some((note, level))
 }
 
+/// `text`, a tool result that ends with a context note (`context_note`), without it: how a result
+/// a compaction kept is sent, since the compaction made the note's count wrong and its advice
+/// done, and the note would ask for another.
+pub fn without_context_note(text: &mut String) {
+    if let Some(at) = text.rfind("\n\n[Context: ") {
+        text.truncate(at);
+    }
+}
+
 /// `context_compact`'s result when it is scheduled (`tools::Tool::Compact`).
 pub const COMPACT_SCHEDULED: &str = "Compaction scheduled: once this step's tool results are in, \
                                      everything but the newest part of the conversation is \
@@ -619,6 +638,13 @@ pub fn is_overflow(status: u16, message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The summary keeps the reports of the agents a chat hired, which it knows by how they start.
+    #[test]
+    fn the_summary_keeps_reports_by_how_they_start() {
+        let start = crate::agents::REPORT.trim_end();
+        assert!(SUMMARY_PROMPT.contains(&format!("starts \"{start}\" is the report")));
+    }
 
     /// A user message or reply of `tokens` tokens.
     fn starts(id: i64, tokens: usize) -> Item {
@@ -884,26 +910,40 @@ mod tests {
         assert_eq!(limits.levels(20_000, 3_616), [] as [u32; 0]);
         assert_eq!(limits.compact_at(0, 0), 0);
         assert_eq!(limits.levels(0, 0), [] as [u32; 0]);
-        // The largest window doesn't overflow: 300K, then every 10% up to 75%.
+        // The largest window doesn't overflow: it compacts at the most tokens, 10M, warned at
+        // 300K and then at 10% of the window, past it.
         let largest = limits.compact_at(u32::MAX, 128_000);
-        assert_eq!(largest, 3_221_225_471);
-        let levels = limits.levels(u32::MAX, largest);
-        assert_eq!(
-            (levels.len(), levels[0], levels[1]),
-            (8, 300_000, 429_796_729)
-        );
+        assert_eq!(largest, 10_000_000);
+        assert_eq!(limits.levels(u32::MAX, largest), [300_000]);
+        let shared = ContextLimits {
+            compact_tokens: u32::MAX,
+            ..limits
+        };
+        assert_eq!(shared.compact_at(u32::MAX, 128_000), 3_221_225_471);
         // Each setting moves its part: earlier warnings, a longer step, a later compaction.
         let set = ContextLimits {
             warn_tokens: 50_000,
             warn_percent: 60,
             warn_every_percent: 20,
             compact_percent: 100,
+            compact_tokens: 10_000_000,
         };
         assert_eq!(
             set.compact_at(1_000_000, 128_000),
             872_000,
             "the reply's room"
         );
+        // A number of tokens compacts a big window sooner than its share, and a small one by
+        // its share.
+        let tokens = ContextLimits {
+            warn_tokens: 100_000,
+            warn_every_percent: 5,
+            compact_tokens: 200_000,
+            ..ContextLimits::DEFAULT
+        };
+        assert_eq!(tokens.compact_at(1_000_000, 128_000), 200_000);
+        assert_eq!(tokens.levels(1_000_000, 200_000), [100_000, 150_000]);
+        assert_eq!(tokens.compact_at(128_000, 8_192), 96_000);
         assert_eq!(
             set.levels(1_000_000, 872_000),
             [50_000, 250_000, 450_000, 650_000, 850_000]

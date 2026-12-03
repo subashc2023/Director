@@ -73,7 +73,8 @@ Read at a checkpoint, in one round trip to the computer holding the folders (`Op
 last compaction.
 
 **When.** Before a call whose context is past the account's share of the model's window
-(`compaction::ContextLimits`, 75% by default), or within the reply limit (at least 16,384 tokens)
+(`compaction::ContextLimits`, 75% by default) or its number of tokens (50,000 to 10 million; the
+default, 10 million, leaves it to the share), or within the reply limit (at least 16,384 tokens)
 of the window; once a turn when a provider refuses a call as too long; when the model asks
 (`context_compact`, after the step's tool results are in); and by hand
 (`POST /api/sessions/:id/compact`, with an optional focus).
@@ -97,7 +98,12 @@ user message the cut fell inside of (word for word), and the entries kept.
   the entry says how it was made.
 - **Ids.** Each line of the transcript starts with its entry's id (`#1234`, as the history tools
   show it), and the summarizer ends each point with the ids it came from, so the agent can open
-  them without a search. A cached summary has none: its model never saw them.
+  them without a search. It keeps each report from an agent the chat hired (`agents::REPORT`)
+  as its agent, its finding and its id. A cached summary has none: its model never saw them.
+- **Reply limit.** Every summary call may use up to 32,768 tokens, thinking included
+  (`SUMMARY_REPLY_TOKENS`), or less: the model's own most, an eighth of its window, and never
+  less than the chat's own limit. When the model's most isn't known, the chat's limit stands.
+  A model that thinks first over a long conversation can spend 8,192 tokens before it writes.
 
 **Limits.** A conversation compacting can't bring under the share still goes, up to the reply's
 room.
@@ -107,7 +113,9 @@ OpenAI's model is priced as), else assumed to be 128,000 tokens. Ollama cuts lon
 at its own `num_ctx`, unseen.
 
 **The estimate** is the newest call's reported tokens since the last compaction, plus characters
-÷ 4 of what came after, plus its files' estimates ([chat](chat.md#files)).
+÷ 4 of what came after, plus its files' estimates ([chat](chat.md#files)). A reply that said and
+called nothing doesn't count as that call: a summary call that wrote nothing is stored as one,
+with the summarizer's prompt as its tokens (`chat_store::reported_since`).
 
 **Spend.** Every call a compaction makes counts in the spend, and is held against the budget first
 ([spend](spend.md#budgets-and-the-hold)): the summary call on the `compaction` entry, the calls
@@ -119,7 +127,9 @@ writes no summary is stored as an empty reply, which no request sends, so it cou
 At each of the account's warning levels (by default 300,000 tokens or half the window, whichever
 comes first, then every tenth of the window), the first tool result of the step that reaches it
 says how full the context is (`compaction::context_note`), once. The result keeps the level
-(`context_note_tokens`), and a compaction starts the levels over. Only a chat that sends
+(`context_note_tokens`), and a compaction starts the levels over; a result it kept is sent
+without its note (`compaction::without_context_note`), whose count and advice it ended. Only a
+chat that sends
 `context_compact` and may run it is told.
 
 Settings → Director sets the levels, the share that compacts and how.

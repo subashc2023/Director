@@ -32,7 +32,7 @@ asks_go_to?: AsksGoTo,
  */
 unattended_turns?: number, 
 /**
- * 10,000 to 10,000,000. This and the three below apply from each chat's next model call.
+ * 10,000 to 10,000,000. This and the four below apply from each chat's next model call.
  */
 context_warn_tokens?: number, 
 /**
@@ -47,6 +47,10 @@ context_warn_every_percent?: number,
  * 50 to 100.
  */
 context_compact_percent?: number, 
+/**
+ * 50,000 to 10,000,000; the most leaves the share of the window to decide.
+ */
+context_compact_tokens?: number, 
 /**
  * Applies from each chat's next compaction.
  */

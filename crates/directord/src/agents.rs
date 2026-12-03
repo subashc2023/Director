@@ -1024,7 +1024,7 @@ pub fn report(conn: &Connection, agent: &AgentRef) -> rusqlite::Result<Option<St
 }
 
 /// How a report with a final answer starts: one that doesn't start so says how its turn stopped.
-const REPORT: &str = "Report from ";
+pub(crate) const REPORT: &str = "Report from ";
 
 /// "Worker #12 (Fix the login form)".
 fn capitalized(agent: &AgentRef) -> String {

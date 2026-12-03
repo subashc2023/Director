@@ -574,6 +574,9 @@ pub struct Settings {
     /// Its tree's `Session::autopilot`: a call whose policy asks goes to the sentinel, not to
     /// the user.
     pub autopilot: bool,
+    /// The user's rules for every agent in its tree, as the root holds them (`set_rules`), which
+    /// its system prompt tells word for word; `None` when the user set none.
+    pub rules: Option<String>,
 }
 
 /// The context limits of a session owned by `user`.
@@ -992,6 +995,15 @@ pub fn waiting(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
     )
 }
 
+/// Whether session `id` has a command running in the background (`shell_jobs`).
+pub fn running_job(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM shell_jobs WHERE session_id = ?1 AND ended_at IS NULL)",
+        [id],
+        |row| row.get(0),
+    )
+}
+
 /// What a machine calls session `id`'s kernel by (`Op::Python`, `Op::EndSessions`): it keeps no
 /// other idea of a chat.
 pub fn owner_of(id: i64) -> String {
@@ -1045,6 +1057,28 @@ pub fn root(conn: &Connection, id: i64) -> rusqlite::Result<i64> {
          SELECT id FROM chat_sessions WHERE id IN (SELECT id FROM up) AND parent_id IS NULL"
     ))?
     .query_row([id], |row| row.get(0))
+}
+
+/// Longest the user's rules for a tree can be, in characters (`set_rules`).
+pub const MAX_RULES_CHARS: usize = 4_000;
+
+/// Sets the user's rules for every agent in the tree of `id`, a chat nobody hired (`rules_set`),
+/// or clears them (`None`). Each agent is told them from its next message: they are part of its
+/// context, so a change is a checkpoint (`chat_store::is_checkpoint`). `Err` with why, for a
+/// hired agent's chat.
+pub fn set_rules(
+    conn: &Connection,
+    id: i64,
+    rules: Option<&str>,
+) -> rusqlite::Result<Result<(), &'static str>> {
+    let changed = conn.execute(
+        "UPDATE chat_sessions SET rules = ?2 WHERE id = ?1 AND parent_id IS NULL",
+        params![id, rules],
+    )?;
+    Ok(match changed {
+        0 => Err("only a chat the user started holds the rules for its agents"),
+        _ => Ok(()),
+    })
 }
 
 /// Session `id` and every agent below it.
@@ -1471,7 +1505,8 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                     s.max_output_tokens, s.folders, s.machine_id, m.name AS machine_name,
                     m.os AS machine_os, s.model_machine_id, s.user_id, s.team_id, s.role,
                     s.budget_nanos, s.parent_id, s.agent_type,
-                    (SELECT autopilot FROM chat_sessions WHERE id = {ROOT}) AS autopilot
+                    (SELECT autopilot FROM chat_sessions WHERE id = {ROOT}) AS autopilot,
+                    (SELECT rules FROM chat_sessions WHERE id = {ROOT}) AS rules
              FROM chat_sessions s LEFT JOIN machines m ON m.id = s.machine_id
              WHERE s.id = ?1"
         ),
@@ -1514,6 +1549,7 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                 context: ContextLimits::DEFAULT,
                 compactor: Compactor::default(),
                 autopilot: row.get("autopilot")?,
+                rules: row.get("rules")?,
             };
             Ok((
                 settings,
@@ -1950,6 +1986,7 @@ pub mod tests {
                     ("python_run", Policy::Allow),
                     ("terminal_send", Policy::Allow),
                     ("tasks_update", Policy::Allow),
+                    ("rules_set", Policy::Allow),
                 ])
             );
 
@@ -2405,9 +2442,9 @@ pub mod tests {
     ) -> rusqlite::Result<()> {
         conn.execute(
             "INSERT INTO chat_entries
-                 (session_id, kind, model, tool_calls, cost_nanos, prompt_tokens, completion_tokens,
-                  provider, parent_id)
-             VALUES (?1, 'assistant', 'm', '[]', ?2, ?3, ?4, 'openrouter',
+                 (session_id, kind, text, model, tool_calls, cost_nanos, prompt_tokens,
+                  completion_tokens, provider, parent_id)
+             VALUES (?1, 'assistant', 'ok', 'm', '[]', ?2, ?3, ?4, 'openrouter',
                      (SELECT head_id FROM chat_sessions WHERE id = ?1))",
             params![session, cost, tokens.map(|t| t.0), tokens.map(|t| t.1)],
         )?;

@@ -620,12 +620,12 @@ fn insert_context_entry(
 /// where its prompt data is read and a fresh system prompt written, on a branch whose newest
 /// system or context entry records `before` and whose newest system entry froze the tools
 /// `frozen`: a change the user made to the chat's role (or a plain chat that became the
-/// Director's), its computer or its folders, or a tool offered that `frozen` lacks. A compaction
-/// is one too (`insert_compaction`).
+/// Director's), its computer, its folders or the rules for its tree (`sessions::set_rules`), or a
+/// tool offered that `frozen` lacks. A compaction is one too (`insert_compaction`).
 fn checkpoint(before: &ChatContext, frozen: &[ToolSpec], now: &ChatContext) -> bool {
     let (was, is) = (&before.snapshot, &now.snapshot);
-    (&was.role, &was.computer, &was.os, &was.folders)
-        != (&is.role, &is.computer, &is.os, &is.folders)
+    (&was.role, &was.computer, &was.os, &was.folders, &was.rules)
+        != (&is.role, &is.computer, &is.os, &is.folders, &is.rules)
         || !now
             .tool_specs
             .iter()
@@ -1581,6 +1581,46 @@ pub fn context_estimate(
         .saturating_add(files))
 }
 
+/// How long after a call its prompt is taken to be in the provider's cache still: Anthropic keeps
+/// a prefix 5 minutes from its last use, and OpenAI at least that.
+pub const WARM_FOR: Duration = Duration::from_secs(4 * 60);
+
+/// The prompt tokens of the branch's previous call, when the next call to `model` from `team`'s
+/// `provider` finds them in the provider's cache still: that call was the branch's newest model
+/// call, on the same team, provider and model, it ended under `WARM_FOR` ago, and no compaction
+/// or system entry has changed the prompt's start since. `None` otherwise.
+pub fn warm_prompt(
+    conn: &Connection,
+    session: i64,
+    (team, provider, model): (i64, &str, &str),
+) -> rusqlite::Result<Option<u32>> {
+    let newest = conn
+        .query_row(
+            &format!(
+                "{PATH} SELECT kind = 'assistant' AND team_id IS ?2 AND provider IS ?3
+                               AND model IS ?4
+                               AND created_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?5),
+                        prompt_tokens
+                 FROM chat_entries
+                 WHERE id IN path AND kind IN ('assistant', 'compaction', 'system')
+                 ORDER BY id DESC LIMIT 1"
+            ),
+            params![
+                session,
+                team,
+                provider,
+                model,
+                format!("-{} seconds", WARM_FOR.as_secs())
+            ],
+            |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<i64>>(1)?)),
+        )
+        .optional()?;
+    Ok(match newest {
+        Some((true, Some(tokens))) => Some(u32::try_from(tokens).unwrap_or(u32::MAX)),
+        _ => None,
+    })
+}
+
 /// What the branch's context held after its newest call since the last compaction that reported
 /// its tokens, as `context_estimate` starts from it: that call's prompt and reply tokens. `None`
 /// without one.
@@ -1590,7 +1630,9 @@ pub fn newest_call_tokens(conn: &Connection, session: i64) -> rusqlite::Result<O
 }
 
 /// The branch's newest call after entry `since` that reported its tokens: its id, and its prompt
-/// and reply tokens together.
+/// and reply tokens together. Not an empty reply, which no request sends: a failed summary's is
+/// stored as one, and its prompt was the summarizer's (82K tokens of transcript in the swarm
+/// eval's run 10, for a chat of 120K).
 fn reported_since(
     conn: &Connection,
     session: i64,
@@ -1601,6 +1643,7 @@ fn reported_since(
             "{PATH} SELECT id, prompt_tokens + completion_tokens FROM chat_entries
              WHERE id IN path AND kind = 'assistant' AND id > ?2
                AND prompt_tokens IS NOT NULL AND completion_tokens IS NOT NULL
+               AND NOT (text IS NULL AND tool_calls = '[]')
              ORDER BY id DESC LIMIT 1"
         ),
         params![session, since],
@@ -1898,7 +1941,8 @@ pub struct History {
 /// summary, then the request the cut fell inside of (`kept_request`), then the entries from the
 /// first one kept. A reply from before the newest compaction or system entry went with another
 /// system prompt, tools or conversation before it, so its native content is as
-/// `Native::after_prefix_change` leaves it. Notices are left out, and so are replies that said
+/// `Native::after_prefix_change` leaves it, and a kept tool result goes without its context note
+/// (`compaction::without_context_note`). Notices are left out, and so are replies that said
 /// nothing and called nothing. A context entry goes at the start of the user message it follows,
 /// unless a newer system entry already holds what it says.
 pub fn history(conn: &Connection, session: i64) -> rusqlite::Result<History> {
@@ -1924,7 +1968,8 @@ pub fn history(conn: &Connection, session: i64) -> rusqlite::Result<History> {
     let prefix_changed = system_id.max(compaction_id);
 
     let mut rows = conn.prepare_cached(&format!(
-        "{PATH} SELECT id, kind, text, tool_calls, reasoning_details, tool_call_id, provider
+        "{PATH} SELECT id, kind, text, tool_calls, reasoning_details, tool_call_id, provider,
+                context_note_tokens
          FROM chat_entries WHERE id IN path AND id >= ?2 AND kind NOT IN {NOT_MESSAGES}
          ORDER BY id"
     ))?;
@@ -1934,9 +1979,13 @@ pub fn history(conn: &Connection, session: i64) -> rusqlite::Result<History> {
         let kind: String = row.get("kind")?;
         if kind != "context" {
             let mut message = message_from_row(row, &kind)?;
+            let noted = row.get::<_, Option<u32>>("context_note_tokens")?.is_some();
             match &mut message {
                 Some(Message::Assistant { native, .. }) if id < prefix_changed => {
                     *native = native.take().map(Native::after_prefix_change);
+                }
+                Some(Message::Tool { content, .. }) if noted && id < compaction_id => {
+                    compaction::without_context_note(content);
                 }
                 Some(Message::User(user)) => user.files = entry_files(conn, id)?,
                 _ => {}
@@ -2061,6 +2110,48 @@ mod tests {
                 ChatEntry::Compaction { .. } => "compaction",
             })
             .collect()
+    }
+
+    /// The previous call's prompt is warm for a call on its team, provider and model, until
+    /// `WARM_FOR` passes or a compaction or system entry changes the prompt's start.
+    #[tokio::test]
+    async fn a_prompt_is_warm_for_its_own_model_for_minutes_and_until_its_start_changes() {
+        let db = open().await;
+        db.call(|conn| {
+            conn.execute_batch(
+                "INSERT INTO orgs (id, name) VALUES (1, 'o');
+                 INSERT INTO teams (id, org_id, name) VALUES (1, 1, 't'), (2, 1, 'u');",
+            )?;
+            let key = (1, "anthropic", "m");
+            assert_eq!(warm_prompt(conn, S, key)?, None, "no call yet");
+            insert_assistant(conn, S, Some(1), "anthropic", None, &reply(Some("a"), vec![]))?;
+            insert_user(conn, S, "and", None)?;
+            assert_eq!(warm_prompt(conn, S, key)?, Some(10));
+            for other in [(2, "anthropic", "m"), (1, "openai", "m"), (1, "anthropic", "n")] {
+                assert_eq!(warm_prompt(conn, S, other)?, None, "{other:?}");
+            }
+            let age = |ago: &str| {
+                conn.execute(
+                    "UPDATE chat_entries SET created_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1)
+                     WHERE kind = 'assistant'",
+                    [ago],
+                )
+            };
+            age("-239 seconds")?;
+            assert_eq!(warm_prompt(conn, S, key)?, Some(10));
+            age("-241 seconds")?;
+            assert_eq!(warm_prompt(conn, S, key)?, None, "cold");
+            age("-10 seconds")?;
+            conn.execute(
+                "INSERT INTO chat_entries (session_id, kind, text, context_json, parent_id)
+                 VALUES (?1, 'system', 'new', '{}', (SELECT head_id FROM chat_sessions WHERE id = ?1))",
+                [S],
+            )?;
+            assert_eq!(warm_prompt(conn, S, key)?, None, "a new system prompt");
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     /// A system entry's text splits at its breaks; one from before parts, or with breaks that
@@ -3202,6 +3293,44 @@ mod tests {
         }
     }
 
+    /// A change to the user's rules for the tree is a checkpoint: the next message gets a fresh
+    /// system prompt that tells them, and names them as reloaded.
+    #[tokio::test]
+    async fn a_change_to_the_rules_is_a_checkpoint() {
+        let db = open().await;
+        db.call(|conn| {
+            let ruled = |rules: Option<&str>| {
+                let mut context = chat_context(&["/w"]);
+                context.snapshot.rules = rules.map(str::to_owned);
+                context
+            };
+            insert_user(conn, S, "q1", None)?;
+            refresh_context(conn, S, ruled(None), ALL)?;
+            assert!(!is_checkpoint(conn, S, &ruled(None))?);
+            assert!(is_checkpoint(conn, S, &ruled(Some("Never edit vendor/.")))?);
+            insert_user(conn, S, "q2", None)?;
+            refresh_context(conn, S, ruled(Some("Never edit vendor/.")), ALL)?;
+            let newest = entries(conn, S, Page::Newest)?;
+            let Some(ChatEntry::System { text, snapshot, .. }) = newest.last() else {
+                panic!("a fresh system entry: {newest:?}");
+            };
+            assert!(
+                text.contains("<rules>\nNever edit vendor/.\n</rules>"),
+                "{text}"
+            );
+            assert_eq!(snapshot.reloaded, ["the user's rules for every agent"]);
+            assert!(!is_checkpoint(
+                conn,
+                S,
+                &ruled(Some("Never edit vendor/."))
+            )?);
+            assert!(is_checkpoint(conn, S, &ruled(None))?, "cleared");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
     /// The first message gets a system prompt; later ones only a change to the date or to the
     /// tools that are off. Prompt data read between checkpoints waits for one: the branch's stays.
     #[tokio::test]
@@ -3531,6 +3660,54 @@ mod tests {
         // No call since the compaction: the estimate is what is now sent, the kept reply most of
         // it.
         assert!((25_000..26_000).contains(&estimate), "{estimate}");
+    }
+
+    /// A result a compaction kept is sent without its context note, which asked for it.
+    #[tokio::test]
+    async fn a_kept_result_goes_without_its_context_note() {
+        let db = open().await;
+        let (before, after) = db
+            .call(|conn| {
+                insert_user(conn, S, "q1", None)?; // 1
+                refresh_context(conn, S, chat_context(&["/w"]), ALL)?; // 2: system
+                let calling = reply(None, vec![call("c")]);
+                insert_assistant(conn, S, None, "openrouter", None, &calling)?; // 3
+                let (text, level) =
+                    compaction::context_note(100_000, 1_000_000, 120_000, &[100_000], None)
+                        .expect("a note at the last level");
+                let note = StepNote {
+                    text,
+                    level: Some(level),
+                };
+                set_step_note(conn, S, Some(&note))?;
+                insert_tool_result(conn, S, &call("c"), &Outcome::ok("r".into()), None)?; // 4
+                let before = history(conn, S)?;
+                let new = NewCompaction {
+                    text: "Summary.".into(),
+                    first_kept: 3,
+                    tokens_before: 120_000,
+                    context: chat_context(&["/w"]),
+                    unread: None,
+                };
+                let summary_call = reply(Some("Summary."), vec![]);
+                insert_compaction(conn, S, None, "openrouter", None, &summary_call, &new)?; // 5, 6
+                Ok((before, history(conn, S)?))
+            })
+            .await
+            .unwrap();
+        let result = |history: &History| {
+            history.messages.iter().find_map(|message| match message {
+                Message::Tool { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+        };
+        let noted = result(&before).unwrap();
+        assert!(noted.starts_with("r\n\n[Context: 100k of"), "{noted}");
+        assert!(
+            noted.ends_with("then compact with context_compact.]"),
+            "{noted}"
+        );
+        assert_eq!(result(&after).as_deref(), Some("r"));
     }
 
     #[tokio::test]
@@ -3890,6 +4067,37 @@ mod tests {
             [session],
             |row| row.get(0),
         )
+    }
+
+    #[tokio::test]
+    async fn a_failed_summarys_tokens_are_not_the_chats() {
+        let db = open().await;
+        db.call(|conn| {
+            insert_user(conn, S, "q", None)?;
+            let answer = Completion {
+                prompt_tokens: Some(120_000),
+                completion_tokens: Some(100),
+                ..reply(Some("a"), vec![])
+            };
+            insert_assistant(conn, S, None, "openrouter", None, &answer)?;
+            let before = context_estimate(conn, S, 0)?;
+            assert!((120_100..121_000).contains(&before), "{before}");
+            // The fast tier's summary call, cut before it wrote: its prompt was the transcript.
+            let failed = Completion {
+                text: None,
+                native: None,
+                prompt_tokens: Some(82_000),
+                completion_tokens: Some(8_192),
+                ..reply(None, vec![])
+            };
+            insert_assistant(conn, S, None, "openrouter", None, &failed)?;
+            // The chat's own call stands, and the empty reply adds its two characters.
+            let after = context_estimate(conn, S, 0)?;
+            assert!((before..before + 10).contains(&after), "{after}");
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

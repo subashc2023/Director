@@ -24,6 +24,7 @@ use crate::db::Db;
 use crate::money::UsdNanos;
 use crate::providers;
 use crate::sessions;
+use crate::timers;
 
 /// What a turn cost, for the log.
 pub(super) struct TurnStats {
@@ -216,6 +217,7 @@ pub(super) async fn drive_turn(
     let mut calls = 0;
     // A reply ran out of tokens while thinking and was sent the note to go on (`THOUGHT_TOO_LONG`).
     let mut nudged = false;
+    let mut timer_told = false;
     'calls: loop {
         if calls == limits.model_calls {
             let why = format!(
@@ -384,7 +386,7 @@ pub(super) async fn drive_turn(
         let least = output_limit.min(SMALLEST_REPLY_TOKENS);
         let model = (&route, settings.model.as_str());
         let reply_limit = match turn
-            .reserve(&settings, model, estimate, (output_limit, least))
+            .reserve(&settings, model, (estimate, true), (output_limit, least))
             .await?
         {
             Ok(reply_limit) => reply_limit,
@@ -488,6 +490,12 @@ pub(super) async fn drive_turn(
             // report.
             let nudge = thought_too_long && !nudged;
             nudged |= nudge;
+            // Once a turn, a hire whose report its own timer alone holds is told so, and goes on.
+            let held = match timer_told || nudge {
+                true => None,
+                false => chat.held_by_timer(session).await?,
+            };
+            timer_told |= held.is_some();
             let limit = reply_limit;
             // Messages sent meanwhile begin the next round, as a new message would: with fresh
             // limits. With none, the turn ends, and nothing more is queued for it.
@@ -500,6 +508,14 @@ pub(super) async fn drive_turn(
                             session,
                             session,
                             &thought_too_long_note(limit),
+                        )?;
+                    }
+                    if let Some(timer) = &held {
+                        chat_store::queue_from(
+                            &tx,
+                            session,
+                            session,
+                            &timers::holds_report(timer),
                         )?;
                     }
                     let more = chat_store::deliver_or_end(&tx, session)?;

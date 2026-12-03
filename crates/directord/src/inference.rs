@@ -134,6 +134,8 @@ struct AnthropicModel {
     adaptive_thinking: bool,
     /// Its `max_input_tokens`.
     context_length: Option<u32>,
+    /// Its `max_tokens`.
+    max_output_tokens: Option<u32>,
 }
 
 impl Inference {
@@ -577,6 +579,36 @@ impl Inference {
         }
     }
 
+    /// The most tokens a reply of `model` on `route` may use, thinking included, when it is known:
+    /// from the same places as `context_window`. `None` for a machine's model and Ollama's, and
+    /// when the list or the catalog can't be read now.
+    pub async fn max_output(&self, route: &Route, model: &str) -> Option<u32> {
+        let provider = route.provider;
+        if let Base::Machine = provider.base {
+            return None;
+        }
+        match (provider.wire, provider.pricing) {
+            (Wire::AnthropicMessages, _) => {
+                let endpoint = self.endpoint(route.team, provider).ok()?;
+                self.anthropic_model(&endpoint, model)
+                    .await
+                    .max_output_tokens
+            }
+            (Wire::ChatCompletions(Dialect::OpenRouter), _) => {
+                let catalog = self.prices.catalog().await.ok()?;
+                let listed = catalog.iter().find(|listed| listed.summary.id == model)?;
+                listed.summary.max_output_tokens
+            }
+            (_, Pricing::Catalog { author, slug }) => {
+                let catalog = self.prices.catalog().await.ok()?;
+                pricing::find(&catalog, author, slug, model)?
+                    .summary
+                    .max_output_tokens
+            }
+            _ => None,
+        }
+    }
+
     /// What `model` on `route` reads (`reads_of`), by the catalog entry it is priced as; as if it
     /// were unlisted when the catalog can't be read now.
     pub async fn reads(&self, route: &Route, model: &str) -> Reads {
@@ -619,15 +651,16 @@ impl Inference {
         .await
     }
 
-    /// As `worst_case`, by the length of the reply (`pricing::Worst`).
+    /// As `worst_case`, by the length of the reply, with the first `cached_tokens` of the prompt
+    /// in the provider's cache (`pricing::Worst::of`).
     pub async fn worst(
         &self,
         route: &Route,
         model: &str,
-        prompt_tokens: u32,
+        (prompt_tokens, cached_tokens): (u32, u32),
     ) -> Result<pricing::Worst, Unpriced> {
         self.priced(route, model, pricing::Worst::FREE, |priced| {
-            pricing::Worst::of(priced, prompt_tokens)
+            pricing::Worst::of(priced, prompt_tokens, cached_tokens)
         })
         .await
     }
@@ -694,6 +727,7 @@ impl Inference {
                     let model = AnthropicModel {
                         adaptive_thinking: listed.adaptive_thinking,
                         context_length: listed.context_length,
+                        max_output_tokens: listed.max_output_tokens,
                     };
                     (listed.id, model)
                 }));
