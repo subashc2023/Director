@@ -623,13 +623,6 @@ async fn daemon_tool(
             Ok(CallStep::Answered)
         }
         Tool::LlmMap(map) => chat.llm_map(session, settings, call, map, stop).await,
-        Tool::Pick(task) => {
-            let started = Instant::now();
-            let outcome = chat.pick_models(settings, task).await?;
-            let ran_for = started.elapsed();
-            store_result(db, session, call, outcome, Some(ran_for)).await?;
-            Ok(CallStep::Answered)
-        }
         // The turn compacts once the step's results are in, finding the ask in its result
         // (`chat_store::compaction_asked`).
         Tool::Compact { .. } => {
@@ -1504,7 +1497,6 @@ mod tests {
             "shell_run".to_owned(),
             "shell_start".to_owned(),
             "shell_stop".to_owned(),
-            "models_pick".to_owned(),
             "wake_after".to_owned(),
             "context_compact".to_owned(),
             "web_fetch".to_owned(),
@@ -3530,7 +3522,6 @@ mod tests {
                 "wiki_write",
                 "wiki_edit",
                 "wiki_delete",
-                "models_pick",
                 "context_compact",
                 "web_fetch",
                 "llm_map",

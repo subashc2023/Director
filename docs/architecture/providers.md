@@ -143,8 +143,8 @@ complete.
   provider still lists it.
 - **Visibility** (`visibility.rs`). Rules that hide or show models in the picker, by provider,
   group, family or model; the most specific rule wins, and no rule means shown. `GET` and
-  `PUT /api/models/visibility` read and replace them. The daemon applies them only to
-  `models_pick` (`visibility::is_shown`, whose tests repeat the browser's cases).
+  `PUT /api/models/visibility` read and replace them. The daemon only stores and checks them; the
+  web app applies them.
 - **Tiers** (`tiers.rs`). A model for each of `fast`, `standard` and `strong`
   (`GET`/`PUT /api/models/tiers`): a pinned model or a machine's. A hire names a caliber with
   `agents_delegate`'s `tier` ([agents](agents.md#hiring)), and compaction's fast summaries use the

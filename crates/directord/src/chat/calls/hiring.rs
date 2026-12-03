@@ -2021,7 +2021,6 @@ mod tests {
                     "agents_delegate",
                     "agents_overview",
                     "agents_decide",
-                    "models_pick",
                     "wake_after",
                     "context_compact",
                     "web_fetch",
@@ -2341,8 +2340,8 @@ mod tests {
         assert_eq!(
             session["hidden_toolsets"],
             json!([
-                "agents", "context", "history", "llm", "models", "notes", "python", "tasks",
-                "terminal", "wake", "web", "wiki"
+                "agents", "context", "history", "llm", "notes", "python", "tasks", "terminal",
+                "wake", "web", "wiki"
             ])
         );
         assert_eq!(

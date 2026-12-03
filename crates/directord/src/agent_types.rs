@@ -632,7 +632,6 @@ mod tests {
                 "history",
                 "llm",
                 "mcp__slack",
-                "models",
                 "notes",
                 "python",
                 "shell",

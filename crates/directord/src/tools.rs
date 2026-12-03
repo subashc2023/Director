@@ -30,7 +30,6 @@ use serde_json::{Value, json};
 use ts_rs::TS;
 
 use crate::agents;
-use crate::arena;
 use crate::chat_completions::ToolSpec;
 use crate::chat_store;
 use crate::compaction;
@@ -108,9 +107,6 @@ pub enum Tool {
     WebSearch(web::Query),
     /// One model call per item (`fanout`, run by `chat::fanout`).
     LlmMap(fanout::MapCall),
-    /// The best value models for a task, on LMArena's leaderboards (`chat::Chat::pick_models`).
-    /// Reads only.
-    Pick(&'static arena::Task),
     /// A cell in the chat's Python kernel on its machine (`Op::Python`), reviewed first as a
     /// shell command is. Stop interrupts it (`Op::Cancel`).
     Python(PythonCall),
@@ -127,12 +123,6 @@ pub enum Tool {
 #[serde(deny_unknown_fields)]
 struct TasksArguments {
     tasks: Vec<Task>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PickArguments {
-    task: String,
 }
 
 /// A `terminal_send` call, checked.
@@ -823,14 +813,6 @@ const TOOLSETS: &[Toolset] = &[
         hirers_only: true,
         directors_only: false,
     },
-    // Not hirers only: a worker picks a model for llm_map too.
-    Toolset {
-        id: "models",
-        label: "Models",
-        needs_folder: false,
-        hirers_only: false,
-        directors_only: false,
-    },
     Toolset {
         id: "wake",
         label: "Wake",
@@ -958,7 +940,6 @@ const TOOLS: &[ToolFacts] = &[
     tool("agents_delegate", "agents", "Hire or brief an agent", WRITES, None),
     tool("agents_overview", "agents", "See machines, models and agents", READS, None),
     tool("agents_decide", "agents", "Answer an agent's ask", WRITES, None),
-    tool("models_pick", "models", "Find the best value models", READS, None),
     tool("wake_after", "wake", "Set a timer to be woken", WRITES, None),
     tool("context_compact", "context", "Compact the conversation", READS, None),
     tool("web_search", "web", "Search the web", READS, None),
@@ -1102,7 +1083,6 @@ pub fn specs() -> Vec<ToolSpec> {
         files_specs,
         shell_specs,
         agents_specs,
-        models_specs,
         wake_specs,
         context_specs,
         web_specs,
@@ -1578,7 +1558,7 @@ fn agents_specs() -> Vec<ToolSpec> {
                         },
                         "required": ["provider", "model"],
                         "additionalProperties": false,
-                        "description": "A model from agents_overview or models_pick, copied as it lists it. Default: yours."
+                        "description": "A model from agents_overview, copied as it lists it. Default: yours."
                     },
                     "tier": {
                         "type": "string",
@@ -1597,7 +1577,7 @@ fn agents_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "agents_overview".into(),
-            description: "See what you can hire with and who works below you: the user's machines, each with the folders it shares while online, and those their team shares for models only, your model and the user's tiers and pinned models with their prices and windows (models_pick lists more, by task), your budget, and every agent below you, each after the one that hired it, with what it is doing, how far its task list is and the gist of its last report. In a chat with the Director, that is every agent of the user's, in all their chats.".into(),
+            description: "See what you can hire with and who works below you: the user's machines, each with the folders it shares while online, and those their team shares for models only, your model and the user's tiers and pinned models with their prices and windows, your budget, and every agent below you, each after the one that hired it, with what it is doing, how far its task list is and the gist of its last report. In a chat with the Director, that is every agent of the user's, in all their chats.".into(),
             parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         },
         ToolSpec {
@@ -1624,28 +1604,6 @@ fn agents_specs() -> Vec<ToolSpec> {
                     }
                 },
                 "required": ["agent", "call", "decision"],
-                "additionalProperties": false,
-            }),
-        },
-    ]
-}
-
-/// The `models` toolset's tools, in the order `TOOLSETS` lists them.
-fn models_specs() -> Vec<ToolSpec> {
-    vec![
-        ToolSpec {
-            name: "models_pick".into(),
-            description: "See which models you may use are the best value for a kind of job, scored on LMArena's public leaderboards: the best free one, then the cheapest good one, then each dearer one only if clearly better, with prices; your own model and the user's tiers alongside, and Claude Code and Codex on the user's machines apart. Copy a row's model into agents_delegate or llm_map as it is. agent is a hire that works with tools over many steps; the others are LMArena's boards and the text board's categories, languages and industries.".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "task": {
-                        "type": "string",
-                        "enum": arena::TASKS.iter().map(|task| task.name).collect::<Vec<_>>(),
-                        "description": "The kind of job."
-                    }
-                },
-                "required": ["task"],
                 "additionalProperties": false,
             }),
         },
@@ -1802,7 +1760,7 @@ fn llm_specs() -> Vec<ToolSpec> {
                         },
                         "required": ["provider", "model"],
                         "additionalProperties": false,
-                        "description": "Instead of tier: a model from agents_overview or models_pick, copied as it lists it."
+                        "description": "Instead of tier: a model from agents_overview, copied as it lists it."
                     },
                     "json": {
                         "type": "boolean",
@@ -2051,10 +2009,15 @@ pub fn unknown_tool(name: &str) -> String {
 }
 
 /// A session's hidden toolsets as stored: every id must be a known toolset or an MCP server's
-/// (`mcp__<server>`, which may not exist yet, or no longer); the result is sorted and has no
-/// duplicates. The error is a message for the client.
+/// (`mcp__<server>`, which may not exist yet, or no longer), and a retired one is dropped; the
+/// result is sorted and has no duplicates. The error is a message for the client.
 pub fn parse_hidden(ids: &[String]) -> Result<Vec<String>, String> {
-    for id in ids {
+    let mut ids: Vec<String> = ids
+        .iter()
+        .filter(|id| !RETIRED_TOOLSETS.contains(&id.as_str()))
+        .cloned()
+        .collect();
+    for id in &ids {
         if !TOOLSETS.iter().any(|set| set.id == id) && !is_mcp_toolset(id) {
             let known: Vec<&str> = TOOLSETS.iter().map(|set| set.id).collect();
             return Err(format!(
@@ -2064,11 +2027,14 @@ pub fn parse_hidden(ids: &[String]) -> Result<Vec<String>, String> {
             ));
         }
     }
-    let mut ids = ids.to_vec();
     ids.sort();
     ids.dedup();
     Ok(ids)
 }
+
+/// Toolsets that are gone, which a saved hidden list may still hold and the web app sends back
+/// whole: `models`, whose `models_pick` went with `plans/simpler-harness.md`.
+const RETIRED_TOOLSETS: [&str; 1] = ["models"];
 
 /// Checks that every name in `policies` is a known tool or an MCP tool's (`toolset_of`). The
 /// error is a message for the client.
@@ -2153,20 +2119,6 @@ impl Tool {
                 let args: fanout::MapArguments =
                     serde_json::from_str(arguments).map_err(invalid)?;
                 Ok(Tool::LlmMap(args.check()?))
-            }
-            "models_pick" => {
-                let args: PickArguments = serde_json::from_str(arguments).map_err(invalid)?;
-                match arena::task(&args.task) {
-                    Some(task) => Ok(Tool::Pick(task)),
-                    None => {
-                        let tasks: Vec<&str> = arena::TASKS.iter().map(|task| task.name).collect();
-                        Err(format!(
-                            "unknown task {:?}; the tasks are {}",
-                            shown(&args.task),
-                            tasks.join(", ")
-                        ))
-                    }
-                }
             }
             "python_run" => {
                 let args: PythonArguments = serde_json::from_str(arguments).map_err(invalid)?;
@@ -2474,31 +2426,6 @@ mod tests {
     }
 
     #[test]
-    fn a_pick_takes_each_task_its_spec_lists_and_no_other() {
-        let spec = specs().into_iter().find(|spec| spec.name == "models_pick");
-        let tasks = spec.unwrap().parameters["properties"]["task"]["enum"].clone();
-        let tasks = tasks.as_array().unwrap();
-        assert_eq!(tasks.len(), arena::TASKS.len());
-        for task in tasks {
-            let arguments = json!({ "task": task }).to_string();
-            let Ok(Tool::Pick(picked)) = Tool::parse("models_pick", &arguments) else {
-                panic!("{task}");
-            };
-            assert_eq!(picked.name, task);
-        }
-        let err = Tool::parse("models_pick", r#"{"task":"cooking"}"#).unwrap_err();
-        assert!(
-            err.starts_with("unknown task \"cooking\"; the tasks are agent"),
-            "{err}"
-        );
-        let err = Tool::parse("models_pick", "{}").unwrap_err();
-        assert!(
-            err.starts_with("invalid arguments for models_pick: missing field `task`"),
-            "{err}"
-        );
-    }
-
-    #[test]
     fn bad_calls_become_messages_for_the_model() {
         let cases = [
             (
@@ -2598,7 +2525,6 @@ mod tests {
                 "agents_delegate",
                 "agents_overview",
                 "agents_decide",
-                "models_pick",
                 "wake_after",
                 "context_compact",
                 "web_search",
@@ -2641,7 +2567,6 @@ mod tests {
             "wiki_delete",
         ];
         let rest = [
-            "models_pick",
             "wake_after",
             "context_compact",
             "web_fetch",
@@ -2653,19 +2578,15 @@ mod tests {
             [&["history_search", "history_read"][..], &wiki, &rest].concat()
         );
         assert_eq!(
-            offered(&["models", "wake", "context", "web", "llm", "wiki", "tasks"]),
+            offered(&["wake", "context", "web", "llm", "wiki", "tasks"]),
             ["history_search", "history_read"]
         );
         assert_eq!(
-            offered(&[
-                "history", "models", "wake", "context", "web", "llm", "tasks"
-            ]),
+            offered(&["history", "wake", "context", "web", "llm", "tasks"]),
             wiki
         );
         assert_eq!(offered(&["history", "wiki"]), rest);
-        let all = [
-            "history", "models", "wake", "context", "web", "llm", "wiki", "tasks",
-        ];
+        let all = ["history", "wake", "context", "web", "llm", "wiki", "tasks"];
         assert!(offered(&all).is_empty());
     }
 
@@ -2678,9 +2599,7 @@ mod tests {
                 .collect()
         };
         // The tools every chat has, which these tests leave out to show the agents' alone.
-        let others = [
-            "history", "models", "wake", "context", "web", "llm", "wiki", "tasks",
-        ];
+        let others = ["history", "wake", "context", "web", "llm", "wiki", "tasks"];
         assert_eq!(
             offered(&others, true),
             ["agents_delegate", "agents_overview", "agents_decide"]
@@ -2879,9 +2798,7 @@ mod tests {
                 .map(|s| s.name)
                 .collect()
         };
-        let all = [
-            "history", "models", "wake", "context", "web", "llm", "wiki", "tasks",
-        ];
+        let all = ["history", "wake", "context", "web", "llm", "wiki", "tasks"];
         assert!(offered(&all, false).is_empty());
         assert_eq!(
             offered(&all, true),
@@ -2901,7 +2818,7 @@ mod tests {
         assert_eq!(
             offered(
                 &[
-                    "history", "models", "wake", "context", "web", "llm", "wiki", "tasks", "files"
+                    "history", "wake", "context", "web", "llm", "wiki", "tasks", "files"
                 ],
                 true
             ),
@@ -2914,8 +2831,8 @@ mod tests {
             ]
         );
         let hidden = [
-            "history", "models", "wake", "context", "web", "llm", "wiki", "tasks", "files",
-            "shell", "python", "terminal",
+            "history", "wake", "context", "web", "llm", "wiki", "tasks", "files", "shell",
+            "python", "terminal",
         ];
         assert!(offered(&hidden, true).is_empty());
         assert!(needs_folder("files") && !needs_folder("history"));
@@ -2990,6 +2907,11 @@ mod tests {
         // A tool's name is not a toolset's, and Usage is gone (migration 50).
         assert!(parse_hidden(&names(&["history_search"])).is_err());
         assert!(parse_hidden(&names(&["usage"])).is_err());
+        // A toolset that's gone, still in a saved list, is dropped rather than refused.
+        assert_eq!(
+            parse_hidden(&names(&["models", "wake"])).unwrap(),
+            names(&["wake"])
+        );
         assert!(parse_hidden(&["n".repeat(10_000)]).unwrap_err().len() < 300);
     }
 
@@ -3039,7 +2961,6 @@ mod tests {
                 ("agents_delegate".to_owned(), Policy::Allow),
                 ("agents_overview".to_owned(), Policy::Allow),
                 ("agents_decide".to_owned(), Policy::Allow),
-                ("models_pick".to_owned(), Policy::Allow),
                 ("wake_after".to_owned(), Policy::Allow),
                 ("context_compact".to_owned(), Policy::Allow),
                 ("web_search".to_owned(), Policy::Allow),
@@ -3154,7 +3075,6 @@ mod tests {
             "history_read" => r#"{"from":1}"#,
             "files_write" => r#"{"path":"a","content":""}"#,
             "files_edit" => r#"{"path":"a","old_text":"x","new_text":"y"}"#,
-            "models_pick" => r#"{"task":"agent"}"#,
             "shell_run" => r#"{"command":"git status"}"#,
             "agents_delegate" => r#"{"brief":"x","budget_usd":1}"#,
             "agents_decide" => r#"{"agent":2,"call":"c","decision":"pass"}"#,

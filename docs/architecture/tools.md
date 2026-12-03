@@ -22,7 +22,6 @@ servers' tools, `mcp__<server>__<tool>`.
 | `files` | `files_list`, `files_read`, `files_search`, `files_write`, `files_edit` | Run by the machine holding the chat's folders |
 | `shell` | `shell_run`, `shell_start`, `shell_stop` | The same machine; `shell_start` in the background ([agents](agents.md#waking-later)) |
 | `agents` | `agents_delegate`, `agents_overview`, `agents_decide` | Only the Director or a manager ([agents](agents.md#hiring)) |
-| `models` | `models_pick` | Below |
 | `wake` | `wake_after` | A timer that wakes the chat ([agents](agents.md#waking-later)) |
 | `context` | `context_compact` | Compacts once the step's tool results are in ([context](context.md#compaction)) |
 | `web` | `web_fetch`, `web_search` | Below |
@@ -36,11 +35,6 @@ The machine keeps a chat's kernel and terminal ([machines](machines.md#kernels-a
 
 **`context_compact`.** The turn finds the ask in the transcript (`chat_store::compaction_asked`),
 so it survives a wait for approval.
-
-**`models_pick`** (`chat/calls/picking.rs`, `picking.rs`, `arena.rs`) scores the models a chat may
-hire on LMArena's public leaderboards and lists their cost/quality frontier. Each board is a
-parquet file from Hugging Face, read at most daily, parsed off the async threads and kept in
-memory. Names are matched by key; a model with a row per thinking level scores its lowest.
 
 **`web_fetch` and `web_search`** (`web.rs`):
 

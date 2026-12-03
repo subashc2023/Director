@@ -92,7 +92,7 @@ outlast HTTP timeouts.
 | The database | `db.rs`, `db/baseline.sql`, `poison.rs` |
 | Providers and models | `providers.rs`, `inference.rs`, `chat_completions.rs`, `openai.rs`, `anthropic.rs`, `sse.rs`, `pricing.rs`, `openrouter.rs`, `families.rs`, `visibility.rs`, `pins.rs`, `tiers.rs` |
 | The chat | `chat.rs` and `chat/` (below), `sessions.rs`, `chat_store.rs`, `context.rs`, `compaction.rs`, `files.rs`, `summaries.rs` |
-| Tools | `tools.rs`, `web.rs`, `fanout.rs`, `picking.rs`, `arena.rs`, `tasks.rs`, `timers.rs`, `jobs.rs`, `capped.rs` |
+| Tools | `tools.rs`, `web.rs`, `fanout.rs`, `tasks.rs`, `timers.rs`, `jobs.rs`, `capped.rs` |
 | The sentinel | `sentinel.rs`, `sentinel_eval.rs` |
 | Agents | `agents.rs`, `agent_types.rs` and `agent_types/*.md`, `director.rs`, `schedules.rs`, `wiki.rs` and `wiki/` (search and links), `notes.rs`, `memory.rs` and `memory/` |
 | Spend | `money.rs`, `budget.rs`, `ledger.rs` |
@@ -116,7 +116,7 @@ three areas, each a folder with one file per job:
   - `summaries.rs`: the summarizer, which labels long messages;
   - `finished.rs`: telling the notifier a chat's work is done.
 - `calls/`, what a tool call does: `tool_calls.rs` (answering calls, `run_tool`), `hiring.rs`,
-  `fanout.rs` (`llm_map`), `picking.rs` (`models_pick`) and `background.rs` (background jobs).
+  `fanout.rs` (`llm_map`) and `background.rs` (background jobs).
 - `api/`, what a request does: `routes.rs` (the handlers), `messages.rs` (send, unqueue, decide,
   run anyway, compact, branch), `settings.rs` (readiness, team, machine, create, update),
   `export.rs` and `prompt_view.rs` (the request view, the exports, the Prompt tab), `team.rs` (the

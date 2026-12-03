@@ -700,7 +700,6 @@ mod tests {
                 "wiki_write",
                 "wiki_edit",
                 "wiki_delete",
-                "models_pick",
                 "wake_after",
                 "context_compact",
                 "web_fetch",

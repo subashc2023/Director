@@ -41,7 +41,6 @@ use std::time::Duration;
 
 use tokio::sync::{Notify, broadcast, watch};
 
-use crate::arena::{self, Arena};
 use crate::db::Db;
 use crate::files::FileStore;
 use crate::inference::Inference;
@@ -198,8 +197,6 @@ struct ToolEnv {
     slots: Slots,
     /// Reads web pages, for `web_fetch`.
     web: Web,
-    /// LMArena's leaderboards, for `models_pick`.
-    arena: Arena,
 }
 
 /// What `GET /api/sessions/:id/export` lines are: version 2, whose user entries list their files
@@ -226,9 +223,6 @@ impl Chat {
                 limits: TURN_LIMITS,
                 slots: Slots::new(max_turns),
                 web: Web::new(),
-                arena: Arena::new(
-                    reqwest::Url::parse(arena::DATASET_URL).expect("the dataset's URL parses"),
-                ),
             },
             inference,
             turns: Mutex::new(Turns::default()),
@@ -275,13 +269,6 @@ impl Chat {
     #[cfg(test)]
     fn with_web(mut self, web: Web) -> Self {
         self.env.web = web;
-        self
-    }
-
-    /// The same, reading the leaderboards from `arena`: a test's reads its fake.
-    #[cfg(test)]
-    fn with_arena(mut self, arena: Arena) -> Self {
-        self.env.arena = arena;
         self
     }
 
