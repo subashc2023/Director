@@ -583,8 +583,17 @@ async fn daemon_tool(
         }
         Tool::Wake { minutes, note } => {
             store_run(db, session, call, move |tx| {
+                if minutes == 0 {
+                    let cancelled = timers::cancel(tx, session)?;
+                    return Ok(Outcome::ok(timers::cancel_result(cancelled).to_owned()));
+                }
                 let set = timers::set(tx, session, minutes, &note)?;
-                Ok(Outcome::ok(timers::set_result(minutes, &set)))
+                let hired: bool = tx.query_row(
+                    "SELECT parent_id IS NOT NULL FROM chat_sessions WHERE id = ?1",
+                    [session],
+                    |row| row.get(0),
+                )?;
+                Ok(Outcome::ok(timers::set_result(minutes, &set, hired)))
             })
             .await?;
             chat.timer_set.notify_one();

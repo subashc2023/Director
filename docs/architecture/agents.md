@@ -178,7 +178,9 @@ Archiving stops a tree too, without pausing it ([chat](chat.md#star-rename-archi
 ## Waking later
 
 - **Timers.** `wake_after` sets a chat's one timer (`chat_timers`), fired by `Chat::run_timers`
-  (`chat/engine/wake.rs`).
+  (`chat/engine/wake.rs`); `minutes` 0 cancels it. A hire's result says its report waits for the
+  timer, since a hire that set one as a check-in and finished early held its report until it
+  fired (`plans/swarm-eval.md`, run 1).
 - **Background commands.** `shell_start` runs a command in the background on the chat's machine
   (`shell_jobs`).
 - **The wake.** When the timer is due or the command ends, its message is queued from the chat

@@ -900,6 +900,43 @@ mod tests {
         assert_eq!(list[0]["timer"], Value::Null);
     }
 
+    /// A hire told that its timer holds its report cancels it with `wake_after` 0 when it finishes
+    /// first: its turn then reports, as one without a timer does, and wakes its foreman.
+    #[tokio::test]
+    async fn a_hire_that_cancels_its_timer_reports_when_its_turn_ends() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            wake_call("w", 30, "Check on my worker."),
+            wake_call("c", 0, ""),
+            text_reply("All tests pass."),
+            text_reply("Noted."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        brief_by_hand(&h, worker, SESSION).await;
+        until(&h, SESSION, &["user", "assistant"]).await;
+        h.chat.wait_idle().await;
+        let results: Vec<String> = h
+            .transcript_of(worker)
+            .await
+            .into_iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::ToolResult { output, .. } => Some(output),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            results[0].ends_with("your report reaches the agent that hired you only after it fires, so cancel it (minutes 0) if you finish first."),
+            "{results:?}"
+        );
+        assert_eq!(results[1], "Timer cancelled.");
+        assert_eq!(timer_of(&h, worker).await, None);
+        let report = format!("Report from worker #{worker} (hired):\n\nAll tests pass.");
+        assert_eq!(message_at(&h, SESSION, 0).await, (report, Some(worker)));
+    }
+
     /// The × on a hire's timer, while no turn runs there, has it report its last turn now, which
     /// wakes its foreman: it no longer waits for anything.
     #[tokio::test]

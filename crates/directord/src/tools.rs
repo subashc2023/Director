@@ -93,7 +93,8 @@ pub enum Tool {
     /// the server does. It may do anything, so it counts as writing, and Stop cuts it.
     Mcp { arguments: String },
     /// Sets the chat's timer (`timers`): `minutes` from now, the chat is woken with `note`, a
-    /// message from itself. A change and its result land together, as for `Wiki`.
+    /// message from itself; `minutes` 0 cancels it, and `note` is then empty. A change and its
+    /// result land together, as for `Wiki`.
     Wake { minutes: u32, note: String },
     /// Asks for the chat's conversation to be compacted once the step's tool results are in
     /// (`chat::drive_turn`), keeping `focus` (at most `compaction::MAX_FOCUS_CHARS`). Its result
@@ -561,11 +562,18 @@ struct StopArguments {
 #[serde(deny_unknown_fields)]
 struct WakeArguments {
     minutes: u32,
+    #[serde(default)]
     note: String,
 }
 
 impl WakeArguments {
     fn check(self) -> Result<Tool, String> {
+        if self.minutes == 0 {
+            return Ok(Tool::Wake {
+                minutes: 0,
+                note: String::new(),
+            });
+        }
         if !(timers::MIN_MINUTES..=timers::MAX_MINUTES).contains(&self.minutes) {
             return Err(format!(
                 "minutes must be {} to {}",
@@ -1615,22 +1623,22 @@ fn wake_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "wake_after".into(),
-            description: "Be woken in this chat after `minutes` (1 to 1440), with `note` as a message from yourself. End your turn after setting it: you'll be woken even if nobody writes. One timer per chat; a new one replaces it. A wake counts against the turns agents may run unattended, and spends from the same allowance.".into(),
+            description: "Be woken in this chat after `minutes` (1 to 1440), with `note` as a message from yourself; 0 cancels the timer. End your turn after setting it: you'll be woken even if nobody writes. One timer per chat; a new one replaces it. A report from an agent you hired wakes you by itself, so no timer is needed to wait for one. While a timer is set you count as still working: if an agent hired you, your report reaches it only after the timer has fired, so cancel the timer when you finish first. A wake counts against the turns agents may run unattended, and spends from the same allowance.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "minutes": {
                         "type": "integer",
-                        "minimum": timers::MIN_MINUTES,
+                        "minimum": 0,
                         "maximum": timers::MAX_MINUTES,
-                        "description": "How long to wait, 1 to 1440 (24 hours)."
+                        "description": "How long to wait, 1 to 1440 (24 hours); 0 cancels the timer."
                     },
                     "note": {
                         "type": "string",
-                        "description": "What you'll be told then: what to check or do. 1 to 2,000 characters."
+                        "description": "What you'll be told then: what to check or do. 1 to 2,000 characters; needed unless minutes is 0."
                     }
                 },
-                "required": ["minutes", "note"],
+                "required": ["minutes"],
                 "additionalProperties": false,
             }),
         },
@@ -2423,6 +2431,12 @@ mod tests {
         );
         let err = wake(1, &format!("{longest}n")).unwrap_err();
         assert_eq!(err, "note must be at most 2000 characters");
+        let cancel = Ok(Tool::Wake {
+            minutes: 0,
+            note: String::new(),
+        });
+        assert_eq!(Tool::parse("wake_after", r#"{"minutes":0}"#), cancel);
+        assert_eq!(wake(0, "ignored"), cancel);
     }
 
     #[test]
@@ -2449,11 +2463,6 @@ mod tests {
             ("get_budget", "{}", "unknown tool"),
             (
                 "wake_after",
-                r#"{"minutes":0,"note":"x"}"#,
-                "minutes must be 1 to 1440",
-            ),
-            (
-                "wake_after",
                 r#"{"minutes":1441,"note":"x"}"#,
                 "minutes must be 1 to 1440",
             ),
@@ -2467,7 +2476,7 @@ mod tests {
                 r#"{"minutes":5,"note":" \n"}"#,
                 "note must not be blank",
             ),
-            ("wake_after", r#"{"minutes":5}"#, "missing field `note`"),
+            ("wake_after", r#"{"minutes":5}"#, "note must not be blank"),
         ];
         for (name, arguments, expected) in cases {
             let err = Tool::parse(name, arguments).unwrap_err();
