@@ -100,11 +100,11 @@ pub(crate) fn install() -> Result<(), String> {
                 &launchd_plist(exe, config, plain_path(&log)?, install_path().as_deref()),
             )?;
             let domain = format!("gui/{}", user_id()?);
-            // Loaded already, from an earlier install: it is replaced.
-            let _ = command(
-                "launchctl",
-                &["bootout", &format!("{domain}/{AGENT_LABEL}")],
-            );
+            let service = format!("{domain}/{AGENT_LABEL}");
+            // Loaded already, from an earlier install: it is replaced. `bootout` returns before
+            // it has stopped, and a `bootstrap` until then fails, so the stop is waited for.
+            let _ = command("launchctl", &["bootout", &service]);
+            agent_gone(&service)?;
             command("launchctl", &["bootstrap", &domain, plain_path(&plist)?])?;
             println!(
                 "Installed {}: director-machine runs now and at each login, and restarts after a \
@@ -167,12 +167,10 @@ pub(crate) fn uninstall() -> Result<(), String> {
                     plist.display()
                 ));
             }
-            let domain = format!("gui/{}", user_id()?);
+            let service = format!("gui/{}/{AGENT_LABEL}", user_id()?);
             // Not loaded (stopped by hand already): nothing to stop.
-            let _ = command(
-                "launchctl",
-                &["bootout", &format!("{domain}/{AGENT_LABEL}")],
-            );
+            let _ = command("launchctl", &["bootout", &service]);
+            agent_gone(&service)?;
             remove_file(&plist)?;
             println!("Uninstalled {}.", plist.display());
             Ok(())
@@ -523,6 +521,22 @@ fn task_ended() -> Result<(), String> {
     }
 }
 
+/// Waits until launchd has no `service` (`gui/<uid>/<label>`): the agent a `bootout` asked to stop
+/// has stopped, and its label can be loaded again. Gives up after 30 s; launchd kills an agent
+/// still running 20 s after asking.
+fn agent_gone(service: &str) -> Result<(), String> {
+    use std::time::{Duration, Instant};
+    let limit = Instant::now() + Duration::from_secs(30);
+    // `print` fails once there is no such service.
+    while command("launchctl", &["print", service]).is_ok() {
+        if Instant::now() >= limit {
+            return Err(format!("{service} didn't stop within 30 s"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
 /// `path` as text the task's `cmd` line and script can hold inside double quotes. `plain_path`'s
 /// checks, and no character `cmd` would act on there (`%` expands a variable, `!` may, the rest
 /// are refused rather than escaped, and a `"` can't be).
@@ -819,5 +833,41 @@ mod tests {
             utf16_with_bom("<a>é"),
             [0xFF, 0xFE, 0x3C, 0, 0x61, 0, 0x3E, 0, 0xE9, 0]
         );
+    }
+
+    /// As `install` replaces its agent: one that takes a second to stop after `bootout`, which a
+    /// `bootstrap` right after it fails on.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_booted_out_agent_is_waited_for_so_its_label_loads_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let domain = format!("gui/{}", user_id().unwrap());
+        let label = format!("local.director-machine.test.{}", std::process::id());
+        let service = format!("{domain}/{label}");
+        let plist = dir.path().join(format!("{label}.plist"));
+        std::fs::write(
+            &plist,
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+	<key>Label</key><string>{label}</string>
+	<key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string>
+		<string>trap 'sleep 1; exit 0' TERM; while :; do sleep 0.1; done</string></array>
+	<key>RunAtLoad</key><true/>
+</dict></plist>
+"#
+            ),
+        )
+        .unwrap();
+        let plist = plain_path(&plist).unwrap();
+        command("launchctl", &["bootstrap", &domain, plist]).unwrap();
+        // Running, so the bootout below has something to stop.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        command("launchctl", &["bootout", &service]).unwrap();
+        agent_gone(&service).unwrap();
+        let again = command("launchctl", &["bootstrap", &domain, plist]);
+        let _ = command("launchctl", &["bootout", &service]);
+        let _ = agent_gone(&service);
+        again.unwrap();
     }
 }
