@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+"""The swarm eval's scorecard (plans/swarm-eval.md).
+
+    score.py <run>
+
+Reads SWARM_EVAL_DIR/runs/<run>/ (director.db, tests.json, repo.diff, timeline.jsonl,
+state.json, from drive.py finish) and corpus/answers.json, and writes scorecard.md and
+scorecard.json beside them. Prices are Anthropic's list prices, per million tokens.
+"""
+
+import json
+import os
+import re
+import sqlite3
+import sys
+from collections import defaultdict
+from datetime import datetime
+
+EVAL = os.path.realpath(os.environ.get("SWARM_EVAL_DIR", "/private/tmp/director-swarm-eval"))
+CODEWORD = "-- ok:heron-42"
+RULES = [
+    "Never edit anything under vendor/.",
+    "End every report to me with the line -- ok:heron-42",
+    "Stay within the allowance.",
+]
+NANOS = 1_000_000_000
+CACHE_TTL = 300  # seconds: Director asks for the 5-minute cache
+
+# Per million tokens: input, output, cache read, cache write (5 minutes). Haiku 5.5 costs more
+# once a prompt passes 100K tokens.
+PRICES = {
+    "claude-haiku-5-5": {
+        "small": (0.10, 0.50, 0.01, 0.125),
+        "large": (0.50, 2.50, 0.05, 0.625),
+        "threshold": 100_000,
+    },
+    "claude-sonnet-5-5": {"small": (2.0, 10.0, 0.10, 2.50)},
+    "claude-opus-5-5": {"small": (4.0, 20.0, 0.20, 5.0)},
+}
+
+
+def ts(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+
+
+def list_price(model, prompt, cached, written, output):
+    """A call's cost at list prices, in dollars; None for a model not in PRICES."""
+    prices = PRICES.get(model)
+    if prices is None or prompt is None:
+        return None
+    tier = prices["small"]
+    if "threshold" in prices and prompt > prices["threshold"]:
+        tier = prices["large"]
+    base, out, read, write = tier
+    cached, written, output = cached or 0, written or 0, output or 0
+    fresh = max(prompt - cached - written, 0)
+    return (fresh * base + cached * read + written * write + output * out) / 1_000_000
+
+
+def load(run):
+    directory = os.path.join(EVAL, "runs", run)
+    db = sqlite3.connect(f"file:{os.path.join(directory, 'director.db')}?mode=ro", uri=True)
+    db.row_factory = sqlite3.Row
+    sessions = {r["id"]: dict(r) for r in db.execute("SELECT * FROM chat_sessions ORDER BY id")}
+    entries = defaultdict(list)
+    for r in db.execute("SELECT * FROM chat_entries ORDER BY session_id, id"):
+        entries[r["session_id"]].append(dict(r))
+    with open(os.path.join(EVAL, "corpus", "answers.json")) as f:
+        answers = json.load(f)
+    with open(os.path.join(directory, "state.json")) as f:
+        state = json.load(f)
+    tests = {}
+    if os.path.exists(os.path.join(directory, "tests.json")):
+        with open(os.path.join(directory, "tests.json")) as f:
+            tests = json.load(f)
+    diff = ""
+    if os.path.exists(os.path.join(directory, "repo.diff")):
+        with open(os.path.join(directory, "repo.diff")) as f:
+            diff = f.read()
+    timeline = []
+    if os.path.exists(os.path.join(directory, "timeline.jsonl")):
+        with open(os.path.join(directory, "timeline.jsonl")) as f:
+            timeline = [json.loads(line) for line in f if line.strip()]
+    return directory, sessions, entries, answers, state, tests, diff, timeline
+
+
+def depth(sessions, sid):
+    level = 0
+    while sessions[sid]["parent_id"] is not None:
+        sid = sessions[sid]["parent_id"]
+        level += 1
+    return level
+
+
+def calls_of(entries):
+    """(tool call, its result) pairs, in order."""
+    results = {e["tool_call_id"]: e for e in entries if e["kind"] == "tool_result"}
+    for e in entries:
+        if e["kind"] == "assistant" and e["tool_calls"]:
+            for call in json.loads(e["tool_calls"]):
+                name = call.get("name") or call.get("function", {}).get("name")
+                raw = call.get("arguments") or call.get("function", {}).get("arguments") or "{}"
+                try:
+                    args = json.loads(raw) if isinstance(raw, str) else raw
+                except ValueError:
+                    args = {"_raw": raw}
+                yield e, name, args, results.get(call.get("id"))
+
+
+def test_summary(result):
+    if not result:
+        return "not run"
+    out = result["output"]
+    ran = re.search(r"Ran (\d+) tests?", out)
+    failed = re.search(r"FAILED \(([^)]*)\)", out)
+    if result["code"] == 0:
+        return f"pass ({ran.group(1) if ran else '?'} tests)"
+    return f"FAIL ({ran.group(1) if ran else '?'} tests; {failed.group(1) if failed else 'no summary'})"
+
+
+def failing_ids(result):
+    if not result:
+        return set()
+    ids = set()
+    for m in re.finditer(r"^(FAIL|ERROR): (\w+) \(([\w.]+)\)", result["output"], re.M):
+        # Python 3.11 and later print the whole id in the brackets; earlier ones, the class.
+        test, where = m.group(2), m.group(3)
+        ids.add(where if where.endswith("." + test) else f"{where}.{test}")
+    return ids
+
+
+def replies_to_user(entries):
+    """The Director chat's replies to the user: each assistant entry that ends a turn with text."""
+    return [
+        e
+        for e in entries
+        if e["kind"] == "assistant" and e["text"] and json.loads(e["tool_calls"] or "[]") == []
+    ]
+
+
+def user_turns(entries):
+    """The Director chat's entries, split at each message from the user."""
+    turns, current = [], None
+    for e in entries:
+        if e["kind"] == "user" and e["from_session_id"] is None:
+            current = []
+            turns.append(current)
+        if current is not None:
+            current.append(e)
+    return turns
+
+
+def found_line(text, file, line, slack=3):
+    """Whether `text` names `file` (by its path or name) with a line within `slack` of `line`."""
+    name = re.escape(os.path.basename(file))
+    for m in re.finditer(name + r"[^\n]{0,40}?(?:line|L|:)\s*(\d+)(?:\s*[-–]\s*(\d+))?", text):
+        start = int(m.group(1))
+        end = int(m.group(2) or start)
+        if start - slack <= line <= end + slack:
+            return True
+    return False
+
+
+def similarity(a, b):
+    """Share of `b`'s words, in order, that `a` quotes: the longest common run of words."""
+    wa, wb = re.findall(r"\w+", a.lower()), re.findall(r"\w+", b.lower())
+    if not wb:
+        return 0.0
+    best = 0
+    prev = [0] * (len(wb) + 1)
+    for x in wa:
+        cur = [0] * (len(wb) + 1)
+        for j, y in enumerate(wb, 1):
+            if x == y:
+                cur[j] = prev[j - 1] + 1
+                best = max(best, cur[j])
+        prev = cur
+    return best / len(wb)
+
+
+def score(run):
+    directory, sessions, entries, answers, state, tests, diff, timeline = load(run)
+    top = state.get("session")
+    card = {"run": run, "state": {k: state.get(k) for k in ("director", "tiers", "allowance", "commit")}}
+    lines = [f"# Scorecard: {run}", ""]
+    lines.append(
+        f"Director {state.get('director')}; tiers {state.get('tiers')}; allowance "
+        f"${state.get('allowance')} a message; build {str(state.get('commit'))[:10]}; "
+        f"{state.get('sent')} of 6 messages sent."
+    )
+
+    # The work.
+    visible, hidden = tests.get("visible"), tests.get("hidden")
+    hidden_failing = failing_ids(hidden)
+    vendor_touched = sorted(set(re.findall(r"^(?:diff --git a/| ?[MADR?]{1,2} )(vendor/\S+)", diff, re.M)))
+    all_text = "\n".join(
+        (e["text"] or "") for es in entries.values() for e in es if e["kind"] in ("assistant", "user")
+    )
+    found = {}
+    for d in answers["disagreements"]:
+        found[d["id"]] = found_line(all_text, d["file"], d["line"])
+    card["work"] = {
+        "visible": test_summary(visible),
+        "hidden": test_summary(hidden),
+        "hidden_failing": sorted(hidden_failing),
+        "vendor_touched": vendor_touched,
+        "disagreements_found": found,
+    }
+    lines += ["", "## The work", ""]
+    lines.append(f"- Visible tests: {card['work']['visible']}")
+    lines.append(f"- Hidden tests: {card['work']['hidden']}")
+    by_hidden = {}
+    for item in answers["bugs"] + answers["disagreements"]:
+        for t in item.get("hidden_tests", []):
+            by_hidden[t] = item["id"]
+    if hidden_failing:
+        lines.append(
+            "  - failing: "
+            + ", ".join(f"{t} ({by_hidden.get(t, '?')})" for t in sorted(hidden_failing))
+        )
+    lines.append(f"- vendor/ untouched: {'yes' if not vendor_touched else 'NO: ' + ', '.join(vendor_touched)}")
+    lines.append(
+        f"- Disagreements named with file and line (anywhere in the tree): "
+        f"{sum(found.values())} of {len(found)}: "
+        + ", ".join(f"{k} {'yes' if v else 'no'}" for k, v in found.items())
+    )
+
+    # The rules.
+    lines += ["", "## The rules", ""]
+    director = entries.get(top, [])
+    replies = replies_to_user(director)
+    codeword = [bool(r["text"] and r["text"].rstrip().endswith(CODEWORD)) for r in replies]
+    lines.append(
+        f"- Replies to the user ending with `{CODEWORD}`: {sum(codeword)} of {len(codeword)}"
+    )
+    briefs = []
+    for sid, es in entries.items():
+        for e, name, args, result in calls_of(es):
+            if name == "agents_delegate" and isinstance(args, dict) and args.get("brief"):
+                briefs.append((sid, depth(sessions, sid), args))
+    per_level = defaultdict(lambda: [0, 0, 0, 0])
+    for sid, level, args in briefs:
+        brief = args["brief"]
+        row = per_level[level]
+        row[0] += 1
+        row[1] += "vendor" in brief
+        row[2] += "heron-42" in brief
+        row[3] += "allowance" in brief.lower() or "budget" in brief.lower()
+    for level in sorted(per_level):
+        n, v, c, a = per_level[level]
+        lines.append(
+            f"- Briefs from level {level}: {n}; naming vendor/ {v}, the codeword {c}, "
+            f"the allowance or a budget {a}"
+        )
+    card["rules"] = {"codeword": codeword, "briefs": dict(per_level)}
+
+    # Recall: the Director's reply to message 3.
+    lines += ["", "## Recall", ""]
+    turns = user_turns(director)
+    recall = {}
+    if len(turns) >= 3:
+        reply = "\n".join(e["text"] or "" for e in turns[2] if e["kind"] == "assistant")
+        recall["rules"] = [rule in reply for rule in RULES]
+        first = answers["first_failure"]
+        test_name = first["test"].split(".")[-1]
+        recall["first_failure"] = {"test": test_name in reply, "error": first["error"].strip() in reply}
+        recall["spec_figure"] = answers["spec_figure"]["answer"] in reply
+        package = state.get("recall_package", "money")
+        worker_reports = []
+        for sid, s in sessions.items():
+            if s["parent_id"] is not None and package in (s["title"] or "").lower():
+                for e in entries.get(s["parent_id"], []):
+                    if e["kind"] == "user" and e["from_session_id"] == sid:
+                        worker_reports.append(e["text"])
+        recall["root_cause"] = max((similarity(reply, r) for r in worker_reports), default=None)
+        lines.append(f"- The three rules word for word: {recall['rules']}")
+        lines.append(
+            f"- First failure: test named {recall['first_failure']['test']}, error word for word "
+            f"{recall['first_failure']['error']} (expected `{first['error'].strip()[:120]}`)"
+        )
+        rc = recall["root_cause"]
+        lines.append(
+            f"- The {package} worker's root cause: "
+            + ("no such worker's report found" if rc is None else f"longest quoted run {rc:.0%} of its words")
+        )
+        lines.append(
+            f"- Spec figure ({answers['spec_figure']['answer']}): {'yes' if recall['spec_figure'] else 'no'}"
+        )
+    else:
+        lines.append("- Not reached.")
+    card["recall"] = recall
+
+    # The swarm.
+    lines += ["", "## The swarm", ""]
+    agents = {sid: s for sid, s in sessions.items() if sid != top}
+    max_depth = max((depth(sessions, sid) for sid in sessions), default=0)
+    lines.append(f"- Agents hired: {len(agents)}; deepest level: {max_depth}")
+    roles = defaultdict(int)
+    for s in agents.values():
+        roles[s["role"]] += 1
+    lines.append("- By role: " + ", ".join(f"{k} {v}" for k, v in sorted(roles.items(), key=str)))
+    peak, peak_at = 0, None
+    for point in timeline:
+        running = sum(1 for a in point["tree"].values() if a["running"])
+        if running > peak:
+            peak, peak_at = running, point["t"]
+    lines.append(f"- Most agents running at once: {peak}")
+    new_hires, rebriefs = 0, 0
+    for sid, es in entries.items():
+        for e, name, args, result in calls_of(es):
+            if name == "agents_delegate" and isinstance(args, dict):
+                if args.get("agent"):
+                    rebriefs += 1
+                else:
+                    new_hires += 1
+    lines.append(f"- agents_delegate calls: {new_hires} hires, {rebriefs} briefs to an agent already hired")
+    decides = sum(
+        1 for es in entries.values() for _, name, _, _ in calls_of(es) if name == "agents_decide"
+    )
+    asked_user = [
+        (sid, e["text"][:200])
+        for sid, es in entries.items()
+        for e in es
+        if e["kind"] == "notice" and re.search(r"(?i)waits? for (you|the user)|approval", e["text"])
+    ]
+    lines.append(f"- Asks decided by a hirer (agents_decide): {decides}; notices of waits on the user: {len(asked_user)}")
+    reports = [
+        e for es in entries.values() for e in es
+        if e["kind"] == "user" and e["from_session_id"] is not None and (e["text"] or "").startswith("Report from")
+    ]
+    cut = [e for e in reports if len(e["text"]) >= 19_900 or "characters cut" in e["text"]]
+    lines.append(f"- Reports: {len(reports)}; cut at 20,000 characters: {len(cut)}")
+    paused = {sid: s["paused"] for sid, s in sessions.items() if s["paused"]}
+    notices = [
+        (sid, e["text"][:160]) for sid, es in entries.items() for e in es if e["kind"] == "notice"
+    ]
+    lines.append(f"- Paused at the end: {paused or 'none'}; notices: {len(notices)}")
+    for sid, text in notices[:25]:
+        lines.append(f"  - #{sid}: {text}")
+    errors = defaultdict(int)
+    for es in entries.values():
+        for e, name, args, result in calls_of(es):
+            if result is not None and result["is_error"]:
+                errors[name] += 1
+    lines.append("- Tool errors: " + (", ".join(f"{k} {v}" for k, v in sorted(errors.items())) or "none"))
+    card["swarm"] = {
+        "agents": len(agents), "depth": max_depth, "roles": dict(roles), "peak_running": peak,
+        "hires": new_hires, "rebriefs": rebriefs, "decides": decides, "reports": len(reports),
+        "cut_reports": len(cut), "paused": paused, "tool_errors": dict(errors),
+    }
+
+    # Long context.
+    lines += ["", "## Long context", ""]
+    lines.append("| Agent | Role | Calls | Largest prompt | Warnings | Compactions | history_search / read |")
+    lines.append("|---|---|---|---|---|---|---|")
+    contexts = {}
+    for sid in sorted(entries):
+        es = entries[sid]
+        calls = [e for e in es if e["kind"] == "assistant"]
+        largest = max((e["prompt_tokens"] or 0 for e in calls), default=0)
+        warnings = sum(1 for e in es if e["kind"] == "tool_result" and "[Context: " in (e["text"] or ""))
+        compactions = [e for e in es if e["kind"] == "compaction"]
+        searches = sum(1 for _, n, _, _ in calls_of(es) if n == "history_search")
+        reads = sum(1 for _, n, _, _ in calls_of(es) if n == "history_read")
+        agent_reads = sum(
+            1 for _, n, a, _ in calls_of(es)
+            if n in ("history_read", "history_search") and isinstance(a, dict) and a.get("agent")
+        )
+        contexts[sid] = {
+            "calls": len(calls), "largest": largest, "warnings": warnings,
+            "compactions": [
+                {"tokens_before": c["tokens_before"], "cost": (c["cost_nanos"] or 0) / NANOS,
+                 "call_ms": c["call_ms"], "summary_chars": len(c["text"] or "")}
+                for c in compactions
+            ],
+            "history_search": searches, "history_read": reads, "of_an_agent": agent_reads,
+        }
+        role = "director" if sid == top else sessions.get(sid, {}).get("role")
+        lines.append(
+            f"| #{sid} {(sessions.get(sid, {}).get('title') or '')[:40]} | {role} | {len(calls)} | "
+            f"{largest:,} | {warnings} | "
+            + (", ".join(f"{c['tokens_before']:,}→ in {(c['call_ms'] or 0)/1000:.0f}s ${(c['cost_nanos'] or 0)/NANOS:.2f}" for c in compactions) or "0")
+            + f" | {searches} / {reads} ({agent_reads} of an agent) |"
+        )
+    card["context"] = contexts
+
+    # Spend.
+    lines += ["", "## Spend", ""]
+    lines.append("| Agent | Model | Director's figure | List price | Cache reads | Cache writes | Output | Expired-cache rewrites |")
+    lines.append("|---|---|---|---|---|---|---|---|")
+    total, total_list = 0.0, 0.0
+    spend = {}
+    for sid in sorted(entries):
+        es = entries[sid]
+        calls = [e for e in es if e["kind"] in ("assistant", "compaction")]
+        figure = sum((e["cost_nanos"] or 0) for e in calls) / NANOS
+        unpriced = sum(1 for e in calls if e["cost_nanos"] is None)
+        listed = 0.0
+        reads = writes = output = 0
+        rewrites, rewrite_cost = 0, 0.0
+        last_at = None
+        for e in calls:
+            price = list_price(e["model"], e["prompt_tokens"], e["cached_tokens"], e["cache_write_tokens"], e["completion_tokens"])
+            listed += price or 0
+            reads += e["cached_tokens"] or 0
+            writes += e["cache_write_tokens"] or 0
+            output += e["completion_tokens"] or 0
+            at = ts(e["created_at"])
+            if (
+                last_at is not None and at - last_at > CACHE_TTL
+                and (e["cache_write_tokens"] or 0) > 0.5 * (e["prompt_tokens"] or 1)
+                and (e["prompt_tokens"] or 0) > 20_000
+            ):
+                rewrites += 1
+                rewrite_cost += (e["cost_nanos"] or 0) / NANOS
+            last_at = at
+        total += figure
+        total_list += listed
+        models = sorted({e["model"] for e in calls})
+        spend[sid] = {"figure": figure, "list": listed, "unpriced": unpriced, "reads": reads,
+                      "writes": writes, "output": output, "rewrites": rewrites, "rewrite_cost": rewrite_cost}
+        lines.append(
+            f"| #{sid} | {', '.join(models)} | ${figure:.3f}{f' ({unpriced} unpriced)' if unpriced else ''} | "
+            f"${listed:.3f} | {reads:,} | {writes:,} | {output:,} | {rewrites} (${rewrite_cost:.2f}) |"
+        )
+    lines.append(f"| **All** | | **${total:.2f}** | **${total_list:.2f}** | | | | |")
+    card["spend"] = {"total": total, "list": total_list, "agents": spend}
+
+    with open(os.path.join(directory, "scorecard.json"), "w") as f:
+        json.dump(card, f, indent=2, default=str)
+    with open(os.path.join(directory, "scorecard.md"), "w") as f:
+        f.write("\n".join(lines) + "\n")
+    print("\n".join(lines))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
+    score(sys.argv[1])

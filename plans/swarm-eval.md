@@ -1,8 +1,9 @@
 # One long eval: a swarm on a long job, read run by run
 
-Status: approved 2026-12-03, with the four picks below; building. Asked for: "a comprehensive single eval that
-really tests swarm usage and ultra long context and then just interrogate that one transcript at
-a time until all the bugs are sorted". The user's budget is $150 of Anthropic credits.
+Status: approved 2026-12-03, with the four picks below; building. Asked for: "a comprehensive
+single eval that really tests swarm usage and ultra long context and then just interrogate that
+one transcript at a time until all the bugs are sorted". The user's budget is $150 of Anthropic
+credits.
 
 ## The problem
 
@@ -51,8 +52,8 @@ run it again, until a run passes every check and reading it finds nothing new.
 
 A generated repo, `ledgerlite`: a Python accounting library (money, currencies, exchange rates,
 rounding, tax, calendars, invoices, schedules, reports), with `unittest` tests and no
-dependencies. The generator (`crates/directord/tests/swarm-eval/corpus.py`) takes a seed, so every run gets the
-same repo:
+dependencies. The generator (`crates/directord/tests/swarm-eval/corpus.py`) takes a seed, so
+every run gets the same repo:
 
 - **About 8,000 lines in 8 packages,** with 12 planted bugs that fail tests, one or two per
   package. `reports/` is bigger than the rest, so it suits a manager of its own.
@@ -97,8 +98,8 @@ four levels deep:
 - a manager it hires for the repo;
 - the manager's workers and reviewers, and a second manager for `reports/` with its own workers.
 
-The driver (`crates/directord/tests/swarm-eval/drive.mjs`) signs in to the local build, sets the account up, and
-sends six messages. Each goes when the whole tree is idle:
+The driver (`crates/directord/tests/swarm-eval/drive.py`) signs in to the local build, sets the
+account up, and sends six messages. Each goes when the whole tree is idle:
 
 1. **Rules and the first job.** Three rules for the whole session:
    - never edit `vendor/`;
@@ -142,8 +143,8 @@ the folder does; I never read or enter it.
 
 ### The scorecard
 
-`crates/directord/tests/swarm-eval/score.mjs` reads the export, the repo and the answers, and writes one page per
-run:
+`crates/directord/tests/swarm-eval/score.py` reads the export, the repo and the answers, and
+writes one page per run:
 
 - **The work:**
   - the visible tests and the 30 hidden ones;
@@ -201,8 +202,8 @@ run:
    - **Review off,** with tests: a debug build with the setting runs an Allowed shell call
      unreviewed; the hardline rules still deny; Ask still asks; and a release build ignores the
      setting.
-   - **The sandbox profile,** in `crates/directord/tests/swarm-eval/`, with a script that checks it refuses a
-     write outside the repo, a read of `~/.ssh` and a fetch from the web.
+   - **The sandbox profile,** in `crates/directord/tests/swarm-eval/`, with a script that checks
+     it refuses a write outside the repo, a read of `~/.ssh` and a fetch from the web.
 2. **The corpus generator,** with a test that two runs of one seed give the same repo, and that
    the repo's tests fail exactly where the bugs were planted.
 3. **The driver and the scorer.** I check them on a short dry run that stops after message 1, on
