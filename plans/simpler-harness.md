@@ -240,7 +240,7 @@ Phase 1:
 - [x] Two built-in types
 - [x] Agent slots in the environment
 - [x] A task by hand on a local build, on Claude Haiku 5.5 and Claude Sonnet 5.5
-- [ ] The deploy
+- [x] The deploy: director-0.1.0-8bc7d0b742
 - [ ] Memory reads, after a month
 
 Phase 2:

@@ -1,6 +1,7 @@
 # The swarm eval's leftovers
 
 Status: approved and built 2026-12-03, on branch `eval-leftovers`; not pushed.
+Done 2026-12-03: merged as #63 and deployed as director-0.1.0-8bc7d0b742 (schema 78).
 
 ## Goal
 
@@ -166,4 +167,4 @@ One commit each, about 200 lines or less, in this order: 4, 3, 2, 1, 6 (machine,
 - [x] 6. Scratch folder
 - [x] 5. Whole output in a file
 - [x] Docs, manual, `pnpm check`
-- [ ] PR
+- [x] PR: #63

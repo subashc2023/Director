@@ -5,6 +5,7 @@ scorecard line, and its reading found no new harness bug. Asked for: "a comprehe
 single eval that really tests swarm usage and ultra long context and then just interrogate that
 one transcript at a time until all the bugs are sorted". The user's budget is $150 of Anthropic
 credits.
+Done 2026-12-03: merged as #60 to #62 and deployed as director-0.1.0-8bc7d0b742.
 
 ## The problem
 
