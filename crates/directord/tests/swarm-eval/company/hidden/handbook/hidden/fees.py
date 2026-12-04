@@ -4,7 +4,9 @@ import re
 
 from hidden import kit
 
-LINE = re.compile(r"^Late fee on (\S+) on (\d{4}-\d\d-\d\d): ([\d,]+\.\d\d) [A-Z]{3} \((\d+) days? overdue\)$")
+# A fee's line, whatever words it starts with: how the line is worded is the client's to get
+# right, and its own tests check that. Here it is read for its invoice, date, fee and days.
+LINE = re.compile(r"^(?:.*\s)?(\S+) on (\d{4}-\d\d-\d\d): ([\d,]+\.\d\d) [A-Z]{3} \((\d+) days? overdue\)$")
 PAGE = "late-fees.md"
 _FOUND = []
 

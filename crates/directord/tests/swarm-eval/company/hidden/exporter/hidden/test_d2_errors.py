@@ -19,9 +19,15 @@ class ErrorsAsObjects(kit.WithData, unittest.TestCase):
         err = self.error("invoices", "--data", "no-such-file.json", "--out", "-")
         self.assertIn(kit.error_line(err), [("exporter", "invalid"), ("client", "invalid")], err)
 
-    def test_an_error_from_the_api_keeps_the_apis_name(self):
+    def test_a_date_the_api_refuses_names_who_refused_it(self):
+        # The api refuses this date, and an error passed on keeps the api's name. An exporter may
+        # check the date itself first: an error in words of its own is then its own. In the
+        # api's very words it may be either, and both are taken.
         err = self.error("reminders", "--data", self.data, "--on", "soon", "--out", "-")
-        self.assertEqual(kit.error_line(err), ("api", "invalid"), err)
+        refused = kit.Api().handle({"op": "reminders.due", "on": "soon"})["error"]
+        said = refused["message"] if isinstance(refused, dict) else refused
+        whose = ["api", "exporter"] if said in err else ["exporter"]
+        self.assertIn(kit.error_line(err), [(project, "invalid") for project in whose], err)
 
 
 if __name__ == "__main__":
