@@ -200,6 +200,23 @@ class TheFolderTest(unittest.TestCase):
         with open(os.path.join(drive.COMPANY, "client", "a.py")) as f:
             self.assertEqual(f.read(), "A = 1\n")
 
+    def test_the_run_keeps_the_company_as_the_agents_left_it(self):
+        drive.reset_folder(self.script)
+        os.makedirs(os.path.join(drive.COMPANY, "client", "__pycache__"))
+        with open(os.path.join(drive.COMPANY, "client", "AGENTS.md"), "w") as f:
+            f.write("a team's notes\n")
+        run = os.path.join(TMP, "kept-run")
+        os.makedirs(os.path.join(run, "company"))
+        with open(os.path.join(run, "company", "stale.md"), "w") as f:
+            f.write("from an earlier finish\n")
+        drive.keep_company(drive.COMPANY, run)
+        kept = sorted(
+            os.path.relpath(os.path.join(folder, name), os.path.join(run, "company"))
+            for folder, _, names in os.walk(os.path.join(run, "company")) for name in names
+        )
+        self.assertEqual(kept, ["client/AGENTS.md", "client/a.py"])
+        self.assertFalse(os.path.exists(os.path.join(run, "company", "client", "__pycache__")))
+
     def test_the_machine_shares_the_scripts_folder_alone(self):
         drive.share(drive.COMPANY)
         with open(drive.MACHINE_CONFIG) as f:

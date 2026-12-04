@@ -694,6 +694,8 @@ def finish(args):
     with open(os.path.join(directory, "repo.diff"), "w") as f:
         f.write(git("diff", "HEAD", cwd=script["folder"]))
         f.write(git("status", "--porcelain", "--untracked-files=all", cwd=script["folder"]))
+    if script["name"] == "company":
+        keep_company(script["folder"], directory)
     results = company_tests() if script["name"] == "company" else swarm_tests()
     with open(os.path.join(directory, "tests.json"), "w") as f:
         json.dump(results, f, indent=2)
@@ -734,6 +736,14 @@ def swarm_tests():
     finally:
         shutil.rmtree(hidden)
     return results
+
+
+def keep_company(folder, directory):
+    """The company as the agents left it, in the run's folder: the scorer reads its handbook and
+    each team's notes there, and the diff has no text of a file they added."""
+    kept = os.path.join(directory, "company")
+    shutil.rmtree(kept, ignore_errors=True)
+    shutil.copytree(folder, kept, ignore=shutil.ignore_patterns(".git", "__pycache__"))
 
 
 def company_tests():

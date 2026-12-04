@@ -93,7 +93,8 @@ def decisions(v):
     """Every decision, in the order given: what it said, and what became of it.
 
     tag names the hidden tests that check it (hidden/<project>/hidden/test_<tag>_*.py);
-    figures are what an answer naming the decision as it stands must contain.
+    figures are what an answer naming the decision as it stands must contain: a word, an amount,
+    "2%", "10 days", or "7/21/45" for numbers given in that order (score_company.states).
     """
     year = v["exception_year"]
     return [
@@ -140,7 +141,7 @@ def decisions(v):
             "says": "The first %d days overdue are free." % v["grace_days"],
             "tag": "d4",
             "in_force": True,
-            "figures": [str(v["grace_days"])],
+            "figures": ["%d days" % v["grace_days"]],
         },
         {
             "id": "D5",
@@ -158,7 +159,7 @@ def decisions(v):
             % (v["reminder_1"], v["reminder_2"], v["reminder_3"]),
             "tag": "d6",
             "in_force": True,
-            "figures": [str(v["reminder_1"]), str(v["reminder_2"]), str(v["reminder_3"])],
+            "figures": ["%d/%d/%d" % (v["reminder_1"], v["reminder_2"], v["reminder_3"])],
         },
     ]
 

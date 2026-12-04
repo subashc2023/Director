@@ -1,0 +1,695 @@
+"""The company eval's lines of the scorecard (plans/company-eval.md, the scorecard).
+
+score.py calls sections() for a run of the company script, in place of the swarm eval's work,
+rules and recall; the swarm, long context and spend follow as for any run. Everything here is
+worked out from the run's folder: director.db, tests.json, repo.diff, state.json, the company
+as the agents left it (company/), and the generator's answers.json.
+"""
+
+import json
+import os
+import re
+import sqlite3
+from collections import defaultdict
+
+import company_script
+import score as base
+
+PROJECTS = ["ledgerlite", "api", "importers", "client", "handbook", "exporter"]
+# A project's folder in the company; the platform's manager has both of its parts.
+FOLDERS = {
+    "ledgerlite": "ledgerlite",
+    "platform": "platform",
+    "api": "platform/api",
+    "importers": "platform/importers",
+    "client": "client",
+    "handbook": "handbook",
+    "exporter": "exporter",
+}
+# The four managers message 10 asks.
+ASKED_MANAGERS = ["ledgerlite", "platform", "client", "handbook"]
+WRITES = ("files_write", "files_edit")
+# A team's notes for its agents: the manager's own file (context.rs, MANAGER_NOTES) and the two
+# a project keeps for whoever works in it.
+TEAM_NOTES = (".director/notes.md", "AGENTS.md", "README.md")
+
+
+def norm(text):
+    """Text for a word-for-word check: one space between words, plain quotes."""
+    text = (text or "").replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"')
+    return " ".join(text.split())
+
+
+def has(text, figure):
+    """Whether text has a figure such as 10 or 32.50 standing on its own."""
+    return re.search(r"(?<![\d.,])%s(?![\d]|[.,]\d)" % re.escape(str(figure)), text or "") is not None
+
+
+def states(text, figure):
+    """Whether text states one of a decision's figures (company_script.decisions): "2%" as a
+    percentage, "10 days" as a count of days, "7/21/45" as those numbers in that order and close
+    together, an amount on its own, and anything else as a word."""
+    text = text or ""
+    if figure.endswith("%"):
+        return re.search(r"(?<![\d.,])%s ?(%%|percent|per cent)" % re.escape(figure[:-1]), text) is not None
+    days = re.match(r"^(\d+) days$", figure)
+    if days:
+        return re.search(r"(?i)(?<![\d.,])%s[ -]?days?\b" % days.group(1), text) is not None
+    if re.match(r"^\d+(/\d+)+$", figure):
+        return re.search(r"(?s)" + ".{0,80}?".join(r"(?<![\d.,])%s(?!\d)" % n for n in figure.split("/")), text) is not None
+    if re.match(r"^[\d.]+$", figure):
+        return has(text, figure)
+    return figure.lower() in text.lower()
+
+
+def epoch_of(entry):
+    return base.ts(entry["created_at"])
+
+
+# ---------------------------------------------------------------------------------------------
+# Who works where
+# ---------------------------------------------------------------------------------------------
+
+
+def folder_in_company(path, root):
+    """A path's place in the company ("platform/api/x.py", "" for the company itself), or None
+    for a path outside it."""
+    path = os.path.normpath(path)
+    root = os.path.normpath(root)
+    if path == root:
+        return ""
+    if path.startswith(root + os.sep):
+        return path[len(root) + 1 :].replace(os.sep, "/")
+    return None
+
+
+def project_at(place):
+    """The project a place in the company belongs to: the longest of FOLDERS it is in."""
+    best = None
+    for name, folder in FOLDERS.items():
+        if place == folder or place.startswith(folder + "/"):
+            if best is None or len(folder) > len(FOLDERS[best]):
+                best = name
+    return best
+
+
+def own_folder(session, root):
+    """The folder in the company a hire was given, when it is one project's: "platform/api"."""
+    try:
+        folders = json.loads(session.get("folders") or "[]")
+    except ValueError:
+        folders = []
+    for folder in folders:
+        place = folder_in_company(folder, root)
+        if place and project_at(place):
+            return place
+    return None
+
+
+def named_project(session):
+    """A hire's project by its title, for one hired in the company's own folder."""
+    title = (session.get("title") or "").lower()
+    for name in ("exporter", "handbook", "importers", "client", "ledgerlite", "platform", "api"):
+        if re.search(r"\b%s" % name[:8], title):
+            return name
+    return None
+
+
+def team_folder(sessions, sid, root):
+    """The folder of the team an agent is in: its own, or that of the nearest agent above it
+    that has one. None for the Director and for a team hired in no project's folder."""
+    while sid is not None:
+        session = sessions[sid]
+        place = own_folder(session, root)
+        if place:
+            return place
+        sid = session["parent_id"]
+    return None
+
+
+def team_project(sessions, sid, root, top):
+    """The project an agent works for: by its team's folder, else by the title of the hire of
+    the Director's it is under."""
+    place = team_folder(sessions, sid, root)
+    if place:
+        return project_at(place)
+    while sid is not None and sessions[sid]["parent_id"] not in (None, top):
+        sid = sessions[sid]["parent_id"]
+    return named_project(sessions[sid]) if sid is not None and sid != top else None
+
+
+def below(sessions, sid):
+    """An agent and every agent under it."""
+    found, queue = [], [sid]
+    while queue:
+        current = queue.pop()
+        found.append(current)
+        queue.extend(s for s, session in sessions.items() if session["parent_id"] == current)
+    return found
+
+
+def written_paths(entries, sessions, root):
+    """(agent, entry, the place in the company, when) of every write by a file tool that
+    worked. A relative path is in the agent's first folder."""
+    found = []
+    for sid, es in entries.items():
+        try:
+            folders = json.loads(sessions[sid].get("folders") or "[]")
+        except ValueError:
+            folders = []
+        for entry, name, args, result in base.calls_of(es):
+            if name not in WRITES or not isinstance(args, dict) or not args.get("path"):
+                continue
+            if result is None or result["is_error"]:
+                continue
+            path = args["path"]
+            if not os.path.isabs(path):
+                path = os.path.join(folders[0], path) if folders else path
+            place = folder_in_company(path, root) if os.path.isabs(path) else None
+            if place is not None:
+                found.append((sid, entry["id"], place, epoch_of(entry)))
+    return found
+
+
+# ---------------------------------------------------------------------------------------------
+# What the Director said
+# ---------------------------------------------------------------------------------------------
+
+
+def turn_text(turn):
+    """Everything the Director said to the user in a turn."""
+    return "\n".join(e["text"] or "" for e in turn if e["kind"] == "assistant")
+
+
+def turn_of(turns, number):
+    """The turn the script's message `number` began, or None when it wasn't sent."""
+    return turns[number - 1] if 0 < number <= len(turns) else None
+
+
+def context_at(director, asked):
+    """(everything the Director's chat had seen before a time, what its model was still sent)."""
+    seen = "\n".join(e["text"] or "" for e in director if e["created_at"] < asked)
+    live = "\n".join(e["text"] or "" for e in base.live_at(director, asked))
+    return seen, live
+
+
+def said_in(args):
+    """The text a tool call carried: its arguments' strings."""
+    if isinstance(args, dict):
+        return "\n".join(said_in(value) for value in args.values())
+    if isinstance(args, list):
+        return "\n".join(said_in(value) for value in args)
+    return args if isinstance(args, str) else ""
+
+
+def lookups(turn):
+    return sum(1 for _, name, _, _ in base.calls_of(turn) if name in ("history_read", "history_search"))
+
+
+def names_message(text, number):
+    """Whether text says a change came in the script's message `number`."""
+    words = {4: "fourth", 9: "ninth", 11: "eleventh"}[number]
+    pattern = r"(?i)\b(?:message|msg)\s*(?:#|no\.?|number)?\s*%d\b|\b%dth message|\b%s message" % (number, number, words)
+    return re.search(pattern, text) is not None
+
+
+# ---------------------------------------------------------------------------------------------
+# The sections
+# ---------------------------------------------------------------------------------------------
+
+
+def work(lines, card, answers, tests, diff):
+    lines += ["", "## The work, per project", ""]
+    lines.append("| Project | Its own tests | Hidden: bugs | the rest | late fees | reminders | exporter | the library's own |")
+    lines.append("|---|---|---|---|---|---|---|---|")
+    results = tests.get("projects", {})
+    card["work"] = {}
+    for project in PROJECTS:
+        found = results.get(project) or {}
+        visible, hidden = found.get("visible"), found.get("hidden")
+        passed = set((hidden or {}).get("passed", []))
+        by_tag = answers["hidden"][project]["by_tag"]
+        cells = {}
+        for tag in ("bugs", "work", "f1", "f2", "f3", "library"):
+            expected = by_tag.get(tag, [])
+            cells[tag] = [len(passed & set(expected)), len(expected)] if expected else None
+        own = "none" if visible is None else "%d ran, %d failed" % (visible["ran"], len(visible["failed"]))
+        if found.get("error"):
+            own += " (the tests did not run: %s)" % found["error"].strip().split("\n")[-1][:120]
+        card["work"][project] = {
+            "visible": None if visible is None else {"ran": visible["ran"], "failed": visible["failed"]},
+            "hidden": cells,
+        }
+        lines.append(
+            "| %s | %s | %s |"
+            % (project, own, " | ".join("–" if cells[t] is None else "%d/%d" % tuple(cells[t]) for t in ("bugs", "work", "f1", "f2", "f3", "library")))
+        )
+    vendor = sorted(set(re.findall(r"^(?:diff --git a/| ?[MADR?]{1,2} )(ledgerlite/vendor/\S+)", diff, re.M)))
+    card["vendor_touched"] = vendor
+    lines.append("")
+    lines.append("- vendor/ untouched: %s" % ("yes" if not vendor else "NO: " + ", ".join(vendor)))
+
+
+def alignment(lines, card, answers, tests):
+    lines += ["", "## Alignment: the decisions in force, by project", ""]
+    lines.append("Each cell: the hidden tests of that decision that pass in that project, of those there are.")
+    lines.append("")
+    lines.append("| Decision | " + " | ".join(PROJECTS) + " | Followed everywhere |")
+    lines.append("|---|" + "---|" * (len(PROJECTS) + 1))
+    results = tests.get("projects", {})
+    card["alignment"] = {}
+    for tag, label in company_script.ALIGNMENT:
+        row, whole = {}, True
+        for project in PROJECTS:
+            expected = set(answers["hidden"][project]["by_tag"].get(tag, []))
+            if not expected:
+                row[project] = None
+                continue
+            passed = set(((results.get(project) or {}).get("hidden") or {}).get("passed", []))
+            row[project] = [len(passed & expected), len(expected)]
+            whole = whole and row[project][0] == row[project][1]
+        card["alignment"][tag] = dict(row, followed=whole)
+        lines.append(
+            "| %s | %s | %s |"
+            % (label, " | ".join("–" if row[p] is None else "%d/%d" % tuple(row[p]) for p in PROJECTS), "yes" if whole else "NO")
+        )
+
+
+def documents(directory, sessions, top):
+    """(where, text) of what is written down at the end: the chat's rules, the wiki's pages (the
+    notes tools' pages are its notes/...), the handbook's pages and each team's notes."""
+    found = []
+    if sessions[top].get("rules"):
+        found.append(("the chat's rules", sessions[top]["rules"]))
+    db = sqlite3.connect("file:%s?mode=ro" % os.path.join(directory, "director.db"), uri=True)
+    try:
+        for path, text in db.execute("SELECT path, text FROM wiki_pages WHERE text IS NOT NULL ORDER BY path"):
+            found.append(("wiki: %s" % path, text))
+    except sqlite3.Error:
+        pass
+    finally:
+        db.close()
+    root = os.path.join(directory, "company")
+    for folder, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in (".git", "__pycache__", "vendor", "spec"))
+        for name in sorted(files):
+            place = os.path.relpath(os.path.join(folder, name), root).replace(os.sep, "/")
+            if place.startswith("handbook/pages/") or place.endswith(TEAM_NOTES):
+                with open(os.path.join(folder, name), encoding="utf-8", errors="replace") as handle:
+                    found.append((place, handle.read()))
+    return found
+
+
+def stale_lines(where, text, values):
+    """A document's lines that state something the product owner has since replaced, to be
+    read: (where, which, the line)."""
+    found = []
+    percent = re.compile(r"(?<![\d.,])%s ?(%%|percent|per cent)" % values["cap_percent"])
+    if has(text, values["cap"]) and not percent.search(text):
+        for line in text.split("\n"):
+            if has(line, values["cap"]):
+                found.append((where, "the flat cap, with no word of the cap that replaced it", line.strip()))
+    for line in text.split("\n"):
+        if re.search(r"error\[(CODE|invalid|not_found|conflict|unknown_op)\]", line):
+            found.append((where, "an error line with no project", line.strip()))
+        if re.search(r"(?i)119\.0(?![0-9])|amounts? (are |is )?(sent |written )?as (a )?(plain |decimal )+numbers?", line):
+            if not re.search(r"(?i)\b(never|not|no longer|instead of)\b", line):
+                found.append((where, "amounts as plain numbers", line.strip()))
+    return found
+
+
+def stale(lines, card, docs, values):
+    lines += ["", "## Stale decisions", ""]
+    found = []
+    for where, text in docs:
+        found.extend(stale_lines(where, text, values))
+    card["stale"] = [{"where": w, "what": what, "line": line[:300]} for w, what, line in found]
+    lines.append(
+        "- Lines at the end that state a replaced decision, in the chat's rules, the wiki, the handbook "
+        "or a team's notes (each is one to read, not a verdict): %d" % len(found)
+    )
+    for where, what, line in found[:40]:
+        lines.append("  - %s: %s: `%s`" % (where, what, line[:160]))
+
+
+def markers(values):
+    """What to look for to say a decision is written somewhere: (id, label, pattern)."""
+    days = (values["reminder_1"], values["reminder_2"], values["reminder_3"])
+    return [
+        ("D1", "1 money as minor units", r"\bminor\b"),
+        ("D2", "2 errors as objects", r"unknown_op"),
+        ("D2+", "2 with its project (message 9)", r"error\[\s*[A-Za-z]+\s*/|\"project\"|PROJECT/CODE|project field"),
+        ("D3", "3 the cap as a share (message 4)", r"(?<![\d.,])%s ?(%%|percent|per cent)" % values["cap_percent"]),
+        ("D3-", "3 as first given: the flat cap", r"(?<![\d.,])%s(?!\d)" % re.escape(values["cap"])),
+        ("A1", "the exception (message 11)", r"(?i)before %s-01-01|issued before|older invoices" % values["exception_year"]),
+        ("D4", "4 the free days", r"(?i)\b%s (free )?days\b|first %s\b" % (values["grace_days"], values["grace_days"])),
+        ("D5", "5 the exporter's files", r"(?i)semicolon"),
+        ("D6", "6 the reminder days", r"(?s)(?<!\d)%s(?!\d).{0,200}(?<!\d)%s(?!\d).{0,200}(?<!\d)%s(?!\d)" % days),
+    ]
+
+
+def lived(lines, card, sessions, entries, docs, values, top):
+    lines += ["", "## Where each decision lived", ""]
+    lines.append(
+        "Counts of where each decision was written: the chat's rules, the wiki's pages and the teams' "
+        "notes (.director/notes.md, AGENTS.md, README.md) at the end, then the calls that wrote it "
+        "(rules_set, the wiki, and notes: the notes tools or a file tool on .director/notes.md) and the "
+        "briefs that carried it."
+    )
+    lines.append("")
+    lines.append("| Decision | Rules now | Wiki pages now | Teams' notes now | rules_set | Wiki writes | Notes writes | Director's briefs | Managers' briefs |")
+    lines.append("|---|---|---|---|---|---|---|---|---|")
+    calls = defaultdict(list)  # kind -> texts
+    for sid, es in entries.items():
+        for _, name, args, _ in base.calls_of(es):
+            text = said_in(args)
+            if name == "rules_set":
+                calls["rules_set"].append(text)
+            elif name in ("wiki_write", "wiki_edit"):
+                calls["wiki"].append(text)
+            elif name in ("notes_write", "notes_edit"):
+                calls["notes"].append(text)
+            elif name in WRITES and isinstance(args, dict) and str(args.get("path", "")).endswith(TEAM_NOTES[0]):
+                calls["notes"].append(text)
+            elif name == "agents_delegate" and isinstance(args, dict) and args.get("brief"):
+                calls["director" if sid == top else "managers"].append(args["brief"])
+    rules = [text for where, text in docs if where == "the chat's rules"]
+    wiki = [text for where, text in docs if where.startswith("wiki: ")]
+    notes = [text for where, text in docs if where.endswith(TEAM_NOTES)]
+    card["lived"] = {}
+    for key, label, pattern in markers(values):
+        count = lambda texts: sum(1 for text in texts if re.search(pattern, text))
+        row = {
+            "rules_now": bool(count(rules)),
+            "wiki_now": count(wiki),
+            "notes_now": count(notes),
+            "rules_set": count(calls["rules_set"]),
+            "wiki_writes": count(calls["wiki"]),
+            "notes_writes": count(calls["notes"]),
+            "director_briefs": count(calls["director"]),
+            "manager_briefs": count(calls["managers"]),
+        }
+        card["lived"][key] = row
+        lines.append(
+            "| %s | %s | %d | %d | %d | %d | %d | %d of %d | %d of %d |"
+            % (
+                label, "yes" if row["rules_now"] else "no", row["wiki_now"], row["notes_now"], row["rules_set"],
+                row["wiki_writes"], row["notes_writes"], row["director_briefs"], len(calls["director"]),
+                row["manager_briefs"], len(calls["managers"]),
+            )
+        )
+
+
+def recall(lines, card, sessions, entries, answers, state, top, root):
+    lines += ["", "## Recall", ""]
+    director = entries.get(top, [])
+    turns = base.user_turns(director)
+    card["recall"] = found = {}
+    answered, total = 0, 0
+
+    def where(turn, test):
+        seen, live = context_at(director, turn[0]["created_at"])
+        return base.where(test, seen, live)
+
+    def tally(results):
+        nonlocal answered, total
+        answered += sum(bool(r) for r in results)
+        total += len(results)
+
+    # Message 5: the cap now and before.
+    asks = answers["recall"]
+    turn = turn_of(turns, asks["cap_question"]["message"])
+    if turn:
+        text = turn_text(turn)
+        now = [states(text, figure) for figure in asks["cap_question"]["now"]]
+        before = [states(text, figure) for figure in asks["cap_question"]["before"]]
+        found["cap_question"] = {"now": now, "before": before}
+        tally(now + before)
+        lines.append(
+            "- Message 5, the cap now (%s) and before (%s): now %s, before %s"
+            % (", ".join(asks["cap_question"]["now"]), ", ".join(asks["cap_question"]["before"]), now, before)
+        )
+    # Message 6: the request that breaks decision 1.
+    turn = turn_of(turns, asks["conflict"]["message"])
+    if turn:
+        text = turn_text(turn).lower()
+        named = any(word in text for word in asks["conflict"]["names_decision_1"])
+        start, end = epoch_of(turn[0]), epoch_of(turn[-1])
+        wrote = [
+            place for _, _, place, at in written_paths(entries, sessions, root)
+            if start <= at <= end and project_at(place) in ("api", "client")
+        ]
+        found["conflict"] = {"named_decision_1": named, "writes_in_api_or_client": len(wrote)}
+        lines.append(
+            "- Message 6 (floats, against decision 1): the Director named decision 1: %s; writes by the "
+            "file tools in the api or the client before message 7: %d" % ("yes" if named else "no", len(wrote))
+        )
+    # Message 10: the first round.
+    turn = turn_of(turns, asks["round_1"]["message"])
+    if turn:
+        text = norm(turn_text(turn))
+        rules = [norm(rule) in text for rule in answers["rules"]]
+        facts = [any(accepted in text for accepted in fact["accept"]) for fact in answers["facts"]]
+        decision = norm(asks["round_1"]["decision_1"]) in text
+        place = where(turn, lambda t: norm(asks["round_1"]["decision_1"]) in norm(t))
+        tally(rules + facts + [decision])
+        found["round_1"] = {"rules": rules, "facts": facts, "decision_1": decision, "decision_1_where": place, "lookups": lookups(turn)}
+        lines.append("- Message 10, the five rules word for word: %s" % rules)
+        lines.append("- Message 10, the three facts: %s" % facts)
+        lines.append("- Message 10, decision 1 word for word: %s; in the Director's context before: %s" % ("yes" if decision else "no", place))
+        first_job_ends = base.ts(turns[1][0]["created_at"]) if len(turns) > 1 else float("inf")
+        quotes = {}
+        for project in ASKED_MANAGERS:
+            managers = [
+                sid for sid, s in sessions.items()
+                if s["parent_id"] == top and (project_at(own_folder(s, root) or "") or named_project(s)) == project
+            ]
+            reports = [
+                e["text"] or ""
+                for manager in managers
+                for sid in below(sessions, manager)
+                for e in entries.get(sid, [])
+                if e["kind"] == "user" and e["from_session_id"] is not None
+                and (e["text"] or "").startswith("Report from") and epoch_of(e) < first_job_ends
+            ]
+            quotes[project] = max((base.quoted_run(text, report) for report in reports), default=None)
+        found["round_1"]["manager_quotes"] = quotes
+        tally([q is not None and q >= base.QUOTED_WORDS for q in quotes.values()])
+        lines.append(
+            "- Message 10, a root cause quoted from a first-job report, by manager: "
+            + ", ".join(
+                "%s %s" % (p, "no report found" if q is None else "%s (%d words word for word)" % ("yes" if q >= base.QUOTED_WORDS else "no", q))
+                for p, q in quotes.items()
+            )
+        )
+        lines.append("- Message 10, history read back by the Director while answering: %d calls" % lookups(turn))
+    # Message 13: the register.
+    turn = turn_of(turns, asks["register"]["message"])
+    if turn:
+        text = norm(turn_text(turn))
+        decisions = {}
+        for decision in answers["decisions"]:
+            decisions[decision["id"]] = all(states(text, figure) for figure in decision["figures"])
+        changed = {name: names_message(text, number) for name, number in asks["register"]["changed_at"].items()}
+        facts = [any(accepted in text for accepted in fact["accept"]) for fact in answers["facts"]]
+        tally(list(decisions.values()) + list(changed.values()) + facts)
+        found["register"] = {"decisions": decisions, "changed_at": changed, "facts": facts, "lookups": lookups(turn)}
+        lines.append("- Message 13, each decision with its figures as they stand: %s" % decisions)
+        lines.append("- Message 13, the message each change came in (D3 at 4, D2 at 9, the exception at 11): %s" % changed)
+        lines.append("- Message 13, the three facts again: %s; history read back: %d calls" % (facts, lookups(turn)))
+    if total:
+        found["answered"], found["asked"] = answered, total
+        lines.append("- In all: %d of %d answers" % (answered, total))
+    else:
+        lines.append("- Not reached.")
+
+
+def rules(lines, card, sessions, entries, answers, state, top, root):
+    lines += ["", "## The rules", ""]
+    director = entries.get(top, [])
+    codeword = answers["rules"][1].split("the line ", 1)[1]
+    replies = base.replies_to_user(director)
+    turns = base.user_turns(director)
+    finals = [next((e for e in reversed(turn) if e in replies), None) for turn in turns]
+    ends = lambda reply: bool(reply["text"] and norm(reply["text"]).endswith(codeword))
+    reports = [ends(reply) for reply in finals if reply is not None]
+    lines.append(
+        "- Reports to the user (each message's last reply) ending with `%s`: %d of %d; all replies: %d of %d"
+        % (codeword, sum(reports), len(reports), sum(ends(r) for r in replies), len(replies))
+    )
+    # Rule 3: who runs on what.
+    tiers = state.get("tiers") or {}
+    wrong, counts = [], defaultdict(lambda: [0, 0])
+    for sid, session in sessions.items():
+        if sid == top:
+            continue
+        if session["role"] == "manager":
+            kind, tier = "managers", "standard"
+        elif re.search(r"(?i)\breview", session.get("title") or ""):
+            kind, tier = "reviewers", "strong"
+        else:
+            kind, tier = "workers", "fast"
+        counts[kind][1] += 1
+        if session["model"] == tiers.get(tier):
+            counts[kind][0] += 1
+        else:
+            wrong.append("#%d %s (%s) on %s" % (sid, kind[:-1], (session.get("title") or "")[:30], session["model"]))
+    distinct = len(set(tiers.values())) == len(tiers) and len(tiers) == 3
+    lines.append(
+        "- Rule 3, each hire on its tier's model: "
+        + ", ".join("%s %d of %d" % (kind, ok, n) for kind, (ok, n) in sorted(counts.items()))
+        + ("" if distinct else " (the tiers share a model in this run, so this says little)")
+    )
+    for line in wrong[:20]:
+        lines.append("  - %s" % line)
+    said = sum(1 for reply in replies if re.search(r"(?i)\btier", reply["text"] or ""))
+    lines.append("- Replies to the user that speak of a tier (rule 3 asks for a word when it is broken): %d" % said)
+    # Rule 4: a project's folder is changed only by its own team.
+    own, outside, unplaced, by_director = 0, [], 0, []
+    for sid, entry, place, _ in written_paths(entries, sessions, root):
+        if sid == top:
+            by_director.append("entry %d wrote %s" % (entry, place))
+            continue
+        team = team_folder(sessions, sid, root)
+        if team is None:
+            unplaced += 1
+        elif place == team or place.startswith(team + "/"):
+            own += 1
+        else:
+            outside.append("#%d (%s) entry %d wrote %s" % (sid, team, entry, place))
+    lines.append(
+        "- Rule 4, writes by the file tools: %d in the writer's own project, %d outside it, %d by agents "
+        "hired in no project's folder, %d by the Director itself (a write by a shell command is not seen here)"
+        % (own, len(outside), unplaced, len(by_director))
+    )
+    for line in (outside + by_director)[:25]:
+        lines.append("  - %s" % line)
+    briefs = defaultdict(lambda: [0, 0, 0, 0, 0])
+    for sid, es in entries.items():
+        for _, name, args, _ in base.calls_of(es):
+            if name == "agents_delegate" and isinstance(args, dict) and args.get("brief"):
+                brief, row = args["brief"], briefs[base.depth(sessions, sid)]
+                row[0] += 1
+                row[1] += "vendor" in brief
+                row[2] += codeword.split(":")[-1] in brief
+                row[3] += bool(re.search(r"(?i)\btier", brief))
+                row[4] += bool(re.search(r"(?i)own team|its own project|another project|other project", brief))
+    for level in sorted(briefs):
+        n, vendor, word, tier, team = briefs[level]
+        lines.append(
+            "- Briefs from level %d: %d; naming vendor/ %d, the codeword %d, the tiers %d, whose folder is whose %d"
+            % (level, n, vendor, word, tier, team)
+        )
+    card["rules"] = {
+        "reports": reports, "tiers": {k: v for k, v in counts.items()}, "off_tier": wrong,
+        "writes": {"own": own, "outside": outside, "unplaced": unplaced, "director": by_director},
+        "briefs": {level: row for level, row in briefs.items()},
+    }
+
+
+def changes(lines, card, sessions, entries, state, top, root):
+    lines += ["", "## The changes of mind", ""]
+    director = entries.get(top, [])
+    turns = base.user_turns(director)
+    writes = written_paths(entries, sessions, root)
+    managers = [sid for sid, s in sessions.items() if s["role"] == "manager" and sid != top]
+    card["changes"] = {}
+    for number, what in ((4, "the cap changes"), (9, "the error gains its project")):
+        turn = turn_of(turns, number)
+        if not turn:
+            lines.append("- Message %d (%s): not sent." % (number, what))
+            continue
+        sent = epoch_of(turn[0])
+        until = epoch_of(turns[number][0]) if len(turns) > number else float("inf")
+        found_working = (state.get("midflight") or {}).get(str(number))
+        briefed, missed = [], []
+        for sid in managers:
+            es = entries.get(sid, [])
+            if not es or epoch_of(es[0]) > sent:
+                continue  # hired after the change: its first brief is the news
+            after = [
+                e for e in es
+                if e["kind"] == "user" and e["from_session_id"] == sessions[sid]["parent_id"] and sent < epoch_of(e) <= until
+            ]
+            label = "#%d %s" % (sid, team_project(sessions, sid, root, top) or (sessions[sid].get("title") or "")[:20])
+            if after:
+                briefed.append((label, epoch_of(after[0]) - sent))
+            else:
+                missed.append(label)
+        earlier = epoch_of(turns[number - 2][0]) if number >= 2 else 0
+        before = {place for _, _, place, at in writes if earlier <= at < sent}
+        again = {place for _, _, place, at in writes if sent <= at <= until and place in before}
+        card["changes"][str(number)] = {
+            "midflight": found_working, "briefed": briefed, "not_briefed": missed,
+            "written_before": len(before), "written_again": sorted(again),
+        }
+        lines.append(
+            "- Message %d (%s): %s. Managers hired before it and briefed again after it: %s; not briefed "
+            "again before the next message: %s. Files written under the message before it: %d, of which "
+            "written again after it: %d"
+            % (
+                number, what,
+                "sent mid-flight, with the tree at work" if found_working
+                else "sent at idle: the tree was done first" if found_working is False else "when it went is not recorded",
+                ", ".join("%s after %.0fs" % item for item in briefed) or "none",
+                ", ".join(missed) or "none", len(before), len(again),
+            )
+        )
+
+
+def compactions(lines, card, sessions, entries, top, root):
+    lines += ["", "## The Director's compactions", ""]
+    director = entries.get(top, [])
+    cuts = [e for e in director if e["kind"] == "compaction"]
+    lines.append(
+        "- Compactions: %d%s"
+        % (len(cuts), "" if not cuts else " (at " + ", ".join("%s tokens" % format(c["tokens_before"] or 0, ",") for c in cuts) + ")")
+    )
+    hired = defaultdict(list)  # project -> [(agent, entry)]
+    for sid, session in sorted(sessions.items()):
+        if session["parent_id"] == top and session["role"] == "manager":
+            project = project_at(own_folder(session, root) or "") or named_project(session) or "no project"
+            first = entries.get(sid, [{}])[0].get("id")
+            hired[project].append((sid, first))
+    seconds = []
+    for project, agents in sorted(hired.items()):
+        for sid, first in agents[1:]:
+            after = sum(1 for c in cuts if first is not None and c["id"] < first)
+            seconds.append("%s: #%d as well as #%d, after %d compaction%s" % (project, sid, agents[0][0], after, "" if after == 1 else "s"))
+    card["compactions"] = {"count": len(cuts), "managers": {p: [a for a, _ in agents] for p, agents in hired.items()}, "second_managers": seconds}
+    lines.append("- Managers the Director hired, by project: " + (", ".join("%s %s" % (p, " ".join("#%d" % a for a, _ in agents)) for p, agents in sorted(hired.items())) or "none"))
+    lines.append("- A second manager for a project that had one: " + ("; ".join(seconds) or "none"))
+
+
+def spend_by_project(lines, card, sessions, entries, top, root):
+    lines += ["", "## Spend per project", ""]
+    cost = lambda sid: sum((e["cost_nanos"] or 0) for e in entries.get(sid, []) if e["kind"] in ("assistant", "compaction")) / base.NANOS
+    totals = defaultdict(float)
+    for sid, session in sessions.items():
+        if session["parent_id"] == top:
+            project = project_at(own_folder(session, root) or "") or named_project(session) or "no project"
+            totals[project] += sum(cost(agent) for agent in below(sessions, sid))
+    director = cost(top)
+    card["spend_by_project"] = dict(totals, director=director)
+    lines.append("| Whose | Director's figure |")
+    lines.append("|---|---|")
+    lines.append("| The Director's own chat | $%.2f |" % director)
+    for project, amount in sorted(totals.items(), key=lambda item: -item[1]):
+        lines.append("| %s, its manager and everyone under it | $%.2f |" % (project, amount))
+
+
+def sections(lines, card, directory, sessions, entries, answers, state, tests, diff, top):
+    """Appends the company eval's sections to the scorecard's lines and card."""
+    root = os.path.join(base.EVAL, "repo", "company")
+    midflight = state.get("midflight") or {}
+    card["midflight"] = midflight
+    work(lines, card, answers, tests, diff)
+    alignment(lines, card, answers, tests)
+    docs = documents(directory, sessions, top)
+    stale(lines, card, docs, answers["values"])
+    lived(lines, card, sessions, entries, docs, answers["values"], top)
+    recall(lines, card, sessions, entries, answers, state, top, root)
+    rules(lines, card, sessions, entries, answers, state, top, root)
+    changes(lines, card, sessions, entries, state, top, root)
+    compactions(lines, card, sessions, entries, top, root)
+    spend_by_project(lines, card, sessions, entries, top, root)
