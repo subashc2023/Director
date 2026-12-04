@@ -27,11 +27,13 @@
 (deny file-read* (subpath (param "HOME")))
 
 ; Nothing of the eval's own beyond the repo and the machine's folder: the answers and hidden
-; tests, the server's database, the runs and the test account. Nor the private folders other
+; tests (the swarm eval's in corpus, the company eval's in company; the copy of the company the
+; agents work in is in the repo's folder), the server's database, the runs and the test account. Nor the private folders other
 ; programs keep in /tmp: Claude's sessions, ssh's and tmux's sockets. (Named one by one: a deny
 ; of the whole eval folder, with the repo allowed back, breaks getcwd in the repo.)
 (deny file-read-data file-write*
   (subpath (string-append (param "EVAL") "/corpus"))
+  (subpath (string-append (param "EVAL") "/company"))
   (subpath (string-append (param "EVAL") "/data"))
   (subpath (string-append (param "EVAL") "/runs"))
   (subpath (string-append (param "EVAL") "/baseline"))

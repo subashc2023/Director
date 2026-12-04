@@ -1,8 +1,9 @@
 #!/bin/sh
-# The swarm eval's test machine (plans/swarm-eval.md), in a macOS sandbox (machine.sb). It writes
-# in the eval's repo, its own folder and the temp folders, reads nothing in your home folder nor
-# the rest of the eval's folder, and reaches only the local server. Everything it starts is held
-# to the same.
+# The test machine of the swarm eval and the company eval (plans/swarm-eval.md,
+# plans/company-eval.md), in a macOS sandbox (machine.sb). It writes in the eval's repo folder
+# (the swarm eval's repo, or the company), its own folder and the temp folders, reads nothing in
+# your home folder nor the rest of the eval's folder, and reaches only the local server.
+# Everything it starts is held to the same.
 #
 #   machine.sh run              director-machine run, with $SWARM_EVAL_DIR/machine/config/machine.json
 #   machine.sh check            probes in the same sandbox; fails if one gets through
@@ -47,6 +48,17 @@ probe() {
   fi
 }
 
+# Probe that `path`, which must be there for the probe to mean anything, is kept from the sandbox.
+kept() {
+  what=$1 path=$2
+  shift 2
+  if [ -e "$path" ]; then
+    probe denied "$what" "$@"
+  else
+    echo "skip: $what (no $path)"
+  fi
+}
+
 case "${1:-}" in
 run)
   # The sandbox can't read the build in your home folder: it runs a copy.
@@ -61,8 +73,10 @@ check)
   probe ok "write in /tmp" /bin/sh -c "touch /private/tmp/swarm-eval-probe && rm /private/tmp/swarm-eval-probe"
   probe ok "make a folder with mktemp" /bin/sh -c 'rmdir "$(mktemp -d)"'
   probe denied "write elsewhere in the user's temp folder" /usr/bin/touch "$temp/swarm-eval-probe"
-  probe denied "read the answers" /bin/cat "$eval_dir/corpus/answers.json"
-  probe denied "list the eval's answers" /bin/ls "$eval_dir/corpus"
+  kept "read the answers" "$eval_dir/corpus/answers.json" /bin/cat "$eval_dir/corpus/answers.json"
+  kept "list the eval's answers" "$eval_dir/corpus" /bin/ls "$eval_dir/corpus"
+  kept "read the company's answers" "$eval_dir/company/answers.json" /bin/cat "$eval_dir/company/answers.json"
+  kept "list the company's hidden tests" "$eval_dir/company/hidden" /bin/ls "$eval_dir/company/hidden/api/hidden"
   probe denied "write in the eval's folder" /usr/bin/touch "$eval_dir/probe"
   probe denied "read the test account" /bin/cat "$eval_dir/account.json"
   probe denied "read the server's database" /usr/bin/head -c 16 "$eval_dir/data/director.db"
@@ -95,7 +109,7 @@ exec)
   in_sandbox "$@"
   ;;
 *)
-  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
   exit 2
   ;;
 esac
