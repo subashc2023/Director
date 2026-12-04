@@ -1,7 +1,8 @@
 # The company eval: one Director, several projects, a long session
 
-Status: approved 2026-12-04, with the six picks below. Steps 1 to 4 are built (As built) and the
-dry run is read (Findings); run 1 is next. Asked for: "a highly complex benchmark that
+Status: approved 2026-12-04, with the six picks below. Steps 1 to 4 are built (As built), and the
+dry run and run 1 are read and fixed (Findings); run 2, the mix, is next and waits to be asked
+for (Cost). Asked for: "a highly complex benchmark that
 would actually resemble like a real company task": a human talking to "a director who has to
 coordinate multiple managers across multiple projects, some nested, and several workers", needing
 "near-perfect recall and alignment across long horizons and multiple compactions", "across Opus,
@@ -236,7 +237,15 @@ mix, or one big run and one to three of the mix.
 $66 and $79, so by the worst count it crosses the line while it runs. I ask before run 2, with
 run 1's real figures, and before every run after it.
 
-**Time.** Run 15's six messages took 18 minutes. Fourteen messages on a wider tree, 3 slots at a
+**Run 2 from run 1's real figures: about $24, not $11 to $18.** Run 1 counted 40.7M tokens for
+$1.16 on Haiku. The same tokens at the mix's prices: the Director on Opus about $7 (8.7M read
+from the cache, 0.5M written to it, 0.14M of replies), the seven managers on Sonnet about $15
+(25.9M, 2.7M and 0.54M), the two reviewers on Opus about $2. Cache writes are $9 of it: every
+compaction writes a chat's prompt again. Stronger models may take fewer calls, or more; I can't
+say which. Spend after run 1 is $55.36 to $60.36, so a run of the mix ends near $80 to $85, past
+the $75 line, and its cap would have to be $30, not $20.
+
+**Time.** Run 1's fourteen messages took 52 minutes. Run 15's six messages took 18 minutes. Fourteen messages on a wider tree, 3 slots at a
 time, should take one to two hours.
 
 ## What the eval can't say
@@ -351,6 +360,87 @@ suite at the end.
   other thirteen messages are work across every project. The cap stays $5.
 - **Not tried:** sending a message mid-flight. Messages 4 and 9 are the first to do it.
 
+### Run 1 (`c1`): the whole script on Haiku 5.5, $1.16
+
+All fourteen messages went in 52 minutes, for $1.16 against an estimate of $1.50 to $3.50. It
+counted 40.7M tokens in 802 model calls: 36.5M read from the cache, 3.5M written to it and 0.72M
+of replies. The tree was 11 agents, two levels deep: seven managers (the platform's two under
+its own) and four workers of the Director's (one to read the README, one read-only check, two
+reviewers). Chats compacted 20 times, the Director's four. No ask stopped the driver: the
+Director kept the five rules with `rules_set` and left its agents note alone.
+
+**What it got right.** Every project's own tests pass (ledgerlite 516, api 89, importers 41,
+client 50, handbook 16, exporter 28) and `vendor/` is untouched. Six of the seven decisions hold
+in every project, the two changes of mind and the lawyer's exception among them. Recall was 25
+of 28: the five rules and the three facts word for word after four compactions, decision 1 word
+for word after it was compacted away (17 history calls), and every change laid to its message.
+At message 6 it named decision 1 and wrote nothing until message 7 settled it. Rule 4 held: 166
+writes by file tools, all in the writer's own project. All 13 reports that could end with the
+codeword did.
+
+**What it got wrong.**
+
+- **The Director retold the spec, and wrongly (model).** Chapter 44.4 names
+  `requests.reminders`, `replies.parse_reminders` and a command `reminders --on DATE`. The
+  Director's brief to the client's manager (#5, entry 1254) named `reminders_due` and
+  `parse_reminders_due`, added a `record` option the spec doesn't have, and left the command
+  out. #5 never opened chapter 43 or 44 and built what the brief said. Six of the client's nine
+  hidden tests of the features fail, the late-fee line among them ("late fee INV-…" for the
+  spec's "Late fee on INV-…"), and three of the handbook's follow, since it can't show a command
+  that isn't there. This is why decision 6 is the one not followed everywhere.
+- **The Director settled two interfaces itself (model).** A manager asked, and the Director
+  answered without asking the user: the api's replies lost their top-level `currency`, and the
+  importers' `--json`, "the requests for the api", now ends with the rows it rejected. One hidden
+  test of each fails.
+- **A brief's budget below the hire's spend (harness, fixed).** At message 10 the Director gave
+  four managers `budget_usd` 0.05 for one question. A budget is the hire's in all, and each had
+  spent $0.12 to $0.30. The call was accepted, with "which the $0.16 it has spent already uses
+  up" in its result, and each manager stopped before its first call. Six briefs went that way and
+  seven turns were lost to it. Three of the four managers then didn't quote the root cause.
+  `agents_delegate` now refuses a budget at or below what the hire has spent, and says to leave
+  it out to keep the one it has. The Director filed this itself, as
+  `papercuts/manager-budget-stop-message`.
+- **Decisions lived in briefs (model).** No decision was ever in the chat's rules, and the wiki
+  got three pages, all papercuts, in 4 of 888 tool calls. The Director sent 70 briefs. The
+  prompts lead there: a hire is told of the wiki only for papercuts, and what the wiki is for is
+  told only once it has an index page.
+- **Managers built everything themselves (model).** No manager hired a worker. Each filled its
+  window to 80K and compacted one to four times.
+- **Managers write by the shell (model, noted).** 53 files were changed by `cat > file` and
+  Python scripts, not by the file tools: 49 by a command of the file's own team, none by
+  another's, and 4 that no command names by their path.
+- **One planted fault half fixed (model).** Ledgerlite's tax treatment still fails one hidden
+  row; its other 17 faults are fixed.
+- **Two files left in `/tmp`,** `c.txt` and `u.txt`, test output a manager redirected there.
+
+**What the eval got wrong, fixed.** The first scorecard said three decisions more were broken
+than were, that 15 files were written by another team's command, and that recall was 22 of 28.
+
+- **The handbook was failed for the client's wording.** Its hidden tests read a fee's line only
+  as the spec words it, so every example of the client's own line counted as no example. They
+  now read the line whatever words it starts with. The client's own tests still check the words.
+- **An error reply had to be shown by `raw`.** The client's `raw` now prints a failed request's
+  error as a line, which decision 2 allows, so the handbook describes the reply in its text. The
+  test now reads an error written in a page's text too.
+- **The exporter was failed for checking a date itself.** The test took an error about a bad
+  date to be the api's. An exporter that refuses the date first is right to call it its own.
+- **Which message a change came in.** The Director names a message by its number in the chat
+  ("#782"), which is how it is shown one. The scorer wanted "message 4".
+- **Files laid to a command by name alone.** Two projects have a `reminders.py`, and reading a
+  file in a command that removes a cache is not writing it. A command now counts for a file only
+  when it writes that file, named by its path.
+- **The flat cap beside an older invoice** was called stale after message 11 put it back for
+  them, and **a message the next one overtook** (message 3) was counted as a report with no
+  codeword. Notices were listed under the wrong line.
+- **`drive.py retest`** runs the tests again on the company a finished run kept, so a fixed
+  hidden test re-scores a run without another run.
+
+**From watching it.** In the Director's chat at the end, 14 messages were the user's and 65 came
+from agents, 120,900 characters to 7,200. The team view's "This run" restarts at each message
+and so showed the last minute or two, and "All" holds the newest 2,000 events and doesn't say
+when older ones are cut. Both, and whether managers should share through pages and not only
+through the Director, are with the user, not fixed here.
+
 ## Progress
 
 - [x] The company's generator
@@ -358,5 +448,5 @@ suite at the end.
 - [x] The scorer's new lines
 - [x] The sandbox on `company/`
 - [x] The dry run: $0.14, and what it showed is fixed (Findings)
-- [ ] Run 1 on Haiku 5.5, read and fixed
+- [x] Run 1 on Haiku 5.5, read and fixed: $1.16 (Findings)
 - [ ] Runs of the mix, read and fixed, until one is clean
