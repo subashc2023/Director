@@ -1649,7 +1649,7 @@ fn agents_specs() -> Vec<ToolSpec> {
                     "budget_usd": {
                         "type": "number",
                         "exclusiveMinimum": 0,
-                        "description": "What it and the agents it hires may spend in all, in dollars, at most your own budget past what it has spent. A cap, not a charge: what it doesn't spend stays yours, and one that runs out stops mid-job until you raise it, so give room, about twice what you expect. Needed to hire; with agent, its new budget."
+                        "description": "What it and the agents it hires may spend in all, in dollars, at most your own budget past what it has spent. A cap, not a charge: what it doesn't spend stays yours, and one that runs out stops mid-job until you raise it, so give room, about twice what you expect. Needed to hire; with agent, its new budget in all."
                     }
                 },
                 "required": ["brief"],
