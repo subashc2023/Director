@@ -227,6 +227,17 @@ class TheFolderTest(unittest.TestCase):
         self.assertEqual(kept, ["client/AGENTS.md", "client/a.py"])
         self.assertFalse(os.path.exists(os.path.join(run, "company", "client", "__pycache__")))
 
+    def test_a_kept_company_is_tested_again_where_it_was_kept(self):
+        kept = os.path.join(TMP, "kept-company")
+        os.makedirs(os.path.join(kept, "client", "tests"))
+        for name, text in (("__init__.py", ""), ("test_a.py", "import unittest\n\n\nclass A(unittest.TestCase):\n    def test_a(self):\n        pass\n")):
+            with open(os.path.join(kept, "client", "tests", name), "w") as f:
+                f.write(text)
+        found = drive.company_tests(kept)["projects"]
+        # The client's own tests ran in the kept company; the company the machine shares has none.
+        self.assertEqual(found["client"]["visible"]["passed"], ["tests.test_a.A.test_a"])
+        self.assertIsNone(found["exporter"]["visible"])
+
     def test_the_machine_shares_the_scripts_folder_alone(self):
         drive.share(drive.COMPANY)
         with open(drive.MACHINE_CONFIG) as f:

@@ -18,6 +18,8 @@ company eval's fourteen about a company of projects (--script company).
         Drives on after a stop: an ask is answered first when --decide says so.
     drive.py finish <run>
         Exports, snapshots the database, runs the visible and hidden tests, and stops both.
+    drive.py retest <run>
+        Runs the tests again on the company a finished run kept, after a hidden test is fixed.
     drive.py stop <run>
         Stops the server and the machine.
 
@@ -763,24 +765,36 @@ def keep_company(folder, directory):
     shutil.copytree(folder, kept, ignore=shutil.ignore_patterns(".git", "__pycache__"))
 
 
-def company_tests():
+def company_tests(company_dir=None):
     """Each project's own tests and its hidden tests: {"projects": {name: {"visible", "hidden"}}},
     each a company.run_tests result, None for a project with no tests folder, or {"error"}.
-    The hidden tests stay where the generator wrote them, which the machine can't read."""
+    Of the company the machine shares, or of the one in company_dir. The hidden tests stay
+    where the generator wrote them, which the machine can't read."""
     sys.path.insert(0, HERE)
     import company
 
+    company_dir = company_dir or COMPANY
     results = {}
     for project, (folder, _) in company.PROJECTS.items():
         found = {"visible": None, "hidden": None}
         try:
-            if os.path.isdir(os.path.join(COMPANY, folder, "tests")):
-                found["visible"] = company.visible(COMPANY, project)
-            found["hidden"] = company.hidden(COMPANY_CORPUS, project, company_dir=COMPANY)
+            if os.path.isdir(os.path.join(company_dir, folder, "tests")):
+                found["visible"] = company.visible(company_dir, project)
+            found["hidden"] = company.hidden(COMPANY_CORPUS, project, company_dir=company_dir)
         except (RuntimeError, subprocess.SubprocessError) as error:
             found["error"] = str(error)[-4000:]
         results[project] = found
     return {"projects": results}
+
+
+def retest(args):
+    """The tests again, on the company a finished run kept: for a hidden test fixed since."""
+    kept = os.path.join(run_dir(args.run), "company")
+    if not os.path.isdir(kept):
+        sys.exit("run %s kept no company: only a finished run of the company eval is tested again" % args.run)
+    with open(os.path.join(run_dir(args.run), "tests.json"), "w") as f:
+        json.dump(company_tests(kept), f, indent=2)
+    print("tested %s again; next: score.py %s" % (args.run, args.run))
 
 
 def stop(args):
@@ -871,7 +885,7 @@ def main():
     c.add_argument("run")
     c.add_argument("--decide", choices=["allow", "deny"])
     c.add_argument("--cap", type=float)
-    for name in ["finish", "stop"]:
+    for name in ["finish", "retest", "stop"]:
         commands.add_parser(name).add_argument("run")
     args = parser.parse_args()
     {
@@ -879,6 +893,7 @@ def main():
         "start": start,
         "continue": resume,
         "finish": finish,
+        "retest": retest,
         "stop": stop,
     }[args.command](args)
 
