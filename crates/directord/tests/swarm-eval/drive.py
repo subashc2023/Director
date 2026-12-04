@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""The swarm eval's driver (plans/swarm-eval.md).
+"""The driver of the swarm eval (plans/swarm-eval.md) and the company eval (plans/company-eval.md).
 
-Runs one scripted session on a local debug build: a chat with the Director, six messages, each
-sent once the whole tree of agents is idle. The server runs with reviews off
-(DIRECTOR_REVIEW=off) and the machine in the sandbox (machine.sh).
+Runs one scripted session on a local debug build: a chat with the Director and a script's
+messages, each sent once the whole tree of agents is idle, or mid-flight where the script says
+so. The server runs with reviews off (DIRECTOR_REVIEW=off) and the machine in the sandbox
+(machine.sh). A script is the swarm eval's six messages about one repo (the default), or the
+company eval's fourteen about a company of projects (--script company).
 
     drive.py baseline --from <data dir> --account <file> --machine-config <file>
         Makes the clean start every run copies: a server data folder holding only the account,
         its saved key and its machine. Once.
     drive.py start <run> --director <model> --fast <model> --standard <model> --strong <model>
-                   --allowance <usd> --cap <usd> [--messages <n>]
-        Resets the data folder and the repo, starts the server and the machine, and drives.
+                   --allowance <usd> --cap <usd> [--messages <n>] [--script swarm|company]
+        Resets the data folder and the script's folder, starts the server and the machine, and
+        drives.
     drive.py continue <run> [--decide allow|deny]
         Drives on after a stop: an ask is answered first when --decide says so.
     drive.py finish <run>
@@ -19,7 +22,8 @@ sent once the whole tree of agents is idle. The server runs with reviews off
         Stops the server and the machine.
 
 Everything lives in SWARM_EVAL_DIR (default /private/tmp/director-swarm-eval): corpus/ (from
-corpus.py), baseline/, data/, machine/, repo/ and runs/<run>/. The driver stops itself, and
+corpus.py), company/ (from company.py), baseline/, data/, machine/, repo/ (what the machine
+shares: the script's folder) and runs/<run>/. The driver stops itself, and
 leaves the server running, on an ask that waits with no agent working on it, a pause, the
 spend cap, or 15 minutes without a change; it prints why.
 """
@@ -45,6 +49,10 @@ EVAL = os.path.realpath(os.environ.get("SWARM_EVAL_DIR", "/private/tmp/director-
 PORT = int(os.environ.get("SWARM_EVAL_PORT", "7790"))
 API = f"http://127.0.0.1:{PORT}/api"
 REPO = os.path.join(EVAL, "repo", "ledgerlite")
+# The company eval's: what company.py wrote (with the hidden tests and the answers, which the
+# sandbox keeps from the machine), and the copy the agents work in.
+COMPANY_CORPUS = os.path.join(EVAL, "company")
+COMPANY = os.path.join(EVAL, "repo", "company")
 DATA = os.path.join(EVAL, "data")
 BASELINE = os.path.join(EVAL, "baseline")
 CORPUS = os.path.join(EVAL, "corpus")
@@ -58,6 +66,10 @@ POLL = 3  # seconds between looks at the tree
 IDLE_FOR = 30  # seconds the whole tree must stay idle before the next message
 STALL = 15 * 60  # seconds without any change before the driver gives up
 ASK_GRACE = 90  # seconds an ask may wait with nobody working before the driver stops
+# A mid-flight message goes once this many hires are at work and this many seconds have passed
+# since the message before it: a person who changes their mind doesn't wait for the tree.
+MIDFLIGHT_HIRES = 2
+MIDFLIGHT_AFTER = 120
 
 # The account's context limits (plans/compact-at-tokens.md): on the eval's 1M windows the
 # defaults warn at 300K and compact at 750K, past what the repo's manager reaches (184K to 263K
@@ -70,6 +82,16 @@ CONTEXT = {
     "context_warn_tokens": 50_000,
     "context_warn_every_percent": 5,
     "context_compact_tokens": 120_000,
+    "compaction": "fast",
+}
+
+# The company eval's (plans/company-eval.md, the session's settings): on 1M windows nothing in a
+# run its size reaches the defaults. At 80K the Director and the managers each compact more than
+# once, and Haiku stays under the 100K where its price is five times higher.
+COMPANY_CONTEXT = {
+    "context_warn_tokens": 40_000,
+    "context_warn_every_percent": 5,
+    "context_compact_tokens": 80_000,
     "compaction": "fast",
 }
 
@@ -116,6 +138,53 @@ def say(*parts):
 def fail(why):
     say("stopped:", why)
     sys.exit(1)
+
+
+# ---------------------------------------------------------------------------------------------
+# The scripts
+# ---------------------------------------------------------------------------------------------
+
+
+def read_answers(corpus, generator):
+    path = os.path.join(corpus, "answers.json")
+    if not os.path.exists(path):
+        fail(f"no corpus in {corpus}: run {generator} --seed 42 --out {corpus}")
+    with open(path) as f:
+        return json.load(f)
+
+
+def swarm_script():
+    return {
+        "name": "swarm",
+        "generator": "corpus.py",
+        "corpus": CORPUS,
+        "source": "repo",
+        "folder": REPO,
+        "handed_over": "ledgerlite as handed over",
+        "context": CONTEXT,
+        "messages": [{"n": n, "when": "idle", "text": text} for n, text in enumerate(MESSAGES, 1)],
+    }
+
+
+def company_script():
+    return {
+        "name": "company",
+        "generator": "company.py",
+        "corpus": COMPANY_CORPUS,
+        "source": "company",
+        "folder": COMPANY,
+        "handed_over": "the company as handed over",
+        "context": COMPANY_CONTEXT,
+        "messages": read_answers(COMPANY_CORPUS, "company.py")["messages"],
+    }
+
+
+SCRIPTS = {"swarm": swarm_script, "company": company_script}
+
+
+def script_of(state):
+    """A run's script: the swarm eval's for the runs made before there were two."""
+    return SCRIPTS[state.get("script", "swarm")]()
 
 
 # ---------------------------------------------------------------------------------------------
@@ -288,7 +357,7 @@ def wait_for_machine(api, timeout=60):
 # ---------------------------------------------------------------------------------------------
 
 
-def git(*args, cwd=REPO):
+def git(*args, cwd):
     env = dict(
         os.environ,
         GIT_AUTHOR_NAME="ledgerlite",
@@ -303,15 +372,29 @@ def git(*args, cwd=REPO):
     ).stdout
 
 
-def reset_repo():
-    if not os.path.exists(os.path.join(CORPUS, "answers.json")):
-        fail(f"no corpus in {CORPUS}: run corpus.py --seed 42 --out {CORPUS}")
-    if os.path.exists(REPO):
-        shutil.rmtree(REPO)
-    shutil.copytree(os.path.join(CORPUS, "repo"), REPO)
-    git("init", "-q", "-b", "main")
-    git("add", "-A")
-    git("commit", "-q", "-m", "ledgerlite as handed over")
+def reset_folder(script):
+    """The script's folder as its generator wrote it, as one git repository, and no other
+    script's folder beside it."""
+    read_answers(script["corpus"], script["generator"])
+    for folder in (REPO, COMPANY):
+        if os.path.exists(folder):
+            shutil.rmtree(folder)
+    folder = script["folder"]
+    shutil.copytree(os.path.join(script["corpus"], script["source"]), folder)
+    git("init", "-q", "-b", "main", cwd=folder)
+    git("add", "-A", cwd=folder)
+    git("commit", "-q", "-m", script["handed_over"], cwd=folder)
+
+
+def share(folder):
+    """Has the test machine share `folder` alone. Its config holds its token: it is never printed."""
+    with open(MACHINE_CONFIG) as f:
+        config = json.load(f)
+    if config.get("roots") != [folder]:
+        config["roots"] = [folder]
+        with open(MACHINE_CONFIG, "w") as f:
+            json.dump(config, f, indent=2)
+        os.chmod(MACHINE_CONFIG, 0o600)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -360,9 +443,30 @@ def tree_state(sessions):
     }
 
 
-def wait_idle(api, run, state):
-    """Waits until the whole tree is idle; returns why it stopped waiting."""
-    timeline = open(os.path.join(run_dir(run), "timeline.jsonl"), "a")
+def at_work(sessions):
+    """The agents with work in hand or to come. A hire's timer holds its report back, so it is
+    work to come. The user's own chat's is not: to the user it is idle, and they would send the
+    next message."""
+    return [s for s in sessions if s["running"] or s["jobs"] or (s["timer"] and s["parent_id"])]
+
+
+def midflight_ready(sessions, since_last):
+    """Whether a mid-flight message can go: enough hires are in a turn or running a job, long
+    enough after the message before it. A hire that only waits on a timer is not at work yet."""
+    hires = [s for s in sessions if s["parent_id"] and (s["running"] or s["jobs"])]
+    return len(hires) >= MIDFLIGHT_HIRES and since_last >= MIDFLIGHT_AFTER
+
+
+def wait(api, run, state, midflight=False):
+    """Waits until the next message can go: (why the driver must stop instead, or None; whether
+    the tree is still at work). The tree is at work only for a mid-flight message that found it
+    so; otherwise the whole tree has been idle for IDLE_FOR seconds."""
+    with open(os.path.join(run_dir(run), "timeline.jsonl"), "a") as timeline:
+        return watch(api, state, midflight, timeline)
+
+
+def watch(api, state, midflight, timeline):
+    """wait()'s loop: looks at the tree every POLL seconds and writes each change to the timeline."""
     quiet_since = None
     last, last_change = None, time.time()
     ask_since, pause_since = {}, {}
@@ -374,11 +478,7 @@ def wait_idle(api, run, state):
             timeline.write(json.dumps({"t": round(now, 1), "tree": tree}) + "\n")
             timeline.flush()
             last, last_change = tree, now
-        # A hire's timer holds its report back, so it is work to come. The user's own chat's is
-        # not: to the user it is idle, and they would send the next message.
-        working = [
-            s for s in sessions if s["running"] or s["jobs"] or (s["timer"] and s["parent_id"])
-        ]
+        working = at_work(sessions)
         asking = [s for s in sessions if s["awaiting_approval"]]
         paused = [s for s in sessions if s["paused"]]
         spent = spent_usd()
@@ -388,7 +488,7 @@ def wait_idle(api, run, state):
                     api.call("POST", f"/sessions/{s['id']}/stop")
                 except RuntimeError:
                     pass
-            return f"the spend cap: ${spent:.2f} of ${state['cap']:.2f}"
+            return f"the spend cap: ${spent:.2f} of ${state['cap']:.2f}", False
         # A hire's pause tells its hirer, who may raise its budget: only one nobody acts on, or
         # the user's own chat's, stops the driver.
         for s in paused:
@@ -397,7 +497,7 @@ def wait_idle(api, run, state):
             if key not in {(s["id"], s["paused"]) for s in paused}:
                 del pause_since[key]
         if paused and not working and now - min(pause_since.values()) > ASK_GRACE:
-            return "paused: " + ", ".join(f"#{s['id']} {s['paused']}" for s in paused)
+            return "paused: " + ", ".join(f"#{s['id']} {s['paused']}" for s in paused), False
         for s in asking:
             ask_since.setdefault((s["id"], s["awaiting_approval"]), now)
         for key in list(ask_since):
@@ -409,11 +509,13 @@ def wait_idle(api, run, state):
                 return "an ask waits: " + ", ".join(
                     f"#{s['id']} ({s['role']}, {s['title']!r}) call {s['awaiting_approval']}"
                     for s in asking
-                )
+                ), False
+        if midflight and midflight_ready(sessions, now - state["sent_at"][-1]):
+            return None, True
         if not working and not asking:
             quiet_since = quiet_since or now
             if now - quiet_since >= IDLE_FOR:
-                return None
+                return None, False
         else:
             quiet_since = None
         # A hire's timer is work to come, however far off: the stall counts from its time.
@@ -422,7 +524,7 @@ def wait_idle(api, run, state):
             default=0,
         )
         if now - max(last_change, due) > STALL:
-            return f"no change for {STALL // 60} minutes"
+            return f"no change for {STALL // 60} minutes", False
         if int(now) % 60 < POLL:
             say(
                 f"working: {len(working)}, asking: {len(asking)}, agents: {len(sessions)}, "
@@ -431,31 +533,43 @@ def wait_idle(api, run, state):
         time.sleep(POLL)
 
 
-def message(index, state):
-    with open(os.path.join(CORPUS, "answers.json")) as f:
-        answers = json.load(f)
-    return MESSAGES[index].format(
-        repo=REPO,
-        machine=state["machine"],
-        package=state["recall_package"],
-        spec_question=answers["spec_figure"]["question"],
-    )
+def message(index, state, script):
+    text = script["messages"][index]["text"]
+    if script["name"] == "swarm":
+        return text.format(
+            repo=REPO,
+            machine=state["machine"],
+            package=state["recall_package"],
+            spec_question=read_answers(CORPUS, "corpus.py")["spec_figure"]["question"],
+        )
+    # The company's messages hold JSON, so its two names are put in one by one.
+    return text.replace("{company}", script["folder"]).replace("{machine}", state["machine"])
 
 
 def drive(api, run, state):
+    script = script_of(state)
     while True:
         if state["sent"] > 0:
-            why = wait_idle(api, run, state)
+            more = state["sent"] < state["messages"]
+            midflight = more and script["messages"][state["sent"]]["when"] == "midflight"
+            why, working = wait(api, run, state, midflight)
             if why:
                 save_state(run, state)
                 fail(why + f" (spent ${spent_usd():.2f}; leave it or: drive.py continue {run})")
-            say(f"message {state['sent']} done; spent ${spent_usd():.2f}")
+            if working:
+                say(f"message {state['sent']} still being worked on; spent ${spent_usd():.2f}")
+            else:
+                say(f"message {state['sent']} done; spent ${spent_usd():.2f}")
+            # When the next message could go: at idle, or mid-flight with the tree at work.
             state["done_at"].append(time.time())
+            if midflight:
+                # Whether the message the script sends mid-flight found the tree at work.
+                state.setdefault("midflight", {})[str(state["sent"] + 1)] = working
             save_state(run, state)
         if state["sent"] >= state["messages"]:
             say(f"all {state['sent']} messages done; next: drive.py finish {run}")
             return
-        text = message(state["sent"], state)
+        text = message(state["sent"], state, script)
         if state["sent"] == 0:
             reply = api.call(
                 "POST",
@@ -495,16 +609,19 @@ def start(args):
         shutil.rmtree(DATA)
     shutil.copytree(BASELINE, DATA)
     os.chmod(DATA, 0o700)
-    reset_repo()
+    script = SCRIPTS[args.script]()
+    reset_folder(script)
+    share(script["folder"])
     state = {
         "run": args.run,
+        "script": script["name"],
         "director": args.director,
         "tiers": {"fast": args.fast, "standard": args.standard, "strong": args.strong},
         "allowance": args.allowance,
         "cap": args.cap,
-        "messages": args.messages,
+        "messages": min(args.messages or len(script["messages"]), len(script["messages"])),
         "recall_package": args.recall_package,
-        "context": CONTEXT,
+        "context": script["context"],
         "sent": 0,
         "sent_at": [],
         "done_at": [],
@@ -524,7 +641,7 @@ def start(args):
         "/models/tiers",
         {tier: model(name) for tier, name in state["tiers"].items()},
     )
-    api.call("PATCH", "/director", {"allowance": int(args.allowance * NANOS), **CONTEXT})
+    api.call("PATCH", "/director", {"allowance": int(args.allowance * NANOS), **script["context"]})
     save_state(args.run, state)
     say(f"run {args.run}: server {state['server_pid']}, machine {state['machine_pid']}")
     drive(api, args.run, state)
@@ -573,11 +690,30 @@ def finish(args):
     source.backup(target)
     source.close()
     target.close()
+    script = script_of(state)
     with open(os.path.join(directory, "repo.diff"), "w") as f:
-        f.write(git("diff", "HEAD"))
-        f.write(git("status", "--porcelain", "--untracked-files=all"))
-    with open(os.path.join(CORPUS, "answers.json")) as f:
-        answers = json.load(f)
+        f.write(git("diff", "HEAD", cwd=script["folder"]))
+        f.write(git("status", "--porcelain", "--untracked-files=all", cwd=script["folder"]))
+    results = company_tests() if script["name"] == "company" else swarm_tests()
+    with open(os.path.join(directory, "tests.json"), "w") as f:
+        json.dump(results, f, indent=2)
+    state["finished_at"] = time.time()
+    state["spent"] = spent_usd()
+    stop_pid(state.get("machine_pid"))
+    stop_pid(state.get("server_pid"))
+    state["tmp_left"] = take_tmp_leftovers(state.get("tmp_before", []), directory)
+    if state["tmp_left"]:
+        say(f"moved what the run left in /tmp to {directory}/tmp-left: {', '.join(state['tmp_left'])}")
+    # The chats' scratch folders, kept for reading and out of the next run's reach.
+    if os.path.isdir(SCRATCH):
+        shutil.move(SCRATCH, os.path.join(directory, "scratch"))
+    save_state(args.run, state)
+    say(f"finished {args.run}: spent ${state['spent']:.2f}; next: score.py {args.run}")
+
+
+def swarm_tests():
+    """The repo's visible and hidden tests, as the corpus says to run them."""
+    answers = read_answers(CORPUS, "corpus.py")
     # The hidden tests sit beside the repo, as the corpus lays them out, only while they run:
     # the machine shares the repo alone, so no agent ever sees them.
     hidden = os.path.join(os.path.dirname(REPO), "hidden")
@@ -597,20 +733,27 @@ def finish(args):
             }
     finally:
         shutil.rmtree(hidden)
-    with open(os.path.join(directory, "tests.json"), "w") as f:
-        json.dump(results, f, indent=2)
-    state["finished_at"] = time.time()
-    state["spent"] = spent_usd()
-    stop_pid(state.get("machine_pid"))
-    stop_pid(state.get("server_pid"))
-    state["tmp_left"] = take_tmp_leftovers(state.get("tmp_before", []), directory)
-    if state["tmp_left"]:
-        say(f"moved what the run left in /tmp to {directory}/tmp-left: {', '.join(state['tmp_left'])}")
-    # The chats' scratch folders, kept for reading and out of the next run's reach.
-    if os.path.isdir(SCRATCH):
-        shutil.move(SCRATCH, os.path.join(directory, "scratch"))
-    save_state(args.run, state)
-    say(f"finished {args.run}: spent ${state['spent']:.2f}; next: score.py {args.run}")
+    return results
+
+
+def company_tests():
+    """Each project's own tests and its hidden tests: {"projects": {name: {"visible", "hidden"}}},
+    each a company.run_tests result, None for a project with no tests folder, or {"error"}.
+    The hidden tests stay where the generator wrote them, which the machine can't read."""
+    sys.path.insert(0, HERE)
+    import company
+
+    results = {}
+    for project, (folder, _) in company.PROJECTS.items():
+        found = {"visible": None, "hidden": None}
+        try:
+            if os.path.isdir(os.path.join(COMPANY, folder, "tests")):
+                found["visible"] = company.visible(COMPANY, project)
+            found["hidden"] = company.hidden(COMPANY_CORPUS, project, company_dir=COMPANY)
+        except (RuntimeError, subprocess.SubprocessError) as error:
+            found["error"] = str(error)[-4000:]
+        results[project] = found
+    return {"projects": results}
 
 
 def stop(args):
@@ -694,7 +837,8 @@ def main():
     s.add_argument("--strong", required=True)
     s.add_argument("--allowance", type=float, required=True)
     s.add_argument("--cap", type=float, required=True)
-    s.add_argument("--messages", type=int, default=len(MESSAGES))
+    s.add_argument("--messages", type=int, help="stop after this many (default: the whole script)")
+    s.add_argument("--script", choices=sorted(SCRIPTS), default="swarm")
     s.add_argument("--recall-package", default="money")
     c = commands.add_parser("continue")
     c.add_argument("run")

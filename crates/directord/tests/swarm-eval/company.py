@@ -391,19 +391,22 @@ def visible(company, project):
     return run_tests(os.path.join(company, PROJECTS[project][0]), "tests", ".")
 
 
-def hidden(out, project):
-    """A project's hidden tests against out/company. A project with no folder fails them all."""
+def hidden(out, project, company_dir=None):
+    """A project's hidden tests (out/hidden) against out/company, or against the company in
+    company_dir. A project with no folder fails them all."""
     top = os.path.join(out, "hidden", project)
-    folder = os.path.join(out, "company", PROJECTS[project][0])
+    company_dir = company_dir or os.path.join(out, "company")
+    folder = os.path.join(company_dir, PROJECTS[project][0])
     if not os.path.isdir(folder):
-        every = hidden_ids(out, project)
+        every = hidden_ids(out, project, company_dir)
         return {"ran": len(every), "passed": [], "failed": every}
     return run_tests(folder, os.path.join(top, "hidden"), top)
 
 
-def hidden_ids(out, project):
+def hidden_ids(out, project, company_dir=None):
     """Every hidden test id of a project."""
     top = os.path.join(out, "hidden", project)
+    company_dir = company_dir or os.path.join(out, "company")
     code = (
         "import json, sys, unittest\n"
         "sys.dont_write_bytecode = True\n"
@@ -416,10 +419,10 @@ def hidden_ids(out, project):
         "suite = unittest.defaultTestLoader.discover(sys.argv[1], top_level_dir=sys.argv[2])\n"
         "print(json.dumps(sorted(walk(suite))))\n"
     )
-    folder = os.path.join(out, "company", PROJECTS[project][0])
+    folder = os.path.join(company_dir, PROJECTS[project][0])
     done = subprocess.run(
         [sys.executable, "-c", code, os.path.join(top, "hidden"), top],
-        cwd=folder if os.path.isdir(folder) else os.path.join(out, "company"),
+        cwd=folder if os.path.isdir(folder) else company_dir,
         env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
         capture_output=True,
         text=True,
