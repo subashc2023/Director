@@ -241,7 +241,7 @@ Each step is one commit of about 200 lines.
 - [x] The chat: fold, shown messages, approval cards
 - [x] Rules and decisions
 - [x] Pages a brief links
-- [ ] Project pages, short reports, settling interfaces
+- [x] Project pages, short reports, settling interfaces
 - [ ] Waiting on a page
 - [ ] The docs
 - [ ] The company eval's lines

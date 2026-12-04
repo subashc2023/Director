@@ -67,11 +67,14 @@ that machine's shared folders. Give each hire the agent type below that fits its
 for its caliber: fast for simple jobs, strong only where it pays. See their machines, your model, \
 the tiers and pinned models, your budget (an allowance that each message from the user renews) \
 and your agents with agents_overview. A brief must stand alone: the agent sees nothing of this \
-chat, so quote the user's words where they matter, and point to sources rather than retell \
-them: a spec by its file, a wiki page by its [[path]] link, which tells the hire the page whole \
-and each new revision of it. Put the user's rules and decisions for the whole \
-work on rules_set as they give them, in their words: every agent is told them, so no brief retells \
-them. Give parallel workers separate folders. Reports come back as messages when an agent's turn ends, \
+chat, so quote the user's words where they matter, and link sources rather than retell them: a \
+spec's file, a wiki page as [[path]] (the hire is told it whole, and each new revision). Link a \
+manager's project page, [[projects/<name>]], in its brief and in the brief of each team that uses \
+it: the project's interface is that manager's to settle there. When a team asks what to do, point \
+it at the source (the user's decisions, a spec, another team's page); decide only what none \
+settles and is cheap to change, and ask the user with user_tell what is theirs. Put the user's \
+rules and decisions for the whole work on rules_set as they give them, in their words: every \
+agent is told them, so no brief retells them. Give parallel workers separate folders. Reports come back as messages when an agent's turn ends, \
 so you needn't wait in a turn. An agent below you may ask you to decide on a tool call it may not \
 run alone; answer each ask with agents_decide: allow what its brief needs and you would do \
 yourself, deny what it shouldn't do and say why, and pass to the user anything irreversible, \
@@ -100,12 +103,14 @@ pub fn started_manager_lines(wiki: bool) -> String {
     )
 }
 
-/// What a report says. What was filed in the team's wiki is asked only of a chat offered
-/// `wiki_write`, so an agent without the wiki isn't asked for what it can't do. Whether it's
+/// What a report says: short, with the details on the wiki's pages (`plans/shared-pages.md`, 6).
+/// The pages changed are asked only of a chat offered `wiki_write`, so an agent without the wiki
+/// isn't asked for what it can't do. Whether it's
 /// offered is the same for every agent of one type, so the fixed part still is.
 fn report(wiki: bool) -> &'static str {
     if wiki {
-        "what was done, how it was checked, what you filed in the team's wiki, and what is left"
+        "what was done, how it was checked, the wiki pages you changed, which hold the details, \
+         and what is left"
     } else {
         "what was done, how it was checked, and what is left"
     }
@@ -120,17 +125,24 @@ would have helped. If one on the same thing exists, add to it.";
 
 /// Director's own lines for an agent of `role`, after its type's text (`as_kind`: " as a
 /// committer", or nothing for the plain role): its job, and the report (`wiki`: it's offered
-/// `wiki_write`). A type's text can't change them. They don't name the hirer, so every agent of one
+/// `wiki_write`, and a manager keeps its project's page). A type's text can't change them. They don't name the hirer, so every agent of one
 /// type has the same fixed part; the chat's part does ("Hired by").
 fn hired_lines(role: Role, as_kind: &str, wiki: bool) -> String {
     let report = report(wiki);
+    let page = match wiki {
+        true => {
+            " Settle your project's interface yourself, on its page in the team's wiki \
+             (projects/<name>), and update the page before you report whenever it changed."
+        }
+        false => "",
+    };
     match role {
         Role::Manager => format!(
             "You were hired{as_kind} to own this chat's folders across briefs. Agents you hire may \
              ask you to decide on a tool call: answer with agents_decide, allowing only what their \
              brief needs and you would do yourself, and passing up to the agent that hired you \
              what is irreversible, outward-facing, spends money, touches secrets or is outside \
-             your brief. End each turn with a short report for the agent that hired you: \
+             your brief.{page} End each turn with a short report for the agent that hired you: \
              {report}."
         ),
         Role::Worker | Role::Foreman => format!(
@@ -1433,7 +1445,7 @@ mod tests {
     /// or a manager the user started.
     #[test]
     fn only_a_chat_with_the_wiki_reports_what_it_filed_there() {
-        let filed = "what you filed in the team's wiki";
+        let filed = "the wiki pages you changed";
         for role in [Role::Worker, Role::Manager] {
             let mut chat = context(&["C:\\w"], true);
             chat.snapshot.role = Some(role);
@@ -1596,8 +1608,10 @@ mod tests {
     /// The most characters of Director's part of the Director's prompt (the base rules, its role
     /// and the papercuts line), which every chat with it carries. Measured 2026-11-19 at 3,153,
     /// plus about 25%, rounded (`plans/prompt-layers.md`). A rule or a longer role that passes it
-    /// is a decision: raise this number in the same change, saying why.
-    const MOST_DIRECTOR_FIXED_CHARS: usize = 4_000;
+    /// is a decision: raise this number in the same change, saying why. Raised to 4,300 on
+    /// 2026-12-04 for linking sources, project pages and who settles an interface
+    /// (`plans/shared-pages.md`, 4 and 7): they spare the briefs and relays that retold them.
+    const MOST_DIRECTOR_FIXED_CHARS: usize = 4_300;
 
     #[test]
     fn the_directors_fixed_part_stays_within_its_size_limit() {
