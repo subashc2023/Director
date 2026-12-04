@@ -3947,7 +3947,7 @@ mod tests {
         make_foreman(&h, SESSION, 100_000_000).await;
         let worker = hire(&h, SESSION, "worker", 10_000_000).await;
         let waiting = hire(&h, SESSION, "worker", 10_000_000).await;
-        h.db.call(move |conn| timers::set(conn, waiting, 5, "Check CI."))
+        h.db.call(move |conn| timers::set(conn, waiting, 5, "Check CI.", None))
             .await
             .unwrap();
         // The chat's own model is pinned too, after another.

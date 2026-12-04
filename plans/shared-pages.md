@@ -242,6 +242,6 @@ Each step is one commit of about 200 lines.
 - [x] Rules and decisions
 - [x] Pages a brief links
 - [x] Project pages, short reports, settling interfaces
-- [ ] Waiting on a page
+- [x] Waiting on a page
 - [ ] The docs
 - [ ] The company eval's lines

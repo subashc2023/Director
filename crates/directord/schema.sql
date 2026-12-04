@@ -1,6 +1,6 @@
 -- The schema a new database has. `cargo test` writes this file
 -- (db.rs, `schema_sql_is_what_a_new_database_has`); don't edit it.
--- user_version 81
+-- user_version 82
 
 CREATE TABLE projects (
         id         INTEGER PRIMARY KEY,
@@ -374,7 +374,8 @@ CREATE TABLE chat_timers (
         due_at     TEXT NOT NULL,
         note       TEXT NOT NULL CHECK (length(note) BETWEEN 1 AND 2000),
         set_at     TEXT NOT NULL
-    ) STRICT;
+    , page TEXT
+         CHECK (page IS NULL OR length(page) BETWEEN 1 AND 200), changed TEXT CHECK (changed IS NULL OR page IS NOT NULL)) STRICT;
 
 CREATE INDEX chat_timers_by_due ON chat_timers (due_at);
 

@@ -182,6 +182,12 @@ const MIGRATIONS: &[&str] = &[
     // newest brief that had any, which its prompt tells whole.
     "ALTER TABLE chat_sessions ADD COLUMN pages TEXT NOT NULL DEFAULT '[]'
          CHECK (json_valid(pages) AND json_type(pages) = 'array');",
+    // 82: a timer may wait on a page of its chat's team's wiki (`plans/shared-pages.md`, 5): a
+    // write to the page by anyone else fires it, telling what changed (`changed`); `due_at`
+    // stays its deadline.
+    "ALTER TABLE chat_timers ADD COLUMN page TEXT
+         CHECK (page IS NULL OR length(page) BETWEEN 1 AND 200);
+     ALTER TABLE chat_timers ADD COLUMN changed TEXT CHECK (changed IS NULL OR page IS NOT NULL);",
 ];
 
 /// A migration's step that SQL can't do, run right after that migration's SQL, in its

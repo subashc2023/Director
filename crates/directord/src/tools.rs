@@ -95,7 +95,13 @@ pub enum Tool {
     /// Sets the chat's timer (`timers`): `minutes` from now, the chat is woken with `note`, a
     /// message from itself; `minutes` 0 cancels it, and `note` is then empty. A change and its
     /// result land together, as for `Wiki`.
-    Wake { minutes: u32, note: String },
+    /// `page`: a page of the chat's team's wiki whose write wakes it sooner
+    /// (`timers::page_written`).
+    Wake {
+        minutes: u32,
+        note: String,
+        page: Option<String>,
+    },
     /// Asks for the chat's conversation to be compacted once the step's tool results are in
     /// (`chat::drive_turn`), keeping `focus` (at most `compaction::MAX_FOCUS_CHARS`). Its result
     /// answers at once; the turn finds the request in the transcript
@@ -624,6 +630,8 @@ struct WakeArguments {
     minutes: u32,
     #[serde(default)]
     note: String,
+    #[serde(default)]
+    page: Option<String>,
 }
 
 impl WakeArguments {
@@ -632,6 +640,7 @@ impl WakeArguments {
             return Ok(Tool::Wake {
                 minutes: 0,
                 note: String::new(),
+                page: None,
             });
         }
         if !(timers::MIN_MINUTES..=timers::MAX_MINUTES).contains(&self.minutes) {
@@ -650,9 +659,14 @@ impl WakeArguments {
                 timers::MAX_NOTE_CHARS
             ));
         }
+        let page = self.page.map(|page| page.trim().to_owned());
+        if let Some(page) = &page {
+            wiki::check_path(page).map_err(|why| format!("page: {why}"))?;
+        }
         Ok(Tool::Wake {
             minutes: self.minutes,
             note: self.note,
+            page,
         })
     }
 }
@@ -1733,7 +1747,7 @@ fn wake_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "wake_after".into(),
-            description: "Be woken in this chat after `minutes` (1 to 1440), with `note` as a message from yourself; 0 cancels the timer. End your turn after setting it: you'll be woken even if nobody writes. One timer per chat; a new one replaces it. A report from an agent you hired wakes you by itself, so no timer is needed to wait for one. While a timer is set you count as still working: if an agent hired you, your report reaches it only after the timer has fired, so cancel the timer when you finish first. A wake counts against the turns agents may run unattended, and spends from the same allowance.".into(),
+            description: "Be woken in this chat after `minutes`, with `note` as a message from yourself, or sooner when someone else writes `page` in the team's wiki. End your turn after setting it: you'll be woken even if nobody writes. One timer per chat: a new one replaces it. A report from an agent you hired wakes you by itself. While it is set you count as working: a hire's report waits for it, so cancel it when you finish first. A wake is an unattended turn, spending from the same allowance.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1746,6 +1760,10 @@ fn wake_specs() -> Vec<ToolSpec> {
                     "note": {
                         "type": "string",
                         "description": "What you'll be told then: what to check or do. 1 to 2,000 characters; needed unless minutes is 0."
+                    },
+                    "page": {
+                        "type": "string",
+                        "description": "A wiki page to wait on, such as projects/<name>."
                     }
                 },
                 "required": ["minutes"],
@@ -2631,7 +2649,8 @@ mod tests {
             wake(1440, &longest),
             Ok(Tool::Wake {
                 minutes: 1440,
-                note: longest.clone()
+                note: longest.clone(),
+                page: None,
             })
         );
         let err = wake(1, &format!("{longest}n")).unwrap_err();
@@ -2639,9 +2658,19 @@ mod tests {
         let cancel = Ok(Tool::Wake {
             minutes: 0,
             note: String::new(),
+            page: None,
         });
         assert_eq!(Tool::parse("wake_after", r#"{"minutes":0}"#), cancel);
         assert_eq!(wake(0, "ignored"), cancel);
+        let on_page = r#"{"minutes":30,"note":"Build.","page":" projects/api "}"#;
+        assert_eq!(
+            Tool::parse("wake_after", on_page),
+            Ok(Tool::Wake {
+                minutes: 30,
+                note: "Build.".into(),
+                page: Some("projects/api".into()),
+            })
+        );
     }
 
     #[test]
@@ -2682,6 +2711,11 @@ mod tests {
                 "note must not be blank",
             ),
             ("wake_after", r#"{"minutes":5}"#, "note must not be blank"),
+            (
+                "wake_after",
+                r#"{"minutes":5,"note":"x","page":"Projects/API"}"#,
+                "page: ",
+            ),
         ];
         for (name, arguments, expected) in cases {
             let err = Tool::parse(name, arguments).unwrap_err();
