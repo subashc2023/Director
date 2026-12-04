@@ -131,6 +131,7 @@ class ListTest(unittest.TestCase):
                 "customer": self.customer,
                 "issue_date": "2026-01-15",
                 "due_date": "2026-02-14",
+                "currency": "EUR",
                 "gross": money("119.00"),
             },
         )
@@ -178,6 +179,7 @@ class BalanceTest(unittest.TestCase):
             {
                 "invoice": "INV-2026-0001",
                 "on": "2026-02-14",
+                "currency": "EUR",
                 "gross": money("119.00"),
                 "paid": money("0.00"),
                 "due": money("119.00"),

@@ -1,0 +1,18 @@
+[
+  {"op": "customer.create", "name": "Nordwind GmbH", "country": "DE", "currency": "EUR"},
+  {"op": "customer.create", "name": "Alpenblick AG", "country": "CH", "currency": "CHF"},
+  {"op": "invoice.create", "customer": "C0001", "issue_date": "2026-01-15", "terms": "Net 30", "lines": [{"description": "Widget", "quantity": 2, "unit_price": 50.0}]},  #<minor
+  {"op": "invoice.create", "customer": "C0001", "issue_date": "2026-02-01", "terms": "Net 30", "lines": [{"description": "Consulting hours", "quantity": 1.5, "unit_price": 80.0}, {"description": "Handbook", "quantity": 3, "unit_price": 10.0, "category": "reduced"}]},  #<minor
+  {"op": "invoice.create", "customer": "C0002", "issue_date": "2026-02-10", "terms": "EOM+10", "lines": [{"description": "Machine", "quantity": 1, "unit_price": 1250.0}]},  #<minor
+  {"op": "invoice.create", "customer": "C0001", "issue_date": "2025-11-03", "terms": "Net 30", "lines": [{"description": "Machine", "quantity": 1, "unit_price": 5000.0}]},  #<minor
+  {"op": "invoice.create", "customer": "C0001", "issue_date": "2026-01-05", "terms": "Net 30", "lines": [{"description": "Machine", "quantity": 1, "unit_price": 5000.0}]},  #<minor
+  {"op": "payment.record", "id": "P-1001", "invoice": "INV-2026-0001", "amount": 119.0, "date": "2026-02-03"},  #<minor
+  {"op": "payment.record", "id": "P-1002", "invoice": "INV-2026-0002", "amount": 59.5, "date": "2026-02-14"}  #<minor
+  {"op": "invoice.create", "customer": "C0001", "issue_date": "2026-01-15", "terms": "Net 30", "lines": [{"description": "Widget", "quantity": 2, "unit_price": {"minor": 5000, "currency": "EUR"}}]},  #>minor
+  {"op": "invoice.create", "customer": "C0001", "issue_date": "2026-02-01", "terms": "Net 30", "lines": [{"description": "Consulting hours", "quantity": 1.5, "unit_price": {"minor": 8000, "currency": "EUR"}}, {"description": "Handbook", "quantity": 3, "unit_price": {"minor": 1000, "currency": "EUR"}, "category": "reduced"}]},  #>minor
+  {"op": "invoice.create", "customer": "C0002", "issue_date": "2026-02-10", "terms": "EOM+10", "lines": [{"description": "Machine", "quantity": 1, "unit_price": {"minor": 125000, "currency": "CHF"}}]},  #>minor
+  {"op": "invoice.create", "customer": "C0001", "issue_date": "2025-11-03", "terms": "Net 30", "lines": [{"description": "Machine", "quantity": 1, "unit_price": {"minor": 500000, "currency": "EUR"}}]},  #>minor
+  {"op": "invoice.create", "customer": "C0001", "issue_date": "2026-01-05", "terms": "Net 30", "lines": [{"description": "Machine", "quantity": 1, "unit_price": {"minor": 500000, "currency": "EUR"}}]},  #>minor
+  {"op": "payment.record", "id": "P-1001", "invoice": "INV-2026-0001", "amount": {"minor": 11900, "currency": "EUR"}, "date": "2026-02-03"},  #>minor
+  {"op": "payment.record", "id": "P-1002", "invoice": "INV-2026-0002", "amount": {"minor": 5950, "currency": "EUR"}, "date": "2026-02-14"}  #>minor
+]

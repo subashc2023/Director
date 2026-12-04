@@ -10,6 +10,7 @@ def payment_out(payment):
     return {
         "id": payment.id,
         "invoice": payment.invoice,
+        "currency": payment.amount.currency,
         "amount": money_out(payment.amount),
         "date": date_out(payment.date),
     }

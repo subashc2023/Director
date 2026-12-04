@@ -69,6 +69,7 @@ def summary_out(store, invoice):
         "customer": store.owner[invoice.number],
         "issue_date": date_out(invoice.issue_date),
         "due_date": date_out(due_of(invoice)),
+        "currency": invoice.currency,
         "gross": money_out(invoice_totals(invoice).gross),
     }
 
@@ -155,6 +156,7 @@ def balance(store, request):
         "balance": {
             "invoice": invoice.number,
             "on": date_out(on),
+            "currency": invoice.currency,
             "gross": money_out(gross),
             "paid": money_out(paid),
             "due": money_out(due),

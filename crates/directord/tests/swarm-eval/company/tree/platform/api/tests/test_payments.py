@@ -16,7 +16,13 @@ class RecordTest(unittest.TestCase):
         self.assertEqual(
             reply,
             {
-                "payment": {"id": "P1", "invoice": "INV-2026-0001", "amount": money("40.00"), "date": "2026-02-01"},
+                "payment": {
+                    "id": "P1",
+                    "invoice": "INV-2026-0001",
+                    "currency": "EUR",
+                    "amount": money("40.00"),
+                    "date": "2026-02-01",
+                },
                 "duplicate": False,
             },
         )
