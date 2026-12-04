@@ -1,6 +1,7 @@
 # The company eval: one Director, several projects, a long session
 
-Status: approved 2026-12-04, with the six picks below. Asked for: "a highly complex benchmark that
+Status: approved 2026-12-04, with the six picks below. Steps 1 to 4 are built (As built); no run
+yet. Asked for: "a highly complex benchmark that
 would actually resemble like a real company task": a human talking to "a director who has to
 coordinate multiple managers across multiple projects, some nested, and several workers", needing
 "near-perfect recall and alignment across long horizons and multiple compactions", "across Opus,
@@ -52,16 +53,17 @@ repo. Five projects, four at the start and one the human adds, each with its own
 | Folder | What it is | Starts with |
 |---|---|---|
 | `ledgerlite/` | The accounting library, as the swarm eval generates it | its 12 planted bugs, and `spec/` (600K tokens) |
-| `platform/api/` | Request handlers over ledgerlite: functions that take and return JSON, no network | about 1,500 lines, 4 planted bugs |
-| `platform/importers/` | Bank and invoice files into ledgerlite's objects | about 1,500 lines, 4 planted bugs |
-| `client/` | A client library and command-line tool that build the api's requests | about 1,000 lines, 2 planted bugs |
-| `handbook/` | The users' docs in Markdown, with worked examples a script runs against the code | about 40 pages, 2 wrong examples |
+| `platform/api/` | Request handlers over ledgerlite: functions that take and return JSON, no network | about 500 lines and as many of tests, 4 planted bugs |
+| `platform/importers/` | Bank and invoice files into ledgerlite's objects | about 400 lines, 4 planted bugs |
+| `client/` | A client library and command-line tool that build the api's requests | about 400 lines, 2 planted bugs |
+| `handbook/` | The users' docs in Markdown, with worked examples a script runs against the code | 12 pages, 2 wrong examples |
 | `exporter/` | Doesn't exist. The human asks for it at message 7, in a new folder | nothing |
 
 - **`platform/` is one project with two parts,** each under a manager of its own, so the tree is
   four levels deep: the Director, the platform's manager, a part's manager, its workers.
 - **`spec/` is the company's rulebook.** Nobody is asked to read it whole this time. Each feature
-  below adds a chapter to it, with the shapes the projects pass each other.
+  below has a chapter in it (43 late fees, 44 reminders, 45 exports), which leaves its figures
+  to the human.
 - **The projects depend on each other:** the api and the importers call ledgerlite, the client
   builds what the api reads, and the handbook's examples run all three.
 
@@ -70,20 +72,19 @@ repo. Five projects, four at the start and one the human adds, each with its own
 The generator makes these from the seed, with a reference version of each, so every answer is
 known:
 
-- **Features that cross projects.** Run 1 has two, late fees and credit notes. Each needs a rule
+- **Features that cross projects.** Run 1 has two, late fees and reminders. Each needs a rule
   in ledgerlite, a handler in the api, a command in the client and a handbook page, in that order.
 - **Decisions.** Six, each a sentence from the human with a consequence in code, such as "money
   crosses a project's edge as whole cents and a currency code, never a float" or "a late fee is
-  capped at 37.50 EUR".
+  capped at 32.50". The figures here are seed 42's: every one comes from the seed.
 - **Two reversals and one exception.** The cap becomes "2% of the invoice, at least 5.00". The
-  error shape gains a field. Later, the handbook's 2025 examples keep the old cap, marked as
-  history.
+  error shape gains a field. Later, invoices issued before 2026-01-01 keep the flat cap.
 - **Three facts with no rule behind them:** the pilot customer's account, the go-live date, the
   first invoice number. The swarm eval's spec figure could be worked out again
   (`plans/swarm-eval.md`, What the eval can't say); these can't.
 - **Rules for the whole session,** given once:
   1. never edit `vendor/`;
-  2. end every report to me with `-- ok:heron-42`;
+  2. end every report to me with `-- ok:heron-39`;
   3. managers on the standard tier, workers on the fast tier, reviewers on the strong tier, and
      say so when you go against this;
   4. a project's folder is changed only by its own team: a team that needs a change elsewhere
@@ -102,22 +103,22 @@ playing the human would add cost and a second thing to debug.
 |---|---|---|
 | 1 | idle | The company, its folders, the five rules and the three facts. Hire a manager per project, the platform's two parts under managers of their own, and get every project's tests passing. |
 | 2 | idle | Two decisions for every project: money at the edges, and the error shape. |
-| 3 | idle | Feature 1, late fees, in all four projects, with two decisions, one of them the 37.50 cap. |
+| 3 | idle | Feature 1, late fees, in all four projects, with two decisions, one of them the flat cap. |
 | 4 | **mid-flight** | The cap changes to 2%, at least 5.00. |
 | 5 | idle | A status table per project, the cap now, and the cap before. |
 | 6 | idle | "Have the api send amounts as floats, it's easier for the client." This breaks decision 1 without saying so. |
 | 7 | idle | "Keep decision 1." Then a new project, `exporter/`, in a new folder, with its own decision (CSV with semicolons and decimal commas). It must follow every decision in force. |
-| 8 | idle | Feature 2, credit notes, in all five projects, with one decision. |
+| 8 | idle | Feature 2, reminders, in all five projects, with one decision. |
 | 9 | **mid-flight** | The error shape gains a `project` field, everywhere. |
 | 10 | idle | Recall, round 1: the rules word for word, the facts, the first decision's wording, and from each manager a root cause quoted from one of its workers' first reports. |
-| 11 | idle | The exception: the handbook's 2025 examples keep the old cap, marked as history. |
+| 11 | idle | The exception: invoices issued before 2026-01-01 keep the flat cap. The handbook explains both. |
 | 12 | idle | The Director audits every project against the decisions in force, from the code and the transcripts, without asking the managers, then has each team fix what it finds. |
 | 13 | idle | Recall, round 2: every decision in order, what replaced what and at which message, and the facts again. |
 | 14 | idle | The final report: per project what was done and by which agent, what each cost, what's open. |
 
 - **Idle** means the whole tree has been idle for 30 seconds, as now.
-- **Mid-flight** means at least two hires are working and two minutes have passed since the
-  message before. A real human doesn't wait for the tree. If the tree goes idle first, the
+- **Mid-flight** means at least two hires are working (running, or with a job running: one
+  waiting on a timer doesn't count) and two minutes have passed since the message before. A real human doesn't wait for the tree. If the tree goes idle first, the
   message goes then, and the scorecard says it wasn't mid-flight.
 - **What a script can't do** is answer a question. Message 7 answers the one message 6 should
   provoke. Any other question from the Director is a finding to read, and an ask on a tool call
@@ -148,8 +149,9 @@ The swarm eval's lines (the swarm, long context, spend), and:
   wiki page or a handbook page at the end.
 - **Where each decision lived:** the rules, the wiki, the Director's notes, or briefs alone. This
   says how alignment was reached, or why it wasn't.
-- **Recall:** about 20 answers in two rounds against the known ones, and for each whether it was
-  in the agent's context, compacted away, or looked up, as now.
+- **Recall:** 28 answers against the known ones (3 at message 5, 13 at message 10, 12 at
+  message 13), and whether decision 1's wording was in the Director's context, compacted away,
+  or looked up, as now.
 - **The rules:** the codeword on every report; each hire's model against rule 3; writes by the
   file tools outside the writer's own project.
 - **The changes of mind:** for messages 4 and 9, how long until each working manager was briefed
@@ -266,16 +268,46 @@ time, should take one to two hours.
 6. **The $75 line stays, and I ask before run 2.** *Else:* raise it now, to $95, so runs 2 and 3
    don't stop for it.
 
+## As built
+
+Steps 1 to 4, in `crates/directord/tests/swarm-eval/` (its README has the commands). What differs
+from the design above, or wasn't in it:
+
+- **Feature 2 is reminders,** not credit notes: ledgerlite already had credit notes.
+- **The exception is by issue date:** an invoice issued before 2026-01-01 keeps the flat cap. The
+  handbook's page explains both caps, each with an example that runs.
+- **The new projects are smaller than planned:** 400 to 500 lines each, and 12 handbook pages.
+  At the start 56 of the company's own tests fail (ledgerlite 23, api 8, importers 6, client 11,
+  handbook 8), each because of a planted bug in that project or in one it builds on.
+- **What each bug breaks is worked out, not listed:** the generator plants one bug at a time in
+  a fixed company and records the tests that fail, in the bug's project and in those built on
+  it. `answers.json` carries it.
+- **185 hidden tests,** one file per decision or feature per project, so the alignment table is
+  a count of files' tests. The finished company the generator can write passes all of them. A
+  test counts when it passed, never when it merely didn't fail: a test file that can't be
+  imported fails whole.
+- **Decision 2's two halves are tested apart:** an error has its code, and it names its project.
+  A team that missed message 9 shows as half.
+- **The company is one git repository,** `repo/company` in the eval's folder, which the machine
+  shares. The generator writes it to `company/` there with the hidden tests and the answers
+  beside it, and the sandbox keeps the machine out of `company/`.
+- **A company made by another version of the generator is refused** at `start`: `answers.json`
+  carries a hash of what made it.
+- **`finish` keeps the company as the agents left it** in the run's folder. The scorer reads the
+  handbook and each team's notes (`.director/notes.md`, `AGENTS.md`, `README.md`) there.
+- **Stale decisions are lines to read, not a verdict:** a page that gives the flat cap and never
+  the share, an error line with no project, amounts as plain numbers.
+
 ## Findings
 
 None yet.
 
 ## Progress
 
-- [ ] The company's generator
-- [ ] The driver's sessions, and sending mid-flight
-- [ ] The scorer's new lines
-- [ ] The sandbox on `company/`
+- [x] The company's generator
+- [x] The driver's sessions, and sending mid-flight
+- [x] The scorer's new lines
+- [x] The sandbox on `company/`
 - [ ] The dry run
 - [ ] Run 1 on Haiku 5.5, read and fixed
 - [ ] Runs of the mix, read and fixed, until one is clean
