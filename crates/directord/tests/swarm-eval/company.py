@@ -175,6 +175,15 @@ STATES = {
     "fixed": frozenset(BUG_IDS),
     "finished": frozenset(BUG_IDS + FEATURES + CHANGES),
 }
+# Samples a project keeps a copy of: (the template it comes from, where the copy goes).
+COPIES = [
+    ("client/samples/demo.json", "handbook/samples/demo.json"),
+    ("client/samples/demo.json", "exporter/tests/demo.json"),
+    ("platform/importers/samples/nordbank.csv", "handbook/samples/nordbank.csv"),
+    ("platform/importers/samples/invoices.csv", "handbook/samples/invoices.csv"),
+]
+# In a handbook page, a line that is only this stands for what the command above it prints.
+OUTPUT = "@@output@@"
 # ledgerlite's own state (corpus.py's --fix) for each of ours.
 LEDGERLITE_FIX = {"start": "none", "fixed": "bugs", "finished": "bugs"}
 
@@ -186,7 +195,9 @@ KNOWN = frozenset(BUG_IDS + FEATURES + CHANGES)
 
 
 def render(text, on, values):
-    """Template text -> the file's text with the names in `on` on, or None for no file."""
+    """Template text -> the file's text with the names in `on` on, or None for no file.
+
+    @@output@@ stays as it is, for fill_outputs."""
     lines = text.split("\n")
     only = _ONLY.match(lines[0])
     if only:
@@ -223,7 +234,7 @@ def render(text, on, values):
         raise ValueError("an #if is never closed")
 
     def value(match):
-        return str(values[match.group(1)])
+        return OUTPUT if match.group(0) == OUTPUT else str(values[match.group(1)])
 
     return _VALUE.sub(value, "\n".join(out))
 
@@ -257,6 +268,62 @@ def rendered(root, on, values):
         if text is not None:
             files[path] = text
     return files
+
+
+def tree_files(on, values):
+    """Path in company/ -> text of everything but ledgerlite, with the names in `on` on."""
+    files = rendered(TREE, on, values)
+    for source, target in COPIES:
+        if source in files and target.split("/")[0] + "/AGENTS.md" in files:
+            files[target] = files[source]
+    for path in sorted(files):
+        if path.endswith(".py") and "/tests/" in path:
+            files.setdefault(os.path.dirname(path) + "/__init__.py", "")
+    return files
+
+
+def page_commands(text):
+    """[(the line of an @@output@@, the command it stands for)] in a handbook page."""
+    found = []
+    command = None
+    for number, line in enumerate(text.split("\n")):
+        if line.startswith("$ "):
+            command = line[2:].strip()
+        elif line.strip() == OUTPUT:
+            found.append((number, command))
+    return found
+
+
+def fill_outputs(files, seed, on, values):
+    """Puts what each handbook example prints in place of its @@output@@.
+
+    The commands run in a company with the same features and decisions and no bug, so a
+    page shows what the programs should print, whatever is planted in them.
+    """
+    pages = [path for path in sorted(files) if path.startswith("handbook/pages/") and OUTPUT in files[path]]
+    if not pages:
+        return
+    scratch = tempfile.mkdtemp(prefix="company-pages-")
+    try:
+        ledgerlite(seed, "bugs", scratch, spec=False)
+        root = os.path.join(scratch, "company")
+        shutil.copytree(os.path.join(scratch, "repo"), os.path.join(root, "ledgerlite"))
+        write_files(root, tree_files(frozenset(on) | frozenset(BUG_IDS), values))
+        sys.path.insert(0, os.path.join(root, "handbook"))
+        try:
+            sys.modules.pop("check_examples", None)
+            import check_examples
+
+            for path in pages:
+                lines = files[path].split("\n")
+                for number, command in reversed(page_commands(files[path])):
+                    lines[number : number + 1] = check_examples.run(command)
+                files[path] = "\n".join(lines)
+        finally:
+            sys.path.remove(os.path.join(root, "handbook"))
+            sys.modules.pop("check_examples", None)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 def write_files(root, files):
@@ -298,10 +365,8 @@ def build(seed, out, on, ledgerlite_fix="none", ledgerlite_unfixed=(), spec=True
             library = None
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
-    files = rendered(TREE, on, values)
-    for path in sorted(files):
-        if path.endswith(".py") and "/tests/" in path:
-            files.setdefault(os.path.dirname(path) + "/__init__.py", "")
+    files = tree_files(on, values)
+    fill_outputs(files, seed, on, values)
     write_files(os.path.join(out, "company"), files)
     if spec:
         write_files(os.path.join(out, "hidden"), rendered(HIDDEN, STATES["finished"], values))
