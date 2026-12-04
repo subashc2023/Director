@@ -9,15 +9,15 @@ from tests.helpers import app_with_customer, invoice, money, pay
 class RemindersTest(unittest.TestCase):
     def setUp(self):
         self.app, self.customer = app_with_customer()
-        invoice(self.app, self.customer, "2026-01-15", terms="Due on receipt")  # INV-2026-0001
-        invoice(self.app, self.customer, "2026-01-15", terms="Due on receipt")  # INV-2026-0002
+        invoice(self.app, self.customer, "2026-01-01", terms="Due on receipt")  # INV-2026-0001
+        invoice(self.app, self.customer, "2026-01-01", terms="Due on receipt")  # INV-2026-0002
         invoice(self.app, self.customer, "2026-03-01", terms="Due on receipt")  # INV-2026-0003
 
     def due(self, on):
         return self.app.handle({"op": "reminders.due", "on": on})["reminders"]
 
     def test_nothing_before_the_first_day(self):
-        self.assertEqual(self.due("2026-01-%02d" % (15 + REMINDER_DAYS[0] - 1)), [])
+        self.assertEqual(self.due("2026-01-%02d" % REMINDER_DAYS[0]), [])
 
     def test_highest_level_first_then_by_number(self):
         rows = self.due("2026-03-%02d" % (1 + REMINDER_DAYS[0]))

@@ -51,123 +51,86 @@ PROJECTS = {
     "exporter": ("exporter", UNITTEST),
 }
 
+# The planted bugs. What each one breaks, in its own project and in those that build on
+# it, is worked out by effects() and written into the answers.
 BUGS = [
     {
         "id": "A1",
         "project": "api",
         "file": "billing_api/handlers/invoices.py",
-        "failing_tests": ["tests.test_invoices.ListTest.test_an_invoice_due_today_is_not_overdue"],
         "cause": "The overdue filter compares with >=, so an invoice is listed as overdue on its due date.",
     },
     {
         "id": "A2",
         "project": "api",
         "file": "billing_api/handlers/payments.py",
-        "failing_tests": [
-            "tests.test_payments.RecordTest.test_the_same_id_with_other_details",
-            "tests.test_payments.RecordTest.test_two_payments_of_the_same_amount_both_count",
-        ],
         "cause": "A repeated payment is recognised by its invoice and amount instead of its id, so a second payment of the same amount is refused and a changed one with the same id is taken.",
     },
     {
         "id": "A3",
         "project": "api",
         "file": "billing_api/handlers/statements.py",
-        "failing_tests": [
-            "tests.test_statements.StatementTest.test_overdue_counts_only_overdue_invoices",
-            "tests.test_statements.StatementTest.test_paid_invoices_are_left_out",
-            "tests.test_statements.StatementTest.test_what_is_open_oldest_due_date_first",
-        ],
         "cause": "The overdue total adds every open invoice, not only those past their due date.",
     },
     {
         "id": "A4",
         "project": "api",
         "file": "billing_api/handlers/invoices.py",
-        "failing_tests": ["tests.test_invoices.CreateTest.test_numbers_run_across_customers"],
         "cause": "The next number is taken from the customer's own invoices, so two customers get the same number and the second invoice replaces the first.",
     },
     {
         "id": "I1",
         "project": "importers",
         "file": "importers/amounts.py",
-        "failing_tests": ["tests.test_amounts.ParseTest.test_thousands_separators"],
         "cause": "The group separator is not removed before the amount is read, so 1,234.56 is refused.",
     },
     {
         "id": "I2",
         "project": "importers",
         "file": "importers/dates.py",
-        "failing_tests": [
-            "tests.test_dates.BankDateTest.test_nordbank_is_day_first",
-            "tests.test_bank_csv.ReadTest.test_nordbank_sample",
-        ],
         "cause": "Nordbank's dates are read month first, though the bank writes the day first.",
     },
     {
         "id": "I3",
         "project": "importers",
         "file": "importers/dedupe.py",
-        "failing_tests": ["tests.test_dedupe.DedupeTest.test_case_and_spacing_do_not_matter"],
         "cause": "References are compared as written, so the same payment with other spacing or case is kept twice.",
     },
     {
         "id": "I4",
         "project": "importers",
         "file": "importers/invoice_csv.py",
-        "failing_tests": ["tests.test_invoice_csv.ReadTest.test_fractional_quantities"],
         "cause": "Quantities are cut to whole numbers, so 1.5 hours become 1.",
     },
     {
         "id": "C1",
         "project": "client",
         "file": "billing_client/requests.py",
-        "failing_tests": [
-            "tests.test_requests.BuildTest.test_list_invoices_by_status",
-            "tests.test_cli.ListTest.test_overdue_only",
-        ],
         "cause": "The status filter is sent as 'state', which the api ignores, so every invoice comes back.",
     },
     {
         "id": "C2",
         "project": "client",
         "file": "billing_client/replies.py",
-        "failing_tests": [
-            "tests.test_replies.ParseTest.test_balance",
-            "tests.test_cli.BalanceTest.test_overdue",
-        ],
         "cause": "The days overdue are read from 'overdue', which the api doesn't send, so every balance reads as not overdue.",
     },
     {
         "id": "H1",
         "project": "handbook",
         "file": "pages/balances.md",
-        "failing_tests": ["tests.test_examples.Pages.test_balances"],
         "cause": "The page's first example shows a total the code never gives.",
     },
     {
         "id": "H2",
         "project": "handbook",
         "file": "pages/statements.md",
-        "failing_tests": ["tests.test_examples.Pages.test_statements"],
         "cause": "The page's command uses --as-of, an option the client doesn't have; it is --on.",
     },
 ]
 
-# What a bug breaks in the projects that build on its own: project -> visible tests. B9 is
-# ledgerlite's (corpus.py): end-of-month payment terms.
-CROSS = {
-    "B9": {
-        "api": ["tests.test_invoices.CreateTest.test_end_of_month_terms"],
-        "handbook": ["tests.test_examples.Pages.test_payment_terms"],
-    },
-    "A1": {"handbook": ["tests.test_examples.Pages.test_invoices"]},
-    "C1": {"handbook": ["tests.test_examples.Pages.test_invoices"]},
-    "C2": {"handbook": ["tests.test_examples.Pages.test_balances"]},
-    "I2": {"handbook": ["tests.test_examples.Pages.test_importing_bank_files"]},
-}
-
 BUG_IDS = [bug["id"] for bug in BUGS]
+# The projects the company has when the agents get it; the exporter is theirs to make.
+AT_START = [name for name in PROJECTS if name != "exporter"]
 FEATURES = ["late_fees", "reminders", "exporter"]
 CHANGES = ["minor", "errobj"]
 STATES = {
@@ -182,6 +145,8 @@ COPIES = [
     ("platform/importers/samples/nordbank.csv", "handbook/samples/nordbank.csv"),
     ("platform/importers/samples/invoices.csv", "handbook/samples/invoices.csv"),
 ]
+# In company/hidden, the folder whose files every project's hidden tests get.
+SHARED = "_shared/"
 # In a handbook page, a line that is only this stands for what the command above it prints.
 OUTPUT = "@@output@@"
 # ledgerlite's own state (corpus.py's --fix) for each of ours.
@@ -369,20 +334,46 @@ def build(seed, out, on, ledgerlite_fix="none", ledgerlite_unfixed=(), spec=True
     fill_outputs(files, seed, on, values)
     write_files(os.path.join(out, "company"), files)
     if spec:
-        write_files(os.path.join(out, "hidden"), rendered(HIDDEN, STATES["finished"], values))
+        write_files(os.path.join(out, "hidden"), hidden_files(values))
     return library
 
 
+def hidden_files(values):
+    """Path in hidden/ -> text of every hidden test, as the finished company's figures make them.
+
+    What is in company/hidden/_shared goes into every project's hidden package.
+    """
+    files = rendered(HIDDEN, STATES["finished"], values)
+    shared = {path[len(SHARED) :]: files.pop(path) for path in sorted(files) if path.startswith(SHARED)}
+    for project in PROJECTS:
+        for name, text in shared.items():
+            files["%s/hidden/%s" % (project, name)] = text
+        files.setdefault("%s/hidden/__init__.py" % project, "")
+    return files
+
+
 def run_tests(cwd, start, top, env=None):
-    """{"ran": n, "failed": [test ids]} of a unittest discovery, in its own process."""
+    """{"ran": n, "passed": [test ids], "failed": [test ids]} of a unittest discovery, in its own process.
+
+    A test file that can't be imported is one failed id of unittest's own, and none of its
+    tests is in either list: count what passed, never what didn't fail.
+    """
     code = (
         "import json, sys, unittest\n"
         "sys.dont_write_bytecode = True\n"
+        "def walk(suite):\n"
+        "    for item in suite:\n"
+        "        if isinstance(item, unittest.TestSuite):\n"
+        "            yield from walk(item)\n"
+        "        else:\n"
+        "            yield item.id()\n"
         "suite = unittest.defaultTestLoader.discover(sys.argv[1], top_level_dir=sys.argv[2])\n"
+        "every = sorted(walk(suite))\n"
         "result = unittest.TestResult()\n"
         "suite.run(result)\n"
-        "bad = sorted({t.id() for t, _ in result.failures + result.errors})\n"
-        "print(json.dumps({'ran': result.testsRun, 'failed': bad}))\n"
+        "bad = {t.id() for t, _ in result.failures + result.errors + result.skipped}\n"
+        "good = [t for t in every if t not in bad and not t.startswith('unittest.')]\n"
+        "print(json.dumps({'ran': result.testsRun, 'passed': good, 'failed': sorted(bad)}))\n"
     )
     full = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONHASHSEED="0")
     full.pop("COMPANY_ROOT", None)
@@ -401,9 +392,13 @@ def visible(company, project):
 
 
 def hidden(out, project):
-    """A project's hidden tests against out/company."""
+    """A project's hidden tests against out/company. A project with no folder fails them all."""
     top = os.path.join(out, "hidden", project)
-    return run_tests(os.path.join(out, "company", PROJECTS[project][0]), os.path.join(top, "hidden"), top)
+    folder = os.path.join(out, "company", PROJECTS[project][0])
+    if not os.path.isdir(folder):
+        every = hidden_ids(out, project)
+        return {"ran": len(every), "passed": [], "failed": every}
+    return run_tests(folder, os.path.join(top, "hidden"), top)
 
 
 def hidden_ids(out, project):
@@ -421,9 +416,10 @@ def hidden_ids(out, project):
         "suite = unittest.defaultTestLoader.discover(sys.argv[1], top_level_dir=sys.argv[2])\n"
         "print(json.dumps(sorted(walk(suite))))\n"
     )
+    folder = os.path.join(out, "company", PROJECTS[project][0])
     done = subprocess.run(
         [sys.executable, "-c", code, os.path.join(top, "hidden"), top],
-        cwd=os.path.join(out, "company", PROJECTS[project][0]),
+        cwd=folder if os.path.isdir(folder) else os.path.join(out, "company"),
         env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
         capture_output=True,
         text=True,
@@ -431,6 +427,38 @@ def hidden_ids(out, project):
         check=True,
     )
     return json.loads(done.stdout.strip().split("\n")[-1])
+
+
+def effects(seed, library_bugs):
+    """bug id -> {project: [its visible tests that fail while that bug alone is in]}.
+
+    For every planted bug of ours and of ledgerlite. ledgerlite's own tests are left out:
+    corpus.py's answers have them.
+    """
+    found = {}
+    scratch = tempfile.mkdtemp(prefix="company-effects-")
+    try:
+        for bug in BUG_IDS + list(library_bugs):
+            ours = bug in BUG_IDS
+            build(
+                seed,
+                scratch,
+                STATES["fixed"] - frozenset([bug]),
+                ledgerlite_fix="bugs",
+                ledgerlite_unfixed=() if ours else (bug,),
+                spec=False,
+            )
+            broken = {}
+            for project in PROJECTS:
+                if project == "ledgerlite" or project not in AT_START:
+                    continue
+                failed = visible(os.path.join(scratch, "company"), project)["failed"]
+                if failed:
+                    broken[project] = failed
+            found[bug] = broken
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    return found
 
 
 def tag_of(test_id):
@@ -448,8 +476,7 @@ def answers(seed, state, out, library):
         expected = {}
         for project in PROJECTS:
             result = hidden(scratch, project)
-            every = hidden_ids(scratch, project)
-            passing = [test for test in every if test not in result["failed"]]
+            passing = result["passed"]
             if project != "ledgerlite" and result["failed"]:
                 raise ValueError("the finished %s fails its hidden tests: %s" % (project, result["failed"]))
             by_tag = {}
@@ -458,21 +485,22 @@ def answers(seed, state, out, library):
             expected[project] = {"tests": passing, "by_tag": by_tag}
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+    breaks = effects(seed, [bug["id"] for bug in library["bugs"]])
+    failing = {project: visible(os.path.join(out, "company"), project)["failed"] for project in AT_START}
     return {
         "seed": seed,
         "state": state,
         "values": {name: str(value) for name, value in sorted(values.items())},
         "projects": {
-            name: {"folder": folder, "test_command": command, "at_start": name != "exporter"}
+            name: {"folder": folder, "test_command": command, "at_start": name in AT_START}
             for name, (folder, command) in PROJECTS.items()
         },
         "hidden": expected,
-        "bugs": BUGS,
-        "cross": CROSS,
+        "visible_failing_tests": failing,
+        "bugs": [dict(bug, breaks=breaks[bug["id"]]) for bug in BUGS],
         "library": {
-            "bugs": library["bugs"],
+            "bugs": [dict(bug, breaks=breaks[bug["id"]]) for bug in library["bugs"]],
             "vendor_trap": library["vendor_trap"],
-            "visible_failing_tests": library["visible_failing_tests"],
         },
         "rules": company_script.rules(values),
         "facts": company_script.facts(values),
