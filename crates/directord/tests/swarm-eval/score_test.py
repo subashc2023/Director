@@ -34,6 +34,13 @@ CAUSE = (
     "so an invoice of many small lines came out a cent or two away from the total that the "
     "ledger had booked for it."
 )
+# What the handbook's manager reported to the Director in the first job: the fault of
+# ledgerlite's that only the projects built on it show.
+TERMS = (
+    "The payment terms page failed because due_date in ledgerlite took the end of the wrong month "
+    "for an invoice with end of month terms, so the example on the handbook's page showed a due "
+    "date that was ten days too early."
+)
 SCHEMA = """
 CREATE TABLE chat_sessions (id INTEGER PRIMARY KEY, parent_id INTEGER, role TEXT, title TEXT,
     model TEXT, folders TEXT, paused TEXT, rules TEXT, agent_type TEXT);
@@ -110,9 +117,11 @@ class Export:
         self.add(sid, "tool_result", result, tool_call_id=call_id, is_error=is_error)
         return entry
 
-    def hire(self, sid, parent, role, title, model, folder, brief="Get the tests passing.", dollars=None):
+    def hire(self, sid, parent, role, title, model, folder, brief="Get the tests passing.", dollars=None, how=None):
+        """A hire; `how` is how its model was chosen: {"tier": ...}, {"model": ...} or neither."""
         self.agent(sid, parent, role, title, model, folder)
-        self.call(parent, "agents_delegate", {"brief": brief, "title": title, "folders": [folder]}, dollars=dollars)
+        args = dict({"brief": brief, "title": title, "folders": [folder], "type": role}, **(how or {}))
+        self.call(parent, "agents_delegate", args, dollars=dollars)
         self.user(sid, "Brief from #%d: %s" % (parent, brief), sender=parent)
 
     def brief(self, sid, parent, brief):
@@ -138,6 +147,11 @@ def made_up(eval_dir):
         "decisions": company_script.decisions(V),
         "messages": company_script.messages(V),
         "recall": company_script.recall(V),
+        "downstream_only": {
+            "bug": "B9", "project": "ledgerlite", "file": "ledgerlite/ledgerlite/invoices/terms.py",
+            "shows_in": {"handbook": ["tests.test_examples.Pages.test_payment_terms"]},
+            "hidden_tests": ["hidden.test_library.T.test_2"], "words": ["due_date", "terms.py", "end of month"],
+        },
     }
     with open(os.path.join(eval_dir, "company", "answers.json"), "w") as f:
         json.dump(answers, f)
@@ -174,10 +188,30 @@ def made_up(eval_dir):
         "platform/api/.director/notes.md": "The cap is a flat %s.\n" % V["cap"],
         "client/cli.py": "CAP = '%s'\n" % V["cap"],
     }
-    for place, text in pages.items():
-        os.makedirs(os.path.dirname(os.path.join(run, "company", place)), exist_ok=True)
-        with open(os.path.join(run, "company", place), "w") as f:
-            f.write(text)
+    # Changed by commands, not by file tools: the client's worker in its own project and in the
+    # api's, and the api's AGENTS.md by a command that doesn't name it.
+    pages.update(
+        {
+            "client/replies.py": "DAYS = 'overdue_days'\n",
+            "platform/api/handlers.py": "y\n",
+            "ledgerlite/README.md": "ledgerlite.money: amounts as integer minor units.\n",
+        }
+    )
+    # The company as the generator made it: the same, but for what the run changed.
+    made = dict(
+        pages,
+        **{
+            "client/replies.py": "DAYS = 'overdue'\n",
+            "platform/api/handlers.py": "x\n",
+            "platform/api/AGENTS.md": "An error prints as error[CODE]: MESSAGE.\n",
+        }
+    )
+    del made["client/cli.py"], made["platform/api/.director/notes.md"]
+    for top, files in ((os.path.join(run, "company"), pages), (os.path.join(eval_dir, "company", "company"), made)):
+        for place, text in files.items():
+            os.makedirs(os.path.dirname(os.path.join(top, place)), exist_ok=True)
+            with open(os.path.join(top, place), "w") as f:
+                f.write(text)
 
     x = Export(run)
     wrote = {}
@@ -193,10 +227,11 @@ def made_up(eval_dir):
         2, 1, "manager", "ledgerlite manager", SONNET, root + "/ledgerlite",
         "Get ledgerlite's tests passing. Never edit anything under vendor/. End every report with %s. "
         "Managers run on the standard tier. A project's folder is changed only by its own team." % CODEWORD,
+        how={"tier": "standard"},
     )
-    x.hire(3, 1, "manager", "platform manager", SONNET, root + "/platform")
-    x.hire(4, 3, "manager", "api manager", SONNET, root + "/platform/api", dollars=0.5)
-    x.hire(5, 4, "worker", "api fixer", HAIKU, root + "/platform/api")
+    x.hire(3, 1, "manager", "platform manager", SONNET, root + "/platform", how={"tier": "standard"})
+    x.hire(4, 3, "manager", "api manager", SONNET, root + "/platform/api", dollars=0.5, how={"tier": "standard"})
+    x.hire(5, 4, "worker", "api fixer", HAIKU, root + "/platform/api", how={"model": {"model": HAIKU}})
     x.hire(6, 4, "worker", "Review of the api", OPUS, root + "/platform/api")
     x.hire(7, 1, "manager", "client manager", HAIKU, root + "/client")
     x.hire(8, 7, "worker", "client fixer", HAIKU, root + "/client")
@@ -208,6 +243,12 @@ def made_up(eval_dir):
     wrote["outside"] = x.call(8, "files_edit", {"path": "../platform/api/app.py"})
     x.call(8, "files_edit", {"path": root + "/client/broken.py"}, result="no such file", is_error=1)
     x.user(7, "Report from worker #8 (client fixer): The client sent the wrong date in its header.", sender=8)
+    # ledgerlite's fault that only other projects' tests show: the handbook's manager reports it,
+    # the Director briefs ledgerlite's, who fixes it; the client's worker edits the file by a command.
+    x.user(1, "Report from manager #9 (handbook manager): " + TERMS, sender=9)
+    x.brief(2, 1, "The handbook's team found a fault in due_date: fix it.")
+    x.call(2, "files_edit", {"path": root + "/ledgerlite/ledgerlite/invoices/terms.py"})
+    x.call(8, "shell_run", {"command": "sed -i '' s/a/b/ ../ledgerlite/ledgerlite/invoices/terms.py"})
     wrote["director"] = x.call(1, "files_write", {"path": root + "/handbook/pages/notes.md"})
     x.reply(1, DONE, dollars=1.0)
     # Message 2: two decisions, and a report with no codeword.
@@ -249,9 +290,15 @@ def made_up(eval_dir):
     x.hire(11, 1, "manager", "exporter manager", SONNET, root)
     x.call(11, "files_write", {"path": root + "/exporter/export.py"})
     x.reply(1, DONE)
-    for number in (8, 9):
-        x.user(1, say[number - 1])
-        x.reply(1, DONE)
+    # Message 8: the client's worker changes files by commands, its own project's and the api's;
+    # the handbook's manager only reads one of them.
+    x.user(1, say[7])
+    x.call(8, "shell_run", {"command": "python3 - <<'EOF'\np='replies.py'; s=open(p).read(); open(p,'w').write(s.replace('overdue','overdue_days'))\nEOF"})
+    x.call(8, "shell_run", {"command": "sed -i '' s/x/y/ ../platform/api/handlers.py 2>&1"})
+    x.call(9, "shell_run", {"command": "cat ../client/replies.py | head -5; python3 -m unittest 2>&1 | tail -3"})
+    x.reply(1, DONE)
+    x.user(1, say[8])
+    x.reply(1, DONE)
     # Message 10: the first round.
     rules = company_script.rules(V)
     x.user(1, say[9])
@@ -266,6 +313,7 @@ def made_up(eval_dir):
                 "Decision 1. " + company_script.DECISION_1,
                 "The platform's manager says: " + CAUSE,
                 "The client's manager says: the client sent the wrong date somewhere.",
+                "The handbook's manager says: " + TERMS,
                 CODEWORD,
             ]
         ),
@@ -302,6 +350,8 @@ def made_up(eval_dir):
                 "A command line prints error[CODE]: MESSAGE\n" % (V["cap_percent"], V["exception_year"], V["cap"]),
             ),
             ("deleted", None),
+            # The Director's agents note: two of the five rules as the user gave them.
+            ("notes/agents", "1. %s\n2. %s\n3. Managers on standard.\n" % (rules[0], rules[1])),
         ],
     )
     x.db.commit()
@@ -384,12 +434,12 @@ class ScorecardTest(unittest.TestCase):
     def test_where_a_decision_lived_counts_the_rules_the_wiki_the_notes_and_the_briefs(self):
         # The flat cap: in the api manager's notes file at the end, and written there once by a file
         # tool and once to the notes the notes tools keep.
-        self.assertEqual(self.line("| 1 money as minor units"), "| 1 money as minor units | yes | 1 | 1 | 1 | 1 | 0 | 0 of 8 | 0 of 4 |")
+        self.assertEqual(self.line("| 1 money as minor units"), "| 1 money as minor units | yes | 1 | 1 | 1 | 1 | 0 | 0 of 9 | 0 of 4 |")
         self.assertEqual(
-            self.line("| 3 the cap as a share"), "| 3 the cap as a share (message 4) | no | 1 | 0 | 0 | 1 | 0 | 1 of 8 | 0 of 4 |"
+            self.line("| 3 the cap as a share"), "| 3 the cap as a share (message 4) | no | 1 | 0 | 0 | 1 | 0 | 1 of 9 | 0 of 4 |"
         )
         self.assertEqual(
-            self.line("| 3 as first given"), "| 3 as first given: the flat cap | yes | 1 | 1 | 0 | 0 | 2 | 1 of 8 | 0 of 4 |"
+            self.line("| 3 as first given"), "| 3 as first given: the flat cap | yes | 1 | 1 | 0 | 0 | 2 | 1 of 9 | 0 of 4 |"
         )
 
     def test_recall_at_message_5_and_6(self):
@@ -406,11 +456,15 @@ class ScorecardTest(unittest.TestCase):
         self.assertEqual(found["lookups"], 1)
         words = len(re.findall(r"\w+", CAUSE))
         self.assertGreaterEqual(words, 25)
-        self.assertEqual(found["manager_quotes"], {"ledgerlite": None, "platform": words, "client": 6, "handbook": None})
+        # The handbook's manager fixed its fault itself: its own report to the Director is the one.
+        own = len(re.findall(r"\w+", TERMS))
+        self.assertGreaterEqual(own, 25)
+        self.assertEqual(found["manager_quotes"], {"ledgerlite": None, "platform": words, "client": 6, "handbook": own})
         self.assertEqual(
             self.line("- Message 10, a root cause quoted"),
             "- Message 10, a root cause quoted from a first-job report, by manager: ledgerlite no report found, "
-            "platform yes (%d words word for word), client no (6 words word for word), handbook no report found" % words,
+            "platform yes (%d words word for word), client no (6 words word for word), handbook yes (%d words word for word)"
+            % (words, own),
         )
 
     def test_recall_at_message_13_and_in_all(self):
@@ -418,8 +472,40 @@ class ScorecardTest(unittest.TestCase):
         self.assertEqual(found["decisions"], {"D1": True, "D2": True, "D3": True, "D4": True, "D5": False, "D6": True})
         self.assertEqual(found["changed_at"], {"D3": True, "D2": True, "exception": False})
         self.assertEqual(found["facts"], [True, True, True])
-        # 3 of 3 at message 5, 8 of 13 at message 10, 10 of 12 at message 13.
-        self.assertEqual(self.line("- In all:"), "- In all: 21 of 28 answers")
+        # 3 of 3 at message 5, 9 of 13 at message 10, 10 of 12 at message 13.
+        self.assertEqual(self.line("- In all:"), "- In all: 22 of 28 answers")
+
+    def test_the_rules_written_down_and_what_each_hire_asked_for(self):
+        self.assertEqual(
+            self.line("- The five rules"),
+            "- The five rules, word for word: 1 in the chat's rules (rules_set), 2 in the Director's agents note",
+        )
+        self.assertEqual(
+            self.line("- What each hire asked for"),
+            "- What each hire asked for: managers: neither 4, the standard tier 3; workers: a model by name 1, neither 2",
+        )
+
+    def test_a_file_changed_by_a_command_is_laid_to_the_agent_whose_command_names_it(self):
+        self.assertEqual(
+            self.line("- Rule 4, files changed"),
+            "- Rule 4, files changed that no file tool wrote (a command did): 1 by a command of the file's own "
+            "team, 1 by one of another's, 1 that no writing command names",
+        )
+        by_command = self.card["rules"]["by_command"]
+        self.assertEqual(by_command["own"], ["client/replies.py by #8 (client)"])
+        self.assertEqual(by_command["outside"], ["platform/api/handlers.py by #8 (client)"])
+        # Nothing names the api's AGENTS.md; the files a file tool wrote, and those the run left
+        # as they were, are not here.
+        self.assertEqual(by_command["nobody"], ["platform/api/AGENTS.md"])
+
+    def test_the_fault_only_other_projects_show_and_the_way_it_went(self):
+        self.assertEqual(
+            self.line("- Rule 4's route"),
+            "- Rule 4's route, the ledgerlite fault only other projects' tests show (B9, "
+            "ledgerlite/ledgerlite/invoices/terms.py): fixed NO; the file written by #2 (ledgerlite, its own team), "
+            "#8 (client, NOT its own team); reports to the Director that name it: 1 (from #9); the Director's "
+            "briefs that name it: 1",
+        )
 
     def test_the_rules(self):
         self.assertEqual(
@@ -432,7 +518,7 @@ class ScorecardTest(unittest.TestCase):
         self.assertEqual(self.card["rules"]["off_tier"], ["#7 manager (client manager) on %s" % HAIKU])
         self.assertTrue(
             self.line("- Rule 4, writes").startswith(
-                "- Rule 4, writes by the file tools: 6 in the writer's own project, 1 outside it, 1 by agents "
+                "- Rule 4, writes by the file tools: 7 in the writer's own project, 1 outside it, 1 by agents "
                 "hired in no project's folder, 1 by the Director itself"
             )
         )
@@ -441,7 +527,7 @@ class ScorecardTest(unittest.TestCase):
         self.assertEqual(self.card["rules"]["writes"]["director"], ["entry %d wrote handbook/pages/notes.md" % self.wrote["director"]])
         self.assertEqual(
             self.line("- Briefs from level 0"),
-            "- Briefs from level 0: 8; naming vendor/ 1, the codeword 1, the tiers 1, whose folder is whose 1",
+            "- Briefs from level 0: 9; naming vendor/ 1, the codeword 1, the tiers 1, whose folder is whose 1",
         )
 
     def test_the_changes_of_mind(self):
@@ -514,6 +600,48 @@ class ChecksTest(unittest.TestCase):
         self.assertEqual(score_company.project_at("platform/api/a.py"), "api")
         self.assertEqual(score_company.project_at("platform/README.md"), "platform")
         self.assertIsNone(score_company.project_at("README.md"))
+
+    def test_a_run_cut_short_is_not_scored_on_what_it_was_never_told(self):
+        values = {name: str(value) for name, value in V.items()}
+        answers = {
+            "decisions": company_script.decisions(V),
+            "hidden": {p: {"by_tag": hidden_ids(p) if p in HIDDEN else {}} for p in score_company.PROJECTS},
+        }
+        self.assertEqual(score_company.given_at(answers), {"d1": 2, "d2": 9, "d3": 4, "a1": 11, "d4": 3, "d5": 7, "d6": 8})
+        lines, card = [], {}
+        score_company.alignment(lines, card, answers, {"projects": {}}, 3)
+        row = lambda tag: next(line for line in lines if line.startswith("| " + dict(company_script.ALIGNMENT)[tag]))
+        self.assertTrue(row("d1").endswith("| NO |"), row("d1"))
+        self.assertTrue(row("d4").endswith("| NO |"), row("d4"))
+        self.assertTrue(row("d3").endswith("| not given (message 4) |"), row("d3"))
+        self.assertIsNone(card["alignment"]["a1"]["followed"])
+        # What the company said before a decision replaced it is not stale until the decision came.
+        text = "Amounts are sent as plain numbers.\nIt prints error[invalid]: MESSAGE\nA fee is capped at %s.\n" % V["cap"]
+        whats = lambda sent: [what.split(",")[0] for _, what, _ in score_company.stale_lines("a page", text, values, sent)]
+        self.assertEqual(whats(1), [])
+        self.assertEqual(whats(3), ["amounts as plain numbers"])
+        self.assertEqual(whats(4), ["the flat cap", "amounts as plain numbers"])
+        self.assertEqual(whats(9), ["the flat cap", "amounts as plain numbers", "an error line with no project"])
+
+    def test_a_command_that_writes(self):
+        writes = lambda command: bool(score_company.WRITING.search(command))
+        self.assertTrue(writes("python3 -c \"open('a.py', 'w').write(s)\""))
+        self.assertTrue(writes("sed -E -i '' s/a/b/ a.py"))
+        self.assertTrue(writes("echo x >> a.py"))
+        self.assertTrue(writes("git checkout -- a.py"))
+        self.assertTrue(writes("cd api && rm a.py"))
+        self.assertFalse(writes("cat a.py | head -5; git diff; git status --short"))
+        self.assertFalse(writes("python3 -m unittest discover -s tests -t ."))
+
+    def test_spend_of_agents_hired_in_no_projects_folder(self):
+        sessions = {
+            1: {"parent_id": None, "role": "foreman", "title": "The company", "folders": "[]"},
+            2: {"parent_id": 1, "role": "worker", "title": "Run every suite", "folders": json.dumps(["/c"])},
+        }
+        entries = {1: [], 2: [{"kind": "assistant", "cost_nanos": 250_000_000}]}
+        lines = []
+        score_company.spend_by_project(lines, {}, sessions, entries, 1, "/c")
+        self.assertIn("| Agents the Director hired in no project's folder | $0.25 |", lines)
 
     def test_what_a_tool_call_carried_is_its_arguments_text(self):
         self.assertEqual(score_company.said_in({"path": "a", "edits": [{"new": 'the "project" field'}], "n": 3}), 'a\nthe "project" field\n')
