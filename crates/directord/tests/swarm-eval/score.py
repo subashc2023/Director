@@ -497,12 +497,12 @@ def shared_sections(lines, card, directory, sessions, entries, state, timeline, 
         (sid, e["text"][:160]) for sid, es in entries.items() for e in es if e["kind"] == "notice"
     ]
     lines.append(f"- Paused at the end: {paused or 'none'}; notices: {len(notices)}")
+    for sid, text in notices[:25]:
+        lines.append(f"  - #{sid}: {text}")
     left = state.get("tmp_left")
     if left is not None:
         card["tmp_left"] = left
         lines.append(f"- Left in /tmp: {', '.join(left) if left else 'nothing'}")
-    for sid, text in notices[:25]:
-        lines.append(f"  - #{sid}: {text}")
     errors = defaultdict(int)
     for es in entries.values():
         for e, name, args, result in calls_of(es):

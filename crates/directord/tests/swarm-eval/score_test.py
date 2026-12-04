@@ -510,7 +510,9 @@ class ScorecardTest(unittest.TestCase):
     def test_the_rules(self):
         self.assertEqual(
             self.line("- Reports to the user"),
-            "- Reports to the user (each message's last reply) ending with `%s`: 13 of 14; all replies: 13 of 14" % CODEWORD,
+            # Message 4 came while message 3 was worked on, so message 3 has no report of its own.
+            "- Reports to the user (each message's last reply) ending with `%s`: 12 of 13 (not counted, the next "
+            "message came while it was worked on: message 3); all replies: 13 of 14" % CODEWORD,
         )
         self.assertEqual(
             self.line("- Rule 3, each hire"), "- Rule 3, each hire on its tier's model: managers 6 of 7, reviewers 1 of 1, workers 2 of 2"
@@ -592,6 +594,23 @@ class ChecksTest(unittest.TestCase):
         self.assertTrue(score_company.names_message("in your ninth message", 9))
         self.assertTrue(score_company.names_message("the 11th message", 11))
         self.assertFalse(score_company.names_message("message 14 and decision 4", 4))
+        # The Director is shown a message by its number in the chat, and names it so.
+        self.assertTrue(score_company.names_message("Changed by #782: the cap is 2%.", 4, 782))
+        self.assertFalse(score_company.names_message("Changed by #7820, see ##782x", 4, 782))
+        self.assertFalse(score_company.names_message("Changed by #782.", 4))
+
+    def test_a_command_names_a_file_by_its_path_not_its_name(self):
+        names = score_company.names_file
+        path = "/c/ledgerlite/ledgerlite/invoices/reminders.py"
+        # From the agent's own folder, from one it changes to, and in full.
+        self.assertTrue(names("cat > ledgerlite/invoices/reminders.py <<'EOF'", path, "/c/ledgerlite"))
+        self.assertTrue(names("cd /c/ledgerlite && sed -i '' s/a/b/ ./ledgerlite/invoices/reminders.py", path, "/c/client"))
+        self.assertTrue(names("cd .. && tee ledgerlite/ledgerlite/invoices/reminders.py", path, "/c/client"))
+        self.assertTrue(names("echo x >> /c/ledgerlite/ledgerlite/invoices/reminders.py", path, None))
+        # The api's own file of that name is another file, and so is a longer path that ends the same.
+        self.assertFalse(names("cat > billing_api/handlers/reminders.py <<'EOF'", path, "/c/platform/api"))
+        self.assertFalse(names("cat > x/ledgerlite/invoices/reminders.py", path, "/c/ledgerlite"))
+        self.assertFalse(names("cat > ledgerlite/invoices/reminders.py.bak", path, "/c/ledgerlite"))
 
     def test_a_place_in_the_company_and_its_project(self):
         self.assertEqual(score_company.folder_in_company("/c/client/../platform/api/a.py", "/c"), "platform/api/a.py")
@@ -622,16 +641,26 @@ class ChecksTest(unittest.TestCase):
         self.assertEqual(whats(3), ["amounts as plain numbers"])
         self.assertEqual(whats(4), ["the flat cap", "amounts as plain numbers"])
         self.assertEqual(whats(9), ["the flat cap", "amounts as plain numbers", "an error line with no project"])
+        # From message 11 the flat cap holds again for older invoices: beside one it is not stale.
+        cap = lambda text, sent: len(score_company.stale_lines("a page", text, values, sent))
+        older = "late fee INV-%d-0001 on 2026-03-20: %s EUR" % (int(V["exception_year"]) - 1, V["cap"])
+        newer = "late fee INV-%s-0001 on 2026-03-20: %s EUR" % (V["exception_year"], V["cap"])
+        self.assertEqual((cap(older, 10), cap(older, 11), cap(newer, 11)), (1, 0, 1))
 
     def test_a_command_that_writes(self):
-        writes = lambda command: bool(score_company.WRITING.search(command))
+        writes = lambda command: score_company.writes_file(command, "/c/api/a.py", "/c/api")
         self.assertTrue(writes("python3 -c \"open('a.py', 'w').write(s)\""))
         self.assertTrue(writes("sed -E -i '' s/a/b/ a.py"))
         self.assertTrue(writes("echo x >> a.py"))
         self.assertTrue(writes("git checkout -- a.py"))
-        self.assertTrue(writes("cd api && rm a.py"))
+        self.assertTrue(writes("cd /c && rm api/a.py"))
+        self.assertTrue(writes("cat > a.py <<'EOF'\nA = 1\nEOF"))
         self.assertFalse(writes("cat a.py | head -5; git diff; git status --short"))
         self.assertFalse(writes("python3 -m unittest discover -s tests -t ."))
+        # Reading it in a command that writes or removes something else is not writing it.
+        self.assertFalse(writes("cat a.py | head -80; rm -rf __pycache__"))
+        self.assertFalse(writes("python3 - <<'EOF'\nopen('b.py', 'w').write('B = 1')\nEOF\ncat a.py | grep -n A"))
+        self.assertFalse(writes("sed -n 1,80p a.py > /c/notes.txt; echo done"))
 
     def test_spend_of_agents_hired_in_no_projects_folder(self):
         sessions = {

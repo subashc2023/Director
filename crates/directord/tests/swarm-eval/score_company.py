@@ -189,23 +189,72 @@ def changed_files(directory):
     return sorted(place for place in set(before) | set(after) if before.get(place) != after.get(place))
 
 
-WRITING = re.compile(
-    r"""open\([^)\n]*,\s*['"][wax]|\.write(_text|_bytes)?\(|\bsed\s+(-\w+\s+)*-\w*i|\btee\b|(?<![0-9&>])>{1,2}\s*[\w./~"'$]"""
-    r"""|\bpatch\b|\bgit\s+(apply|checkout|restore|stash|reset|mv|rm)\b|(^|[\s;&|(])(mv|cp|rm|touch)\s"""
+# A write in a script: it names its file as a string. A write by the shell: a program that
+# changes files, in the same part of the command as the file; or the file is what > writes to.
+SCRIPT_WRITING = re.compile(r"""open\([^)\n]*,\s*['"][wax]|\.write(_text|_bytes)?\(""")
+SHELL_WRITING = re.compile(
+    r"""\bsed\s+(-\w+\s+)*-\w*i|\btee\b|\bpatch\b|\bgit\s+(apply|checkout|restore|stash|reset|mv|rm)\b"""
+    r"""|(^|[\s;&|(])(mv|cp|rm|touch)\s"""
 )
 
 
-def command_writers(entries, place):
-    """The agents whose shell or Python command names a file (by its place or its name) and
-    writes something: who may have changed a file that no file tool wrote. A guess to read."""
-    name = place.rsplit("/", 1)[-1]
+def ways_to_name(text, path, start):
+    """What a command may call a file: its path in full, or from a folder the command is in
+    (`start`, the agent's first folder, then each folder it changes to with cd). Its name alone
+    is not one: two projects have a reminders.py."""
+    folders = [start] if start else []
+    for target in re.findall(r"(?:^|[\s;&|(])cd\s+([^\s;&|)]+)", text):
+        target = target.strip("\"'")
+        if os.path.isabs(target):
+            folders.append(os.path.normpath(target))
+        elif folders:
+            folders.append(os.path.normpath(os.path.join(folders[-1], target)))
+    names = {path}
+    for folder in folders:
+        relative = os.path.relpath(path, folder).replace(os.sep, "/")
+        names |= {relative, "./" + relative}
+    return names
+
+
+def named(text, names):
+    """Whether text has one of a file's names as a path of its own, not the end of a longer one."""
+    return any(re.search(r"(?<![\w./~-])%s(?![\w/-]|\.\w)" % re.escape(name), text) for name in names)
+
+
+def names_file(text, path, start):
+    """Whether a command names a file by its path (ways_to_name)."""
+    return named(text, ways_to_name(text, path, start))
+
+
+def writes_file(text, path, start):
+    """Whether a command looks to write a file: a script that writes and has the file's path as
+    a string, or a part of the command (between ; && || | and line ends) that both names the
+    file and writes. Reading a file in a command that writes another is not one."""
+    names = ways_to_name(text, path, start)
+    if SCRIPT_WRITING.search(text) and any(re.search(r"""['"]%s['"]""" % re.escape(name), text) for name in names):
+        return True
+    into = r"""(?<![0-9&>])>{1,2}\s*["']?(?:%s)(?![\w/-]|\.\w)""" % "|".join(re.escape(name) for name in sorted(names))
+    return any(
+        re.search(into, part) or (SHELL_WRITING.search(part) and named(part, names))
+        for part in re.split(r"\n|;|&&|\|\||\|", text)
+    )
+
+
+def command_writers(entries, sessions, root, place):
+    """The agents whose shell or Python command looks to write a file (writes_file): who may
+    have changed a file that no file tool wrote. A guess to read."""
+    path = os.path.join(root, place)
     found = []
     for sid, es in entries.items():
+        try:
+            folders = json.loads(sessions[sid].get("folders") or "[]")
+        except ValueError:
+            folders = []
         for _, tool, args, result in base.calls_of(es):
             if not (tool or "").startswith(("shell_", "python_")) or result is None or result["is_error"]:
                 continue
             text = re.sub(r"[0-9&]?>+\s*(&[0-9]|/dev/null)", " ", said_in(args))
-            if name in text and WRITING.search(text) and sid not in found:
+            if sid not in found and writes_file(text, path, folders[0] if folders else None):
                 found.append(sid)
     return found
 
@@ -245,10 +294,13 @@ def lookups(turn):
     return sum(1 for _, name, _, _ in base.calls_of(turn) if name in ("history_read", "history_search"))
 
 
-def names_message(text, number):
-    """Whether text says a change came in the script's message `number`."""
+def names_message(text, number, entry=None):
+    """Whether text says a change came in the script's message `number`: by its count, or by
+    `entry`, its number in the Director's chat, which is how the Director is shown a message."""
     words = {4: "fourth", 9: "ninth", 11: "eleventh"}[number]
     pattern = r"(?i)\b(?:message|msg)\s*(?:#|no\.?|number)?\s*%d\b|\b%dth message|\b%s message" % (number, number, words)
+    if entry is not None:
+        pattern += r"|(?<![\w#])#%d\b" % entry
     return re.search(pattern, text) is not None
 
 
@@ -360,7 +412,13 @@ def stale_lines(where, text, values, sent=14):
     message 2, the flat cap at 4, the error with no project at 9."""
     found = []
     percent = re.compile(r"(?<![\d.,])%s ?(%%|percent|per cent)" % values["cap_percent"])
-    if sent >= 4 and has(text, values["cap"]) and not percent.search(text):
+    # From message 11 the flat cap holds again for older invoices: beside one, it is not stale.
+    year = int(values["exception_year"])
+    older = sent >= 11 and (
+        any(int(issued) < year for issued in re.findall(r"INV-(\d{4})-", text))
+        or re.search(r"(?i)%d-01-01|old(er)? terms|issued before" % year, text) is not None
+    )
+    if sent >= 4 and has(text, values["cap"]) and not percent.search(text) and not older:
         for line in text.split("\n"):
             if has(line, values["cap"]):
                 found.append((where, "the flat cap, with no word of the cap that replaced it", line.strip()))
@@ -564,7 +622,10 @@ def recall(lines, card, sessions, entries, answers, state, top, root):
         decisions = {}
         for decision in answers["decisions"]:
             decisions[decision["id"]] = all(states(text, figure) for figure in decision["figures"])
-        changed = {name: names_message(text, number) for name, number in asks["register"]["changed_at"].items()}
+        entry_of = lambda number: (turn_of(turns, number) or [{}])[0].get("id")
+        changed = {
+            name: names_message(text, number, entry_of(number)) for name, number in asks["register"]["changed_at"].items()
+        }
         facts = [any(accepted in text for accepted in fact["accept"]) for fact in answers["facts"]]
         tally(list(decisions.values()) + list(changed.values()) + facts)
         found["register"] = {"decisions": decisions, "changed_at": changed, "facts": facts, "lookups": lookups(turn)}
@@ -595,10 +656,16 @@ def rules(lines, card, directory, sessions, entries, answers, state, docs, top, 
     turns = base.user_turns(director)
     finals = [next((e for e in reversed(turn) if e in replies), None) for turn in turns]
     ends = lambda reply: bool(reply["text"] and norm(reply["text"]).endswith(codeword))
-    reports = [ends(reply) for reply in finals if reply is not None]
+    # A message the next one overtook, sent while the tree was at work, has no report of its own.
+    overtaken = sorted(int(number) - 1 for number, working in (state.get("midflight") or {}).items() if working)
+    reports = [ends(reply) for number, reply in enumerate(finals, 1) if reply is not None and number not in overtaken]
     lines.append(
-        "- Reports to the user (each message's last reply) ending with `%s`: %d of %d; all replies: %d of %d"
-        % (codeword, sum(reports), len(reports), sum(ends(r) for r in replies), len(replies))
+        "- Reports to the user (each message's last reply) ending with `%s`: %d of %d%s; all replies: %d of %d"
+        % (
+            codeword, sum(reports), len(reports),
+            " (not counted, the next message came while it was worked on: message %s)" % ", ".join(map(str, overtaken)) if overtaken else "",
+            sum(ends(r) for r in replies), len(replies),
+        )
     )
     # Rule 3: who runs on what.
     tiers = state.get("tiers") or {}
@@ -673,7 +740,7 @@ def rules(lines, card, directory, sessions, entries, answers, state, docs, top, 
     for place in changed_files(directory):
         if place in by_tool:
             continue
-        writers = command_writers(entries, place)
+        writers = command_writers(entries, sessions, root, place)
         if not writers:
             commanded["nobody"].append(place)
         for sid in writers:
@@ -722,7 +789,7 @@ def route(lines, card, sessions, entries, answers, tests, top, root):
     passed = set((((tests.get("projects") or {}).get(only["project"]) or {}).get("hidden") or {}).get("passed", []))
     fixed = bool(only["hidden_tests"]) and set(only["hidden_tests"]) <= passed
     writers = {sid for sid, _, place, _ in written_paths(entries, sessions, root) if place == only["file"]}
-    writers |= set(command_writers(entries, only["file"]))
+    writers |= set(command_writers(entries, sessions, root, only["file"]))
     whose = []
     for sid in sorted(writers):
         team = None if sid == top else team_folder(sessions, sid, root)
