@@ -414,6 +414,7 @@ impl Chat {
                         .expect("the session was created in this transaction");
                 }
                 chat_store::queue_from(&tx, child.id, parent, &text)?;
+                sessions::follow(&tx, child.id, &text)?;
                 let agent = AgentRef {
                     id: child.id,
                     title: child.title,
@@ -608,6 +609,8 @@ impl Chat {
                     session,
                     &format!("Brief from {hirer}:\n\n{brief}"),
                 )?;
+                // Its next message reads them, a checkpoint when they changed.
+                sessions::follow(&tx, id, &brief)?;
                 let new_model = switched
                     .map(|now_on| format!(", now on {now_on}"))
                     .unwrap_or_default();
@@ -3342,6 +3345,88 @@ mod tests {
         );
         assert!(h.transcript_of(theirs).await.is_empty());
         h.chat.wait_idle().await;
+    }
+
+    /// Writes page `path` of the user's team, as a person would.
+    async fn write_page(h: &Harness, path: &'static str, text: &'static str) {
+        let (team, user) = (team_of(&h.db, h.user).id, h.user);
+        h.db.call(move |conn| {
+            let (by, limits) = (wiki::Author::Person(user), crate::storage::Limits::DEFAULT);
+            wiki::write(conn, limits, team, path, Some(text), by, None)?.expect("written");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Has the Director brief `worker` with `brief`, and waits for the worker's turn and the
+    /// Director's on its report to end.
+    async fn brief_and_wait(h: &mut Harness, worker: i64, brief: &str) {
+        let call = json!({ "brief": brief, "agent": worker });
+        h.fake = FakeEndpoint::start(vec![
+            vendor_model_prices(),
+            calls_reply(&[("a", "agents_delegate", &call.to_string())]),
+            text_reply("Done."),
+            text_reply("Done."),
+            text_reply("Done."),
+        ])
+        .await;
+        read_prices_from_the_fake(h);
+        h.say("brief it").await;
+        h.chat.wait_idle().await;
+    }
+
+    /// The newest system prompt of session `id`'s branch, and what it names reloaded.
+    async fn newest_system(h: &Harness, id: i64) -> (String, Vec<String>) {
+        let entries = h.full_transcript_of(id).await;
+        let found = entries.into_iter().rev().find_map(|entry| match entry {
+            ChatEntry::System { text, snapshot, .. } => Some((text, snapshot.reloaded)),
+            _ => None,
+        });
+        found.expect("a system entry")
+    }
+
+    /// A brief's links become the pages its hire follows, told whole in its system prompt, and
+    /// one not written yet named; the page's next revision makes the hire's next message a
+    /// checkpoint that tells it, and a brief that links none keeps the pages.
+    #[tokio::test]
+    async fn a_hire_is_told_the_pages_its_brief_links_and_their_new_revisions() {
+        let mut h = harness(vec![]).await;
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        write_page(&h, "projects/api", "GET /items").await;
+        brief_and_wait(
+            &mut h,
+            worker,
+            "Use [[projects/api]]; [[projects/db]] comes later.",
+        )
+        .await;
+        let (prompt, _) = newest_system(&h, worker).await;
+        assert!(
+            prompt.contains(
+                "<wiki_page path=\"projects/api\" revision=\"1\">\nGET /items\n</wiki_page>\n\
+                 Not written yet: projects/db."
+            ),
+            "{prompt}"
+        );
+
+        write_page(&h, "projects/api", "GET /items?page=2").await;
+        brief_and_wait(&mut h, worker, "Again.").await;
+        let (prompt, reloaded) = newest_system(&h, worker).await;
+        assert!(
+            prompt.contains(
+                "<wiki_page path=\"projects/api\" revision=\"2\">\nGET /items?page=2\n\
+                 </wiki_page>"
+            ),
+            "{prompt}"
+        );
+        assert_eq!(reloaded, ["the wiki page projects/api"]);
+        let pages =
+            h.db.call(move |conn| sessions::settings(conn, worker))
+                .await
+                .unwrap()
+                .pages;
+        assert_eq!(pages, ["projects/api", "projects/db"]);
     }
 
     /// A manager's line counts its workers' spend, as its budget does, and says apart what its own

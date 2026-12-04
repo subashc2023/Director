@@ -582,6 +582,8 @@ pub struct Settings {
     /// random id (`this_server`) and the session's, which its file tools, commands and Python
     /// are sent (`Op::Run`'s `scratch`).
     pub scratch: Option<String>,
+    /// The team wiki's pages it follows, by path (`follow`), which its system prompt tells.
+    pub pages: Vec<String>,
 }
 
 /// The context limits of a session owned by `user`.
@@ -1087,6 +1089,32 @@ pub fn set_rules(
     })
 }
 
+/// Most wiki pages a hire follows: a brief's first links (`follow`).
+pub const MAX_FOLLOWED: usize = 8;
+
+/// Has session `id` follow the team wiki's pages that `brief` links (`wiki::links::targets`), in
+/// the order it first links them, up to `MAX_FOLLOWED`: its system prompt tells them
+/// (`context::ChatContext::set_pages`). A brief that links none leaves the ones it follows; the
+/// wiki's index, which a chat offered the wiki is told anyway, isn't followed.
+pub fn follow(conn: &Connection, id: i64, brief: &str) -> rusqlite::Result<()> {
+    let mut pages: Vec<String> = crate::wiki::links::targets(brief)
+        .into_iter()
+        .filter(|path| path != crate::wiki::INDEX)
+        .collect();
+    if pages.is_empty() {
+        return Ok(());
+    }
+    // A link's first place in the brief; one written with spaces in its brackets goes last.
+    pages.sort_by_key(|path| brief.find(&format!("[[{path}")).unwrap_or(usize::MAX));
+    pages.truncate(MAX_FOLLOWED);
+    let json = serde_json::to_string(&pages).expect("paths always serialize");
+    conn.execute(
+        "UPDATE chat_sessions SET pages = ?2 WHERE id = ?1",
+        params![id, json],
+    )?;
+    Ok(())
+}
+
 /// Session `id` and every agent below it.
 pub fn tree(conn: &Connection, id: i64) -> rusqlite::Result<Vec<i64>> {
     conn.prepare_cached(&format!("WITH RECURSIVE {DOWN} SELECT id FROM down"))?
@@ -1510,7 +1538,7 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
             "SELECT s.model, s.hidden_toolsets, s.tool_policies, s.provider, s.effort,
                     s.max_output_tokens, s.folders, s.machine_id, m.name AS machine_name,
                     m.os AS machine_os, s.model_machine_id, s.user_id, s.team_id, s.role,
-                    s.budget_nanos, s.parent_id, s.agent_type,
+                    s.budget_nanos, s.parent_id, s.agent_type, s.pages,
                     (SELECT autopilot FROM chat_sessions WHERE id = {ROOT}) AS autopilot,
                     (SELECT rules FROM chat_sessions WHERE id = {ROOT}) AS rules,
                     (SELECT random_id FROM this_server) || '-' || s.id AS scratch
@@ -1558,6 +1586,7 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                 autopilot: row.get("autopilot")?,
                 rules: row.get("rules")?,
                 scratch: row.get("scratch")?,
+                pages: parse_json("pages", &row.get::<_, String>("pages")?)?,
             };
             Ok((
                 settings,
@@ -1788,6 +1817,40 @@ pub mod tests {
             user,
             team: teams::personal(conn, user).unwrap().unwrap(),
         }
+    }
+
+    /// A brief's links are followed in the order it first links them, the index left out and at
+    /// most `MAX_FOLLOWED`; a later brief with links replaces them, and one without keeps them.
+    #[test]
+    fn a_brief_sets_the_pages_its_hire_follows() {
+        let db = Db::open_in_memory().unwrap();
+        db.call_now(|conn| {
+            let user = insert_user(conn, "ann");
+            let chat = create(
+                conn,
+                owner(conn, user),
+                "Hire",
+                "a/b",
+                &ToolSettings::default(),
+                "openrouter",
+                CallOptions::default(),
+            )?;
+            let followed = |conn: &Connection| settings(conn, chat.id).map(|s| s.pages);
+            follow(
+                conn,
+                chat.id,
+                "See [[b/two]], then [[index]] and [[a/one|the first]].",
+            )?;
+            assert_eq!(followed(conn)?, ["b/two", "a/one"]);
+            follow(conn, chat.id, "No links, and `[[c/code]]` is code.")?;
+            assert_eq!(followed(conn)?, ["b/two", "a/one"], "kept");
+            let many: String = (0..10).map(|n| format!("[[p/{n}]] ")).collect();
+            follow(conn, chat.id, &many)?;
+            let first: Vec<String> = (0..MAX_FOLLOWED).map(|n| format!("p/{n}")).collect();
+            assert_eq!(followed(conn)?, first);
+            Ok(())
+        })
+        .unwrap();
     }
 
     /// A shared chat and its hires are read by whoever may use its team, an org admin

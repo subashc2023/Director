@@ -626,16 +626,29 @@ fn insert_context_entry(
 /// where its prompt data is read and a fresh system prompt written, on a branch whose newest
 /// system or context entry records `before` and whose newest system entry froze the tools
 /// `frozen`: a change the user made to the chat's role (or a plain chat that became the
-/// Director's), its computer, its folders or the rules for its tree (`sessions::set_rules`), or a
-/// tool offered that `frozen` lacks. A compaction is one too (`insert_compaction`).
+/// Director's), its computer, its folders or the rules for its tree (`sessions::set_rules`), the
+/// wiki pages it follows or their revisions (`sessions::follow`), or a tool offered that
+/// `frozen` lacks. A compaction is one too (`insert_compaction`).
 fn checkpoint(before: &ChatContext, frozen: &[ToolSpec], now: &ChatContext) -> bool {
     let (was, is) = (&before.snapshot, &now.snapshot);
-    (&was.role, &was.computer, &was.os, &was.folders, &was.rules)
-        != (&is.role, &is.computer, &is.os, &is.folders, &is.rules)
-        || !now
-            .tool_specs
-            .iter()
-            .all(|tool| frozen.iter().any(|old| old.name == tool.name))
+    (
+        &was.role,
+        &was.computer,
+        &was.os,
+        &was.folders,
+        &was.rules,
+        &was.pages,
+    ) != (
+        &is.role,
+        &is.computer,
+        &is.os,
+        &is.folders,
+        &is.rules,
+        &is.pages,
+    ) || !now
+        .tool_specs
+        .iter()
+        .all(|tool| frozen.iter().any(|old| old.name == tool.name))
 }
 
 /// What a branch's newest system entry froze: the system prompt and the tools its calls send.
@@ -3336,6 +3349,7 @@ mod tests {
             memory_text: None,
             manager_notes_text: None,
             tasks_text: None,
+            page_texts: Vec::new(),
             breaks: Vec::new(),
         }
     }

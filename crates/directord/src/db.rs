@@ -178,6 +178,10 @@ const MIGRATIONS: &[&str] = &[
      UPDATE chat_sessions SET rules_8k = rules WHERE rules IS NOT NULL;
      ALTER TABLE chat_sessions DROP COLUMN rules;
      ALTER TABLE chat_sessions RENAME COLUMN rules_8k TO rules;",
+    // 81: the wiki pages a hire follows, by path (`plans/shared-pages.md`, 4): the links of the
+    // newest brief that had any, which its prompt tells whole.
+    "ALTER TABLE chat_sessions ADD COLUMN pages TEXT NOT NULL DEFAULT '[]'
+         CHECK (json_valid(pages) AND json_type(pages) = 'array');",
 ];
 
 /// A migration's step that SQL can't do, run right after that migration's SQL, in its

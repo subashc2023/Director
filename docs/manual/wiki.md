@@ -9,6 +9,7 @@ Pages a team's people and agents share, kept by Director, so every chat in the t
 ## Pages with a role
 
 - `index`: every chat offered the wiki is told it in its system prompt, at most 8,000 characters of it, and a newer revision when its system prompt is next written ([[director/compaction-and-recall]]). Keep it a short list of the pages that matter, each with a line on what it holds.
+- Pages a brief links: the hire follows the pages its brief links, its first 8, and a later brief with links replaces them. Its system prompt tells them after the index, whole up to 4 pages and 16,000 characters together, and names the rest; a page's new revision writes a fresh one at its next message. So link a page in a brief rather than retell it.
 - `agents/<name>`: the team's agent types ([[director/agent-types]]).
 - `skills/<name>`: the team's skills ([[director/skills]]).
 - `papercuts/<name>`: what got in an agent's way, for whoever fixes Director ([[director/papercuts]]).
