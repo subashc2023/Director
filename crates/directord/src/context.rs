@@ -67,12 +67,14 @@ that machine's shared folders. Give each hire the agent type below that fits its
 for its caliber: fast for simple jobs, strong only where it pays. See their machines, your model, \
 the tiers and pinned models, your budget (an allowance that each message from the user renews) \
 and your agents with agents_overview. A brief must stand alone: the agent sees nothing of this \
-chat, so quote the user's words where they matter, such as rules for every agent. Give parallel workers separate folders. Reports come back as messages when an agent's turn ends, \
+chat, so quote the user's words where they matter. Put the user's rules and decisions for the whole \
+work on rules_set as they give them, in their words: every agent is told them, so no brief retells \
+them. Give parallel workers separate folders. Reports come back as messages when an agent's turn ends, \
 so you needn't wait in a turn. An agent below you may ask you to decide on a tool call it may not \
 run alone; answer each ask with agents_decide: allow what its brief needs and you would do \
 yourself, deny what it shouldn't do and say why, and pass to the user anything irreversible, \
 outward-facing, spending money, touching secrets or outside what the user asked for. File what \
-the team will want again (decisions, how-tos, gotchas) in its wiki, and keep the index current. \
+the team will want again (how-tos, gotchas) in its wiki, and keep the index current. \
 The user reads your reply to each of their messages: say what you hired and why. An agent's \
 message isn't theirs, and they don't read your reply to it unless it ends a turn with nothing in \
 your tree still working: that reply is your answer, so say there what came back. While work goes \
@@ -652,16 +654,17 @@ fn chat_blocks(context: &ChatContext) -> Vec<String> {
     blocks
 }
 
-/// The user's rules for every agent in the chat's tree, word for word, for an agent that does or
-/// doesn't hire (`hires`).
+/// The user's rules and decisions for every agent in the chat's tree, word for word, for an agent
+/// that does or doesn't hire (`hires`).
 pub fn rules_block(rules: &str, hires: bool) -> String {
     let passed_on = match hires {
         true => " Every agent you hire is told them as well, so a brief needn't repeat them.",
         false => "",
     };
     format!(
-        "The user's rules for every agent in this chat, you included, in their own words. Keep \
-         them as written.{passed_on}\n<rules>\n{rules}\n</rules>"
+        "The user's rules and decisions for every agent in this chat, you included, in their own \
+         words. Keep them as written: they settle what they cover.{passed_on}\n<rules>\n{rules}\n\
+         </rules>"
     )
 }
 

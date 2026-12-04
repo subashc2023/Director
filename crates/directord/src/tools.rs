@@ -118,7 +118,7 @@ pub enum Tool {
     /// names where it is stored. Only Director's own database, so it is never reviewed or asked
     /// about.
     Tasks(Vec<Task>),
-    /// Sets the user's rules for every agent in the chat's tree (`sessions::set_rules`), word for
+    /// Sets the user's rules and decisions for every agent in the chat's tree (`sessions::set_rules`), word for
     /// word, at most `sessions::MAX_RULES_CHARS`; `None` clears them. Only Director's own
     /// database, as `Tasks` is.
     Rules(Option<String>),
@@ -1957,14 +1957,14 @@ fn terminal_specs() -> Vec<ToolSpec> {
 fn rules_specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
         name: "rules_set".into(),
-        description: "Set the user's rules for every agent in this chat, you included, at every level below you: each is told them word for word in its system prompt from its next message on, so a brief needn't repeat them. Use it when the user gives rules for all the agents, in the user's own words: change, shorten or add none, and leave out what is for this job alone, which goes in briefs. Replaces the rules set before, so give them all each time; an empty string clears them. At most 4,000 characters.".into(),
+        description: "Set the user's rules and decisions for every agent in this chat, you included, at every level below you: each is told them word for word in its system prompt from its next message on. Use it when the user gives a rule for all the agents or decides something for the whole work, in their own words: change, shorten or add none, and leave out what is for one job alone, which goes in its brief. A later decision replaces the one it changes. Replaces what was set before, so give it all each time; an empty string clears it. At most 8,000 characters.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "rules": {
                     "type": "string",
                     "maxLength": sessions::MAX_RULES_CHARS,
-                    "description": "The rules, as the user wrote them."
+                    "description": "As the user wrote them."
                 }
             },
             "required": ["rules"],
@@ -3408,10 +3408,10 @@ mod tests {
             )))
         );
         assert_eq!(parse(" \n"), Ok(Tool::Rules(None)));
-        assert_eq!(parse(&"é".repeat(4_000)).map(|_| ()), Ok(()));
+        assert_eq!(parse(&"é".repeat(8_000)).map(|_| ()), Ok(()));
         assert_eq!(
-            parse(&"é".repeat(4_001)),
-            Err("rules must be at most 4000 characters".into())
+            parse(&"é".repeat(8_001)),
+            Err("rules must be at most 8000 characters".into())
         );
     }
 

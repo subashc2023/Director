@@ -92,7 +92,8 @@ scheduled run.
 whole work, in their words, and a later decision replaces the one it changes.
 
 - The tool's description, `rules_block`, the Director's prompt and the manual say so.
-- The limit rises from 4,000 to 8,000 characters (`sessions::MAX_RULES_CHARS`).
+- The limit rises from 4,000 to 8,000 characters (`sessions::MAX_RULES_CHARS`). The column's
+  CHECK can't change in place, so a migration moves the rules to a new column with the new limit.
 - The mechanism is unchanged: it is stored on the root chat and told word for word in every
   agent's system prompt, and a change is a checkpoint. Run 1 shows it works: 5 of 5 rules reached
   every agent, and the codeword was on 13 of 13 reports.
@@ -227,8 +228,9 @@ Each step is one commit of about 200 lines.
 - **A question hidden in a folded turn.** The Director might write a question as plain text instead
   of using `user_tell`. The finished reply still shows at the end, and the scorecard counts
   questions written outside `user_tell`.
-- **Schema:** three new nullable columns, one per step that needs it. Rolling back is reverting the
-  commits; the columns stay unused.
+- **Schema:** three new nullable columns, one per step that needs it, and the rules column rebuilt
+  with its new limit. Rolling back is reverting the commits; the columns stay unused, and rules
+  past 4,000 characters stay until the next `rules_set`.
 - **Behavior:** a user who wants every report can open the fold or the team view. Nothing is
   deleted.
 
@@ -237,7 +239,7 @@ Each step is one commit of about 200 lines.
 - [x] Marking the finished reply
 - [x] `user_tell`
 - [x] The chat: fold, shown messages, approval cards
-- [ ] Rules and decisions
+- [x] Rules and decisions
 - [ ] Pages a brief links
 - [ ] Project pages, short reports, settling interfaces
 - [ ] Waiting on a page

@@ -1064,10 +1064,11 @@ pub fn root(conn: &Connection, id: i64) -> rusqlite::Result<i64> {
     .query_row([id], |row| row.get(0))
 }
 
-/// Longest the user's rules for a tree can be, in characters (`set_rules`).
-pub const MAX_RULES_CHARS: usize = 4_000;
+/// Longest the user's rules and decisions for a tree can be, in characters (`set_rules`).
+pub const MAX_RULES_CHARS: usize = 8_000;
 
-/// Sets the user's rules for every agent in the tree of `id`, a chat nobody hired (`rules_set`),
+/// Sets the user's rules and decisions for every agent in the tree of `id`, a chat nobody hired
+/// (`rules_set`),
 /// or clears them (`None`). Each agent is told them from its next message: they are part of its
 /// context, so a change is a checkpoint (`chat_store::is_checkpoint`). `Err` with why, for a
 /// hired agent's chat.
