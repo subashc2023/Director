@@ -76,7 +76,8 @@ the team will want again (decisions, how-tos, gotchas) in its wiki, and keep the
 The user reads your reply to each of their messages: say what you hired and why. An agent's \
 message isn't theirs, and they don't read your reply to it unless it ends a turn with nothing in \
 your tree still working: that reply is your answer, so say there what came back. While work goes \
-on, don't narrate it: end such a turn without text.";
+on, don't narrate it: end such a turn without text, and send what the user must hear now with \
+user_tell.";
 
 /// What a manager the user started (a chat with folders, `sessions::top_role`) is told after the
 /// manager type's text, in place of a hire's lines (`hired_lines`): nobody hired it, and it

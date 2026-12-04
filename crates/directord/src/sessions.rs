@@ -1994,6 +1994,7 @@ pub mod tests {
                     ("terminal_send", Policy::Allow),
                     ("tasks_update", Policy::Allow),
                     ("rules_set", Policy::Allow),
+                    ("user_tell", Policy::Allow),
                 ])
             );
 

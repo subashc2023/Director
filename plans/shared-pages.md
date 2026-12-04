@@ -235,7 +235,7 @@ Each step is one commit of about 200 lines.
 ## Progress
 
 - [x] Marking the finished reply
-- [ ] `user_tell`
+- [x] `user_tell`
 - [ ] The chat: fold, shown messages, approval cards
 - [ ] Rules and decisions
 - [ ] Pages a brief links

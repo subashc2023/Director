@@ -662,6 +662,19 @@ async fn daemon_tool(
             .await?;
             Ok(CallStep::Answered)
         }
+        // A message to the user: the chat shows its call as the Director's message
+        // (`plans/shared-pages.md`, 1), and the notifier pushes it while they're away.
+        Tool::UserTell(text) => {
+            store_run(db, session, call, |_| {
+                Ok(Outcome::ok(
+                    "Sent: the user sees it in this chat, and on their devices while they're away."
+                        .to_owned(),
+                ))
+            })
+            .await?;
+            chat.tell_user(session, text).await?;
+            Ok(CallStep::Answered)
+        }
         // A URL the conversation doesn't hold may carry what the model put in it: only the user
         // may allow it (`Ask::Protected`).
         Tool::WebFetch(fetch) => {

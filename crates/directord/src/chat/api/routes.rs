@@ -766,7 +766,8 @@ mod tests {
                 ("python", "Python"),
                 ("terminal", "Terminal"),
                 ("tasks", "Tasks"),
-                ("rules", "Rules")
+                ("rules", "Rules"),
+                ("user", "User")
             ]
         );
         let needs: Vec<(bool, bool, bool)> = body
@@ -799,6 +800,8 @@ mod tests {
                 // tasks
                 (false, false, false),
                 // rules
+                (false, false, true),
+                // user
                 (false, false, true)
             ]
         );
@@ -847,7 +850,8 @@ mod tests {
                 ("python_run", true),
                 ("terminal_send", true),
                 ("tasks_update", true),
-                ("rules_set", true)
+                ("rules_set", true),
+                ("user_tell", true)
             ]
         );
         assert_eq!(body[3]["tools"].as_array().unwrap().len(), 5);

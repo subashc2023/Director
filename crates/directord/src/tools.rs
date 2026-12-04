@@ -122,7 +122,14 @@ pub enum Tool {
     /// word, at most `sessions::MAX_RULES_CHARS`; `None` clears them. Only Director's own
     /// database, as `Tasks` is.
     Rules(Option<String>),
+    /// A message to the user now, while agents still work (`plans/shared-pages.md`, 1): shown
+    /// in the chat as the Director's, and pushed to their devices while they're away, as
+    /// finished work is. At most `MAX_TELL_CHARS`. Only Director's own database, as `Tasks` is.
+    UserTell(String),
 }
+
+/// Longest a message to the user (`user_tell`) can be, in characters.
+pub const MAX_TELL_CHARS: usize = 4_000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -141,6 +148,26 @@ impl RulesArguments {
             ));
         }
         Ok(Tool::Rules((!rules.is_empty()).then(|| rules.to_owned())))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TellArguments {
+    text: String,
+}
+
+impl TellArguments {
+    /// The message, less the blank lines and spaces around it.
+    fn check(self) -> Result<Tool, String> {
+        let text = self.text.trim();
+        if text.is_empty() {
+            return Err("text is empty: say what the user should know".to_owned());
+        }
+        if text.chars().count() > MAX_TELL_CHARS {
+            return Err(format!("text must be at most {MAX_TELL_CHARS} characters"));
+        }
+        Ok(Tool::UserTell(text.to_owned()))
     }
 }
 
@@ -943,6 +970,14 @@ const TOOLSETS: &[Toolset] = &[
         hirers_only: false,
         directors_only: true,
     },
+    // The user, as `rules` is: an agent's messages are for the agent that hired it.
+    Toolset {
+        id: "user",
+        label: "User",
+        needs_folder: false,
+        hirers_only: false,
+        directors_only: true,
+    },
 ];
 
 /// What a client and the daemon know of a built-in tool besides its spec: a row of `TOOLS`.
@@ -1028,6 +1063,7 @@ const TOOLS: &[ToolFacts] = &[
     tool("terminal_send", "terminal", "Type into a terminal", WRITES, None),
     tool("tasks_update", "tasks", "Update the task list", WRITES, None),
     tool("rules_set", "rules", "Set rules for every agent", WRITES, None),
+    tool("user_tell", "user", "Tell the user now", WRITES, None),
 ];
 
 /// Built-in tool `name`'s row, if there is such a tool.
@@ -1171,6 +1207,7 @@ pub fn specs() -> Vec<ToolSpec> {
         terminal_specs,
         tasks_specs,
         rules_specs,
+        user_specs,
     ]
     .into_iter()
     .flat_map(|toolset_specs| toolset_specs())
@@ -1936,6 +1973,26 @@ fn rules_specs() -> Vec<ToolSpec> {
     }]
 }
 
+/// The `user` toolset's tools, in the order `TOOLSETS` lists them.
+fn user_specs() -> Vec<ToolSpec> {
+    vec![ToolSpec {
+        name: "user_tell".into(),
+        description: "Tell the user something now, while agents still work: a question only they can answer, or news they must have at once, such as a failure or a cost past what they set. It shows in this chat as your message, and reaches their devices when they're away. Not for progress, which their board shows.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "maxLength": MAX_TELL_CHARS,
+                    "description": "The message, as you'd write it to them."
+                }
+            },
+            "required": ["text"],
+            "additionalProperties": false,
+        }),
+    }]
+}
+
 /// The `tasks` toolset's tools, in the order `TOOLSETS` lists them.
 fn tasks_specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
@@ -2235,6 +2292,10 @@ impl Tool {
             }
             "rules_set" => {
                 let args: RulesArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                args.check()
+            }
+            "user_tell" => {
+                let args: TellArguments = serde_json::from_str(arguments).map_err(invalid)?;
                 args.check()
             }
             _ if mcp_toolset(name).is_some() => {
@@ -2686,7 +2747,8 @@ mod tests {
                 "python_run",
                 "terminal_send",
                 "tasks_update",
-                "rules_set"
+                "rules_set",
+                "user_tell"
             ]
         );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
@@ -3135,6 +3197,7 @@ mod tests {
                 ("terminal_send".to_owned(), Policy::Allow),
                 ("tasks_update".to_owned(), Policy::Allow),
                 ("rules_set".to_owned(), Policy::Allow),
+                ("user_tell".to_owned(), Policy::Allow),
             ])
         );
     }
@@ -3281,6 +3344,7 @@ mod tests {
             "terminal_send" => r#"{"keys":["ls"]}"#,
             "tasks_update" => r#"{"tasks":[]}"#,
             "rules_set" => r#"{"rules":"x"}"#,
+            "user_tell" => r#"{"text":"x"}"#,
             _ => "{}",
         }
     }

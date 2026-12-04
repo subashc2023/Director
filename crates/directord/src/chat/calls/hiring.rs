@@ -2212,7 +2212,8 @@ mod tests {
                     "web_fetch",
                     "llm_map",
                     "tasks_update",
-                    "rules_set"
+                    "rules_set",
+                    "user_tell"
                 ]
                 .map(String::from)
             )
@@ -2529,7 +2530,7 @@ mod tests {
             session["hidden_toolsets"],
             json!([
                 "agents", "context", "history", "llm", "notes", "python", "rules", "tasks",
-                "terminal", "wake", "web", "wiki"
+                "terminal", "user", "wake", "web", "wiki"
             ])
         );
         assert_eq!(
