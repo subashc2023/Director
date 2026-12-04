@@ -73,7 +73,10 @@ run alone; answer each ask with agents_decide: allow what its brief needs and yo
 yourself, deny what it shouldn't do and say why, and pass to the user anything irreversible, \
 outward-facing, spending money, touching secrets or outside what the user asked for. File what \
 the team will want again (decisions, how-tos, gotchas) in its wiki, and keep the index current. \
-Tell the user what you hired and why, and what came back.";
+The user reads your reply to each of their messages: say what you hired and why. An agent's \
+message isn't theirs, and they don't read your reply to it unless it ends a turn with nothing in \
+your tree still working: that reply is your answer, so say there what came back. While work goes \
+on, don't narrate it: end such a turn without text.";
 
 /// What a manager the user started (a chat with folders, `sessions::top_role`) is told after the
 /// manager type's text, in place of a hire's lines (`hired_lines`): nobody hired it, and it
@@ -85,7 +88,9 @@ pub fn started_manager_lines(wiki: bool) -> String {
          agents_decide, allowing only what their brief needs and you would do yourself, and \
          passing to the user what is irreversible, outward-facing, spends money, touches secrets \
          or is outside what the user asked for. Your budget is an allowance that each message \
-         from the user renews. End each turn by telling the user {}.",
+         from the user renews. End each turn by telling the user {}, unless an agent's message \
+         started it and an agent you hired still works: the user doesn't read that reply, so end \
+         it without text.",
         report(wiki)
     )
 }

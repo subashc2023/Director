@@ -1,6 +1,6 @@
 -- The schema a new database has. `cargo test` writes this file
 -- (db.rs, `schema_sql_is_what_a_new_database_has`); don't edit it.
--- user_version 78
+-- user_version 79
 
 CREATE TABLE projects (
         id         INTEGER PRIMARY KEY,
@@ -203,7 +203,8 @@ CREATE TABLE "chat_entries" (
         CHECK (call_ms IS NULL OR (kind IN ('assistant', 'compaction')
                                    AND call_ms BETWEEN 0 AND 4294967295)), budget_note_nanos INTEGER
          CHECK (budget_note_nanos IS NULL
-                OR (kind = 'tool_result' AND budget_note_nanos > 0)),
+                OR (kind = 'tool_result' AND budget_note_nanos > 0)), to_user INTEGER
+         CHECK (to_user IS NULL OR (to_user = 1 AND kind = 'assistant')),
         CHECK (CASE kind
             WHEN 'user' THEN text IS NOT NULL
                 AND tool_calls IS NULL AND reasoning_details IS NULL AND tool_call_id IS NULL

@@ -66,10 +66,10 @@ scheduled run.
 - **A turn an agent's message started** (a report, an ask, or a timer's or a job's wake) is the
   Director's own work. Its text stays in its context and in the team view, but it isn't a message
   to the user. Two things from such a turn are shown:
-  - **The end of the work.** When the turn ends and the tree is finished (`idle_tree`, which
-    finished-work notifications already use), its reply is shown as the answer to the user's
-    message. The server marks that entry (`chat_entries.to_user`), so the chat shows it the same
-    way after a reload.
+  - **The end of the work.** A reply with text that ends its turn while nothing else in the tree
+    works or waits (`idle_tree`, which finished-work notifications already use) is shown as the
+    answer to the user's message. The server marks it as it stores it (`chat_entries.to_user`),
+    so an open chat gets the mark with the entry, and shows it the same way after a reload.
   - **`user_tell`,** a new tool: a message to the user while agents still work. It is for a
     question only they can answer, or news they must have now, such as a failure or a cost past
     what they set. It shows as the Director's message, and it reaches their devices when they're
@@ -175,8 +175,8 @@ user's to decide goes to them with `user_tell`.
 
 ## Tests
 
-- **Turn ends:** an agent-started turn that ends with the tree finished marks its reply
-  `to_user`. One that ends with a hire still working doesn't. A user-started turn needs no mark.
+- **Turn ends:** a turn that ends with the tree finished marks its reply `to_user`, whatever
+  started it. One that ends with a hire still working or waiting doesn't.
 - **`user_tell`:** shows as the Director's message and tells the notifier. A hire isn't offered
   it.
 - **Vitest:** the fold holds what lies between shown messages, a marked reply and a `user_tell`
@@ -234,7 +234,7 @@ Each step is one commit of about 200 lines.
 
 ## Progress
 
-- [ ] Marking the finished reply
+- [x] Marking the finished reply
 - [ ] `user_tell`
 - [ ] The chat: fold, shown messages, approval cards
 - [ ] Rules and decisions

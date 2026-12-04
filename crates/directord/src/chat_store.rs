@@ -77,6 +77,10 @@ pub enum ChatEntry {
         prompt_tokens: Option<u32>,
         completion_tokens: Option<u32>,
         created_at: String,
+        /// The reply that ended the work, shown to the user whatever started its turn: in a chat
+        /// nobody hired, it ended a turn with nothing in the chat's tree still working or waiting
+        /// (`mark_to_user`).
+        to_user: bool,
     },
     /// The result of one tool call, matched to it by `tool_call_id`.
     ToolResult {
@@ -153,6 +157,7 @@ const ENTRY_COLUMNS: &str = concat!(
     "id, kind, text, thinking, tool_calls, tool_call_id, tool_name, \
     is_error, duration_ms, model, cost_nanos, prompt_tokens, completion_tokens, created_at, \
     context_json, first_kept_id, tokens_before, from_session_id, \
+    ifnull(to_user, 0) AS to_user, \
     CASE WHEN kind = 'user' THEN (
         SELECT json_group_array(v.id ORDER BY v.id) FROM chat_entries v
         WHERE v.session_id = chat_entries.session_id AND v.kind = 'user'
@@ -209,6 +214,7 @@ fn entry_from_row(row: &Row) -> rusqlite::Result<ChatEntry> {
                 prompt_tokens: row.get("prompt_tokens")?,
                 completion_tokens: row.get("completion_tokens")?,
                 created_at,
+                to_user: row.get("to_user")?,
             })
         }
         "system" => Ok(ChatEntry::System {
@@ -756,6 +762,17 @@ pub fn insert_assistant(
         ],
     )?;
     Ok(conn.last_insert_rowid())
+}
+
+/// Marks reply `entry` as the one that ended the work, shown to the user (`ChatEntry::Assistant`'s
+/// `to_user`). Call it in the transaction that stores the reply, so the chat is never shown it
+/// unmarked.
+pub fn mark_to_user(conn: &Connection, entry: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE chat_entries SET to_user = 1 WHERE id = ?1 AND kind = 'assistant'",
+        [entry],
+    )?;
+    Ok(())
 }
 
 /// Puts a harness turn's tokens (`harness::Usage`) on reply `entry`, its last: a CLI counts a

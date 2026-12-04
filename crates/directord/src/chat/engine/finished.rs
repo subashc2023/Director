@@ -2,6 +2,8 @@
 //! its tree still works or waits. Told to whoever listens (`Chat::watch_finished`), with the
 //! reply, as the notifier does.
 
+use std::collections::HashSet;
+
 use rusqlite::{Connection, OptionalExtension as _};
 use tokio::sync::broadcast;
 
@@ -81,6 +83,22 @@ impl Chat {
     }
 }
 
+/// Whether chat `id`'s reply, stored as its turn is about to end, ends the work, so the user is
+/// shown it (`chat_store::mark_to_user`): `id` is a chat the user started, and nothing in its
+/// tree waits (`idle_tree`) or, but for this turn, runs. `busy`: the chats whose turns start or
+/// run now (`Turns::busy`). A message queued for `id` goes on with the turn, so it doesn't end
+/// the work.
+pub(in crate::chat) fn ends_work(
+    conn: &Connection,
+    id: i64,
+    busy: &HashSet<i64>,
+) -> rusqlite::Result<bool> {
+    Ok(idle_tree(conn, id)?.is_some_and(|(_, tree)| {
+        tree.iter()
+            .all(|member| *member == id || !busy.contains(member))
+    }))
+}
+
 /// `id` as `Finished`, with the ids of its whole tree, when it is a chat the user started and
 /// nothing in its tree waits.
 fn idle_tree(conn: &Connection, id: i64) -> rusqlite::Result<Option<(Finished, Vec<i64>)>> {
@@ -150,6 +168,7 @@ mod tests {
     use super::*;
     use crate::chat::engine::turns::{Start, TurnState};
     use crate::chat::test_support::{Harness, SESSION, harness, text_reply};
+    use crate::chat_store::ChatEntry;
 
     /// Session `id`, a worker of `parent`'s.
     async fn hire(h: &Harness, id: i64, parent: i64) {
@@ -185,6 +204,69 @@ mod tests {
             text: "All done: the build passes.".into(),
         };
         assert_eq!(told(&mut finished).await, Some(expected));
+    }
+
+    /// The text of `h`'s newest reply, and whether it's shown to the user as the end of the work.
+    async fn newest_reply(h: &Harness) -> (String, bool) {
+        let entries = h.transcript().await;
+        entries
+            .into_iter()
+            .rev()
+            .find_map(|entry| match entry {
+                ChatEntry::Assistant { text, to_user, .. } => {
+                    Some((text.unwrap_or_default(), to_user))
+                }
+                _ => None,
+            })
+            .expect("a reply")
+    }
+
+    #[tokio::test]
+    async fn the_reply_that_ends_the_work_is_shown_to_the_user_whatever_started_its_turn() {
+        let h = harness(vec![
+            text_reply("Hello."),
+            text_reply("Hired a worker."),
+            text_reply("Waiting on the worker."),
+            text_reply("All done: the build passes."),
+        ])
+        .await;
+        let set = |sql: &'static str| h.db.call(move |conn| conn.execute(sql, []));
+        let report = || async {
+            h.db.call(|conn| chat_store::queue_from(conn, SESSION, 2, "Report"))
+                .await
+                .unwrap();
+            assert!(h.chat.wake(SESSION).await.unwrap());
+            h.chat.wait_idle().await;
+        };
+
+        h.say("hi").await;
+        assert_eq!(
+            newest_reply(&h).await,
+            ("Hello.".into(), true),
+            "nothing works"
+        );
+
+        // A hire waits on an ask: neither the reply to the user's message nor the one to a
+        // report ends the work.
+        hire(&h, 2, SESSION).await;
+        set("UPDATE chat_sessions SET awaiting_call_id = 'c' WHERE id = 2")
+            .await
+            .unwrap();
+        h.say("fix the build").await;
+        assert_eq!(newest_reply(&h).await, ("Hired a worker.".into(), false));
+        report().await;
+        assert_eq!(
+            newest_reply(&h).await,
+            ("Waiting on the worker.".into(), false)
+        );
+
+        // Its last report: nothing works or waits now.
+        set("UPDATE chat_sessions SET awaiting_call_id = NULL WHERE id = 2")
+            .await
+            .unwrap();
+        report().await;
+        let last = ("All done: the build passes.".into(), true);
+        assert_eq!(newest_reply(&h).await, last);
     }
 
     #[tokio::test]

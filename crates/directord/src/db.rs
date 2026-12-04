@@ -165,6 +165,11 @@ const MIGRATIONS: &[&str] = &[
          random_id TEXT NOT NULL CHECK (length(random_id) = 12)
      ) STRICT;
      INSERT INTO this_server (id, random_id) VALUES (1, lower(hex(randomblob(6))));",
+    // 79: the reply shown to the user as the end of the work (`plans/shared-pages.md`, 1): in a
+    // chat nobody hired, a reply that ended its turn with nothing in the chat's tree still
+    // working or waiting. Set as it's stored, so the chat shows it whatever started the turn.
+    "ALTER TABLE chat_entries ADD COLUMN to_user INTEGER
+         CHECK (to_user IS NULL OR (to_user = 1 AND kind = 'assistant'));",
 ];
 
 /// A migration's step that SQL can't do, run right after that migration's SQL, in its
