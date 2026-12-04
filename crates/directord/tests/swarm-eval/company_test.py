@@ -219,6 +219,7 @@ class CompanyTest(unittest.TestCase):
 
     def test_answers_shape(self):
         answers = self.answers
+        self.assertEqual(answers["generator"], company.fingerprint())
         self.assertEqual(sorted(answers["projects"]), sorted(company.PROJECTS))
         self.assertEqual([p for p, about in answers["projects"].items() if not about["at_start"]], ["exporter"])
         messages = answers["messages"]

@@ -200,6 +200,16 @@ class TheFolderTest(unittest.TestCase):
         with open(os.path.join(drive.COMPANY, "client", "a.py")) as f:
             self.assertEqual(f.read(), "A = 1\n")
 
+    def test_a_company_from_another_version_of_the_generator_is_not_todays(self):
+        import company
+
+        self.assertTrue(drive.made_by_this_generator(drive.swarm_script()))
+        self.assertFalse(drive.made_by_this_generator(self.script))  # its answers don't say
+        for made_by, todays in (("0" * 64, False), (company.fingerprint(), True)):
+            with open(os.path.join(self.corpus, "answers.json"), "w") as f:
+                json.dump({"generator": made_by}, f)
+            self.assertEqual(drive.made_by_this_generator(self.script), todays)
+
     def test_the_run_keeps_the_company_as_the_agents_left_it(self):
         drive.reset_folder(self.script)
         os.makedirs(os.path.join(drive.COMPANY, "client", "__pycache__"))

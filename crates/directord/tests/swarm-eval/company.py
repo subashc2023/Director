@@ -25,6 +25,7 @@ errobj: errors as objects). Standard library only; runs on Python 3.9 and later.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -464,6 +465,27 @@ def effects(seed, library_bugs):
     return found
 
 
+def fingerprint():
+    """A hash of everything a company is made from: the generators' code, the script and the
+    template trees. answers.json carries it, and the driver won't start a run on a company that
+    another version of these made, whose messages and answers would not be today's."""
+    paths = [
+        os.path.join(HERE, name)
+        for name in os.listdir(HERE)
+        if name.endswith(".py") and name.startswith(("company", "corpus")) and not name.endswith("_test.py")
+    ]
+    for top in ("company", "template"):
+        for folder, dirs, files in os.walk(os.path.join(HERE, top)):
+            dirs[:] = [d for d in dirs if d != "__pycache__"]
+            paths.extend(os.path.join(folder, name) for name in files if not name.endswith((".pyc", ".DS_Store")))
+    digest = hashlib.sha256()
+    for path in sorted(paths):
+        digest.update(os.path.relpath(path, HERE).replace(os.sep, "/").encode() + b"\0")
+        with open(path, "rb") as handle:
+            digest.update(handle.read() + b"\0")
+    return digest.hexdigest()
+
+
 def tag_of(test_id):
     """hidden.test_d1_money.X.test_y -> "d1"; ledgerlite's own hidden tests -> "library"."""
     match = re.match(r"^hidden\.test_([a-z]+[0-9]+|bugs|work)[_.]", test_id)
@@ -493,6 +515,7 @@ def answers(seed, state, out, library):
     return {
         "seed": seed,
         "state": state,
+        "generator": fingerprint(),
         "values": {name: str(value) for name, value in sorted(values.items())},
         "projects": {
             name: {"folder": folder, "test_command": command, "at_start": name in AT_START}

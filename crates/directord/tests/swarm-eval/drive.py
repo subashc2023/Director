@@ -182,6 +182,17 @@ def company_script():
 SCRIPTS = {"swarm": swarm_script, "company": company_script}
 
 
+def made_by_this_generator(script):
+    """Whether the script's corpus is what today's generator writes. Only the company's says what
+    made it; the swarm eval's corpus is held to its messages (drive_test.py)."""
+    if script["name"] != "company":
+        return True
+    sys.path.insert(0, HERE)
+    import company
+
+    return read_answers(script["corpus"], script["generator"]).get("generator") == company.fingerprint()
+
+
 def script_of(state):
     """A run's script: the swarm eval's for the runs made before there were two."""
     return SCRIPTS[state.get("script", "swarm")]()
@@ -599,6 +610,13 @@ def model(name):
 
 
 def start(args):
+    script = SCRIPTS[args.script]()
+    if not made_by_this_generator(script):
+        # Its messages, hidden tests and answers would not be the ones the scorer checks.
+        fail(
+            f"{script['corpus']} was made by another version of the generator: remove it and run "
+            f"{script['generator']} --seed 42 --out {script['corpus']}"
+        )
     directory = run_dir(args.run)
     if os.path.exists(directory):
         fail(f"{directory} exists: pick another run name")
@@ -609,7 +627,6 @@ def start(args):
         shutil.rmtree(DATA)
     shutil.copytree(BASELINE, DATA)
     os.chmod(DATA, 0o700)
-    script = SCRIPTS[args.script]()
     reset_folder(script)
     share(script["folder"])
     state = {
@@ -740,7 +757,7 @@ def swarm_tests():
 
 def keep_company(folder, directory):
     """The company as the agents left it, in the run's folder: the scorer reads its handbook and
-    each team's notes there, and the diff has no text of a file they added."""
+    each project's notes there, and the diff has no text of a file they added."""
     kept = os.path.join(directory, "company")
     shutil.rmtree(kept, ignore_errors=True)
     shutil.copytree(folder, kept, ignore=shutil.ignore_patterns(".git", "__pycache__"))
