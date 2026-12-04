@@ -1,7 +1,7 @@
 # Quiet agents and shared pages
 
-Status: proposed 2026-12-04, after reading the company eval's run 1 (`plans/company-eval.md` on
-the `company-eval` branch). Not approved; nothing is built.
+Status: approved 2026-12-04, after reading the company eval's run 1 (`plans/company-eval.md` on
+the `company-eval` branch). Being built on the `shared-pages` branch.
 
 ## The problem
 
