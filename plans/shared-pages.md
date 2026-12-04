@@ -243,5 +243,5 @@ Each step is one commit of about 200 lines.
 - [x] Pages a brief links
 - [x] Project pages, short reports, settling interfaces
 - [x] Waiting on a page
-- [ ] The docs
-- [ ] The company eval's lines
+- [x] The docs
+- [x] The company eval's lines (on the `company-eval` branch, its own commit)
