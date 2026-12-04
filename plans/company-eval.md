@@ -160,6 +160,11 @@ The swarm eval's lines (the swarm, long context, spend), and:
 - **The Director's compactions:** how many, and after each, whether it hired a second manager for
   a project that had one.
 - **Spend per project,** and the Director's own.
+- **What the user saw, and the shared pages** (`plans/shared-pages.md` on its branch): the
+  Director's messages the user saw per message of theirs (replies, the reply that ends the work,
+  `user_tell`), the reports into the Director, the turns agents' messages started and the questions
+  in text the user didn't see, wiki reads and writes, briefs that link a page, hires that follow
+  pages, and waits on a page. A run from before the fold counts every reply as seen.
 
 ### Reading a run
 

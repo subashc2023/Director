@@ -905,6 +905,80 @@ def spend_by_project(lines, card, sessions, entries, top, root):
         lines.append("| %s | $%.2f |" % (whose, amount))
 
 
+def director_turns(entries, top):
+    """The Director's chat split at each message into it: the user's, an agent's or its own wake."""
+    turns = []
+    for e in entries.get(top, []):
+        if e["kind"] == "user":
+            turns.append([e])
+        elif turns:
+            turns[-1].append(e)
+    return turns
+
+
+def quiet(lines, card, sessions, entries, top):
+    """What the user saw of the Director, the reports that reached it, and the shared pages
+    (plans/shared-pages.md). A run from before the fold (no `to_user` column) showed every reply."""
+    lines += ["", "## What the user saw, and the shared pages", ""]
+    turns = director_turns(entries, top)
+    texts = lambda turn: [e for e in turn if e["kind"] == "assistant" and e["text"]]
+    folded = any("to_user" in e for es in entries.values() for e in es)
+    theirs = [t for t in turns if t[0]["from_session_id"] is None]
+    agents = [t for t in turns if t[0]["from_session_id"] is not None]
+    answered = sum(len(texts(t)) for t in theirs)
+    ended = sum(1 for t in agents for e in texts(t) if not folded or e.get("to_user"))
+    tells = [args for _, name, args, _ in base.calls_of(entries.get(top, [])) if name == "user_tell"]
+    seen = answered + ended + len(tells)
+    asked = len(theirs) or 1
+    reports = sum(1 for t in agents if (t[0]["text"] or "").startswith("Report from") and t[0]["from_session_id"] != top)
+    narrated = sum(1 for t in agents if texts(t))
+    hidden = [
+        e for t in agents for e in texts(t) if folded and not e.get("to_user") and "?" in e["text"]
+    ]
+    lines.append(
+        "- The Director's messages the user saw: %d, %.1f per message of theirs (at most 2; run 1: 4.6): "
+        "%d answering theirs, %d %s, %d user_tell"
+        % (seen, seen / asked, answered, ended, "ending the work" if folded else "after agents' messages, before the fold", len(tells))
+    )
+    lines.append(
+        "- Reports into the Director: %d, %.1f per message of the user's (at most 2.3, half of run 1's 4.6)"
+        % (reports, reports / asked)
+    )
+    lines.append(
+        "- Turns agents' messages started in the Director's chat: %d; with text: %d; questions in text the user "
+        "didn't see: %d" % (len(agents), narrated, len(hidden))
+    )
+    calls = [(sid, name, args, result) for sid, es in entries.items() for _, name, args, result in base.calls_of(es)]
+    ok = lambda result: result is not None and not result["is_error"]
+    reads = sum(1 for _, name, _, result in calls if name == "wiki_read" and ok(result))
+    written = [args.get("path") for _, name, args, result in calls if name in ("wiki_write", "wiki_edit") and ok(result)]
+    briefs = [args.get("brief") or "" for _, name, args, _ in calls if name == "agents_delegate"]
+    linked = sum(1 for brief in briefs if re.search(r"\[\[[^\]]+\]\]", brief))
+    following = sum(1 for session in sessions.values() if json.loads(session.get("pages") or "[]"))
+    waits = sum(1 for _, name, args, _ in calls if name == "wake_after" and args.get("page"))
+    own = [
+        (sid, e["text"] or "") for sid, es in entries.items() for e in es
+        if e["kind"] == "user" and e["from_session_id"] == sid
+    ]
+    by_page = sum(1 for _, text in own if text.startswith("Page "))
+    unchanged = sum(1 for _, text in own if "waiting on page" in text)
+    lines.append(
+        "- Wiki pages: %d reads, %d writes and edits of %d pages; briefs linking a page: %d of %d; hires "
+        "following pages: %d" % (reads, len(written), len(set(written)), linked, len(briefs), following)
+    )
+    lines.append(
+        "- Waits on a page: %d; woken by a write: %d; woken at the deadline, the page unchanged: %d"
+        % (waits, by_page, unchanged)
+    )
+    card["quiet"] = {
+        "seen": seen, "per_message": round(seen / asked, 2), "answering": answered, "ending": ended,
+        "user_tell": len(tells), "reports": reports, "agents_turns": len(agents), "narrated": narrated,
+        "hidden_questions": len(hidden), "wiki_reads": reads, "wiki_writes": len(written),
+        "briefs_linking": linked, "briefs": len(briefs), "following": following, "page_waits": waits,
+        "woken_by_page": by_page, "woken_unchanged": unchanged,
+    }
+
+
 def sections(lines, card, directory, sessions, entries, answers, state, tests, diff, top):
     """Appends the company eval's sections to the scorecard's lines and card."""
     root = os.path.join(base.EVAL, "repo", "company")
@@ -922,3 +996,4 @@ def sections(lines, card, directory, sessions, entries, answers, state, tests, d
     changes(lines, card, sessions, entries, state, top, root)
     compactions(lines, card, sessions, entries, top, root)
     spend_by_project(lines, card, sessions, entries, top, root)
+    quiet(lines, card, sessions, entries, top)

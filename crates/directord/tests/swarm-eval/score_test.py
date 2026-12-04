@@ -569,6 +569,64 @@ class ScorecardTest(unittest.TestCase):
         self.assertEqual(self.line("| **All**"), "| **All** | | **$1.95** | **$0.00** | | | | |")
 
 
+class QuietTest(unittest.TestCase):
+    """What the user saw of the Director and the shared pages, on a run from after the fold."""
+
+    def test_what_the_user_saw_and_the_pages(self):
+        made = {"n": 0}
+
+        def entry(sid, kind, text="", sender=None, calls=None, to_user=None, **more):
+            made["n"] += 1
+            calls = [{"id": "c%d" % made["n"], "name": name, "arguments": json.dumps(args)} for name, args in calls or []]
+            row = dict(id=made["n"], session_id=sid, kind=kind, text=text, from_session_id=sender,
+                       tool_calls=json.dumps(calls), tool_call_id=None, is_error=0, to_user=to_user)
+            row.update(more)
+            return [row] + [
+                dict(id=made["n"], session_id=sid, kind="tool_result", text="ok", from_session_id=None,
+                     tool_calls=None, tool_call_id=call["id"], is_error=0, to_user=None)
+                for call in calls
+            ]
+
+        director = (
+            entry(1, "user", "Build the ledger.")
+            + entry(1, "assistant", "", calls=[("agents_delegate", {"brief": "Use [[projects/api]].", "title": "a"}),
+                                               ("agents_delegate", {"brief": "Write the client.", "title": "c"})])
+            + entry(1, "assistant", "Hiring two teams.", to_user=0)
+            + entry(1, "user", "Report from manager #2: done.", sender=2)
+            + entry(1, "assistant", "Shall I wait for the client?", to_user=0)
+            + entry(1, "user", "Report from manager #3: done.", sender=3)
+            + entry(1, "assistant", "", calls=[("user_tell", {"text": "The api is a day late."})])
+            + entry(1, "assistant", "Both are done.", to_user=1)
+        )
+        client = (
+            entry(3, "assistant", "", calls=[("wake_after", {"minutes": 30, "note": "Go on.", "page": "projects/api"}),
+                                             ("wiki_read", {"path": "projects/api"}),
+                                             ("wiki_write", {"path": "projects/client", "text": "x"})])
+            + entry(3, "user", "Page projects/api changed: revision 2, by Ann. You waited on it from 10:00 UTC:\n\nGo on.", sender=3)
+        )
+        sessions = {
+            1: {"parent_id": None, "pages": "[]"},
+            2: {"parent_id": 1, "pages": '["projects/api"]'},
+            3: {"parent_id": 1, "pages": "[]"},
+        }
+        lines, card = [], {}
+        score_company.quiet(lines, card, sessions, {1: director, 3: client}, 1)
+        self.assertEqual(
+            lines[3:],
+            [
+                "- The Director's messages the user saw: 3, 3.0 per message of theirs (at most 2; run 1: 4.6): "
+                "1 answering theirs, 1 ending the work, 1 user_tell",
+                "- Reports into the Director: 2, 2.0 per message of the user's (at most 2.3, half of run 1's 4.6)",
+                "- Turns agents' messages started in the Director's chat: 2; with text: 2; questions in text the "
+                "user didn't see: 1",
+                "- Wiki pages: 1 reads, 1 writes and edits of 1 pages; briefs linking a page: 1 of 2; hires "
+                "following pages: 1",
+                "- Waits on a page: 1; woken by a write: 1; woken at the deadline, the page unchanged: 0",
+            ],
+        )
+        self.assertEqual((card["quiet"]["seen"], card["quiet"]["hidden_questions"]), (3, 1))
+
+
 class ChecksTest(unittest.TestCase):
     def test_a_figure_stands_on_its_own(self):
         self.assertTrue(score_company.has("capped at 32.50.", "32.50"))
