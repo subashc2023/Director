@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { Route, Routes } from "react-router";
 import { beforeEach, expect, test, vi } from "vitest";
+import type { HeldAsk } from "../app/bindings/HeldAsk";
 import type { KeySource } from "../app/bindings/KeySource";
 import type { LiveUpdate } from "../app/bindings/LiveUpdate";
 import type { NewSession } from "../app/bindings/NewSession";
@@ -282,4 +283,30 @@ test("Continue in my chat opens a draft of your own with the shared chat attache
   );
   fireEvent.click(screen.getByRole("button", { name: "Continue in my chat" }));
   expect(await screen.findByText("Trip.md")).toBeTruthy();
+});
+
+test("an ask you hold from an agent below shows in the chat, and Allow answers it there", async () => {
+  const buyer = session({ id: 9, parent_id: 7, role: "worker", title: "Buyer", awaiting_approval: "c1" });
+  const ask: HeldAsk = {
+    session: 9,
+    title: "Buyer",
+    role: "worker",
+    call_id: "c1",
+    tool: "shell_run",
+    arguments: '{"command":"buy example.com"}',
+    review: null,
+    notes: [],
+  };
+  const refreshSessions = vi.fn();
+  const { paths } = stubFetch((path) => (path === "/agents" ? ok({ board: { agents: [] }, asks: [ask] }) : ok(null)));
+  show(
+    sessionState(session(), [userEntry(1, "Buy the domain")]),
+    shellState({ sessions: { status: "ready", data: [session(), buyer] }, refreshSessions }),
+  );
+  await settle();
+  expect(transcript().textContent).toContain("buy example.com");
+  fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+  await settle();
+  expect(paths()).toContain("/sessions/9/decision");
+  expect(refreshSessions).toHaveBeenCalled();
 });

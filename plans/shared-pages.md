@@ -236,7 +236,7 @@ Each step is one commit of about 200 lines.
 
 - [x] Marking the finished reply
 - [x] `user_tell`
-- [ ] The chat: fold, shown messages, approval cards
+- [x] The chat: fold, shown messages, approval cards
 - [ ] Rules and decisions
 - [ ] Pages a brief links
 - [ ] Project pages, short reports, settling interfaces

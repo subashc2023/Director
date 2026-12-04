@@ -166,6 +166,36 @@
 }
 
 /*
+ * A chat's agents at work, folded to one line (`transcript.tsx`): a toggle that opens it in place,
+ * and a link to the team. The chevron turns when it's open.
+ */
+.fold {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.fold-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+
+.fold-toggle .icon {
+  transition: transform 120ms ease;
+}
+
+.fold-toggle[aria-expanded="true"] .icon {
+  transform: rotate(90deg);
+}
+
+/*
  * The user's message: filled with the accent (`bubble`, deepened on a dark palette), or, with
  * data-user-style="outline" on <html>, only outlined in it. A message being edited holds a text
  * field, so it is always outlined.
