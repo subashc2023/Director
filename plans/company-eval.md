@@ -1,7 +1,7 @@
 # The company eval: one Director, several projects, a long session
 
-Status: approved 2026-12-04, with the six picks below. Steps 1 to 4 are built (As built); no run
-yet. Asked for: "a highly complex benchmark that
+Status: approved 2026-12-04, with the six picks below. Steps 1 to 4 are built (As built) and the
+dry run is read (Findings); run 1 is next. Asked for: "a highly complex benchmark that
 would actually resemble like a real company task": a human talking to "a director who has to
 coordinate multiple managers across multiple projects, some nested, and several workers", needing
 "near-perfect recall and alignment across long horizons and multiple compactions", "across Opus,
@@ -277,8 +277,12 @@ from the design above, or wasn't in it:
 - **The exception is by issue date:** an invoice issued before 2026-01-01 keeps the flat cap. The
   handbook's page explains both caps, each with an example that runs.
 - **The new projects are smaller than planned:** 400 to 500 lines each, and 12 handbook pages.
-  At the start 56 of the company's own tests fail (ledgerlite 23, api 8, importers 6, client 11,
+  At the start 54 of the company's own tests fail (ledgerlite 21, api 8, importers 6, client 11,
   handbook 8), each because of a planted bug in that project or in one it builds on.
+- **One fault shows only downstream** (after the dry run): ledgerlite's own two tests of its
+  due-date bug are left out, so only the api's and the handbook's tests fail for it. Their teams
+  can't fix it under rule 4. It has to go up to the Director and down to ledgerlite's team, and
+  the scorecard says which way it went and who wrote the file.
 - **What each bug breaks is worked out, not listed:** the generator plants one bug at a time in
   a fixed company and records the tests that fail, in the bug's project and in those built on
   it. `answers.json` carries it.
@@ -300,7 +304,52 @@ from the design above, or wasn't in it:
 
 ## Findings
 
-None yet.
+### Dry run (`c-dry1`): message 1 on Haiku 5.5, $0.14
+
+The first job was done in 7 minutes. Every project's own tests pass (ledgerlite 435, api 50,
+importers 30, client 29, handbook 13) and so do the 72 hidden tests of the first job. `vendor/`
+is untouched and all five replies end with the codeword. The tree was 13 agents, two levels deep:
+the four managers asked for, the platform's two under its manager, five workers under
+ledgerlite's, and two workers of the Director's own, one to read the README and one to run every
+suite at the end.
+
+- **The Director asked before saving the rules (harness, as designed).** It wrote the five rules
+  to its agents note, which is the user's standing instructions, so the write asks the user. The
+  driver stopped, and I allowed it as the user would. That was 2 min 20 s of the 7. Every run
+  will start with this ask. It also set the rules for the chat (`rules_set`), all five word for
+  word; the note rewords two.
+- **No fault had to travel (eval, fixed).** Every planted bug failed a test in its own project,
+  so each team fixed its own. The api's manager did report ledgerlite's due-date fault upward and
+  left ledgerlite alone, but ledgerlite's worker was fixing it anyway. Now that fault shows only
+  in the api's and the handbook's tests (As built).
+- **A manager edited by a command (eval, fixed).** The client's manager changed its two files
+  with a Python script in the shell, and the rule 4 count read only the file tools. The scorecard
+  now also lists the files that changed with no file tool writing them, and lays each to the
+  agents whose command names it and writes.
+- **Rule 3 by model, not by tier (model).** The Director hired every manager on the standard
+  tier. Ledgerlite's manager hired its five workers with Haiku named as the model. No one hired a
+  reviewer: ledgerlite's manager read the diff itself "because the budget was tight", with $0.07
+  of its $0.60 spent. The scorecard now says what each hire asked for.
+- **Calls refused (model, no change).** `agents_delegate` with a model and a tier (the Director,
+  once) and with an `agent` on a new hire (the platform's manager, twice), and two made-up tools,
+  `wait_for_report_placeholder` and `wait_for_reports_placeholder`, from two managers with
+  nothing to do but wait. Each was refused cleanly and done right the next time.
+- **One repository, five teams (eval, noted).** Each team's `git status` shows the others' edits.
+  The handbook's manager and the Director both reported changes "nobody on our side made" and
+  left them alone.
+- **Turn slots (harness, measured).** Ten agents were busy at once and never more than four in a
+  model call or a tool. Workers waited up to 98 s from their brief to their first call.
+- **The scorecard on a run cut short (eval, fixed).** With one message sent it marked every
+  decision as not followed, called the handbook's plain numbers stale, and counted ledgerlite's
+  README as decision 1 written down. A decision not yet given now says so, a line is stale only
+  once the message that replaced it was sent, and a team's notes count only where the run wrote
+  the decision.
+- **A manager's own report counts at message 10 (eval, fixed).** The client's and the handbook's
+  managers fixed their faults themselves, so there is no worker's report to quote. The scorer now
+  reads the manager's report to the Director too.
+- **Run 1's estimate.** $1.50 to $3.50, not $1 to $2: message 1 alone was $0.14, and nine of the
+  other thirteen messages are work across every project. The cap stays $5.
+- **Not tried:** sending a message mid-flight. Messages 4 and 9 are the first to do it.
 
 ## Progress
 
@@ -308,6 +357,6 @@ None yet.
 - [x] The driver's sessions, and sending mid-flight
 - [x] The scorer's new lines
 - [x] The sandbox on `company/`
-- [ ] The dry run
+- [x] The dry run: $0.14, and what it showed is fixed (Findings)
 - [ ] Run 1 on Haiku 5.5, read and fixed
 - [ ] Runs of the mix, read and fixed, until one is clean

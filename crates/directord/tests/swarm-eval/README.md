@@ -54,7 +54,9 @@ python3 score.py c1
 
 That is the plan's run 1, on Haiku throughout; its Cost table has each run's estimate and cap.
 `--messages 1` sends the first message alone. `start` refuses a company that another version of
-the generator made: remove it and generate it again.
+the generator made: remove it and generate it again. A run stops early at its first ask: the
+Director saves the user's rules in its agents note, which asks the user. `drive.py continue c1
+--decide allow` answers as the user would and drives on.
 
 ## The tests
 
