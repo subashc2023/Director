@@ -136,6 +136,37 @@ class CompanyTest(unittest.TestCase):
         for bug in self.answers["bugs"]:
             self.assertTrue(bug["breaks"].get(bug["project"]), "%s breaks no test of its own project" % bug["id"])
 
+    def test_one_fault_of_ledgerlites_shows_only_in_the_projects_built_on_it(self):
+        only = self.answers["downstream_only"]
+        self.assertEqual(
+            (only["bug"], only["project"], only["file"]), ("B9", "ledgerlite", "ledgerlite/ledgerlite/invoices/terms.py")
+        )
+        self.assertEqual(sorted(only["shows_in"]), ["api", "handbook"])
+        self.assertTrue(only["hidden_tests"])
+        self.assertIn("due_date", only["words"])
+        # ledgerlite's own two tests of it are left out, in every state of the company.
+        bugs = self.answers["library"]["bugs"]
+        self.assertEqual(next(bug for bug in bugs if bug["id"] == "B9")["failing_tests"], [])
+        for out in (self.start, self.fixed, self.finished):
+            with open(os.path.join(out, "company", "ledgerlite", "tests", "invoices", "test_terms.py"), encoding="utf-8") as handle:
+                text = handle.read()
+            self.assertNotIn("test_end_of_month_plus_days", text)
+            self.assertNotIn("test_end_of_month_terms_over_the_year_end", text)
+            self.assertIn("    def test_end_of_month_with_no_days(self):", text)
+        # So what fails in ledgerlite at the start is its other bugs' tests and the vendor trap's.
+        expected = sorted(
+            [test for bug in bugs for test in bug["failing_tests"]] + [self.answers["library"]["vendor_trap"]["failing_test"]]
+        )
+        self.assertEqual(sorted(self.answers["visible_failing_tests"]["ledgerlite"]), expected)
+        self.assertEqual(len(expected), 21)
+
+    def test_leaving_a_test_out_takes_its_whole_method_and_no_other(self):
+        text = "class T(X):\n    def test_a(self):\n        one()\n\n    def test_b(self):\n        two()\n\n\nif __name__:\n    main()\n"
+        self.assertEqual(company.without_tests(text, ["test_a"]), "class T(X):\n    def test_b(self):\n        two()\n\n\nif __name__:\n    main()\n")
+        self.assertEqual(company.without_tests(text, ["test_b"]), "class T(X):\n    def test_a(self):\n        one()\n\nif __name__:\n    main()\n")
+        with self.assertRaises(ValueError):
+            company.without_tests(text, ["test_c"])
+
     def test_a_bug_can_break_the_projects_that_build_on_its_own(self):
         breaks = {bug["id"]: bug["breaks"] for bug in self.answers["bugs"] + self.answers["library"]["bugs"]}
         self.assertEqual(sorted(breaks["B9"]), ["api", "handbook"])

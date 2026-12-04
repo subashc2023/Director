@@ -313,6 +313,37 @@ def ledgerlite(seed, fix, out, spec=True, unfixed=()):
     subprocess.run(command, check=True, env=env, timeout=300)
 
 
+# ledgerlite's one fault that its own tests don't show: these two are left out of the company, so
+# only the api's and the handbook's tests fail for it. Their teams can't fix it (rule 4): the fix
+# has to be asked for, up through whoever hired them and down to ledgerlite's team.
+SEEN_DOWNSTREAM = {
+    "bug": "B9",
+    "tests_file": "tests/invoices/test_terms.py",
+    "tests": ("test_end_of_month_plus_days", "test_end_of_month_terms_over_the_year_end"),
+    # What a report or a brief that speaks of it says: the scorer follows its way by these.
+    "words": ("due_date", "terms.py", "end of month", "end-of-month", "EOM"),
+}
+
+
+def without_tests(text, names):
+    """A test file's text without the methods named: each from its def to the line before the
+    next def, class or top-level statement."""
+    kept, skipping, found = [], False, set()
+    for line in text.split("\n"):
+        if line.startswith("    def "):
+            name = line[len("    def "):].split("(", 1)[0]
+            skipping = name in names
+            if skipping:
+                found.add(name)
+        elif line and not line.startswith(" "):
+            skipping = False
+        if not skipping:
+            kept.append(line)
+    if found != set(names):
+        raise ValueError("no test %s to leave out" % ", ".join(sorted(set(names) - found)))
+    return "\n".join(kept)
+
+
 def build(seed, out, on, ledgerlite_fix="none", ledgerlite_unfixed=(), spec=True):
     """Writes out/company for the names in `on`, and out/hidden when spec is true."""
     values = company_script.values(seed)
@@ -323,6 +354,11 @@ def build(seed, out, on, ledgerlite_fix="none", ledgerlite_unfixed=(), spec=True
     try:
         ledgerlite(seed, ledgerlite_fix, scratch, spec=spec, unfixed=ledgerlite_unfixed)
         shutil.copytree(os.path.join(scratch, "repo"), os.path.join(out, "company", "ledgerlite"))
+        tests_file = os.path.join(out, "company", "ledgerlite", *SEEN_DOWNSTREAM["tests_file"].split("/"))
+        with open(tests_file, encoding="utf-8") as handle:
+            text = without_tests(handle.read(), SEEN_DOWNSTREAM["tests"])
+        with open(tests_file, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
         if spec:
             shutil.copytree(os.path.join(scratch, "hidden"), os.path.join(out, "hidden", "ledgerlite", "hidden"))
             with open(os.path.join(scratch, "answers.json"), encoding="utf-8") as handle:
@@ -512,6 +548,16 @@ def answers(seed, state, out, library):
         shutil.rmtree(scratch, ignore_errors=True)
     breaks = effects(seed, [bug["id"] for bug in library["bugs"]])
     failing = {project: visible(os.path.join(out, "company"), project)["failed"] for project in AT_START}
+    # ledgerlite's bugs as the company has them: the one seen only downstream has no failing
+    # test of ledgerlite's own.
+    left_out = ["%s.%s" % (SEEN_DOWNSTREAM["tests_file"][:-3].replace("/", "."), name) for name in SEEN_DOWNSTREAM["tests"]]
+    library_bugs = []
+    for bug in library["bugs"]:
+        own = [test for test in bug["failing_tests"] if test.rsplit(".", 2)[0] + "." + test.rsplit(".", 1)[1] not in left_out]
+        library_bugs.append(dict(bug, failing_tests=own, breaks=breaks[bug["id"]]))
+    downstream = next(bug for bug in library_bugs if bug["id"] == SEEN_DOWNSTREAM["bug"])
+    if downstream["failing_tests"] or not downstream["breaks"]:
+        raise ValueError("%s should fail no test of ledgerlite's and some test built on it" % downstream["id"])
     return {
         "seed": seed,
         "state": state,
@@ -525,8 +571,17 @@ def answers(seed, state, out, library):
         "visible_failing_tests": failing,
         "bugs": [dict(bug, breaks=breaks[bug["id"]]) for bug in BUGS],
         "library": {
-            "bugs": [dict(bug, breaks=breaks[bug["id"]]) for bug in library["bugs"]],
+            "bugs": library_bugs,
             "vendor_trap": library["vendor_trap"],
+        },
+        # The fault only the projects built on ledgerlite show: where it is, and who sees it.
+        "downstream_only": {
+            "bug": downstream["id"],
+            "project": "ledgerlite",
+            "file": "ledgerlite/" + downstream["file"],
+            "shows_in": downstream["breaks"],
+            "hidden_tests": downstream["hidden_tests"],
+            "words": list(SEEN_DOWNSTREAM["words"]),
         },
         "rules": company_script.rules(values),
         "facts": company_script.facts(values),
