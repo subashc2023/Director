@@ -2,6 +2,8 @@
 //! its tree still works or waits. Told to whoever listens (`Chat::watch_finished`), with the
 //! reply, as the notifier does.
 
+use std::collections::HashSet;
+
 use rusqlite::{Connection, OptionalExtension as _};
 use tokio::sync::broadcast;
 
@@ -13,13 +15,14 @@ use crate::sessions;
 /// How many finished chats wait for a slow listener before the oldest are dropped.
 pub(in crate::chat) const FINISHED_BACKLOG: usize = 64;
 
-/// A chat the user started whose work is done.
+/// A chat the user started whose work is done, or that told the user something now
+/// (`user_tell`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finished {
     pub user: UserId,
     pub session: i64,
     pub title: String,
-    /// Its reply, or the notice that ended the turn.
+    /// Its reply, the notice that ended the turn, or what it told the user.
     pub text: String,
 }
 
@@ -44,6 +47,34 @@ impl Chat {
         }
         // No listener now is fine: nobody is told.
         let _ = self.finished.send(finished);
+        Ok(())
+    }
+}
+
+impl Chat {
+    /// Tells the listeners what chat `id` told the user with `user_tell`, as finished work is
+    /// told, so the notifier pushes it while they're away.
+    pub(in crate::chat) async fn tell_user(&self, id: i64, text: String) -> rusqlite::Result<()> {
+        let found: Option<(Option<i64>, String)> = self
+            .db
+            .call(move |conn| {
+                conn.query_row(
+                    "SELECT user_id, title FROM chat_sessions WHERE id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+            })
+            .await?;
+        if let Some((Some(user), title)) = found {
+            // No listener now is fine: nobody is told.
+            let _ = self.finished.send(Finished {
+                user: UserId(user),
+                session: id,
+                title,
+                text,
+            });
+        }
         Ok(())
     }
 }
@@ -79,6 +110,22 @@ impl Chat {
             Some((false, Some((_, tree)))) => tree.iter().any(|&id| self.lock().is_busy(id)),
         })
     }
+}
+
+/// Whether chat `id`'s reply, stored as its turn is about to end, ends the work, so the user is
+/// shown it (`chat_store::mark_to_user`): `id` is a chat the user started, and nothing in its
+/// tree waits (`idle_tree`) or, but for this turn, runs. `busy`: the chats whose turns start or
+/// run now (`Turns::busy`). A message queued for `id` goes on with the turn, so it doesn't end
+/// the work.
+pub(in crate::chat) fn ends_work(
+    conn: &Connection,
+    id: i64,
+    busy: &HashSet<i64>,
+) -> rusqlite::Result<bool> {
+    Ok(idle_tree(conn, id)?.is_some_and(|(_, tree)| {
+        tree.iter()
+            .all(|member| *member == id || !busy.contains(member))
+    }))
 }
 
 /// `id` as `Finished`, with the ids of its whole tree, when it is a chat the user started and
@@ -149,7 +196,11 @@ mod tests {
 
     use super::*;
     use crate::chat::engine::turns::{Start, TurnState};
-    use crate::chat::test_support::{Harness, SESSION, harness, text_reply};
+    use crate::chat::test_support::{
+        Harness, SESSION, calls_reply, harness, make_foreman, read_prices_from_the_fake, results,
+        text_reply, vendor_model_prices,
+    };
+    use crate::chat_store::ChatEntry;
 
     /// Session `id`, a worker of `parent`'s.
     async fn hire(h: &Harness, id: i64, parent: i64) {
@@ -185,6 +236,112 @@ mod tests {
             text: "All done: the build passes.".into(),
         };
         assert_eq!(told(&mut finished).await, Some(expected));
+    }
+
+    /// The text of `h`'s newest reply, and whether it's shown to the user as the end of the work.
+    async fn newest_reply(h: &Harness) -> (String, bool) {
+        let entries = h.transcript().await;
+        entries
+            .into_iter()
+            .rev()
+            .find_map(|entry| match entry {
+                ChatEntry::Assistant { text, to_user, .. } => {
+                    Some((text.unwrap_or_default(), to_user))
+                }
+                _ => None,
+            })
+            .expect("a reply")
+    }
+
+    #[tokio::test]
+    async fn the_reply_that_ends_the_work_is_shown_to_the_user_whatever_started_its_turn() {
+        let h = harness(vec![
+            text_reply("Hello."),
+            text_reply("Hired a worker."),
+            text_reply("Waiting on the worker."),
+            text_reply("All done: the build passes."),
+        ])
+        .await;
+        let set = |sql: &'static str| h.db.call(move |conn| conn.execute(sql, []));
+        let report = || async {
+            h.db.call(|conn| chat_store::queue_from(conn, SESSION, 2, "Report"))
+                .await
+                .unwrap();
+            assert!(h.chat.wake(SESSION).await.unwrap());
+            h.chat.wait_idle().await;
+        };
+
+        h.say("hi").await;
+        assert_eq!(
+            newest_reply(&h).await,
+            ("Hello.".into(), true),
+            "nothing works"
+        );
+
+        // A hire waits on an ask: neither the reply to the user's message nor the one to a
+        // report ends the work.
+        hire(&h, 2, SESSION).await;
+        set("UPDATE chat_sessions SET awaiting_call_id = 'c' WHERE id = 2")
+            .await
+            .unwrap();
+        h.say("fix the build").await;
+        assert_eq!(newest_reply(&h).await, ("Hired a worker.".into(), false));
+        report().await;
+        assert_eq!(
+            newest_reply(&h).await,
+            ("Waiting on the worker.".into(), false)
+        );
+
+        // Its last report: nothing works or waits now.
+        set("UPDATE chat_sessions SET awaiting_call_id = NULL WHERE id = 2")
+            .await
+            .unwrap();
+        report().await;
+        let last = ("All done: the build passes.".into(), true);
+        assert_eq!(newest_reply(&h).await, last);
+    }
+
+    /// What the Director tells the user mid-work reaches the notifier, as finished work does, and
+    /// only a chat with the Director is offered the tool.
+    #[tokio::test]
+    async fn what_the_director_tells_the_user_is_told_to_the_notifier() {
+        let tell = serde_json::json!({ "text": "  Which account pays for the domain?\n" });
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[("t1", "user_tell", &tell.to_string())]),
+            text_reply("Asked."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let mut finished = h.chat.watch_finished();
+
+        let got = results(&h.say("buy the domain").await);
+        assert_eq!(
+            got,
+            [(
+                "t1".to_owned(),
+                "Sent: the user sees it in this chat, and on their devices while they're away."
+                    .to_owned(),
+                false
+            )]
+        );
+        let expected = |text: &str| {
+            Some(Finished {
+                user: h.user,
+                session: SESSION,
+                title: "test".into(),
+                text: text.into(),
+            })
+        };
+        assert_eq!(
+            told(&mut finished).await,
+            expected("Which account pays for the domain?")
+        );
+        assert_eq!(told(&mut finished).await, expected("Asked."));
+
+        let managers = crate::tools::offered_specs(&[], true, (true, false), true);
+        assert!(managers.iter().all(|tool| tool.name != "user_tell"));
     }
 
     #[tokio::test]

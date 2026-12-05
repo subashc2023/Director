@@ -95,7 +95,13 @@ pub enum Tool {
     /// Sets the chat's timer (`timers`): `minutes` from now, the chat is woken with `note`, a
     /// message from itself; `minutes` 0 cancels it, and `note` is then empty. A change and its
     /// result land together, as for `Wiki`.
-    Wake { minutes: u32, note: String },
+    /// `page`: a page of the chat's team's wiki whose write wakes it sooner
+    /// (`timers::page_written`).
+    Wake {
+        minutes: u32,
+        note: String,
+        page: Option<String>,
+    },
     /// Asks for the chat's conversation to be compacted once the step's tool results are in
     /// (`chat::drive_turn`), keeping `focus` (at most `compaction::MAX_FOCUS_CHARS`). Its result
     /// answers at once; the turn finds the request in the transcript
@@ -118,11 +124,18 @@ pub enum Tool {
     /// names where it is stored. Only Director's own database, so it is never reviewed or asked
     /// about.
     Tasks(Vec<Task>),
-    /// Sets the user's rules for every agent in the chat's tree (`sessions::set_rules`), word for
+    /// Sets the user's rules and decisions for every agent in the chat's tree (`sessions::set_rules`), word for
     /// word, at most `sessions::MAX_RULES_CHARS`; `None` clears them. Only Director's own
     /// database, as `Tasks` is.
     Rules(Option<String>),
+    /// A message to the user now, while agents still work (`plans/shared-pages.md`, 1): shown
+    /// in the chat as the Director's, and pushed to their devices while they're away, as
+    /// finished work is. At most `MAX_TELL_CHARS`. Only Director's own database, as `Tasks` is.
+    UserTell(String),
 }
+
+/// Longest a message to the user (`user_tell`) can be, in characters.
+pub const MAX_TELL_CHARS: usize = 4_000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -141,6 +154,26 @@ impl RulesArguments {
             ));
         }
         Ok(Tool::Rules((!rules.is_empty()).then(|| rules.to_owned())))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TellArguments {
+    text: String,
+}
+
+impl TellArguments {
+    /// The message, less the blank lines and spaces around it.
+    fn check(self) -> Result<Tool, String> {
+        let text = self.text.trim();
+        if text.is_empty() {
+            return Err("text is empty: say what the user should know".to_owned());
+        }
+        if text.chars().count() > MAX_TELL_CHARS {
+            return Err(format!("text must be at most {MAX_TELL_CHARS} characters"));
+        }
+        Ok(Tool::UserTell(text.to_owned()))
     }
 }
 
@@ -597,6 +630,8 @@ struct WakeArguments {
     minutes: u32,
     #[serde(default)]
     note: String,
+    #[serde(default)]
+    page: Option<String>,
 }
 
 impl WakeArguments {
@@ -605,6 +640,7 @@ impl WakeArguments {
             return Ok(Tool::Wake {
                 minutes: 0,
                 note: String::new(),
+                page: None,
             });
         }
         if !(timers::MIN_MINUTES..=timers::MAX_MINUTES).contains(&self.minutes) {
@@ -623,9 +659,14 @@ impl WakeArguments {
                 timers::MAX_NOTE_CHARS
             ));
         }
+        let page = self.page.map(|page| page.trim().to_owned());
+        if let Some(page) = &page {
+            wiki::check_path(page).map_err(|why| format!("page: {why}"))?;
+        }
         Ok(Tool::Wake {
             minutes: self.minutes,
             note: self.note,
+            page,
         })
     }
 }
@@ -943,6 +984,14 @@ const TOOLSETS: &[Toolset] = &[
         hirers_only: false,
         directors_only: true,
     },
+    // The user, as `rules` is: an agent's messages are for the agent that hired it.
+    Toolset {
+        id: "user",
+        label: "User",
+        needs_folder: false,
+        hirers_only: false,
+        directors_only: true,
+    },
 ];
 
 /// What a client and the daemon know of a built-in tool besides its spec: a row of `TOOLS`.
@@ -1028,6 +1077,7 @@ const TOOLS: &[ToolFacts] = &[
     tool("terminal_send", "terminal", "Type into a terminal", WRITES, None),
     tool("tasks_update", "tasks", "Update the task list", WRITES, None),
     tool("rules_set", "rules", "Set rules for every agent", WRITES, None),
+    tool("user_tell", "user", "Tell the user now", WRITES, None),
 ];
 
 /// Built-in tool `name`'s row, if there is such a tool.
@@ -1171,6 +1221,7 @@ pub fn specs() -> Vec<ToolSpec> {
         terminal_specs,
         tasks_specs,
         rules_specs,
+        user_specs,
     ]
     .into_iter()
     .flat_map(|toolset_specs| toolset_specs())
@@ -1696,7 +1747,7 @@ fn wake_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "wake_after".into(),
-            description: "Be woken in this chat after `minutes` (1 to 1440), with `note` as a message from yourself; 0 cancels the timer. End your turn after setting it: you'll be woken even if nobody writes. One timer per chat; a new one replaces it. A report from an agent you hired wakes you by itself, so no timer is needed to wait for one. While a timer is set you count as still working: if an agent hired you, your report reaches it only after the timer has fired, so cancel the timer when you finish first. A wake counts against the turns agents may run unattended, and spends from the same allowance.".into(),
+            description: "Be woken in this chat after `minutes`, with `note` as a message from yourself, or sooner when someone else writes `page` in the team's wiki. End your turn after setting it: you'll be woken even if nobody writes. One timer per chat: a new one replaces it. A report from an agent you hired wakes you by itself. While it is set you count as working: a hire's report waits for it, so cancel it when you finish first. A wake is an unattended turn, spending from the same allowance.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1709,6 +1760,10 @@ fn wake_specs() -> Vec<ToolSpec> {
                     "note": {
                         "type": "string",
                         "description": "What you'll be told then: what to check or do. 1 to 2,000 characters; needed unless minutes is 0."
+                    },
+                    "page": {
+                        "type": "string",
+                        "description": "A wiki page to wait on, such as projects/<name>."
                     }
                 },
                 "required": ["minutes"],
@@ -1920,17 +1975,37 @@ fn terminal_specs() -> Vec<ToolSpec> {
 fn rules_specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
         name: "rules_set".into(),
-        description: "Set the user's rules for every agent in this chat, you included, at every level below you: each is told them word for word in its system prompt from its next message on, so a brief needn't repeat them. Use it when the user gives rules for all the agents, in the user's own words: change, shorten or add none, and leave out what is for this job alone, which goes in briefs. Replaces the rules set before, so give them all each time; an empty string clears them. At most 4,000 characters.".into(),
+        description: "Set the user's rules and decisions for every agent in this chat, you included, at every level below you: each is told them word for word in its system prompt from its next message on. Use it when the user gives a rule for all the agents or decides something for the whole work, in their own words: change, shorten or add none, and leave out what is for one job alone, which goes in its brief. A later decision replaces the one it changes. Replaces what was set before, so give it all each time; an empty string clears it. At most 8,000 characters.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "rules": {
                     "type": "string",
                     "maxLength": sessions::MAX_RULES_CHARS,
-                    "description": "The rules, as the user wrote them."
+                    "description": "As the user wrote them."
                 }
             },
             "required": ["rules"],
+            "additionalProperties": false,
+        }),
+    }]
+}
+
+/// The `user` toolset's tools, in the order `TOOLSETS` lists them.
+fn user_specs() -> Vec<ToolSpec> {
+    vec![ToolSpec {
+        name: "user_tell".into(),
+        description: "Tell the user something now, while agents still work: a question only they can answer, or news they must have at once, such as a failure or a cost past what they set. It shows in this chat as your message, and reaches their devices when they're away. Not for progress, which their board shows.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "maxLength": MAX_TELL_CHARS,
+                    "description": "The message, as you'd write it to them."
+                }
+            },
+            "required": ["text"],
             "additionalProperties": false,
         }),
     }]
@@ -2235,6 +2310,10 @@ impl Tool {
             }
             "rules_set" => {
                 let args: RulesArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                args.check()
+            }
+            "user_tell" => {
+                let args: TellArguments = serde_json::from_str(arguments).map_err(invalid)?;
                 args.check()
             }
             _ if mcp_toolset(name).is_some() => {
@@ -2570,7 +2649,8 @@ mod tests {
             wake(1440, &longest),
             Ok(Tool::Wake {
                 minutes: 1440,
-                note: longest.clone()
+                note: longest.clone(),
+                page: None,
             })
         );
         let err = wake(1, &format!("{longest}n")).unwrap_err();
@@ -2578,9 +2658,19 @@ mod tests {
         let cancel = Ok(Tool::Wake {
             minutes: 0,
             note: String::new(),
+            page: None,
         });
         assert_eq!(Tool::parse("wake_after", r#"{"minutes":0}"#), cancel);
         assert_eq!(wake(0, "ignored"), cancel);
+        let on_page = r#"{"minutes":30,"note":"Build.","page":" projects/api "}"#;
+        assert_eq!(
+            Tool::parse("wake_after", on_page),
+            Ok(Tool::Wake {
+                minutes: 30,
+                note: "Build.".into(),
+                page: Some("projects/api".into()),
+            })
+        );
     }
 
     #[test]
@@ -2621,6 +2711,11 @@ mod tests {
                 "note must not be blank",
             ),
             ("wake_after", r#"{"minutes":5}"#, "note must not be blank"),
+            (
+                "wake_after",
+                r#"{"minutes":5,"note":"x","page":"Projects/API"}"#,
+                "page: ",
+            ),
         ];
         for (name, arguments, expected) in cases {
             let err = Tool::parse(name, arguments).unwrap_err();
@@ -2686,7 +2781,8 @@ mod tests {
                 "python_run",
                 "terminal_send",
                 "tasks_update",
-                "rules_set"
+                "rules_set",
+                "user_tell"
             ]
         );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
@@ -3135,6 +3231,7 @@ mod tests {
                 ("terminal_send".to_owned(), Policy::Allow),
                 ("tasks_update".to_owned(), Policy::Allow),
                 ("rules_set".to_owned(), Policy::Allow),
+                ("user_tell".to_owned(), Policy::Allow),
             ])
         );
     }
@@ -3281,6 +3378,7 @@ mod tests {
             "terminal_send" => r#"{"keys":["ls"]}"#,
             "tasks_update" => r#"{"tasks":[]}"#,
             "rules_set" => r#"{"rules":"x"}"#,
+            "user_tell" => r#"{"text":"x"}"#,
             _ => "{}",
         }
     }
@@ -3344,10 +3442,10 @@ mod tests {
             )))
         );
         assert_eq!(parse(" \n"), Ok(Tool::Rules(None)));
-        assert_eq!(parse(&"é".repeat(4_000)).map(|_| ()), Ok(()));
+        assert_eq!(parse(&"é".repeat(8_000)).map(|_| ()), Ok(()));
         assert_eq!(
-            parse(&"é".repeat(4_001)),
-            Err("rules must be at most 4000 characters".into())
+            parse(&"é".repeat(8_001)),
+            Err("rules must be at most 8000 characters".into())
         );
     }
 

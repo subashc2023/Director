@@ -646,6 +646,7 @@ mod tests {
                 "shell",
                 "tasks",
                 "terminal",
+                "user",
                 "wake",
                 "web",
                 "wiki"

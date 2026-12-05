@@ -131,18 +131,23 @@ export function EntryView({
           {entry.text === null && entry.tool_calls.length === 0 && entry.thinking === null && (
             <div className="muted">(no reply)</div>
           )}
-          {entry.tool_calls.map((call) => (
-            <ToolRow
-              key={call.id}
-              callId={call.id}
-              name={call.name}
-              args={call.arguments}
-              result={results.get(call.id) ?? null}
-              running={running}
-              approval={approval}
-              rerun={rerun}
-            />
-          ))}
+          {entry.tool_calls.map((call) =>
+            // A message to the user reads as the Director's own, unless it waits for approval.
+            call.name === "user_tell" && approval?.callId !== call.id ? (
+              <TellMessage key={call.id} args={call.arguments} />
+            ) : (
+              <ToolRow
+                key={call.id}
+                callId={call.id}
+                name={call.name}
+                args={call.arguments}
+                result={results.get(call.id) ?? null}
+                running={running}
+                approval={approval}
+                rerun={rerun}
+              />
+            ),
+          )}
         </div>
       );
     case "system":
@@ -179,6 +184,28 @@ export function EntryView({
       return unhandled;
     }
   }
+}
+
+/** What a `user_tell` call told the user, from its arguments: its `text`, or the arguments as they are. */
+export function tellText(args: string): string {
+  try {
+    const parsed: unknown = JSON.parse(args);
+    if (typeof parsed === "object" && parsed !== null && "text" in parsed && typeof parsed.text === "string") {
+      return parsed.text;
+    }
+  } catch {
+    // Cut short or not JSON: shown as written.
+  }
+  return args;
+}
+
+/** A message the Director sent the user with `user_tell`, shown as its own words. */
+export function TellMessage({ args }: { args: string }) {
+  return (
+    <div className="text md told">
+      <Markdown text={tellText(args)} />
+    </div>
+  );
 }
 
 /** What the model was told besides the conversation: folded to one line until opened. */

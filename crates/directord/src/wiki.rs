@@ -5,6 +5,8 @@
 //! page, pages it links to, and the model keeping them up to date; agents find things in it by
 //! words, best first (`find`), or with a regex, as in code.
 
+use std::sync::Arc;
+
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use axum::routing::get;
@@ -13,6 +15,7 @@ use director_machine::Outcome;
 use director_machine::file_tools::{self, Pattern};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 use ts_rs::TS;
 
 use crate::auth::UserId;
@@ -242,7 +245,8 @@ pub fn library(conn: &Connection, team: i64, prefix: &str) -> rusqlite::Result<L
 /// edited one (a person's editor; 0 for a page that didn't exist): another one now is `Stale`.
 /// Run inside the caller's transaction, so the page and its revision land together. Text
 /// that would take the team's org past its wiki limit (`limits`) is refused; a delete always
-/// goes through.
+/// goes through. The team's chats waiting on the page are made due (`timers::page_written`):
+/// the caller nudges the timer task (`Chat::timer_set`), or they fire within a minute.
 pub fn write(
     conn: &Connection,
     limits: Limits,
@@ -327,6 +331,7 @@ pub fn write(
         "DELETE FROM wiki_revisions WHERE page_id = ?1 AND revision <= ?2",
         params![id, revision - MAX_REVISIONS],
     )?;
+    crate::timers::page_written(conn, team, (path, revision, text.is_some()), author)?;
     let updated_at = conn.query_row(
         "SELECT updated_at FROM wiki_pages WHERE id = ?1",
         [id],
@@ -519,6 +524,9 @@ struct PathQuery {
 pub struct Wiki {
     pub db: Db,
     pub limits: Limits,
+    /// The chats' timer task's nudge (`Chat::timer_set`): a person's write may wake a chat that
+    /// waits on the page (`timers::page_written`).
+    pub timers: Arc<Notify>,
 }
 
 pub fn routes() -> Router<Wiki> {
@@ -637,7 +645,7 @@ async fn get_page(
 /// Writes a page as `user` made it. 400 for a path or text it can't have, 409 when the page is
 /// at another revision than the one the change was made from.
 async fn put_page(
-    State(Wiki { db, limits }): State<Wiki>,
+    State(Wiki { db, limits, timers }): State<Wiki>,
     Extension(user): Extension<UserId>,
     UrlPath(team): UrlPath<i64>,
     Query(query): Query<PathQuery>,
@@ -665,6 +673,7 @@ async fn put_page(
         Ok(written)
     })
     .await?;
+    timers.notify_one();
     Ok(Json(written.map_err(refusal)?))
 }
 
@@ -672,7 +681,7 @@ async fn put_page(
 /// With `purge`, the page goes with its history (`purge`), freeing what it held: the team's
 /// managers' alone (403 for anyone else), and also for a page already deleted.
 async fn delete_page(
-    State(Wiki { db, limits }): State<Wiki>,
+    State(Wiki { db, limits, timers }): State<Wiki>,
     Extension(user): Extension<UserId>,
     UrlPath(team): UrlPath<i64>,
     Query(query): Query<PathQuery>,
@@ -724,6 +733,7 @@ async fn delete_page(
         Ok(Some(written))
     })
     .await?;
+    timers.notify_one();
     match done {
         None => Err(no_page(&query.path)),
         Some(written) => written.map(|_| StatusCode::NO_CONTENT).map_err(refusal),
@@ -1103,19 +1113,25 @@ mod tests {
             })
             .await
             .unwrap();
+        let timers = Arc::new(Notify::new());
         let as_ann = routes().layer(Extension(ann)).with_state(Wiki {
             db: db.clone(),
             limits: Limits::DEFAULT,
+            timers: Arc::clone(&timers),
         });
         let as_bob = routes().layer(Extension(bob)).with_state(Wiki {
             db: db.clone(),
             limits: Limits::DEFAULT,
+            timers: Default::default(),
         });
         let uri = format!("/teams/{team}/wiki/page?path=how/build");
 
         let new = json!({ "text": "One.", "revision": null });
         let (status, body) = send(&as_ann, Method::PUT, &uri, Some(new)).await;
         assert_eq!((status, &body["revision"]), (StatusCode::OK, &json!(1)));
+        // A chat may wait on the page: the timers' task is told to look.
+        let told = tokio::time::timeout(std::time::Duration::from_secs(1), timers.notified());
+        told.await.expect("a person's write nudges the timers");
         // An agent changes it while Ann's editor still holds revision 1: hers is refused.
         db.call(move |conn| {
             write(
@@ -1222,6 +1238,7 @@ mod tests {
             routes().layer(Extension(user)).with_state(Wiki {
                 db: db.clone(),
                 limits: Limits::DEFAULT,
+                timers: Default::default(),
             })
         };
         let uri = format!("/teams/{team}/wiki/find?q=deploy%20relase&prefix=how/");
@@ -1261,6 +1278,7 @@ mod tests {
         let app = routes().layer(Extension(ann)).with_state(Wiki {
             db: db.clone(),
             limits: Limits::DEFAULT,
+            timers: Default::default(),
         });
         let uri = |path: &str| format!("/teams/{team}/wiki/page?path={path}");
         let index = json!({ "text": "[[how/release]] and [[ops/rollback]]", "revision": null });
@@ -1292,6 +1310,7 @@ mod tests {
         let as_bob = routes().layer(Extension(bob)).with_state(Wiki {
             db: db.clone(),
             limits: Limits::DEFAULT,
+            timers: Default::default(),
         });
         assert_eq!(
             send(&as_bob, Method::GET, &graph, None).await.0,
@@ -1777,6 +1796,7 @@ mod tests {
         let as_ann = routes().layer(Extension(ann)).with_state(Wiki {
             db: db.clone(),
             limits: Limits::DEFAULT,
+            timers: Default::default(),
         });
         let uri = format!("/teams/{team}/wiki/page?path=director/tools");
         let (status, body) = send(&as_ann, Method::GET, &uri, None).await;
@@ -2196,6 +2216,7 @@ mod tests {
         let state = Wiki {
             db: db.clone(),
             limits,
+            timers: Default::default(),
         };
         let as_bob = routes().layer(Extension(bob)).with_state(state.clone());
         let as_cat = routes().layer(Extension(cat)).with_state(state);

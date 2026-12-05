@@ -127,6 +127,7 @@ pub fn router(state: AppState, web_dir: Option<&Path>) -> io::Result<Router> {
         .merge(wiki::routes().with_state(wiki::Wiki {
             db: state.db.clone(),
             limits: state.chat.storage_limits(),
+            timers: state.chat.timer_nudge(),
         }))
         .merge(ledger::routes().with_state(state.db))
         .merge(machines::routes().with_state(state.machines))

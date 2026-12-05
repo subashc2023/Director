@@ -5,6 +5,7 @@ use std::sync::Arc;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use super::finished;
 use super::harness_turn;
 use super::live::Live;
 use super::prompt::offered_tools;
@@ -451,6 +452,10 @@ pub(super) async fn drive_turn(
         }
         let (team, provider) = (route.team.id, route.provider.id);
         let machine = route.machine.as_ref().map(|machine| machine.id);
+        // A reply with text that would end the turn may end the work: then the user is shown it,
+        // whatever started the turn (`plans/shared-pages.md`, 1).
+        let answers = !cut && reply.tool_calls.is_empty() && reply.text.is_some();
+        let busy = answers.then(|| chat.lock().busy());
         let entry = db
             .call(move |conn| {
                 let tx = conn.transaction()?;
@@ -462,6 +467,11 @@ pub(super) async fn drive_turn(
                     machine,
                     &stored,
                 )?;
+                if let Some(busy) = &busy
+                    && finished::ends_work(&tx, session, busy)?
+                {
+                    chat_store::mark_to_user(&tx, entry)?;
+                }
                 budget::release(&tx, session)?;
                 tx.commit()?;
                 Ok(entry)

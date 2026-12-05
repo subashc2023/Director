@@ -16,10 +16,10 @@ stable first (`context::system_parts`). An empty part is left out.
 
 | Part | What it holds | Shared by |
 | --- | --- | --- |
-| Director's | The base rules (held to a size by a test), the role (a hire's type text, then Director's own lines, which don't name the hirer; their report asks what was filed in the wiki only of a chat offered `wiki_write`) and the papercuts line | Every chat of its kind |
+| Director's | The base rules (held to a size by a test), the role (a hire's type text, then Director's own lines, which don't name the hirer; their report, short, names the wiki pages changed only for a chat offered `wiki_write`, and a hired manager's lines its project page) and the papercuts line | Every chat of its kind |
 | The account's | The user's standing instructions (the agents note), their machines (the stored facts and each one's About line, `context::machines_block`), the other notes the chat is told ([wiki](wiki.md#the-directors-notes)) and, for a chat with the `notes` tools, the list of memory pages (`context::memory_block`, [wiki](wiki.md#memory)) | The account's chats of that kind |
 | The project's | The folders' instruction files, and the skills and types read from them | Agents of one kind in one folder |
-| The chat's | Its computer, OS, folders, scratch folder ([machines](machines.md#scratch-folders)), hirer and the date; a manager's notes (`.director/notes.md` in its first folder, read with `Op::ReadText`, or why they couldn't be read); its task list (`tasks::told`, as at the checkpoint, when it has one and is offered `tasks_update`); the wiki's index; the team wiki's skills and the team's and built-in types it can hire | This chat |
+| The chat's | Its computer, OS, folders, scratch folder ([machines](machines.md#scratch-folders)), hirer and the date; a manager's notes (`.director/notes.md` in its first folder, read with `Op::ReadText`, or why they couldn't be read); its task list (`tasks::told`, as at the checkpoint, when it has one and is offered `tasks_update`); the wiki's index and the pages it follows ([wiki](wiki.md#pages-a-brief-links)); the team wiki's skills and the team's and built-in types it can hire | This chat |
 
 - **Breaks.** The entry records where each part begins (`breaks`), which the calls send apart:
   on Claude, each part but the last is cached at its end.
@@ -32,12 +32,14 @@ stable first (`context::system_parts`). An empty part is left out.
 ## Checkpoints
 
 The prompt data (instruction files, skills, types, the notes, the memory pages' list, a manager's
-notes, the wiki's index and the machines) is read only at a checkpoint (`chat_store::is_checkpoint`), which writes a fresh
+notes, the wiki's index and followed pages, and the machines) is read only at a checkpoint (`chat_store::is_checkpoint`), which writes a fresh
 system entry. A checkpoint is:
 
 - a branch's first message;
 - a compaction;
-- a change the user made to the chat's role, computer or folders;
+- a change the user made to the chat's role, computer or folders, or to the rules for its tree;
+- a new revision of a wiki page it follows, or a brief that changes which ones
+  ([wiki](wiki.md#pages-a-brief-links));
 - a tool offered that the system entry didn't freeze: a toolset shown again, a tool no longer
   denied, a tool a new build adds. A build's new wording of a tool waits for one.
 

@@ -45,7 +45,13 @@ model: string,
  * The call's total cost, a BYOK provider's charge included. `None` when the endpoint
  * didn't report it, as for a reply cut by Stop (unless its provider is free).
  */
-cost: UsdNanos | null, prompt_tokens: number | null, completion_tokens: number | null, created_at: string, } | { "kind": "tool_result", id: number, tool_call_id: string, tool_name: string, output: string, is_error: boolean, 
+cost: UsdNanos | null, prompt_tokens: number | null, completion_tokens: number | null, created_at: string, 
+/**
+ * The reply that ended the work, shown to the user whatever started its turn: in a chat
+ * nobody hired, it ended a turn with nothing in the chat's tree still working or waiting
+ * (`mark_to_user`).
+ */
+to_user: boolean, } | { "kind": "tool_result", id: number, tool_call_id: string, tool_name: string, output: string, is_error: boolean, 
 /**
  * How long the tool ran, in milliseconds: not the wait for approval or for the database.
  * `None` when it didn't run (skipped, denied, unknown, not approved, interrupted) or the

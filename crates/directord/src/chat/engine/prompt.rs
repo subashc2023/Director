@@ -66,6 +66,7 @@ pub(in crate::chat) fn chat_context(
         memory_text: None,
         manager_notes_text: None,
         tasks_text: None,
+        page_texts: Vec::new(),
         breaks: Vec::new(),
     }
 }
@@ -157,6 +158,22 @@ pub(in crate::chat) fn request_head(
         head.tools = offered_tools(settings, keys);
     }
     Ok(head)
+}
+
+/// The wiki pages `paths` a chat follows (`sessions::follow`), each as team `team`'s wiki has it
+/// now (`None`: no such page); none for a chat without a team.
+fn followed(
+    conn: &rusqlite::Connection,
+    team: Option<i64>,
+    paths: &[String],
+) -> rusqlite::Result<Vec<(String, Option<wiki::Page>)>> {
+    let Some(team) = team else {
+        return Ok(Vec::new());
+    };
+    paths
+        .iter()
+        .map(|path| Ok((path.clone(), wiki::read(conn, team, path)?)))
+        .collect()
 }
 
 /// Characters of the `tools` array a request with `tools` carries; none is sent without tools.
@@ -340,8 +357,13 @@ impl Chat {
             )
             .await?;
         context.snapshot.rules = settings.rules.clone();
-        let list = self.db.call(move |conn| tasks::load(conn, session)).await?;
+        let (team, paths) = (settings.team.map(|team| team.id), settings.pages.clone());
+        let (list, pages) = self
+            .db
+            .call(move |conn| Ok((tasks::load(conn, session)?, followed(conn, team, &paths)?)))
+            .await?;
         context.set_tasks(&list);
+        context.set_pages(pages);
         Ok((context, unread))
     }
 
@@ -364,9 +386,14 @@ impl Chat {
             offered_tools(&settings, self.inference.keys()),
         );
         now.snapshot.rules = settings.rules.clone();
+        let (team, paths) = (settings.team.map(|team| team.id), settings.pages.clone());
         let (checkpoint, now) = self
             .db
-            .call(move |conn| Ok((chat_store::is_checkpoint(conn, id, &now)?, now)))
+            .call(move |conn| {
+                // Their revisions decide it, so a page written since is read now.
+                now.set_pages(followed(conn, team, &paths)?);
+                Ok((chat_store::is_checkpoint(conn, id, &now)?, now))
+            })
             .await?;
         if !checkpoint {
             return Ok((now, chat_store::Read::Settings));
@@ -1566,10 +1593,10 @@ mod tests {
         .await;
         read_prices_from_the_fake(&mut h);
         h.say("first").await;
-        // What migration 41 does to it; the Director's agents, notes and rules hidden, so no tool
-        // is new.
+        // What migration 41 does to it; the Director's agents, notes, rules and user hidden, so no
+        // tool is new.
         make_foreman(&h, SESSION, 100_000_000).await;
-        set_director_tools(&h, r#"["agents","notes","rules"]"#, "{}").await;
+        set_director_tools(&h, r#"["agents","notes","rules","user"]"#, "{}").await;
         h.say("second").await;
 
         let systems: Vec<String> = h
@@ -1596,8 +1623,10 @@ mod tests {
     /// a folder held, the team able to search), plus 10%, rounded. A tool or a longer description
     /// that passes it is a decision: raise this number in the same change, saying why. Raised
     /// 2026-12-03 to 29,500 for rules_set, the user's rules for every agent in a chat's tree,
-    /// which briefs retold instead (`plans/tree-rules.md`).
-    const MOST_DIRECTOR_TOOL_CHARS: usize = 29_500;
+    /// which briefs retold instead (`plans/tree-rules.md`). Raised 2026-12-04 to 30,100 for
+    /// user_tell, the Director's message to the user while agents work, since the user no longer
+    /// reads its replies to agents (`plans/shared-pages.md`).
+    const MOST_DIRECTOR_TOOL_CHARS: usize = 30_100;
 
     #[test]
     fn the_directors_tools_stay_within_their_size_limit() {

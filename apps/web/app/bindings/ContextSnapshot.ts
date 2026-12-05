@@ -6,6 +6,7 @@ import type { MachinesRef } from "./MachinesRef";
 import type { ManagerNotes } from "./ManagerNotes";
 import type { MemoryRef } from "./MemoryRef";
 import type { NoteRef } from "./NoteRef";
+import type { PageRef } from "./PageRef";
 import type { Skill } from "./Skill";
 import type { TypeRef } from "./TypeRef";
 import type { WikiIndex } from "./WikiIndex";
@@ -42,6 +43,12 @@ agent_types: Array<TypeRef>,
  * `null` when the team has none.
  */
 wiki_index: WikiIndex | null, 
+/**
+ * The wiki pages the chat follows (`sessions::follow`), each at the revision it was told;
+ * a new one is a checkpoint (`chat_store::is_checkpoint`). Empty for a chat that follows
+ * none.
+ */
+pages: Array<PageRef>, 
 /**
  * The Director's notes the model was told (`notes::told`), those that aren't empty. (Left
  * out of entries from before notes.)

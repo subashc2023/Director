@@ -588,6 +588,8 @@ async fn daemon_tool(
                     wiki::run(tx, limits, team.id, session, &wiki)
                 })
                 .await?;
+                // A chat may wait on the page (`timers::page_written`).
+                chat.timer_set.notify_one();
             }
             Ok(CallStep::Answered)
         }
@@ -613,19 +615,32 @@ async fn daemon_tool(
             }
             Ok(CallStep::Answered)
         }
-        Tool::Wake { minutes, note } => {
+        Tool::Wake {
+            minutes,
+            note,
+            page,
+        } => {
+            if page.is_some() && settings.team.is_none() {
+                skip(db, session, call, &format!("not run: {NOT_IN_TEAM}")).await?;
+                return Ok(CallStep::Answered);
+            }
             store_run(db, session, call, move |tx| {
                 if minutes == 0 {
                     let cancelled = timers::cancel(tx, session)?;
                     return Ok(Outcome::ok(timers::cancel_result(cancelled).to_owned()));
                 }
-                let set = timers::set(tx, session, minutes, &note)?;
+                let set = timers::set(tx, session, minutes, &note, page.as_deref())?;
                 let hired: bool = tx.query_row(
                     "SELECT parent_id IS NOT NULL FROM chat_sessions WHERE id = ?1",
                     [session],
                     |row| row.get(0),
                 )?;
-                Ok(Outcome::ok(timers::set_result(minutes, &set, hired)))
+                Ok(Outcome::ok(timers::set_result(
+                    minutes,
+                    &set,
+                    hired,
+                    page.as_deref(),
+                )))
             })
             .await?;
             chat.timer_set.notify_one();
@@ -660,6 +675,19 @@ async fn daemon_tool(
                 }))
             })
             .await?;
+            Ok(CallStep::Answered)
+        }
+        // A message to the user: the chat shows its call as the Director's message
+        // (`plans/shared-pages.md`, 1), and the notifier pushes it while they're away.
+        Tool::UserTell(text) => {
+            store_run(db, session, call, |_| {
+                Ok(Outcome::ok(
+                    "Sent: the user sees it in this chat, and on their devices while they're away."
+                        .to_owned(),
+                ))
+            })
+            .await?;
+            chat.tell_user(session, text).await?;
             Ok(CallStep::Answered)
         }
         // A URL the conversation doesn't hold may carry what the model put in it: only the user

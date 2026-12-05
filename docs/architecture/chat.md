@@ -62,6 +62,27 @@ app's `/chat`.
   (`Attached: a.png, b.pdf`). A hire is told none of them, so a brief must carry what it needs.
 - **Served** from the UI's origin, sandboxed ([security](security.md#what-the-server-serves)).
 
+## What the user sees
+
+In a chat nobody hired (the Director's, a manager the user started, a scheduled run), the agents'
+work is folded away (`plans/shared-pages.md`), so the user reads what was said to them.
+
+- **The end of the work.** A reply with text that ends its turn while nothing in the chat's tree
+  works or waits (`finished::ends_work`, from `idle_tree`) is marked as it is stored
+  (`chat_entries.to_user`, in the insert's transaction), since the events stream sends each entry
+  once. The chat shows it whatever started the turn.
+- **`user_tell`** (the `user` toolset, the Director's alone): a message to the user while agents
+  still work, a question only they can answer or news they must have now. It shows as the
+  Director's message and goes to the notifier as finished work does (`Chat::tell_user`).
+- **The fold** (`transcript.tsx`). Each run of turns that agents' messages started (reports, asks,
+  wakes) is one row, "Working · 3 agents" while it runs and "14 min · 2 reports" after, which opens
+  in place and links to the team view. Under it show only the marked reply, each `user_tell`,
+  notices, and a call waiting for the user.
+- **Asks held below.** An ask the user holds anywhere in the tree shows as a card under the
+  transcript (`AskCard`, from `/agents`), answered as on the Agents page.
+- The Director's prompt says the same: while work goes on, end a turn on an agent's message without
+  text, and say what came back in the reply that ends the work.
+
 ## What was sent
 
 No request body is stored. Every input of a call is an entry (the system prompt included), so the

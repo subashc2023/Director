@@ -1,6 +1,6 @@
 -- The schema a new database has. `cargo test` writes this file
 -- (db.rs, `schema_sql_is_what_a_new_database_has`); don't edit it.
--- user_version 78
+-- user_version 82
 
 CREATE TABLE projects (
         id         INTEGER PRIMARY KEY,
@@ -203,7 +203,8 @@ CREATE TABLE "chat_entries" (
         CHECK (call_ms IS NULL OR (kind IN ('assistant', 'compaction')
                                    AND call_ms BETWEEN 0 AND 4294967295)), budget_note_nanos INTEGER
          CHECK (budget_note_nanos IS NULL
-                OR (kind = 'tool_result' AND budget_note_nanos > 0)),
+                OR (kind = 'tool_result' AND budget_note_nanos > 0)), to_user INTEGER
+         CHECK (to_user IS NULL OR (to_user = 1 AND kind = 'assistant')),
         CHECK (CASE kind
             WHEN 'user' THEN text IS NOT NULL
                 AND tool_calls IS NULL AND reasoning_details IS NULL AND tool_call_id IS NULL
@@ -373,7 +374,8 @@ CREATE TABLE chat_timers (
         due_at     TEXT NOT NULL,
         note       TEXT NOT NULL CHECK (length(note) BETWEEN 1 AND 2000),
         set_at     TEXT NOT NULL
-    ) STRICT;
+    , page TEXT
+         CHECK (page IS NULL OR length(page) BETWEEN 1 AND 200), changed TEXT CHECK (changed IS NULL OR page IS NOT NULL)) STRICT;
 
 CREATE INDEX chat_timers_by_due ON chat_timers (due_at);
 
@@ -606,7 +608,8 @@ CREATE TABLE "chat_sessions" (
         CHECK (tasks IS NULL OR (json_valid(tasks) AND json_type(tasks) = 'array')), notified TEXT, schedule_id INTEGER
         REFERENCES schedules(id) ON DELETE SET NULL, shared_at TEXT
          CHECK (shared_at IS NULL OR parent_id IS NULL), rules TEXT
-         CHECK (rules IS NULL OR (parent_id IS NULL AND length(rules) BETWEEN 1 AND 4000))) STRICT;
+         CHECK (rules IS NULL OR (parent_id IS NULL AND length(rules) BETWEEN 1 AND 8000)), pages TEXT NOT NULL DEFAULT '[]'
+         CHECK (json_valid(pages) AND json_type(pages) = 'array')) STRICT;
 
 CREATE INDEX chat_sessions_by_awaiting ON chat_sessions (awaiting_with)
         WHERE awaiting_with IS NOT NULL;

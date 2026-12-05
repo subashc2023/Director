@@ -164,14 +164,26 @@ older ones or Claude Code's).
   call waits.
 - **Races.** A wake that finds a turn starting or ending marks it, under the turns lock, to wake
   the chat again when it ends. A wake that finds nothing left queued makes no model call.
-- **The user's rules for every agent** (`plans/tree-rules.md`). The Director's `rules_set`
-  stores them on the chat the user started (`chat_sessions.rules`, at most 4,000 characters,
-  only where `parent_id` is null). Every agent's settings read its root's
+- **The user's rules and decisions for every agent** (`plans/tree-rules.md`,
+  `plans/shared-pages.md`). The Director's `rules_set` stores them on the chat the user started
+  (`chat_sessions.rules`, at most 8,000 characters since migration 80, only where `parent_id` is
+  null); a later decision replaces the one it changes. Every agent's settings read its root's
   (`sessions::Settings::rules`), and its system prompt's chat part tells them word for word
   (`context::rules_block`), so they reach every level as the user wrote them. Briefs used to carry
   them, and in runs 4 to 7 of the swarm eval each brief retold them for its hire, whatever the
   manual and the brief's description said. They are in the context snapshot, so a change is a
   checkpoint (`chat_store::checkpoint`): each agent's next message gets a fresh system prompt.
+- **Pages a brief links** (`plans/shared-pages.md`). A brief's `[[path]]` links, its first 8 in
+  the order it links them and the index left out, become the pages its hire follows
+  (`sessions::follow`, `chat_sessions.pages`); a brief without links keeps them. They are told in
+  the hire's prompt ([wiki](wiki.md#pages-a-brief-links)), so the Director links a spec or another
+  team's page rather than retelling it.
+- **Project pages and short reports.** A manager keeps its project's page (`projects/<name>`): its
+  interface, each part with an example from a real run, and what it needs from other projects.
+  Its hire lines tell it to settle the interface there and update the page before it reports
+  whenever it changed; the Director links the page in the briefs of the teams that use the
+  project, and decides only what no page, spec or decision of the user's settles. A report is
+  short and names the wiki pages it changed, which hold the details (`context::report`).
 
 ## Pausing
 
@@ -201,6 +213,12 @@ Archiving stops a tree too, without pausing it ([chat](chat.md#star-rename-archi
   (`timers::holds_report`), and goes on to cancel it or end its turn. A report to a chat whose timer is still set ends by saying so (`timers::still_set`),
   since the Director set a check-in with each hire and woke to stale ones
   (`plans/swarm-eval.md`, run 1).
+- **Waiting on a page.** `wake_after`'s `page` (`chat_timers.page`, migration 82) makes the timer
+  wait on a page of the team's wiki, `minutes` being its deadline. `wiki::write` makes due the
+  team's timers waiting on the page, but the writer's own (`timers::page_written`), with what
+  changed: the page, its revision and who wrote it. An agent's wiki write and a person's `PUT` or
+  `DELETE` nudge `run_timers` (`Chat::timer_nudge`); any other write fires within its minute. A
+  team waits on another's page so, rather than on the Director to relay it.
 - **Background commands.** `shell_start` runs a command in the background on the chat's machine
   (`shell_jobs`).
 - **The wake.** When the timer is due or the command ends, its message is queued from the chat
@@ -246,4 +264,4 @@ minute of the day in UTC, and a budget per run. An account has at most 20.
 Plans: `plans/foreman.md`, `plans/director-chats.md`, `plans/director-rename.md`,
 `plans/unified-director.md`, `plans/superagent.md`, `plans/the-company.md`,
 `plans/hire-new-folder.md`, `plans/team-view.md`, `plans/wake-timers.md`,
-`plans/scheduled-agents.md`.
+`plans/scheduled-agents.md`, `plans/shared-pages.md`.

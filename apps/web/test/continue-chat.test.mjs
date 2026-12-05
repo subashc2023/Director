@@ -25,6 +25,7 @@ const reply = (id, text, more = {}) => ({
   prompt_tokens: null,
   completion_tokens: null,
   created_at: AT,
+  to_user: false,
   ...more,
 });
 

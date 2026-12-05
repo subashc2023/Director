@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { api, ApiError, json } from "./api";
+import type { AgentsPage } from "./bindings/AgentsPage";
+import { AskCard } from "./ask-card";
 import type { ChatEntry } from "./bindings/ChatEntry";
 import type { CompactRequest } from "./bindings/CompactRequest";
 import type { Decision } from "./bindings/Decision";
@@ -17,8 +19,9 @@ import type { SessionUpdate } from "./bindings/SessionUpdate";
 import type { ShowBranch } from "./bindings/ShowBranch";
 import { Composer, useDraftFiles } from "./composer";
 import { chatFile } from "./continue-chat";
-import { errorText } from "./load";
+import { errorText, useLoad } from "./load";
 import { MessageRail } from "./message-rail";
+import { archivedIn } from "./needs-you";
 import { useSessionEvents } from "./session-events";
 import { pausedNote } from "./status";
 import { lastChatModel } from "./model-picker";
@@ -144,6 +147,21 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
   }, [listedRunning]);
   const agents = sessions.status === "ready" && sessionId !== null ? below(sessions.data, sessionId) : [];
   const agentsWorking = agents.some((agent) => agent.running);
+  // The asks you hold from agents below a chat nobody hired show in it, as on the Agents page
+  // (`plans/shared-pages.md`). Its page is read only while one waits, and again as they change.
+  const archived = sessions.status === "ready" ? archivedIn(sessions.data) : null;
+  const heldBelow =
+    session?.parent_id === null && session.shared_by === null
+      ? agents.filter(
+          (agent) => agent.awaiting_approval !== null && agent.awaiting_with === null && !archived?.has(agent.id),
+        )
+      : [];
+  const heldKey = heldBelow.map((agent) => `${agent.id}:${agent.awaiting_approval}`).join(",");
+  const [heldPage] = useLoad<AgentsPage>(heldKey === "" ? null : "/agents", heldKey);
+  const heldAsks =
+    heldPage.status === "ready"
+      ? heldPage.data.asks.filter((ask) => heldBelow.some((agent) => agent.id === ask.session))
+      : [];
   const paused = listedSession?.paused ?? session?.paused ?? null;
   const timer = listedSession !== undefined ? listedSession.timer : (session?.timer ?? null);
   const jobs = listedSession !== undefined ? listedSession.jobs : (session?.jobs ?? []);
@@ -761,7 +779,11 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
               approval={approval}
               rerun={sharedBy === null ? rerun : null}
               actions={sharedBy === null ? actions : null}
+              fold={session.parent_id === null ? { working: agents.filter((agent) => agent.running).length } : null}
             />
+            {heldAsks.map((ask) => (
+              <AskCard key={`${ask.session}:${ask.call_id}`} ask={ask} decided={refreshSessions} />
+            ))}
             {streamError && (
               <p role="alert" className="error">
                 Lost touch with directord, retrying: {streamError}
