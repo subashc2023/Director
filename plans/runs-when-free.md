@@ -144,8 +144,10 @@ this repo, read but not changed).
   the guest port (`server.py:905-906`).
 - **`/health`** reports in-flight and waiting requests, guests apart (`server.py:388-396`). That
   shape is this engine's own; llama.cpp's server and others report differently (not checked here).
-- **The home machine** (128 GB, always plugged in) may run the same model at a similar speed, on a
-  server not yet chosen; nothing about it is measured.
+- **The home machine** is a Ryzen AI Max+ 395 desktop (128 GB, Fedora, always plugged in, no
+  CUDA). Your MLX engine runs only on Apple silicon, so it would serve the same model through
+  llama.cpp's server (Vulkan or ROCm). Its memory bandwidth is about half the laptop's, so expect
+  about half the speed; nothing on it is measured yet.
 
 ## Options and picks
 
@@ -499,8 +501,8 @@ Each step is one or two commits of about 200 lines, with its tests.
    allowance, as schedules default to.
 8. **Who adds items:** *Pick:* only you. *Else:* agents too, each item waiting for your OK.
 9. **Facts only you have:**
-   - the home machine's OS, its model server and how many requests it serves at once (its
-     `--lanes`);
+   - how many requests the home machine's llama.cpp server will serve at once (its `--lanes`),
+     once it is set up and measured;
    - whether you also use that machine's model yourself;
    - whether Director's lanes on the laptop stay 2 (the guest port);
    - the window you want, for example 22:00 to 07:00 your time.
