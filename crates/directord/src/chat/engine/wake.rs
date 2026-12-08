@@ -536,8 +536,8 @@ mod tests {
         let manager = hire(&h, SESSION, "manager", 1_000_000).await;
         let worker = hire(&h, manager, "worker", 1_000_000).await;
         h.db.call(move |conn| {
-            timers::set(conn, manager, 15, "Check on the worker.")?;
-            timers::set(conn, worker, 5, "Check CI.")
+            timers::set(conn, manager, 15, "Check on the worker.", None)?;
+            timers::set(conn, worker, 5, "Check CI.", None)
         })
         .await
         .unwrap();
@@ -795,7 +795,7 @@ mod tests {
     #[tokio::test]
     async fn a_timer_due_while_the_server_was_down_fires_at_start_and_says_how_late() {
         let h = harness(vec![text_reply("Late, but on it.")]).await;
-        h.db.call(|conn| timers::set(conn, SESSION, 5, "Check the deploy."))
+        h.db.call(|conn| timers::set(conn, SESSION, 5, "Check the deploy.", None))
             .await
             .unwrap();
         due_ago(&h, SESSION, 150).await;
@@ -844,7 +844,7 @@ mod tests {
                 "UPDATE chat_sessions SET unattended_turns = ?2 WHERE id = ?1",
                 rusqlite::params![SESSION, director::DEFAULT_UNATTENDED_TURNS],
             )?;
-            timers::set(conn, SESSION, 5, "Check CI.")
+            timers::set(conn, SESSION, 5, "Check CI.", None)
         })
         .await
         .unwrap();
@@ -966,7 +966,7 @@ mod tests {
         read_prices_from_the_fake(&mut h);
         make_foreman(&h, SESSION, 100_000_000).await;
         let set =
-            h.db.call(|conn| timers::set(conn, SESSION, 30, "Check on my worker."))
+            h.db.call(|conn| timers::set(conn, SESSION, 30, "Check on my worker.", None))
                 .await
                 .unwrap();
         let worker = hire(&h, SESSION, "worker", 10_000_000).await;
@@ -987,7 +987,7 @@ mod tests {
     async fn a_chat_shows_its_timer_and_delete_cancels_it() {
         let h = harness(vec![]).await;
         let set =
-            h.db.call(|conn| timers::set(conn, SESSION, 5, "Check CI."))
+            h.db.call(|conn| timers::set(conn, SESSION, 5, "Check CI.", None))
                 .await
                 .unwrap();
         let expected = json!({ "due_at": set.due_at, "note": "Check CI." });

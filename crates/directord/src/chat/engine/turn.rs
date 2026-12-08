@@ -5,6 +5,7 @@ use std::sync::Arc;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use super::finished;
 use super::harness_turn;
 use super::live::Live;
 use super::prompt::offered_tools;
@@ -451,7 +452,14 @@ pub(super) async fn drive_turn(
         }
         let (team, provider) = (route.team.id, route.provider.id);
         let machine = route.machine.as_ref().map(|machine| machine.id);
-        let entry = db
+        // A reply with text that would end the turn may end the work: then the user is shown it,
+        // whatever started the turn (`plans/shared-pages.md`, 1).
+        // One without text, in reply to an agent's message while the tree still works, is the
+        // quiet end the Director is asked for: no notice flags it.
+        let ends_turn = !cut && reply.tool_calls.is_empty();
+        let busy = ends_turn.then(|| chat.lock().busy());
+        let silent = reply.text.is_none() && reply.finish_reason == FinishReason::Stop;
+        let (entry, quiet) = db
             .call(move |conn| {
                 let tx = conn.transaction()?;
                 let entry = chat_store::insert_assistant(
@@ -462,9 +470,17 @@ pub(super) async fn drive_turn(
                     machine,
                     &stored,
                 )?;
+                let mut quiet = false;
+                if let Some(busy) = &busy {
+                    let ends_work = finished::ends_work(&tx, session, busy)?;
+                    if ends_work && stored.text.is_some() {
+                        chat_store::mark_to_user(&tx, entry)?;
+                    }
+                    quiet = silent && !ends_work && chat_store::answers_agent(&tx, session)?;
+                }
                 budget::release(&tx, session)?;
                 tx.commit()?;
-                Ok(entry)
+                Ok((entry, quiet))
             })
             .await?;
         live.send_modify(|live| live.entry = Some(entry));
@@ -482,7 +498,7 @@ pub(super) async fn drive_turn(
             notice(db, session, chat_store::CUT_AT_LIMIT).await?;
         }
         if reply.tool_calls.is_empty() {
-            if reply.text.is_none() {
+            if reply.text.is_none() && !quiet {
                 notice(
                     db,
                     session,

@@ -165,6 +165,29 @@ const MIGRATIONS: &[&str] = &[
          random_id TEXT NOT NULL CHECK (length(random_id) = 12)
      ) STRICT;
      INSERT INTO this_server (id, random_id) VALUES (1, lower(hex(randomblob(6))));",
+    // 79: the reply shown to the user as the end of the work (`plans/shared-pages.md`, 1): in a
+    // chat nobody hired, a reply that ended its turn with nothing in the chat's tree still
+    // working or waiting. Set as it's stored, so the chat shows it whatever started the turn.
+    "ALTER TABLE chat_entries ADD COLUMN to_user INTEGER
+         CHECK (to_user IS NULL OR (to_user = 1 AND kind = 'assistant'));",
+    // 80: the rules hold the user's decisions too, so they may be 8,000 characters, not 4,000
+    // (`plans/shared-pages.md`, 2). A column's CHECK can't change in place: the rules move to a
+    // new column with the new one, which takes the old one's name.
+    "ALTER TABLE chat_sessions ADD COLUMN rules_8k TEXT
+         CHECK (rules_8k IS NULL OR (parent_id IS NULL AND length(rules_8k) BETWEEN 1 AND 8000));
+     UPDATE chat_sessions SET rules_8k = rules WHERE rules IS NOT NULL;
+     ALTER TABLE chat_sessions DROP COLUMN rules;
+     ALTER TABLE chat_sessions RENAME COLUMN rules_8k TO rules;",
+    // 81: the wiki pages a hire follows, by path (`plans/shared-pages.md`, 4): the links of the
+    // newest brief that had any, which its prompt tells whole.
+    "ALTER TABLE chat_sessions ADD COLUMN pages TEXT NOT NULL DEFAULT '[]'
+         CHECK (json_valid(pages) AND json_type(pages) = 'array');",
+    // 82: a timer may wait on a page of its chat's team's wiki (`plans/shared-pages.md`, 5): a
+    // write to the page by anyone else fires it, telling what changed (`changed`); `due_at`
+    // stays its deadline.
+    "ALTER TABLE chat_timers ADD COLUMN page TEXT
+         CHECK (page IS NULL OR length(page) BETWEEN 1 AND 200);
+     ALTER TABLE chat_timers ADD COLUMN changed TEXT CHECK (changed IS NULL OR page IS NOT NULL);",
 ];
 
 /// A migration's step that SQL can't do, run right after that migration's SQL, in its
@@ -2162,6 +2185,38 @@ mod tests {
         }
         let conn = Connection::open(&path).unwrap();
         assert_eq!(rows::<i64>(&conn, "SELECT count(*) FROM later"), [1]);
+    }
+
+    /// Migration 80 keeps the rules a chat had, and lets them be 8,000 characters, on a chat
+    /// nobody hired only.
+    #[test]
+    fn the_rules_are_kept_and_may_be_8000_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = database_at(dir.path(), BASELINE_VERSION);
+        let mut conn = Connection::open(&path).unwrap();
+        // Migration 80 is the thirteenth.
+        migrate(&mut conn, &MIGRATIONS[..12], BACKFILLS).unwrap();
+        conn.execute_batch(
+            "INSERT INTO chat_sessions (id, title, model, rules) VALUES (1, 't', 'a/b', 'Be brief.');
+             INSERT INTO chat_sessions (id, title, model, parent_id, role, budget_nanos)
+             VALUES (2, 'h', 'a/b', 1, 'worker', 1000);",
+        )
+        .unwrap();
+        migrate(&mut conn, MIGRATIONS, BACKFILLS).unwrap();
+
+        assert_eq!(
+            rows::<String>(&conn, "SELECT rules FROM chat_sessions WHERE id = 1"),
+            ["Be brief."]
+        );
+        let set = |id: i64, chars: usize| {
+            conn.execute(
+                "UPDATE chat_sessions SET rules = ?2 WHERE id = ?1",
+                rusqlite::params![id, "r".repeat(chars)],
+            )
+        };
+        assert!(set(1, 8_000).is_ok());
+        assert!(set(1, 8_001).is_err());
+        assert!(set(2, 10).is_err(), "a hire holds no rules");
     }
 
     /// Migration 71's step fills the links of the live pages there are.

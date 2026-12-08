@@ -8,6 +8,7 @@ import {
   History,
   Layers,
   ListChecks,
+  MessageCircle,
   Network,
   NotebookPen,
   Plug,
@@ -41,6 +42,7 @@ const TOOLSET_ICONS: Partial<Record<string, LucideIcon>> = {
   terminal: Terminal,
   tasks: ListChecks,
   rules: ScrollText,
+  user: MessageCircle,
 };
 
 /** A toolset's icon: Plug for an MCP server, and the wrench for an id the table above doesn't know yet. */

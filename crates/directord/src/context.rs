@@ -67,13 +67,24 @@ that machine's shared folders. Give each hire the agent type below that fits its
 for its caliber: fast for simple jobs, strong only where it pays. See their machines, your model, \
 the tiers and pinned models, your budget (an allowance that each message from the user renews) \
 and your agents with agents_overview. A brief must stand alone: the agent sees nothing of this \
-chat, so quote the user's words where they matter, such as rules for every agent. Give parallel workers separate folders. Reports come back as messages when an agent's turn ends, \
+chat, so quote the user's words where they matter, and link sources rather than retell them: a \
+spec's file, a wiki page as [[path]] (the hire is told it whole, and each new revision). Link a \
+manager's project page, [[projects/<name>]], in its brief and in the brief of each team that uses \
+it: the project's interface is that manager's to settle there. When a team asks what to do, point \
+it at the source (the user's decisions, a spec, another team's page); decide only what none \
+settles and is cheap to change, and ask the user with user_tell what is theirs. Put the user's \
+rules and decisions for the whole work on rules_set as they give them, in their words: every \
+agent is told them, so no brief retells them. Give parallel workers separate folders. Reports come back as messages when an agent's turn ends, \
 so you needn't wait in a turn. An agent below you may ask you to decide on a tool call it may not \
 run alone; answer each ask with agents_decide: allow what its brief needs and you would do \
 yourself, deny what it shouldn't do and say why, and pass to the user anything irreversible, \
 outward-facing, spending money, touching secrets or outside what the user asked for. File what \
-the team will want again (decisions, how-tos, gotchas) in its wiki, and keep the index current. \
-Tell the user what you hired and why, and what came back.";
+the team will want again (how-tos, gotchas) in its wiki, and keep the index current. \
+The user reads your reply to each of their messages: say what you hired and why. An agent's \
+message isn't theirs, and they don't read your reply to it unless it ends a turn with nothing in \
+your tree still working: that reply is your answer, so say there what came back. While work goes \
+on, don't narrate it: end such a turn without text, and send what the user must hear now with \
+user_tell.";
 
 /// What a manager the user started (a chat with folders, `sessions::top_role`) is told after the
 /// manager type's text, in place of a hire's lines (`hired_lines`): nobody hired it, and it
@@ -85,17 +96,21 @@ pub fn started_manager_lines(wiki: bool) -> String {
          agents_decide, allowing only what their brief needs and you would do yourself, and \
          passing to the user what is irreversible, outward-facing, spends money, touches secrets \
          or is outside what the user asked for. Your budget is an allowance that each message \
-         from the user renews. End each turn by telling the user {}.",
+         from the user renews. End each turn by telling the user {}, unless an agent's message \
+         started it and an agent you hired still works: the user doesn't read that reply, so end \
+         it without text.",
         report(wiki)
     )
 }
 
-/// What a report says. What was filed in the team's wiki is asked only of a chat offered
-/// `wiki_write`, so an agent without the wiki isn't asked for what it can't do. Whether it's
+/// What a report says: short, with the details on the wiki's pages (`plans/shared-pages.md`, 6).
+/// The pages changed are asked only of a chat offered `wiki_write`, so an agent without the wiki
+/// isn't asked for what it can't do. Whether it's
 /// offered is the same for every agent of one type, so the fixed part still is.
 fn report(wiki: bool) -> &'static str {
     if wiki {
-        "what was done, how it was checked, what you filed in the team's wiki, and what is left"
+        "what was done, how it was checked, the wiki pages you changed, which hold the details, \
+         and what is left"
     } else {
         "what was done, how it was checked, and what is left"
     }
@@ -110,17 +125,24 @@ would have helped. If one on the same thing exists, add to it.";
 
 /// Director's own lines for an agent of `role`, after its type's text (`as_kind`: " as a
 /// committer", or nothing for the plain role): its job, and the report (`wiki`: it's offered
-/// `wiki_write`). A type's text can't change them. They don't name the hirer, so every agent of one
+/// `wiki_write`, and a manager keeps its project's page). A type's text can't change them. They don't name the hirer, so every agent of one
 /// type has the same fixed part; the chat's part does ("Hired by").
 fn hired_lines(role: Role, as_kind: &str, wiki: bool) -> String {
     let report = report(wiki);
+    let page = match wiki {
+        true => {
+            " Settle your project's interface yourself, on its page in the team's wiki \
+             (projects/<name>), and update the page before you report whenever it changed."
+        }
+        false => "",
+    };
     match role {
         Role::Manager => format!(
             "You were hired{as_kind} to own this chat's folders across briefs. Agents you hire may \
              ask you to decide on a tool call: answer with agents_decide, allowing only what their \
              brief needs and you would do yourself, and passing up to the agent that hired you \
              what is irreversible, outward-facing, spends money, touches secrets or is outside \
-             your brief. End each turn with a short report for the agent that hired you: \
+             your brief.{page} End each turn with a short report for the agent that hired you: \
              {report}."
         ),
         Role::Worker | Role::Foreman => format!(
@@ -170,6 +192,10 @@ pub struct ChatContext {
     /// `tasks_update`; `None` otherwise.
     #[serde(default)]
     pub tasks_text: Option<String>,
+    /// The text of each wiki page the chat follows (`snapshot.pages`, in the same order) as sent:
+    /// `None` for one only named (`set_pages`).
+    #[serde(default)]
+    pub page_texts: Vec<Option<String>>,
     /// On a system entry: where each part of its text after the first begins
     /// (`SystemParts::breaks`), as byte offsets, so its calls can cache each part apart. Empty on a
     /// context entry, and on a system entry from before parts: its calls send it as one.
@@ -179,6 +205,10 @@ pub struct ChatContext {
 
 /// Longest the team wiki's index is told, in characters; the rest is cut, with a marker.
 pub const MAX_INDEX_CHARS: usize = 8_000;
+/// Most wiki pages a chat follows that are told whole (`ChatContext::set_pages`).
+pub const MAX_TOLD_PAGES: usize = 4;
+/// Most characters the pages it follows are told in, together.
+pub const MAX_PAGES_CHARS: usize = 16_000;
 /// Where a manager keeps its notes, in its first folder (`agent_types/manager.md`), which it is
 /// told at each checkpoint (`ChatContext::set_manager_notes`).
 pub const MANAGER_NOTES: &str = ".director/notes.md";
@@ -218,6 +248,26 @@ impl ChatContext {
             cut,
         });
         self.index = Some(sent);
+    }
+
+    /// Tells the chat the wiki pages it follows (`sessions::follow`), each as its team's wiki has
+    /// it now (`None`: no such page): in order, whole while they're at most `MAX_TOLD_PAGES` and
+    /// `MAX_PAGES_CHARS` together; past that, by name.
+    pub fn set_pages(&mut self, pages: Vec<(String, Option<Page>)>) {
+        let (mut told, mut chars) = (0, 0);
+        for (path, page) in pages {
+            let text = page.as_ref().and_then(|page| {
+                let length = page.text.chars().count();
+                let fits = told < MAX_TOLD_PAGES && chars + length <= MAX_PAGES_CHARS;
+                fits.then(|| {
+                    (told, chars) = (told + 1, chars + length);
+                    page.text.clone()
+                })
+            });
+            let revision = page.map(|page| page.revision);
+            self.snapshot.pages.push(PageRef { path, revision });
+            self.page_texts.push(text);
+        }
     }
 
     /// Tells the chat `notes` (`notes::told` says which), each as its page is now; an empty one
@@ -316,7 +366,8 @@ impl ChatContext {
     }
 
     /// Takes `earlier`'s prompt data in place of this one's, which wasn't read: its instruction
-    /// files, notes, the memory pages, a manager's notes, the wiki's index, the machines, skills,
+    /// files, notes, the memory pages, a manager's notes, the wiki's index and the pages it
+    /// follows, the machines, skills,
     /// agent types and what of them couldn't be read. Between checkpoints (`chat_store::is_checkpoint`) only the
     /// settings this one was made from reach the model.
     pub fn carry_from(&mut self, earlier: ChatContext) {
@@ -329,6 +380,7 @@ impl ChatContext {
             memory_text,
             manager_notes_text,
             tasks_text,
+            page_texts,
             ..
         } = earlier;
         self.snapshot.instructions = snapshot.instructions;
@@ -338,6 +390,8 @@ impl ChatContext {
         self.snapshot.skills = snapshot.skills;
         self.snapshot.agent_types = snapshot.agent_types;
         self.snapshot.wiki_index = snapshot.wiki_index;
+        self.snapshot.pages = snapshot.pages;
+        self.page_texts = page_texts;
         self.snapshot.notes = snapshot.notes;
         self.snapshot.machines = snapshot.machines;
         self.snapshot.memory_pages = snapshot.memory_pages;
@@ -607,7 +661,7 @@ fn project_blocks(context: &ChatContext) -> Vec<String> {
 
 /// The chat's part: where it works, who hired it and the date, the user's rules for its tree, a
 /// manager's notes, its task list,
-/// the team wiki's index, and the team's skills and the types it can hire (the wiki's and the built-in ones, under
+/// the team wiki's index and the pages it follows, and the team's skills and the types it can hire (the wiki's and the built-in ones, under
 /// names its folders' don't take).
 fn chat_blocks(context: &ChatContext) -> Vec<String> {
     let snapshot = &context.snapshot;
@@ -641,21 +695,23 @@ fn chat_blocks(context: &ChatContext) -> Vec<String> {
     if let (Some(index), Some(sent)) = (&snapshot.wiki_index, &context.index) {
         blocks.push(index_block(index.revision, sent));
     }
+    blocks.extend(pages_block(&snapshot.pages, &context.page_texts));
     blocks.extend(skills_block(&snapshot.skills, true));
     blocks.extend(types_block(&snapshot.agent_types, false));
     blocks
 }
 
-/// The user's rules for every agent in the chat's tree, word for word, for an agent that does or
-/// doesn't hire (`hires`).
+/// The user's rules and decisions for every agent in the chat's tree, word for word, for an agent
+/// that does or doesn't hire (`hires`).
 pub fn rules_block(rules: &str, hires: bool) -> String {
     let passed_on = match hires {
         true => " Every agent you hire is told them as well, so a brief needn't repeat them.",
         false => "",
     };
     format!(
-        "The user's rules for every agent in this chat, you included, in their own words. Keep \
-         them as written.{passed_on}\n<rules>\n{rules}\n</rules>"
+        "The user's rules and decisions for every agent in this chat, you included, in their own \
+         words. Keep them as written: they settle what they cover.{passed_on}\n<rules>\n{rules}\n\
+         </rules>"
     )
 }
 
@@ -683,8 +739,8 @@ pub fn change_text(before: &ContextSnapshot, now: &ContextSnapshot) -> Option<St
 
 /// What `now`'s prompt data has that `before`'s didn't, by name, for the transcript
 /// (`ContextSnapshot::reloaded`): each instruction file that is new, changed or gone, each note
-/// written or emptied, a manager's notes, the machines, the memory pages, the wiki's index, the
-/// skills and the agent types.
+/// written or emptied, a manager's notes, the machines, the memory pages, the wiki's index, each
+/// wiki page followed that is new or changed, the skills and the agent types.
 pub fn reloaded(before: &ContextSnapshot, now: &ContextSnapshot) -> Vec<String> {
     let mut names = Vec::new();
     for file in &now.instructions {
@@ -727,6 +783,11 @@ pub fn reloaded(before: &ContextSnapshot, now: &ContextSnapshot) -> Vec<String> 
     let sha = |index: &Option<WikiIndex>| index.as_ref().map(|index| index.sha256.clone());
     if sha(&before.wiki_index) != sha(&now.wiki_index) {
         names.push("the wiki's index".to_owned());
+    }
+    for page in &now.pages {
+        if !before.pages.contains(page) {
+            names.push(format!("the wiki page {}", page.path));
+        }
     }
     if before.skills != now.skills {
         names.push("skills".to_owned());
@@ -873,6 +934,36 @@ fn index_block(revision: i64, text: &str) -> String {
     )
 }
 
+/// The wiki pages the chat follows: those told whole, then those only named, and those not
+/// written yet; `None` for a chat that follows none.
+fn pages_block(pages: &[PageRef], texts: &[Option<String>]) -> Option<String> {
+    let mut block = "Wiki pages your brief linked, as they are now. A page's next revision is \
+                     told here at your next message."
+        .to_owned();
+    let (mut named, mut missing) = (Vec::new(), Vec::new());
+    for (page, text) in pages.iter().zip(texts) {
+        match (page.revision, text) {
+            (Some(revision), Some(text)) => block.push_str(&format!(
+                "\n<wiki_page path=\"{}\" revision=\"{revision}\">\n{text}\n</wiki_page>",
+                page.path
+            )),
+            (Some(_), None) => named.push(page.path.as_str()),
+            (None, _) => missing.push(page.path.as_str()),
+        }
+    }
+    if !named.is_empty() {
+        block.push_str(&format!(
+            "\nPast {MAX_TOLD_PAGES} pages or {MAX_PAGES_CHARS} characters, so not told: {}. \
+             wiki_read reads them.",
+            named.join(", ")
+        ));
+    }
+    if !missing.is_empty() {
+        block.push_str(&format!("\nNot written yet: {}.", missing.join(", ")));
+    }
+    (!pages.is_empty()).then_some(block)
+}
+
 /// The types the chat can hire from one place: with `in_folders` its folders'
 /// (`TypeRef::in_folders`), else the team wiki's and the built-in ones; `None` when it has none
 /// from there.
@@ -930,6 +1021,11 @@ pub struct ContextSnapshot {
     /// `null` when the team has none.
     #[serde(default)]
     pub wiki_index: Option<WikiIndex>,
+    /// The wiki pages the chat follows (`sessions::follow`), each at the revision it was told;
+    /// a new one is a checkpoint (`chat_store::is_checkpoint`). Empty for a chat that follows
+    /// none.
+    #[serde(default)]
+    pub pages: Vec<PageRef>,
     /// The Director's notes the model was told (`notes::told`), those that aren't empty. (Left
     /// out of entries from before notes.)
     #[serde(default)]
@@ -991,6 +1087,15 @@ pub struct WikiIndex {
     pub sha256: String,
     /// Longer than `MAX_INDEX_CHARS`: the rest wasn't told.
     pub cut: bool,
+}
+
+/// A wiki page a chat follows as it was told, without its text (the entry has it).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PageRef {
+    pub path: String,
+    /// `null` for a page not written yet.
+    pub revision: Option<i64>,
 }
 
 /// The account's machines as a chat was told them (`machines_block`), without the text (the entry
@@ -1260,6 +1365,56 @@ mod tests {
         }
     }
 
+    /// The pages a chat follows are told after the wiki's index: whole while they're at most
+    /// `MAX_TOLD_PAGES` and `MAX_PAGES_CHARS` together, then named, and those not written yet
+    /// named as such. One at a new revision, or newly followed, is named reloaded.
+    #[test]
+    fn followed_pages_are_told_after_the_index_within_the_limits() {
+        let mut chat = context(&["C:\\w"], true);
+        chat.set_wiki_index(2, "- [[a]]");
+        let big = "x".repeat(MAX_PAGES_CHARS);
+        let pages = |api: i64| {
+            vec![
+                ("a".to_owned(), Some(page("A.", api))),
+                ("big".to_owned(), Some(page(&big, 1))),
+                ("b".to_owned(), Some(page("B.", 1))),
+                ("gone".to_owned(), None),
+                ("c".to_owned(), Some(page("C.", 1))),
+                ("d".to_owned(), Some(page("D.", 1))),
+                ("e".to_owned(), Some(page("E.", 1))),
+            ]
+        };
+        chat.set_pages(pages(3));
+        let told = |path: &str, revision: i64, text: &str| {
+            format!("<wiki_page path=\"{path}\" revision=\"{revision}\">\n{text}\n</wiki_page>")
+        };
+        let block = format!(
+            "Wiki pages your brief linked, as they are now. A page's next revision is told here \
+             at your next message.\n{}\n{}\n{}\n{}\nPast {MAX_TOLD_PAGES} pages or \
+             {MAX_PAGES_CHARS} characters, so not told: big, e. wiki_read reads them.\nNot \
+             written yet: gone.",
+            told("a", 3, "A."),
+            told("b", 1, "B."),
+            told("c", 1, "C."),
+            told("d", 1, "D."),
+        );
+        let part = system_parts(&chat).chat;
+        let (index, at) = (part.find("<wiki_index"), part.find(&block));
+        assert!(index.is_some() && at.is_some() && index < at, "{part}");
+
+        let mut changed = context(&["C:\\w"], true);
+        changed.set_pages(pages(4));
+        changed.set_pages(vec![("f".to_owned(), None)]);
+        assert_eq!(
+            reloaded(&chat.snapshot, &changed.snapshot),
+            ["the wiki's index", "the wiki page a", "the wiki page f"]
+        );
+        let mut same = context(&["C:\\w"], true);
+        same.set_wiki_index(2, "- [[a]]");
+        same.set_pages(pages(3));
+        assert!(reloaded(&chat.snapshot, &same.snapshot).is_empty());
+    }
+
     fn keeping_notes(mut chat: ChatContext) -> ChatContext {
         chat.tool_specs.push(ToolSpec {
             name: "notes_write".into(),
@@ -1290,7 +1445,7 @@ mod tests {
     /// or a manager the user started.
     #[test]
     fn only_a_chat_with_the_wiki_reports_what_it_filed_there() {
-        let filed = "what you filed in the team's wiki";
+        let filed = "the wiki pages you changed";
         for role in [Role::Worker, Role::Manager] {
             let mut chat = context(&["C:\\w"], true);
             chat.snapshot.role = Some(role);
@@ -1453,8 +1608,10 @@ mod tests {
     /// The most characters of Director's part of the Director's prompt (the base rules, its role
     /// and the papercuts line), which every chat with it carries. Measured 2026-11-19 at 3,153,
     /// plus about 25%, rounded (`plans/prompt-layers.md`). A rule or a longer role that passes it
-    /// is a decision: raise this number in the same change, saying why.
-    const MOST_DIRECTOR_FIXED_CHARS: usize = 4_000;
+    /// is a decision: raise this number in the same change, saying why. Raised to 4,300 on
+    /// 2026-12-04 for linking sources, project pages and who settles an interface
+    /// (`plans/shared-pages.md`, 4 and 7): they spare the briefs and relays that retold them.
+    const MOST_DIRECTOR_FIXED_CHARS: usize = 4_300;
 
     #[test]
     fn the_directors_fixed_part_stays_within_its_size_limit() {

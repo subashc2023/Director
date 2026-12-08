@@ -185,9 +185,10 @@ pub struct Chat {
     finished: broadcast::Sender<Finished>,
     /// Events streams of either kind open now (`OpenStream`), for the `load` line.
     streams: Arc<AtomicUsize>,
-    /// Told when a timer is set, so the firing task (`run_timers`) looks at the timers again
-    /// before it would have.
-    timer_set: Notify,
+    /// Told when a timer is set, or a wiki page written that one may wait on
+    /// (`timers::page_written`), so the firing task (`run_timers`) looks at the timers again
+    /// before it would have. Shared with the wiki's routes (`timer_nudge`).
+    timer_set: Arc<Notify>,
     /// Told when a schedule is saved, so the schedules' task (`run_schedules`) looks again.
     schedules_changed: Notify,
     /// The schedules whose run is starting now, by the loop or Run now: one at a time.
@@ -243,7 +244,7 @@ impl Chat {
             closed: watch::channel(false).0,
             finished: broadcast::channel(finished::FINISHED_BACKLOG).0,
             streams: Arc::default(),
-            timer_set: Notify::new(),
+            timer_set: Arc::new(Notify::new()),
             schedules_changed: Notify::new(),
             starting: Mutex::default(),
             summaries_wake: Notify::new(),
@@ -264,6 +265,12 @@ impl Chat {
     /// What an account's chats and an org's wiki may hold on this server.
     pub fn storage_limits(&self) -> storage::Limits {
         self.storage
+    }
+
+    /// The firing task's nudge (`timer_set`), for the wiki's routes: a person's write may wake a
+    /// chat that waits on the page.
+    pub fn timer_nudge(&self) -> Arc<Notify> {
+        Arc::clone(&self.timer_set)
     }
 
     /// Events streams of either kind open now.

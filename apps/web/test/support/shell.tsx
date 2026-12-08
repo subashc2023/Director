@@ -142,6 +142,7 @@ export function reply(id: number, text: string): ChatEntry {
     prompt_tokens: null,
     completion_tokens: null,
     created_at: AT,
+    to_user: false,
   };
 }
 

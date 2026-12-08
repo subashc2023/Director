@@ -42,6 +42,8 @@ machine they use.
   (8,000 characters at most, cut with a marker), labelled as the team's shared knowledge to
   consult and keep current. A new revision of it comes with the chat's next checkpoint
   ([context](context.md#checkpoints)).
+- **Project pages.** `projects/<name>` is a project's page, kept by its manager: what it offers
+  the other teams and needs from them ([agents](agents.md#briefs-and-reports)).
 - **Skills and types** in the wiki (`skills/*`, `agents/*`) are in [context](context.md#instruction-files-and-skills)
   and [agents](agents.md#agent-types).
 - **The web app's Wiki page** (`routes/wiki.tsx`, from the left strip) lists a team's pages, shows
@@ -50,6 +52,17 @@ machine they use.
   by path and, under it, In pages lists `find`'s hits with their snippets, 250 ms after typing
   stops. A page's `[[path]]` links open in place, a missing page's marked; under the page,
   Linked from lists its backlinks.
+
+## Pages a brief links
+
+A hire follows the pages its brief linked (`sessions::Settings::pages`,
+[agents](agents.md#briefs-and-reports)): its system prompt's chat part tells them after the index
+(`context::pages_block`), whole while they're at most 4 pages and 16,000 characters together
+(`MAX_TOLD_PAGES`, `MAX_PAGES_CHARS`), then by name, and one not written yet as such. Each page's
+revision is in the context snapshot (`ContextSnapshot::pages`), read at every message
+(`prompt::followed`): a new one is a checkpoint ([context](context.md#checkpoints)), so the hire's
+next message gets a fresh prompt holding it. A chat may also wait on a page with `wake_after`
+([agents](agents.md#waking-later)).
 
 ## Search
 

@@ -1250,7 +1250,7 @@ mod tests {
                 insert_agent(conn, 2, ann, Some(1), "manager", "-8 days");
                 insert_agent(conn, 3, ann, Some(2), "worker", "-8 days");
                 insert_agent(conn, 4, ann, Some(1), "worker", "-8 days");
-                crate::timers::set(conn, 4, 5, "Check CI.")?;
+                crate::timers::set(conn, 4, 5, "Check CI.", None)?;
                 // A whole tree a week old, and a newer one.
                 insert_agent(conn, 5, ann, None, "foreman", "-9 days");
                 insert_agent(conn, 6, ann, Some(5), "worker", "-9 days");

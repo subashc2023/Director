@@ -481,7 +481,7 @@ mod tests {
 
     /// Gives chat `id` a timer, so it still waits.
     async fn set_timer(h: &Harness, id: i64) {
-        h.db.call(move |conn| crate::timers::set(conn, id, 60, "later"))
+        h.db.call(move |conn| crate::timers::set(conn, id, 60, "later", None))
             .await
             .unwrap();
     }

@@ -6,12 +6,17 @@
 //! reviewer as the user's, and each turn it starts counts against its tree's unattended turns
 //! (`sessions::count_unattended`). Stop cancels the timers of the chats it stops
 //! (`sessions::stop_tree`); the user's message leaves one as it is.
+//!
+//! A timer may wait on a page of its chat's team's wiki (`plans/shared-pages.md`, 5): a write to
+//! it by anyone else (`page_written`) makes it due at once, so a team waits on another's page
+//! rather than on the Director to relay it, and `minutes` is its deadline.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use ts_rs::TS;
 
 use crate::chat_store;
+use crate::wiki::Author;
 
 /// The shortest and longest wait `wake_after` takes, in minutes.
 pub const MIN_MINUTES: u32 = 1;
@@ -37,19 +42,27 @@ pub struct Set {
     pub replaced: Option<String>,
 }
 
-/// Sets session `session`'s timer to fire `minutes` from now with `note`, replacing the one it
-/// had. `minutes` and `note` are as `wake_after` checks them (`tools::Tool::parse`). Call it in
-/// the transaction that stores the call's result.
-pub fn set(conn: &Connection, session: i64, minutes: u32, note: &str) -> rusqlite::Result<Set> {
+/// Sets session `session`'s timer to fire `minutes` from now with `note`, or sooner when someone
+/// writes `page` of its team's wiki (`page_written`), replacing the one it had. `minutes`, `note`
+/// and `page` are as `wake_after` checks them (`tools::Tool::parse`). Call it in the transaction
+/// that stores the call's result.
+pub fn set(
+    conn: &Connection,
+    session: i64,
+    minutes: u32,
+    note: &str,
+    page: Option<&str>,
+) -> rusqlite::Result<Set> {
     let replaced = pending(conn, session)?.map(|timer| timer.due_at);
     let due_at = conn.query_row(
-        "INSERT INTO chat_timers (session_id, due_at, note, set_at)
+        "INSERT INTO chat_timers (session_id, due_at, note, set_at, page)
          VALUES (?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+' || ?2 || ' minutes'), ?3,
-                 strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                 strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?4)
          ON CONFLICT (session_id) DO UPDATE
-         SET due_at = excluded.due_at, note = excluded.note, set_at = excluded.set_at
+         SET due_at = excluded.due_at, note = excluded.note, set_at = excluded.set_at,
+             page = excluded.page, changed = NULL
          RETURNING due_at",
-        params![session, minutes, note],
+        params![session, minutes, note, page],
         |row| row.get(0),
     )?;
     Ok(Set { due_at, replaced })
@@ -62,8 +75,9 @@ const END_TURN: &str = " End your turn now rather than wait in it: a message, su
 /// What `wake_after` answers once `set` has set a timer `minutes` from now: "Timer set: you'll be
 /// woken at 14:05 UTC (in 10 minutes), replacing the one for 13:50 UTC.", and to end the turn: a
 /// manager that set one and then waited in the shell held its turn slot from its own workers. For
-/// a `hired` chat it adds that its report waits for the timer (`Chat::report`).
-pub fn set_result(minutes: u32, set: &Set, hired: bool) -> String {
+/// a `hired` chat it adds that its report waits for the timer (`Chat::report`). With a `page`, it
+/// says a write to it wakes the chat sooner.
+pub fn set_result(minutes: u32, set: &Set, hired: bool, page: Option<&str>) -> String {
     let unit = if minutes == 1 { "minute" } else { "minutes" };
     let replacing = match &set.replaced {
         Some(due_at) => format!(", replacing the one for {} UTC", clock(due_at)),
@@ -75,10 +89,12 @@ pub fn set_result(minutes: u32, set: &Set, hired: bool) -> String {
     } else {
         ""
     };
-    format!(
-        "Timer set: you'll be woken at {} UTC (in {minutes} {unit}){replacing}.{waits}{END_TURN}",
-        clock(&set.due_at)
-    )
+    let when = format!("at {} UTC (in {minutes} {unit})", clock(&set.due_at));
+    let when = match page {
+        Some(page) => format!("when someone else writes {page}, or {when} at the latest"),
+        None => when,
+    };
+    format!("Timer set: you'll be woken {when}{replacing}.{waits}{END_TURN}")
 }
 
 /// What `wake_after` with `minutes` 0 answers, by whether there was a timer to cancel.
@@ -150,29 +166,82 @@ pub fn next_due_in(conn: &Connection) -> rusqlite::Result<Option<f64>> {
     .optional()
 }
 
+/// Makes due now every timer in team `team` waiting on page `path`, which `author` just wrote at
+/// `revision` (deleted with `live` false), but the author's own chat's; `fire_due` then tells
+/// each what changed. Called by `wiki::write`, in its transaction.
+pub fn page_written(
+    conn: &Connection,
+    team: i64,
+    (path, revision, live): (&str, i64, bool),
+    author: Author,
+) -> rusqlite::Result<()> {
+    let (by, own) = match author {
+        Author::Person(user) => {
+            let name = conn
+                .query_row("SELECT name FROM users WHERE id = ?1", [user.0], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()?;
+            (name.unwrap_or_else(|| "a person".to_owned()), None)
+        }
+        Author::Agent(id) => match crate::agents::agent(conn, id)? {
+            Some((agent, _)) => (agent.to_string(), Some(id)),
+            None => (format!("chat #{id}"), Some(id)),
+        },
+    };
+    let what = if live { "changed" } else { "was deleted" };
+    let changed = format!("Page {path} {what}: revision {revision}, by {by}");
+    conn.execute(
+        "UPDATE chat_timers SET due_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), changed = ?3
+         WHERE page = ?2 AND session_id IS NOT ?4
+           AND session_id IN (SELECT id FROM chat_sessions WHERE team_id = ?1)",
+        params![team, path, changed, own],
+    )?;
+    Ok(())
+}
+
 /// Fires every timer due now: deletes it and queues its message from its chat to that chat,
 /// "Timer set at 13:55 UTC:\n\n{note}", saying how late it is when it is a minute or more (the
-/// server was down when it was due). The chats to wake (`Chat::wake`). Call it in a transaction,
+/// server was down when it was due). One waiting on a page says what changed it, or, at its
+/// deadline, that the page didn't change. The chats to wake (`Chat::wake`). Call it in a transaction,
 /// so each timer is either still set or its message queued.
 pub fn fire_due(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
-    let due: Vec<(i64, String, String, i64)> = conn
+    type Due = (i64, String, String, i64, Option<String>, Option<String>);
+    let due: Vec<Due> = conn
         .prepare(
             "SELECT session_id, note, set_at,
-                    CAST((julianday('now') - julianday(due_at)) * 1440 AS INTEGER)
+                    CAST((julianday('now') - julianday(due_at)) * 1440 AS INTEGER), page, changed
              FROM chat_timers WHERE due_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              ORDER BY due_at",
         )?
         .query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
         })?
         .collect::<rusqlite::Result<_>>()?;
     let mut fired = Vec::with_capacity(due.len());
-    for (session, note, set_at, late) in due {
+    for (session, note, set_at, late, page, changed) in due {
         let late = match late {
             1.. => format!(", {late} min late"),
             _ => String::new(),
         };
-        let text = format!("Timer set at {} UTC{late}:\n\n{note}", clock(&set_at));
+        let set_at = clock(&set_at);
+        let text = match (page, changed) {
+            (_, Some(changed)) => {
+                format!("{changed}. You waited on it from {set_at} UTC:\n\n{note}")
+            }
+            (Some(page), None) => format!(
+                "Timer set at {set_at} UTC{late}, waiting on page {page}, which didn't change \
+                 by then:\n\n{note}"
+            ),
+            (None, None) => format!("Timer set at {set_at} UTC{late}:\n\n{note}"),
+        };
         chat_store::queue_from(conn, session, session, &text)?;
         cancel(conn, session)?;
         fired.push(session);
@@ -183,6 +252,7 @@ pub fn fire_due(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::UserId;
     use crate::db::Db;
     use crate::sessions::tests::{insert_user, owner};
     use crate::sessions::{self, QueuedMessage};
@@ -219,7 +289,7 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
             let id = session(conn);
-            let first = set(conn, id, 10, "Check CI.")?;
+            let first = set(conn, id, 10, "Check CI.", None)?;
             assert_eq!(first.replaced, None);
             let in_ten: f64 = conn.query_row(
                 "SELECT (julianday(?1) - julianday('now')) * 1440",
@@ -230,7 +300,7 @@ mod tests {
             let wait = next_due_in(conn)?.unwrap();
             assert!((599.0..=600.01).contains(&wait), "{wait}");
 
-            let second = set(conn, id, 1, "Sooner.")?;
+            let second = set(conn, id, 1, "Sooner.", None)?;
             assert_eq!(second.replaced.as_ref(), Some(&first.due_at));
             assert_eq!(
                 pending(conn, id)?,
@@ -239,7 +309,7 @@ mod tests {
                     note: "Sooner.".into()
                 })
             );
-            let text = set_result(1, &second, false);
+            let text = set_result(1, &second, false, None);
             assert_eq!(
                 text,
                 format!(
@@ -250,7 +320,7 @@ mod tests {
                 )
             );
 
-            assert!(set_result(1, &second, true).ends_with(&format!(
+            assert!(set_result(1, &second, true, None).ends_with(&format!(
                 "UTC. Until then you count as working: your report reaches the agent that hired \
                  you only after it fires, so cancel it (minutes 0) if you finish first.{END_TURN}"
             )));
@@ -280,7 +350,7 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         db.call(|conn| {
             let id = session(conn);
-            set(conn, id, 5, "Check CI.")?;
+            set(conn, id, 5, "Check CI.", None)?;
             assert_eq!(fire_due(conn)?, Vec::<i64>::new(), "not due yet");
 
             // Due a second ago: on time.
@@ -295,7 +365,7 @@ mod tests {
             assert_eq!((&queued[0].text, queued[0].from), (&expected, Some(id)));
 
             // Due 150 seconds ago, as after a restart: 2 minutes late.
-            set(conn, id, 5, "Later.")?;
+            set(conn, id, 5, "Later.", None)?;
             due_ago(conn, id, 150);
             let clock = set_clock(conn, id);
             assert_eq!(fire_due(conn)?, [id]);
@@ -305,6 +375,61 @@ mod tests {
                 (
                     format!("Timer set at {clock} UTC, 2 min late:\n\nLater.").as_str(),
                     Some(id)
+                )
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A timer waiting on a page is made due when someone else writes the page in the chat's
+    /// team, and tells what changed; a write to another page, in another team or by the waiting
+    /// chat itself leaves it as it is. At its deadline it says the page didn't change.
+    #[tokio::test]
+    async fn a_timer_on_a_page_fires_when_someone_else_writes_it() {
+        let db = Db::open_in_memory().unwrap();
+        db.call(|conn| {
+            let id = session(conn);
+            let (team, ann): (i64, i64) = conn.query_row(
+                "SELECT team_id, user_id FROM chat_sessions WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let bob = insert_user(conn, "bob@example.com");
+            let bobs = crate::teams::personal(conn, bob)?.expect("a team").id;
+            let write = |team: i64, path: &str, author: Author| {
+                let limits = crate::storage::Limits::DEFAULT;
+                crate::wiki::write(conn, limits, team, path, Some("GET /items"), author, None)
+                    .map(|written| written.expect("written"))
+            };
+            set(conn, id, 30, "Build the client.", Some("projects/api"))?;
+            let clock = set_clock(conn, id);
+            write(team, "projects/db", Author::Person(UserId(ann)))?;
+            write(bobs, "projects/api", Author::Person(bob))?;
+            write(team, "projects/api", Author::Agent(id))?;
+            assert_eq!(fire_due(conn)?, Vec::<i64>::new());
+
+            write(team, "projects/api", Author::Person(UserId(ann)))?;
+            assert_eq!(fire_due(conn)?, [id]);
+            let queued = chat_store::queued(conn, id)?;
+            assert_eq!(
+                queued[0].text,
+                format!(
+                    "Page projects/api changed: revision 2, by Test. You waited on it from \
+                     {clock} UTC:\n\nBuild the client."
+                )
+            );
+
+            set(conn, id, 30, "Build it anyway.", Some("projects/api"))?;
+            due_ago(conn, id, 1);
+            let clock = set_clock(conn, id);
+            assert_eq!(fire_due(conn)?, [id]);
+            assert_eq!(
+                chat_store::queued(conn, id)?[1].text,
+                format!(
+                    "Timer set at {clock} UTC, waiting on page projects/api, which didn't \
+                     change by then:\n\nBuild it anyway."
                 )
             );
             Ok(())
