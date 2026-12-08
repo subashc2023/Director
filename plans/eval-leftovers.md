@@ -2,6 +2,8 @@
 
 Status: approved and built 2026-12-03, on branch `eval-leftovers`; not pushed.
 Done 2026-12-03: merged as #63 and deployed as director-0.1.0-8bc7d0b742 (schema 78).
+Checked by the swarm eval's run 15 ($3.54, `plans/swarm-eval.md`): 1, 2 and 6 fixed; 3 and 4 not
+reached; 5 half, since agents pipe their test runs through `tail` before the output comes back.
 
 ## Goal
 
