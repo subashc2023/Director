@@ -197,8 +197,8 @@ mod tests {
     use super::*;
     use crate::chat::engine::turns::{Start, TurnState};
     use crate::chat::test_support::{
-        Harness, SESSION, calls_reply, harness, make_foreman, read_prices_from_the_fake, results,
-        text_reply, vendor_model_prices,
+        Harness, SESSION, calls_reply, harness, make_foreman, read_prices_from_the_fake, reply,
+        results, text_reply, vendor_model_prices,
     };
     use crate::chat_store::ChatEntry;
 
@@ -251,6 +251,49 @@ mod tests {
                 _ => None,
             })
             .expect("a reply")
+    }
+
+    /// The Director ends its reply to an agent's message with no text while the tree works, as
+    /// it is asked to: no notice. To the user's message, or with nothing left working, an empty
+    /// reply is still flagged.
+    #[tokio::test]
+    async fn an_empty_reply_to_an_agent_while_the_tree_works_is_not_flagged() {
+        let empty = || {
+            reply(
+                serde_json::json!({ "role": "assistant", "content": "" }),
+                "stop",
+            )
+        };
+        let h = harness(vec![empty(), empty(), empty()]).await;
+        let set = |sql: &'static str| h.db.call(move |conn| conn.execute(sql, []));
+        let report = || async {
+            h.db.call(|conn| chat_store::queue_from(conn, SESSION, 2, "Report"))
+                .await
+                .unwrap();
+            assert!(h.chat.wake(SESSION).await.unwrap());
+            h.chat.wait_idle().await;
+        };
+        let notices = || async {
+            let entries = h.transcript().await;
+            entries
+                .iter()
+                .filter(|entry| matches!(entry, ChatEntry::Notice { .. }))
+                .count()
+        };
+
+        hire(&h, 2, SESSION).await;
+        set("UPDATE chat_sessions SET awaiting_call_id = 'c' WHERE id = 2")
+            .await
+            .unwrap();
+        h.say("fix the build").await;
+        assert_eq!(notices().await, 1, "the user's message got no answer");
+        report().await;
+        assert_eq!(notices().await, 1, "the hire still works");
+        set("UPDATE chat_sessions SET awaiting_call_id = NULL WHERE id = 2")
+            .await
+            .unwrap();
+        report().await;
+        assert_eq!(notices().await, 2, "the work ended with nothing said");
     }
 
     #[tokio::test]

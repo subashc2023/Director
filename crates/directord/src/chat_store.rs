@@ -938,6 +938,22 @@ pub fn insert_tool_result(
     Ok(conn.last_insert_rowid())
 }
 
+/// Whether chat `session` is one the user started whose newest message, on the branch on screen,
+/// another chat sent: its Director's turn answers an agent, and the user isn't shown the reply
+/// (`plans/shared-pages.md`, 1).
+pub fn answers_agent(conn: &Connection, session: i64) -> rusqlite::Result<bool> {
+    let from_agent: Option<bool> = conn
+        .prepare_cached(&format!(
+            "{PATH} SELECT e.from_session_id IS NOT NULL AND e.from_session_id != ?1
+                       AND (SELECT parent_id IS NULL FROM chat_sessions WHERE id = ?1)
+                    FROM chat_entries e
+                    WHERE e.id IN path AND e.kind = 'user' ORDER BY e.id DESC LIMIT 1"
+        ))?
+        .query_row([session], |row| row.get(0))
+        .optional()?;
+    Ok(from_agent.unwrap_or(false))
+}
+
 /// Whether any of `forms` (one URL's, `web::url_forms`) appears where `web_fetch` may take a URL
 /// from without asking (`plans/robust-tools.md`, §3): a message the user wrote, on the branch on
 /// screen of this chat or of any chat above it (an agent's hirers), or a `web_search` or
