@@ -1,0 +1,181 @@
+# Reports arrive together
+
+Status: proposed 2026-12-08, after reading the company eval's run 2 (`plans/company-eval.md`) and
+how other agent products wake a lead agent. Not approved.
+
+## The problem
+
+Run 2 (`c2`): 14 messages from the user, Haiku 5.5 in every seat, with shared pages
+(`plans/shared-pages.md`). That plan's target was 2.3 reports into the Director per message of the
+user's; the run had 3.8.
+
+- **Every report is a turn of the Director's.** A hire's turn ends, its report is queued and the
+  hirer is woken (`Chat::report`, `chat/engine/wake.rs`). 48 of the Director's 62 turns began
+  that way, 44 of them with one report.
+- **Half of those turns did nothing.** 23 of the 48 came while another hire of the Director's was
+  still at work. In 16 of those the Director briefed no one and told the user nothing: it wrote
+  text the user doesn't see, updated its tasks or looked at its agents. In 4 it briefed someone, and
+  in 3 it told the user.
+- **The other 25 came with no one else at work,** and are the useful ones: 16 briefed the next
+  work, 9 ended it.
+- **The model asked for this.** Once the Director called `wait_for_reports`, a tool that doesn't
+  exist.
+- **Asking the Director to stay quiet in such a turn is not enough.** It is told to end the turn
+  with no text; 39 of the turns had text all the same, and each cost a model call on a context of
+  tens of thousands of tokens.
+
+What others found (sources in the pull request):
+
+- **A wake that decides to stay silent still costs a turn.** A user running 16 Grok Bots counted
+  500 to 750 wakes a day, most of which chose silence.
+- **The server decides who is woken, not the model.** DeepSeek's super-agent prototype gives a
+  worker's report a state (ready, blocked, waiting on a person), a structured field never read
+  from its text, and its router hears only what needs it. Hermes folds completions that arrive
+  together into one queued turn, and its board's waits are `notify`, `wake` or both. Codex's parent
+  waits for all the results it asked for.
+- **Nobody gets this from a prompt.**
+
+## Goal
+
+- **A hirer takes one turn for its hires' reports, not one each,** when they were at work together.
+- **What can't wait still wakes it at once:** a hire that is blocked or needs a decision, one that
+  failed, an ask.
+- **Nothing is lost or slower to read:** a held report is in the hirer's queue, on the board and in
+  the hire's chat from the moment it is written.
+
+What the next company-eval run on Haiku 5.5 should show (run 2's figure in brackets):
+
+| Measure | Target |
+| --- | --- |
+| The Director's turns that agents start, per message of the user's | at most 2.3 (3.4) |
+| Of those, turns that brief no one and tell the user nothing, while a hire works | at most 2 (16) |
+| Minutes for the script | no more than run 2's (62) |
+| Decisions followed everywhere, and the hidden tests | no worse than run 2 |
+
+## Not the goal
+
+- **Fewer reports.** A hire still reports at each turn's end; the hirer reads them together.
+- **A task board,** or agents messaging each other.
+- **Making managers hire.** No manager hired a worker in either run. Each owns one project, which
+  is a split by context, and builds it itself; the write-ups that report on this (Cognition,
+  Anthropic) recommend that shape. The eval stops counting it as a fault.
+- **The pages.** Attaching a project's page to every hire in the project is its own small change.
+
+## Design
+
+### 1. A report waits for the hirer's other hires
+
+When a hire's report is queued, the hirer is woken only if none of its other direct hires is at
+work: running, waiting on an ask or a timer, or with a message queued (`sessions::waiting` and
+`Turns::busy`, as `Chat::report` already asks of the hire's own tree). Otherwise the report stays
+queued, and the last hire's report wakes the hirer, which reads them all in one turn
+(`deliver_queued` already stores everything queued).
+
+This holds for every hirer, a manager as well as the Director: one rule, in `Chat::report`.
+
+A held report is delivered sooner by anything else that starts or continues the hirer's turn: the
+user's message, its own timer, an ask. It shows on the board (`newest_report`) at once.
+
+### 2. What wakes the hirer at once
+
+- **A report that isn't a plain end:** the hire stopped without a final answer, its reply was cut
+  off, or its budget stopped it. The server already knows each (`agents::report`'s three forms, and
+  the budget stop).
+- **An ask,** as now.
+- **A hire that says it is blocked.** A new tool for hires, `hirer_ask`: "Ask the agent that hired
+  you: a question only it can answer, or a decision you need before you can go on." It takes
+  `question`, returns at once, and marks the hire's next report as one that can't wait; the
+  report begins with the question. A worker's and a manager's prompt name it where they now say
+  "stop and say so in your report". A hire that writes its question in its report without the
+  tool is heard with the rest: late, not lost.
+- **A hire the hirer asked to hear from at once.** `agents_delegate` takes `report`: `"together"`
+  (the default) or `"at once"`, for a hire whose result the next work waits on. It is kept on the
+  hire (`chat_sessions.report_at_once`) and a later brief may change it.
+
+### 3. Nothing is left queued with no one to wake
+
+Today a hire the user stops wakes no one (`Paused::Stopped`). With held reports that could strand
+them, so whenever a hire stops being at work without reporting (stopped, archived, its timer
+cancelled), the server wakes its hirer if the hirer has reports queued and no other hire at work
+(`settle`, `turns.rs`).
+
+`idle_tree` counts a queued message as work, so the tree isn't finished, and the user isn't told
+it is, while a report is held.
+
+### 4. What agents are told
+
+- **The hirer:** reports from hires at work together arrive together, when the last one is in;
+  `report: "at once"` on a hire whose result you need before the others finish. It no longer
+  needs to be told to end a report's turn with no text for the common case, though the text stays.
+- **The hire:** `hirer_ask` when blocked.
+- The manual's `roles-and-hiring` and `tools`, and `architecture/agents.md`.
+
+### Options that lost
+
+- **A state on every report, written by the hire** (done, progress, blocked). Three of the four
+  states are the server's to know already; the fourth is the one tool. A field every report must
+  fill is one more thing for a weak model to get wrong.
+- **`"at once"` as the default.** It is today's behavior, and run 2 measures it: 16 idle turns
+  against 4 briefs that would have waited.
+- **A tool the hirer calls to wait** (`wait_for_reports`). It holds a turn and a slot while it
+  waits, which is why agents are told to end their turn instead.
+- **Holding reports for a time window.** It delays every report and still splits a batch.
+- **Only the Director.** A second rule for no gain: managers have no hires today, and will want
+  the same when they do.
+
+## Tests
+
+- A hirer with two hires at work is not woken by the first report and is woken by the second, and
+  its one turn holds both.
+- A cut-off reply, a stop without a final answer, a budget stop and an ask each wake it at once.
+- `hirer_ask` marks the next report, which wakes the hirer and begins with the question; the one
+  after is plain again. A chat the user started isn't offered the tool.
+- `report: "at once"` wakes on that hire's report alone, and a later brief can set it back.
+- A stopped or archived last hire wakes the hirer for the reports it holds.
+- The user's message delivers held reports with it.
+- The work isn't marked finished while a report is held.
+- The manual stays held to the code (`cargo test -p directord manual`).
+
+## Steps
+
+Each step is one commit of about 200 lines.
+
+1. **Holding the report:** the rule in `Chat::report`, the wake when a hire stops without
+   reporting, and tests.
+2. **`report` on `agents_delegate`:** migration 83 (`chat_sessions.report_at_once`), the
+   parameter, the manual and tests.
+3. **`hirer_ask`:** the tool, the mark (migration 84, `chat_sessions.asks_hirer`), the report's
+   first lines, the prompts, the manual and tests.
+4. **The docs:** `architecture/agents.md`, `architecture/tools.md`.
+5. **The eval reads it:** scorecard lines for turns agents start, those that do nothing while a
+   hire works, held reports, `hirer_ask`s and `report: "at once"`; managers hiring no one is no
+   longer listed as a fault. A run is asked for apart, with its quote: a Haiku run cost $1.19 in
+   run 2.
+
+## Risks and rollback
+
+- **Work that waited on one report now waits on all.** The Director hires a long job and a short
+  one, and the next brief needs only the short one's result. `report: "at once"` is for that, but
+  a model may not use it. The eval's minutes for the script measure it; if they rise, the default
+  for a hire briefed alone in a turn can become `"at once"`.
+- **A blocked hire that doesn't call `hirer_ask`** waits for the others. It is not lost, and the
+  scorecard counts questions found in held reports.
+- **A stranded report.** Section 3, with its tests.
+- **Schema:** two nullable columns on `chat_sessions`. Rolling back is reverting the commits; the
+  columns stay unused.
+
+## Open questions (my pick first)
+
+1. **Every hirer, or only the Director?** Every hirer.
+2. **The tool's name:** `hirer_ask`, beside `user_tell`; or `agents_ask`, with the other agent
+   tools.
+3. **Should a manager's report to the Director wait for the Director's workers too** (a reviewer
+   beside a manager)? Yes: one rule.
+
+## Progress
+
+- [ ] Holding the report
+- [ ] `report` on `agents_delegate`
+- [ ] `hirer_ask`
+- [ ] The docs
+- [ ] The eval's lines
