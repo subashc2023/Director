@@ -499,10 +499,11 @@ def shared_sections(lines, card, directory, sessions, entries, state, timeline, 
     lines.append(f"- Paused at the end: {paused or 'none'}; notices: {len(notices)}")
     for sid, text in notices[:25]:
         lines.append(f"  - #{sid}: {text}")
-    left = state.get("tmp_left")
-    if left is not None:
+    if "tmp_left" in state or "tmp_new" in state:
+        # What appeared in /tmp during the run: moved into its folder, or still there.
+        left = state.get("tmp_left", []) + state.get("tmp_new", [])
         card["tmp_left"] = left
-        lines.append(f"- Left in /tmp: {', '.join(left) if left else 'nothing'}")
+        lines.append(f"- New in /tmp: {', '.join(left) if left else 'nothing'}")
     errors = defaultdict(int)
     for es in entries.values():
         for e, name, args, result in calls_of(es):

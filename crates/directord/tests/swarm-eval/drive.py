@@ -7,9 +7,14 @@ so. The server runs with reviews off (DIRECTOR_REVIEW=off) and the machine in th
 (machine.sh). A script is the swarm eval's six messages about one repo (the default), or the
 company eval's fourteen about a company of projects (--script company).
 
-    drive.py baseline --from <data dir> --account <file> --machine-config <file>
-        Makes the clean start every run copies: a server data folder holding only the account,
-        its saved key and its machine. Once.
+    drive.py baseline [--from <data dir> --account <file> --machine-config <file>]
+        Makes the clean start every run copies: a server data folder holding only the account
+        and its machine. Alone, it makes both itself; --from copies an instance set up by hand,
+        with any key saved there. Once, and again after a restart empties /private/tmp.
+
+The Anthropic key is this shell's: SWARM_EVAL_ANTHROPIC_KEY, else ANTHROPIC_API_KEY, with
+ANTHROPIC_WORKSPACE_ID when the key is for all workspaces. The server gets them as its own,
+which the eval's account, the first, uses. No file holds them.
     drive.py start <run> --director <model> --fast <model> --standard <model> --strong <model>
                    --allowance <usd> --cap <usd> [--messages <n>] [--script swarm|company]
         Resets the data folder and the script's folder, starts the server and the machine, and
@@ -18,6 +23,10 @@ company eval's fourteen about a company of projects (--script company).
         Drives on after a stop: an ask is answered first when --decide says so.
     drive.py finish <run>
         Exports, snapshots the database, runs the visible and hidden tests, and stops both.
+        Names what is new in /tmp since the run began, and leaves it there.
+    drive.py take-tmp <run>
+        Moves those into the run's folder, once they are seen to be the run's: /tmp doesn't say
+        who made a file, and a first run took another program's logs.
     drive.py retest <run>
         Runs the tests again on the company a finished run kept, after a hidden test is fixed.
     drive.py stop <run>
@@ -34,6 +43,7 @@ import argparse
 import http.cookiejar
 import json
 import os
+import secrets
 import shutil
 import signal
 import stat
@@ -259,19 +269,32 @@ def tmp_names():
     return sorted(os.listdir(TMP))
 
 
-def take_tmp_leftovers(before, directory):
-    """Moves what appeared in /tmp since `before` into the run's folder, so that the next run's
-    agents can't read this one's scratch files; returns their names. Sockets stay: other programs
-    make them."""
-    left = []
-    for name in tmp_names():
-        path = os.path.join(TMP, name)
-        if name in before or name.startswith(TMP_NOT_OURS) or stat.S_ISSOCK(os.lstat(path).st_mode):
-            continue
+def new_in_tmp(before):
+    """What appeared in /tmp since `before`, by name. Sockets don't count: other programs make
+    them."""
+    return [
+        name
+        for name in tmp_names()
+        if name not in before
+        and not name.startswith(TMP_NOT_OURS)
+        and not stat.S_ISSOCK(os.lstat(os.path.join(TMP, name)).st_mode)
+    ]
+
+
+def take_tmp(args):
+    """Moves what `finish` found new in /tmp into the run's folder, so that the next run's agents
+    can't read this one's scratch files. Its own command, for after a look at the names: /tmp
+    doesn't say who made a file, and another program's may be among them."""
+    state = load_state(args.run)
+    directory = run_dir(args.run)
+    names = [name for name in state.get("tmp_new", []) if os.path.lexists(os.path.join(TMP, name))]
+    for name in names:
         os.makedirs(os.path.join(directory, "tmp-left"), exist_ok=True)
-        shutil.move(path, os.path.join(directory, "tmp-left", name))
-        left.append(name)
-    return left
+        shutil.move(os.path.join(TMP, name), os.path.join(directory, "tmp-left", name))
+    state["tmp_left"] = state.get("tmp_left", []) + names
+    state["tmp_new"] = []
+    save_state(args.run, state)
+    say(f"moved to {directory}/tmp-left: {', '.join(names) or 'nothing'}")
 
 
 def run_dir(run):
@@ -310,6 +333,14 @@ def server_env(data_dir):
         "DIRECTOR_SUMMARY_MODEL": "off",
         "RUST_LOG": "info",
     }
+    # The Anthropic key is the server's own, from this shell: the eval's account is the first, so
+    # its team uses it, and nothing in SWARM_EVAL_DIR holds a key for a restart to take.
+    key = os.environ.get("SWARM_EVAL_ANTHROPIC_KEY") or os.environ.get("ANTHROPIC_API_KEY")
+    if key:
+        env["ANTHROPIC_API_KEY"] = key
+    # An organization's key for all workspaces must name one on every call.
+    if os.environ.get("ANTHROPIC_WORKSPACE_ID"):
+        env["ANTHROPIC_WORKSPACE_ID"] = os.environ["ANTHROPIC_WORKSPACE_ID"]
     web = os.path.join(ROOT, "apps", "web", "build", "client")
     if os.path.isdir(web):
         env["DIRECTOR_WEB_DIR"] = web
@@ -722,9 +753,12 @@ def finish(args):
     state["spent"] = spent_usd()
     stop_pid(state.get("machine_pid"))
     stop_pid(state.get("server_pid"))
-    state["tmp_left"] = take_tmp_leftovers(state.get("tmp_before", []), directory)
-    if state["tmp_left"]:
-        say(f"moved what the run left in /tmp to {directory}/tmp-left: {', '.join(state['tmp_left'])}")
+    state["tmp_new"] = new_in_tmp(state.get("tmp_before", []))
+    if state["tmp_new"]:
+        say(
+            f"new in /tmp since the run began: {', '.join(state['tmp_new'])}. "
+            f"If they are the run's, `drive.py take-tmp {args.run}` moves them into its folder."
+        )
     # The chats' scratch folders, kept for reading and out of the next run's reach.
     if os.path.isdir(SCRATCH):
         shutil.move(SCRATCH, os.path.join(directory, "scratch"))
@@ -804,11 +838,54 @@ def stop(args):
     say("stopped")
 
 
+def set_up(directory):
+    """An instance made here: its first account and one machine. Returns what `baseline` copies."""
+    data = os.path.join(directory, "data")
+    os.makedirs(data)
+    os.chmod(directory, 0o700)
+    account = {"email": "eval@director.test", "password": secrets.token_urlsafe(24)}
+    account_file = os.path.join(directory, "account")
+    with open(account_file, "w") as f:
+        f.write(f"email: {account['email']}\npassword: {account['password']}\n")
+    config = os.path.join(directory, "machine.json")
+    pid = start_server(data, os.path.join(directory, "server.log"))
+    try:
+        api = Api()
+        api.call("POST", "/auth/signup", dict(account, name="Eval"))
+        code = api.call("POST", "/machines/join-codes", {})["code"]
+        exe = os.path.join(ROOT, "target", "debug", "director-machine")
+        joined = subprocess.run(
+            [exe, "join", f"http://127.0.0.1:{PORT}", code, "--name", "eval", "--no-lock"]
+            + ["--share", directory],
+            env={"PATH": os.environ["PATH"], "HOME": directory, "DIRECTOR_MACHINE_CONFIG": config},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if joined.returncode != 0:
+            fail(f"the machine didn't join: {joined.stdout}{joined.stderr}")
+    finally:
+        stop_pid(pid)
+    return data, account_file, config
+
+
 def baseline(args):
     """The clean start: the account, its keys, its machine, and nothing else."""
     if os.path.exists(BASELINE):
         fail(f"{BASELINE} exists; remove it first to make it again")
+    given = [args.data, args.account, args.machine_config]
+    if any(given) and not all(given):
+        fail("--from, --account and --machine-config go together")
     os.makedirs(os.path.join(EVAL, "runs"), exist_ok=True)
+    setup = os.path.join(EVAL, "setup")
+    if not any(given):
+        if not (os.environ.get("SWARM_EVAL_ANTHROPIC_KEY") or os.environ.get("ANTHROPIC_API_KEY")):
+            fail("no key: set SWARM_EVAL_ANTHROPIC_KEY or ANTHROPIC_API_KEY in this shell")
+        if os.path.exists(setup):
+            shutil.rmtree(setup)
+        os.makedirs(setup)
+        args.data, args.account, args.machine_config = set_up(setup)
     source = sqlite3.connect(f"file:{os.path.join(args.data, 'director.db')}?mode=ro", uri=True)
     os.makedirs(BASELINE)
     target = sqlite3.connect(os.path.join(BASELINE, "director.db"))
@@ -860,6 +937,8 @@ def baseline(args):
     }
     db.execute("VACUUM")
     db.close()
+    if os.path.exists(setup):
+        shutil.rmtree(setup)
     say("baseline made:", json.dumps(left))
 
 
@@ -867,9 +946,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
     b = commands.add_parser("baseline")
-    b.add_argument("--from", dest="data", required=True)
-    b.add_argument("--account", required=True)
-    b.add_argument("--machine-config", required=True)
+    b.add_argument("--from", dest="data")
+    b.add_argument("--account")
+    b.add_argument("--machine-config")
     s = commands.add_parser("start")
     s.add_argument("run")
     s.add_argument("--director", required=True)
@@ -885,7 +964,7 @@ def main():
     c.add_argument("run")
     c.add_argument("--decide", choices=["allow", "deny"])
     c.add_argument("--cap", type=float)
-    for name in ["finish", "retest", "stop"]:
+    for name in ["finish", "retest", "stop", "take-tmp"]:
         commands.add_parser(name).add_argument("run")
     args = parser.parse_args()
     {
@@ -895,6 +974,7 @@ def main():
         "finish": finish,
         "retest": retest,
         "stop": stop,
+        "take-tmp": take_tmp,
     }[args.command](args)
 
 
