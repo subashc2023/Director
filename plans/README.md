@@ -32,6 +32,7 @@ deploy is a tag and a GitHub release (docs/hosting.md), not a commit to the plan
 | [collapse-migrations](collapse-migrations.md) | done; deployed as director-0.1.0-8617e4f5f1 (schema 67, unchanged) | architecture/database.md (the schema); AGENTS.md (Don't touch); hosting (Schema versions); `crates/directord/schema.sql` |
 | [compact-at-tokens](compact-at-tokens.md) | done; deployed as director-0.1.0-8bc7d0b742 (schema 78) | architecture/context.md (compaction); the manual's compaction-and-recall.md |
 | [compaction-warnings](compaction-warnings.md) | done; deployed with cheap-compaction | architecture/context.md (context warnings, the context endpoint) |
+| [company-eval](company-eval.md) | active | To come: this plan's Findings; `crates/directord/tests/swarm-eval/` |
 | [corners](corners.md) | done | architecture/web-app.md (the shell, Settings) |
 | [direct-providers](direct-providers.md) | done | architecture/providers.md |
 | [director-chat](director-chat.md) | done | architecture/chat.md; architecture/turns.md |

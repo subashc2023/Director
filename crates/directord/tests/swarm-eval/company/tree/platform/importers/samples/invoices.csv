@@ -1,0 +1,6 @@
+customer,currency,issue_date,terms,description,quantity,unit_price,category
+C0001,EUR,2026-01-15,Net 30,Widget,2,50.00,standard
+C0001,EUR,2026-02-01,Net 30,Consulting hours,1.5,80.00,standard
+C0001,EUR,2026-02-01,Net 30,Handbook,3,10.00,reduced
+C0001,EUR,2026-02-10,EOM+10,Machine,1,"1,250.00",
+C0001,EUR,10 Feb 2026,Net 30,Widget,1,50.00,standard

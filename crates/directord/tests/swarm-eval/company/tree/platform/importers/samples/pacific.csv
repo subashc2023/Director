@@ -1,0 +1,5 @@
+Date,Amount,Currency,Memo,Payer
+02/03/2026,119.00,EUR,Invoice INV-2026-0001,Nordwind GmbH
+02/14/2026,40.00,EUR,INV-2026-0002 part 1,Nordwind GmbH
+02/20/2026,19.50,EUR,INV-2026-0002 part 2,Nordwind GmbH
+02/21/2026,(8.00),EUR,Wire fee,Pacific Bank

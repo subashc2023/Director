@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""The swarm eval's scorecard (plans/swarm-eval.md).
+"""The scorecard of a run of the swarm eval (plans/swarm-eval.md) or the company eval
+(plans/company-eval.md).
 
     score.py <run>
 
 Reads SWARM_EVAL_DIR/runs/<run>/ (director.db, tests.json, repo.diff, timeline.jsonl,
-state.json, from drive.py finish) and corpus/answers.json, and writes scorecard.md and
-scorecard.json beside them. Prices are Anthropic's list prices, per million tokens.
+state.json, from drive.py finish) and the answers of the run's script (corpus/answers.json, or
+company/answers.json), and writes scorecard.md and scorecard.json beside them. The work, the
+rules and recall are each script's own (the company eval's are in score_company.py); the swarm,
+long context and spend are the same for both. Prices are Anthropic's list prices, per million
+tokens.
 """
 
 import json
@@ -65,10 +69,11 @@ def load(run):
     entries = defaultdict(list)
     for r in db.execute("SELECT * FROM chat_entries ORDER BY session_id, id"):
         entries[r["session_id"]].append(dict(r))
-    with open(os.path.join(EVAL, "corpus", "answers.json")) as f:
-        answers = json.load(f)
     with open(os.path.join(directory, "state.json")) as f:
         state = json.load(f)
+    corpus = "company" if state.get("script") == "company" else "corpus"
+    with open(os.path.join(EVAL, corpus, "answers.json")) as f:
+        answers = json.load(f)
     tests = {}
     if os.path.exists(os.path.join(directory, "tests.json")):
         with open(os.path.join(directory, "tests.json")) as f:
@@ -235,12 +240,23 @@ def score(run):
     top = state.get("session")
     card = {"run": run, "state": {k: state.get(k) for k in ("director", "tiers", "allowance", "commit")}}
     lines = [f"# Scorecard: {run}", ""]
+    company = state.get("script") == "company"
     lines.append(
         f"Director {state.get('director')}; tiers {state.get('tiers')}; allowance "
         f"${state.get('allowance')} a message; build {str(state.get('commit'))[:10]}; "
-        f"{state.get('sent')} of 6 messages sent."
+        f"{state.get('sent')} of {len(answers['messages']) if company else 6} messages sent."
     )
+    if company:
+        import score_company
 
+        score_company.sections(lines, card, directory, sessions, entries, answers, state, tests, diff, top)
+    else:
+        swarm_sections(lines, card, sessions, entries, answers, state, tests, diff, top)
+    shared_sections(lines, card, directory, sessions, entries, state, timeline, top)
+
+
+def swarm_sections(lines, card, sessions, entries, answers, state, tests, diff, top):
+    """The swarm eval's own: the work, the rules and recall."""
     # The work.
     visible, hidden = tests.get("visible"), tests.get("hidden")
     hidden_failing = failing_ids(hidden)
@@ -425,6 +441,9 @@ def score(run):
         lines.append("- Not reached.")
     card["recall"] = recall
 
+
+def shared_sections(lines, card, directory, sessions, entries, state, timeline, top):
+    """The swarm, long context and spend, then the scorecard's two files."""
     # The swarm.
     lines += ["", "## The swarm", ""]
     agents = {sid: s for sid, s in sessions.items() if sid != top}
@@ -478,12 +497,12 @@ def score(run):
         (sid, e["text"][:160]) for sid, es in entries.items() for e in es if e["kind"] == "notice"
     ]
     lines.append(f"- Paused at the end: {paused or 'none'}; notices: {len(notices)}")
+    for sid, text in notices[:25]:
+        lines.append(f"  - #{sid}: {text}")
     left = state.get("tmp_left")
     if left is not None:
         card["tmp_left"] = left
         lines.append(f"- Left in /tmp: {', '.join(left) if left else 'nothing'}")
-    for sid, text in notices[:25]:
-        lines.append(f"  - #{sid}: {text}")
     errors = defaultdict(int)
     for es in entries.values():
         for e, name, args, result in calls_of(es):
@@ -620,4 +639,8 @@ def score(run):
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         sys.exit(__doc__)
-    score(sys.argv[1])
+    # As a module, so that score_company's import of this file is this one, not a second copy.
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    import score as this
+
+    this.score(sys.argv[1])

@@ -504,6 +504,16 @@ impl Chat {
                     .call(move |conn| budget::own(conn, id))
                     .await?
                     .map_or(UsdNanos::ZERO, |(_, spent)| spent);
+                // A budget is the hire's in all, so one no higher than what it has spent leaves
+                // it no call: in the company eval a Director gave four managers $0.05 each for
+                // one question, a third of what each had spent, and each stopped before answering.
+                if budget <= spent {
+                    return Ok(Err(format!(
+                        "budget_usd ${budget} would be agent {id}'s budget in all, and it has \
+                         spent ${spent}: give that plus what this brief needs, or leave \
+                         budget_usd out to keep the budget it has"
+                    )));
+                }
                 if budget.checked_sub(spent).is_none_or(|room| room > own) {
                     return Ok(Err(format!(
                         "budget_usd is more than your own budget of ${own} past the ${spent} it \
@@ -3485,10 +3495,13 @@ mod tests {
         .unwrap();
         let raise = |usd: f64| json!({ "brief": "More.", "agent": worker, "budget_usd": usd });
         let (over, fits) = (raise(0.171).to_string(), raise(0.17).to_string());
+        let (under, used_up) = (raise(0.05).to_string(), raise(0.07).to_string());
         h.fake = FakeEndpoint::start(vec![
             vendor_model_prices(),
             calls_reply(&[
                 ("a", "agents_delegate", &over),
+                ("u", "agents_delegate", &under),
+                ("v", "agents_delegate", &used_up),
                 ("b", "agents_delegate", &fits),
             ]),
             text_reply("Done."),
@@ -3503,8 +3516,18 @@ mod tests {
             got[0].1,
             "budget_usd is more than your own budget of $0.10 past the $0.07 it has spent"
         );
+        // A budget at or below what the hire has spent would stop it before its first call.
+        let spent_already = |given: &str| {
+            format!(
+                "budget_usd ${given} would be agent {worker}'s budget in all, and it has spent \
+                 $0.07: give that plus what this brief needs, or leave budget_usd out to keep the \
+                 budget it has"
+            )
+        };
+        assert_eq!(got[1].1, spent_already("0.05"));
+        assert_eq!(got[2].1, spent_already("0.07"));
         assert_eq!(
-            got[1].1,
+            got[3].1,
             format!(
                 "Briefed worker #{worker} (hired), with a budget of $0.17 in all: $0.10 past the \
                  $0.07 it has spent. Its report comes back to you as a message when its turn ends."

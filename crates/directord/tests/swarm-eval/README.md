@@ -31,3 +31,44 @@ python3 score.py run1
 The driver stops, leaving the server running, on an ask nobody is working on, a pause, the
 spend cap, or 15 minutes without a change. `drive.py continue run1 [--decide allow|deny]` goes
 on; `drive.py stop run1` stops the server and the machine.
+
+## The company eval
+
+The same driver, sandbox and scorer on a second script (`plans/company-eval.md`): a company of
+five projects around `ledgerlite`, and fourteen messages in which the human gives five rules and
+six decisions, changes two of them, and adds a sixth project. Two of the messages go while the
+tree is still working.
+
+- `company.py`: the company, its hidden tests and the known answers, from a seed. `company/`
+  holds its templates, `company_script.py` the messages and what the scorer looks for.
+- `score_company.py`: the scorecard's lines for it. `score.py` calls it for a run of this script.
+
+```sh
+python3 company.py --seed 42 --out /private/tmp/director-swarm-eval/company
+./machine.sh check
+python3 drive.py start c1 --script company --director claude-haiku-5-5 --fast claude-haiku-5-5 \
+  --standard claude-haiku-5-5 --strong claude-haiku-5-5 --allowance 2 --cap 5
+python3 drive.py finish c1
+python3 score.py c1
+```
+
+That is the plan's run 1, on Haiku throughout; its Cost table has each run's estimate and cap.
+`--messages 1` sends the first message alone. `start` refuses a company that another version of
+the generator made: remove it and generate it again. A run may stop early at an ask, such as
+the Director saving the user's rules in its agents note. `drive.py continue c1 --decide allow`
+answers as the user would and drives on.
+
+After a hidden test is fixed, generate the company again (the company itself must come out the
+same), then `python3 drive.py retest c1` runs the tests on the company the run kept, and
+`score.py c1` scores it again.
+
+## The tests
+
+None of these calls a model or costs anything:
+
+```sh
+python3 corpus_test.py    # the swarm eval's generator
+python3 company_test.py   # the company's generator, about two minutes
+python3 drive_test.py     # the scripts, and when a message goes
+python3 score_test.py     # the company eval's scorecard, on a made-up run
+```
