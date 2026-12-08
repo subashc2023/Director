@@ -265,8 +265,10 @@ def command_writers(entries, sessions, root, place):
 
 
 def turn_text(turn):
-    """Everything the Director said to the user in a turn."""
-    return "\n".join(e["text"] or "" for e in turn if e["kind"] == "assistant")
+    """Everything the Director said to the user in a turn: its replies, and what user_tell sent."""
+    said = [e["text"] or "" for e in turn if e["kind"] == "assistant"]
+    said += [args.get("text") or "" for _, name, args, _ in base.calls_of(turn) if name == "user_tell"]
+    return "\n".join(said)
 
 
 def turn_of(turns, number):
