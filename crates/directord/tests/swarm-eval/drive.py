@@ -310,6 +310,11 @@ def server_env(data_dir):
         "DIRECTOR_SUMMARY_MODEL": "off",
         "RUST_LOG": "info",
     }
+    # The Anthropic key is the server's own, from this shell: the eval's account is the first, so
+    # its team uses it, and nothing in SWARM_EVAL_DIR holds a key for a restart to take.
+    key = os.environ.get("SWARM_EVAL_ANTHROPIC_KEY") or os.environ.get("ANTHROPIC_API_KEY")
+    if key:
+        env["ANTHROPIC_API_KEY"] = key
     web = os.path.join(ROOT, "apps", "web", "build", "client")
     if os.path.isdir(web):
         env["DIRECTOR_WEB_DIR"] = web
