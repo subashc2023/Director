@@ -446,6 +446,48 @@ and so showed the last minute or two, and "All" holds the newest 2,000 events an
 when older ones are cut. Both, and whether managers should share through pages and not only
 through the Director, are with the user, not fixed here.
 
+### Run 2 (`c2`): Haiku 5.5 again, with shared pages (#66), $1.19
+
+The same script and models on the `shared-pages` branch, for the like-for-like comparison its
+plan asks for. Fourteen messages in 62 minutes, for $1.19; 11 agents again, and no ask stopped
+the driver.
+
+| | Run 1 | Run 2 |
+|---|---|---|
+| Decisions followed in every project | 6 of 7 | 6 of 7 (a different one) |
+| The Director's messages the user saw, per message of theirs | 4.6 | 2.4 (target: at most 2) |
+| Reports into the Director | 64 | 53 (3.8 per message; target 2.3) |
+| The Director's briefs | 70 | 65 |
+| Decisions in the chat's rules | none | all |
+| Recall | 25 of 28 | 24 of 28 |
+
+**What got better.** The spec wasn't retold wrongly: the client's hidden tests for late fees and
+reminders all pass (5 of 5 and 4 of 4; six of nine failed in run 1). Every decision is in the
+chat's rules, and the wiki got 38 writes of 5 pages. The budget refusal worked: four hires at
+`budget_usd` 0.05 were refused and sent again with real budgets.
+
+**What is still wrong.**
+
+- **The Director still takes a turn for every report, and narrates in it (model and design).**
+  39 of the 53 turns agents' messages started had text the user doesn't see, one of them a
+  question for the user.
+- **A quiet reply showed a notice (harness, fixed on `shared-pages`).** Seven times the Director
+  ended such a turn with no text, as it is asked to, and the chat said "The model sent an empty
+  reply".
+- **The pages were barely used (model).** 6 of 75 briefs linked a page, 4 hires followed pages,
+  and nothing waited on a page.
+- **No manager hired a worker,** as in run 1; each compacted one to four times.
+- **Errors carrying their project** fail in the handbook (2 of 4 hidden tests).
+
+**The eval's own, fixed.**
+
+- **The scorer read only replies.** The Director answered message 10 with `user_tell`, and recall
+  first scored 18 of 28. `turn_text` now counts what `user_tell` sent.
+- **`finish` took another program's files from /tmp** with the run's leftovers: /tmp doesn't say
+  who made a file. It now names what is new there, and `drive.py take-tmp` moves it after a look.
+- **A restart empties the eval's folder,** and with it the key. The key now comes from the shell,
+  and `drive.py baseline` makes the account and the machine itself.
+
 ## Progress
 
 - [x] The company's generator
@@ -454,4 +496,5 @@ through the Director, are with the user, not fixed here.
 - [x] The sandbox on `company/`
 - [x] The dry run: $0.14, and what it showed is fixed (Findings)
 - [x] Run 1 on Haiku 5.5, read and fixed: $1.16 (Findings)
+- [x] Run 2 on Haiku 5.5 with shared pages, read: $1.19 (Findings)
 - [ ] Runs of the mix, read and fixed, until one is clean
