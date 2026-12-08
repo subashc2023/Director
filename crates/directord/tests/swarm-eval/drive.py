@@ -23,6 +23,10 @@ which the eval's account, the first, uses. No file holds them.
         Drives on after a stop: an ask is answered first when --decide says so.
     drive.py finish <run>
         Exports, snapshots the database, runs the visible and hidden tests, and stops both.
+        Names what is new in /tmp since the run began, and leaves it there.
+    drive.py take-tmp <run>
+        Moves those into the run's folder, once they are seen to be the run's: /tmp doesn't say
+        who made a file, and a first run took another program's logs.
     drive.py retest <run>
         Runs the tests again on the company a finished run kept, after a hidden test is fixed.
     drive.py stop <run>
@@ -265,19 +269,32 @@ def tmp_names():
     return sorted(os.listdir(TMP))
 
 
-def take_tmp_leftovers(before, directory):
-    """Moves what appeared in /tmp since `before` into the run's folder, so that the next run's
-    agents can't read this one's scratch files; returns their names. Sockets stay: other programs
-    make them."""
-    left = []
-    for name in tmp_names():
-        path = os.path.join(TMP, name)
-        if name in before or name.startswith(TMP_NOT_OURS) or stat.S_ISSOCK(os.lstat(path).st_mode):
-            continue
+def new_in_tmp(before):
+    """What appeared in /tmp since `before`, by name. Sockets don't count: other programs make
+    them."""
+    return [
+        name
+        for name in tmp_names()
+        if name not in before
+        and not name.startswith(TMP_NOT_OURS)
+        and not stat.S_ISSOCK(os.lstat(os.path.join(TMP, name)).st_mode)
+    ]
+
+
+def take_tmp(args):
+    """Moves what `finish` found new in /tmp into the run's folder, so that the next run's agents
+    can't read this one's scratch files. Its own command, for after a look at the names: /tmp
+    doesn't say who made a file, and another program's may be among them."""
+    state = load_state(args.run)
+    directory = run_dir(args.run)
+    names = [name for name in state.get("tmp_new", []) if os.path.lexists(os.path.join(TMP, name))]
+    for name in names:
         os.makedirs(os.path.join(directory, "tmp-left"), exist_ok=True)
-        shutil.move(path, os.path.join(directory, "tmp-left", name))
-        left.append(name)
-    return left
+        shutil.move(os.path.join(TMP, name), os.path.join(directory, "tmp-left", name))
+    state["tmp_left"] = state.get("tmp_left", []) + names
+    state["tmp_new"] = []
+    save_state(args.run, state)
+    say(f"moved to {directory}/tmp-left: {', '.join(names) or 'nothing'}")
 
 
 def run_dir(run):
@@ -736,9 +753,12 @@ def finish(args):
     state["spent"] = spent_usd()
     stop_pid(state.get("machine_pid"))
     stop_pid(state.get("server_pid"))
-    state["tmp_left"] = take_tmp_leftovers(state.get("tmp_before", []), directory)
-    if state["tmp_left"]:
-        say(f"moved what the run left in /tmp to {directory}/tmp-left: {', '.join(state['tmp_left'])}")
+    state["tmp_new"] = new_in_tmp(state.get("tmp_before", []))
+    if state["tmp_new"]:
+        say(
+            f"new in /tmp since the run began: {', '.join(state['tmp_new'])}. "
+            f"If they are the run's, `drive.py take-tmp {args.run}` moves them into its folder."
+        )
     # The chats' scratch folders, kept for reading and out of the next run's reach.
     if os.path.isdir(SCRATCH):
         shutil.move(SCRATCH, os.path.join(directory, "scratch"))
@@ -944,7 +964,7 @@ def main():
     c.add_argument("run")
     c.add_argument("--decide", choices=["allow", "deny"])
     c.add_argument("--cap", type=float)
-    for name in ["finish", "retest", "stop"]:
+    for name in ["finish", "retest", "stop", "take-tmp"]:
         commands.add_parser(name).add_argument("run")
     args = parser.parse_args()
     {
@@ -954,6 +974,7 @@ def main():
         "finish": finish,
         "retest": retest,
         "stop": stop,
+        "take-tmp": take_tmp,
     }[args.command](args)
 
 
