@@ -14,14 +14,17 @@ money: every model call goes to the account's Anthropic key.
 - `score.py`: the scorecard.
 
 Everything lives in `SWARM_EVAL_DIR` (default `/private/tmp/director-swarm-eval`). macOS empties
-`/private/tmp` when it restarts: the baseline, with the account's saved key, is then made again.
+`/private/tmp` when it restarts: `drive.py baseline` then makes the account and its machine
+again. The key is not there to lose: the server takes it from the shell
+(`SWARM_EVAL_ANTHROPIC_KEY`, else `ANTHROPIC_API_KEY`, and `ANTHROPIC_WORKSPACE_ID` for a key
+that isn't one workspace's) as its own, and the eval's account, the first, uses it.
 
 ```sh
 cargo build -p directord -p director-machine
 python3 corpus.py --seed 42 --out /private/tmp/director-swarm-eval/corpus
 ./machine.sh check
-# Once: the account, its key and its machine, from a local instance set up by hand.
-python3 drive.py baseline --from <data dir> --account <file> --machine-config <machine.json>
+# Once, and after a restart: the account and its machine.
+python3 drive.py baseline
 python3 drive.py start run1 --director claude-haiku-5-5 --fast claude-haiku-5-5 \
   --standard claude-haiku-5-5 --strong claude-haiku-5-5 --allowance 2 --cap 12
 python3 drive.py finish run1

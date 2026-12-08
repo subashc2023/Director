@@ -7,9 +7,14 @@ so. The server runs with reviews off (DIRECTOR_REVIEW=off) and the machine in th
 (machine.sh). A script is the swarm eval's six messages about one repo (the default), or the
 company eval's fourteen about a company of projects (--script company).
 
-    drive.py baseline --from <data dir> --account <file> --machine-config <file>
-        Makes the clean start every run copies: a server data folder holding only the account,
-        its saved key and its machine. Once.
+    drive.py baseline [--from <data dir> --account <file> --machine-config <file>]
+        Makes the clean start every run copies: a server data folder holding only the account
+        and its machine. Alone, it makes both itself; --from copies an instance set up by hand,
+        with any key saved there. Once, and again after a restart empties /private/tmp.
+
+The Anthropic key is this shell's: SWARM_EVAL_ANTHROPIC_KEY, else ANTHROPIC_API_KEY, with
+ANTHROPIC_WORKSPACE_ID when the key is for all workspaces. The server gets them as its own,
+which the eval's account, the first, uses. No file holds them.
     drive.py start <run> --director <model> --fast <model> --standard <model> --strong <model>
                    --allowance <usd> --cap <usd> [--messages <n>] [--script swarm|company]
         Resets the data folder and the script's folder, starts the server and the machine, and
@@ -34,6 +39,7 @@ import argparse
 import http.cookiejar
 import json
 import os
+import secrets
 import shutil
 import signal
 import stat
@@ -315,6 +321,9 @@ def server_env(data_dir):
     key = os.environ.get("SWARM_EVAL_ANTHROPIC_KEY") or os.environ.get("ANTHROPIC_API_KEY")
     if key:
         env["ANTHROPIC_API_KEY"] = key
+    # An organization's key for all workspaces must name one on every call.
+    if os.environ.get("ANTHROPIC_WORKSPACE_ID"):
+        env["ANTHROPIC_WORKSPACE_ID"] = os.environ["ANTHROPIC_WORKSPACE_ID"]
     web = os.path.join(ROOT, "apps", "web", "build", "client")
     if os.path.isdir(web):
         env["DIRECTOR_WEB_DIR"] = web
@@ -809,11 +818,54 @@ def stop(args):
     say("stopped")
 
 
+def set_up(directory):
+    """An instance made here: its first account and one machine. Returns what `baseline` copies."""
+    data = os.path.join(directory, "data")
+    os.makedirs(data)
+    os.chmod(directory, 0o700)
+    account = {"email": "eval@director.test", "password": secrets.token_urlsafe(24)}
+    account_file = os.path.join(directory, "account")
+    with open(account_file, "w") as f:
+        f.write(f"email: {account['email']}\npassword: {account['password']}\n")
+    config = os.path.join(directory, "machine.json")
+    pid = start_server(data, os.path.join(directory, "server.log"))
+    try:
+        api = Api()
+        api.call("POST", "/auth/signup", dict(account, name="Eval"))
+        code = api.call("POST", "/machines/join-codes", {})["code"]
+        exe = os.path.join(ROOT, "target", "debug", "director-machine")
+        joined = subprocess.run(
+            [exe, "join", f"http://127.0.0.1:{PORT}", code, "--name", "eval", "--no-lock"]
+            + ["--share", directory],
+            env={"PATH": os.environ["PATH"], "HOME": directory, "DIRECTOR_MACHINE_CONFIG": config},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if joined.returncode != 0:
+            fail(f"the machine didn't join: {joined.stdout}{joined.stderr}")
+    finally:
+        stop_pid(pid)
+    return data, account_file, config
+
+
 def baseline(args):
     """The clean start: the account, its keys, its machine, and nothing else."""
     if os.path.exists(BASELINE):
         fail(f"{BASELINE} exists; remove it first to make it again")
+    given = [args.data, args.account, args.machine_config]
+    if any(given) and not all(given):
+        fail("--from, --account and --machine-config go together")
     os.makedirs(os.path.join(EVAL, "runs"), exist_ok=True)
+    setup = os.path.join(EVAL, "setup")
+    if not any(given):
+        if not (os.environ.get("SWARM_EVAL_ANTHROPIC_KEY") or os.environ.get("ANTHROPIC_API_KEY")):
+            fail("no key: set SWARM_EVAL_ANTHROPIC_KEY or ANTHROPIC_API_KEY in this shell")
+        if os.path.exists(setup):
+            shutil.rmtree(setup)
+        os.makedirs(setup)
+        args.data, args.account, args.machine_config = set_up(setup)
     source = sqlite3.connect(f"file:{os.path.join(args.data, 'director.db')}?mode=ro", uri=True)
     os.makedirs(BASELINE)
     target = sqlite3.connect(os.path.join(BASELINE, "director.db"))
@@ -865,6 +917,8 @@ def baseline(args):
     }
     db.execute("VACUUM")
     db.close()
+    if os.path.exists(setup):
+        shutil.rmtree(setup)
     say("baseline made:", json.dumps(left))
 
 
@@ -872,9 +926,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
     b = commands.add_parser("baseline")
-    b.add_argument("--from", dest="data", required=True)
-    b.add_argument("--account", required=True)
-    b.add_argument("--machine-config", required=True)
+    b.add_argument("--from", dest="data")
+    b.add_argument("--account")
+    b.add_argument("--machine-config")
     s = commands.add_parser("start")
     s.add_argument("run")
     s.add_argument("--director", required=True)
