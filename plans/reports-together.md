@@ -1,7 +1,7 @@
 # Reports arrive together
 
-Status: proposed 2026-12-08, after reading the company eval's run 2 (`plans/company-eval.md`) and
-how other agent products wake a lead agent. Not approved.
+Status: approved 2026-12-08, for every hirer; building. Written after reading the company eval's
+run 2 (`plans/company-eval.md`) and how other agent products wake a lead agent.
 
 ## The problem
 
@@ -56,20 +56,24 @@ What the next company-eval run on Haiku 5.5 should show (run 2's figure in brack
 
 - **Fewer reports.** A hire still reports at each turn's end; the hirer reads them together.
 - **A task board,** or agents messaging each other.
-- **Making managers hire.** No manager hired a worker in either run. Each owns one project, which
-  is a split by context, and builds it itself; the write-ups that report on this (Cognition,
-  Anthropic) recommend that shape. The eval stops counting it as a fault.
+- **Making managers hire.** A manager can hire workers and managers, and in the dry run one hired
+  five. In runs 1 and 2 none did: with one model in every seat a worker is no cheaper than the
+  manager, and each manager built its one project itself, the shape the write-ups on this
+  (Cognition, Anthropic) recommend. Cheaper workers, on a machine's own model or free tokens, are
+  what make hiring pay; that is a run of the mix of models, and `runs-when-free` (deferred, on
+  the branch `pull-work`). The scorecard keeps the count and stops calling it a fault.
 - **The pages.** Attaching a project's page to every hire in the project is its own small change.
 
 ## Design
 
 ### 1. A report waits for the hirer's other hires
 
-When a hire's report is queued, the hirer is woken only if none of its other direct hires is at
-work: running, waiting on an ask or a timer, or with a message queued (`sessions::waiting` and
-`Turns::busy`, as `Chat::report` already asks of the hire's own tree). Otherwise the report stays
-queued, and the last hire's report wakes the hirer, which reads them all in one turn
-(`deliver_queued` already stores everything queued).
+When a hire's report is queued, the hirer is woken only if no agent below it is at work: a turn
+starting or running, or one that will go on by itself (a message queued for it, its timer set, a
+command in the background) and is neither paused nor waiting for a decision (`agents::below`,
+`Chat::release`). An agent that waits for someone's decision holds no one's report: that wait has
+no end of its own. Otherwise the report stays queued, and the last hire's report wakes the hirer,
+which reads them all in one turn (`deliver_queued` already stores everything queued).
 
 This holds for every hirer, a manager as well as the Director: one rule, in `Chat::report`.
 
@@ -120,8 +124,7 @@ it is, while a report is held.
 - **A tool the hirer calls to wait** (`wait_for_reports`). It holds a turn and a slot while it
   waits, which is why agents are told to end their turn instead.
 - **Holding reports for a time window.** It delays every report and still splits a batch.
-- **Only the Director.** A second rule for no gain: managers have no hires today, and will want
-  the same when they do.
+- **Only the Director.** A second rule for no gain: a manager with workers wants the same.
 
 ## Tests
 
@@ -164,17 +167,15 @@ Each step is one commit of about 200 lines.
 - **Schema:** two nullable columns on `chat_sessions`. Rolling back is reverting the commits; the
   columns stay unused.
 
-## Open questions (my pick first)
+## Decided
 
-1. **Every hirer, or only the Director?** Every hirer.
-2. **The tool's name:** `hirer_ask`, beside `user_tell`; or `agents_ask`, with the other agent
-   tools.
-3. **Should a manager's report to the Director wait for the Director's workers too** (a reviewer
-   beside a manager)? Yes: one rule.
+1. **Every hirer,** not only the Director (the user, 2026-12-08).
+2. **The tool's name:** `hirer_ask`, beside `user_tell` (my pick; not objected to).
+3. **A manager's report to the Director waits for the Director's workers too:** one rule.
 
 ## Progress
 
-- [ ] Holding the report
+- [x] Holding the report
 - [ ] `report` on `agents_delegate`
 - [ ] `hirer_ask`
 - [ ] The docs

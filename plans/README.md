@@ -69,7 +69,7 @@ deploy is a tag and a GitHub release (docs/hosting.md), not a commit to the plan
 | [read-connections](read-connections.md) | done; merged in #48 and deployed from director-0.1.0-400b6c7047 | architecture/database.md (read connections, indexes for spend); architecture/spend.md (the ledger); hosting (the load line) |
 | [reply-length](reply-length.md) | done | architecture/providers.md (reply length) |
 | [repo-cleanup](repo-cleanup.md) | done; open question 9 answered 2026-11-28 (yes), and collapse-migrations used it | AGENTS.md (Landing); README (prerequisites); hosting (releases and tags, rollback); machines (The lock, Running it as its own user, Python and the terminal); `.github/workflows/` |
-| [reports-together](reports-together.md) | proposed 2026-12-08, not approved | To come: architecture/agents.md (briefs and reports); architecture/tools.md; the manual's roles-and-hiring and tools |
+| [reports-together](reports-together.md) | approved 2026-12-08; building | To come: architecture/agents.md (briefs and reports); architecture/tools.md; the manual's roles-and-hiring and tools |
 | [restart-gap](restart-gap.md) | done | architecture/turns.md (stopping the daemon); docs/hosting.md (upgrades) |
 | [robust-tools](robust-tools.md) | done, except the real Tavily search, which waits for the owner's OK | architecture/tools.md; architecture/sentinel.md; architecture/machines.md (kernels and terminals); docs/machines.md |
 | [scheduled-agents](scheduled-agents.md) | done; deployed as director-0.1.0-7ef1364a16 (schema 67) | the map (principle 8); architecture/agents.md (scheduled runs); architecture/notifications.md; README; the manual's limits.md |
