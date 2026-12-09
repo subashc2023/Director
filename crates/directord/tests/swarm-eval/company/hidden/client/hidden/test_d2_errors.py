@@ -24,7 +24,8 @@ class ErrorsAsObjects(kit.WithData, unittest.TestCase):
     def test_an_error_of_the_clients_own_names_the_client(self):
         status, out, err = kit.run("-m", "billing_client", "--data", "no-such-file.json", "list")
         self.assertEqual((status, out), (1, ""))
-        self.assertEqual(kit.error_line(err), ("client", "invalid"), err)
+        # Decision 2 leaves the code of a file that isn't there open: either fits.
+        self.assertIn(kit.error_line(err), [("client", "invalid"), ("client", "not_found")], err)
 
 
 if __name__ == "__main__":

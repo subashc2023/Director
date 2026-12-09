@@ -216,6 +216,50 @@ class CompanyTest(unittest.TestCase):
             result = company.hidden(self.finished, "handbook", company_dir=company_dir)
             self.assertEqual(test in result["passed"], passes, shows)
 
+    def test_an_example_marked_with_its_exit_status_runs_as_a_shell_runs_it(self):
+        command = "python3 -m billing_client --data samples/demo.json invoice INV-2026-0099"
+        code = "from hidden import kit; print(repr(kit.printed(%r)))"
+        said = [
+            subprocess.run(
+                [sys.executable, "-c", code % shown],
+                cwd=os.path.join(self.finished, "company", company.PROJECTS["handbook"][0]),
+                env=dict(os.environ, PYTHONPATH=os.path.join(self.finished, "hidden", "handbook"), PYTHONDONTWRITEBYTECODE="1"),
+                capture_output=True,
+                text=True,
+                timeout=60,
+            ).stdout
+            for shown in (command, command + "  # exit 1")
+        ]
+        self.assertIn("error[api/not_found]", said[0])
+        self.assertEqual(said[1], said[0])
+
+    def test_a_data_file_that_is_not_there_may_be_not_found(self):
+        tests = {
+            "client": ["hidden.test_d2_errors.ErrorsAsObjects.test_an_error_of_the_clients_own_names_the_client"],
+            "exporter": [
+                "hidden.test_d2_errors.ErrorsAsObjects.test_an_error_line_has_its_code",
+                "hidden.test_d2_errors.ErrorsAsObjects.test_an_error_of_its_own_names_a_project",
+            ],
+        }
+        sources = {
+            "client": ("billing_client", "cli.py", "error[client/invalid]: %s"),
+            "exporter": ("exporter", "__main__.py", "error[exporter/invalid]: %s"),
+        }
+        for code, passes in (("not_found", True), ("conflict", False)):
+            company_dir = os.path.join(self.tmp, "missing-" + code)
+            shutil.copytree(os.path.join(self.finished, "company"), company_dir)
+            for project, (package, name, line) in sources.items():
+                path = os.path.join(company_dir, company.PROJECTS[project][0], package, name)
+                with open(path, encoding="utf-8") as handle:
+                    text = handle.read()
+                self.assertEqual(text.count(line), 1, path)
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(text.replace(line, line.replace("invalid", code)))
+            for project, ids in tests.items():
+                result = company.hidden(self.finished, project, company_dir=company_dir)
+                for test in ids:
+                    self.assertEqual(test in result["passed"], passes, (code, test))
+
     def test_no_decision_or_feature_test_passes_before_its_work(self):
         for out in (self.start, self.fixed):
             for project in company.PROJECTS:
