@@ -51,6 +51,9 @@ pub(crate) fn status() -> Result<(), String> {
         }
         None => println!("Lock:    off (director-machine lock on turns it on)"),
     }
+    let runtime = runtime()?;
+    let hardware = runtime.block_on(crate::hardware::read());
+    println!("Has:     {}", crate::hardware::describe(&hardware));
     if config.mcp.is_empty() {
         println!("MCP:     none (director-machine mcp add <name> -- <command>)");
     }
@@ -68,7 +71,6 @@ pub(crate) fn status() -> Result<(), String> {
     if config.harnesses.is_empty() {
         println!("Harness: none (director-machine harness add claude|codex)");
     } else {
-        let runtime = runtime()?;
         for (kind, harness) in &config.harnesses {
             let probed =
                 runtime.block_on(harness::probe(*kind, &harness.program, harness::PROBE_WAIT));

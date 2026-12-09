@@ -10,8 +10,8 @@ use director_machine::lock::LockState;
 use director_machine::mcp_servers::{self, Servers};
 use director_machine::models::{self, ModelServer};
 use director_machine::protocol::{
-    self, Answer, Build, FromMachine, ModelCall, Offered, Op, Reply, Request, Sent, Shared,
-    ToMachine,
+    self, Answer, Build, FromMachine, Hardware, ModelCall, Offered, Op, Reply, Request, Sent,
+    Shared, ToMachine,
 };
 use director_machine::{harness_runs, mcp};
 use futures_util::{SinkExt, StreamExt};
@@ -101,10 +101,13 @@ pub(crate) fn run() -> Result<(), String> {
             None
         }
     };
+    let runtime = runtime()?;
+    let hardware = runtime.block_on(crate::hardware::read());
     let started = Started {
         link,
         offer,
         build,
+        hardware,
         exe,
         download: format!(
             "{origin}/api/machine/download/{}",
@@ -115,8 +118,7 @@ pub(crate) fn run() -> Result<(), String> {
         updating: Arc::default(),
         shutdown: Arc::default(),
     };
-    // The runtime is gone before a restart: its threads end, and nothing it ran is left.
-    let after = runtime()?.block_on(async {
+    let after = runtime.block_on(async {
         watch_for_shutdown(&started.shutdown);
         let servers = Servers::new(mcp::PROBE_WAIT, mcp_servers::RESTART_EVERY);
         servers.apply(&config.mcp);
@@ -124,6 +126,8 @@ pub(crate) fn run() -> Result<(), String> {
         harnesses.apply(&config.harnesses);
         serve_server(config, &started, shared, watch, servers, harnesses).await
     });
+    // The runtime is gone before a restart: its threads end, and nothing it ran is left.
+    drop(runtime);
     match after {
         After::Exit => Ok(()),
         After::Restart => {
@@ -151,6 +155,8 @@ struct Started {
     offer: Option<Offer>,
     /// This program's build, which each link's hello says; `None` if its file couldn't be read.
     build: Option<Build>,
+    /// What the computer has, read once here, which each link's hello says.
+    hardware: Hardware,
     /// This program's own file, as found at startup: once an update has replaced it, the OS may
     /// name the running program's file differently (Linux adds " (deleted)").
     exe: PathBuf,
@@ -485,6 +491,7 @@ async fn serve_link(
         shares: watch.shares.clone(),
         lock: lock_state(shared),
         build: started.build.clone(),
+        hardware: Some(started.hardware.clone()),
     };
     // The writer has room: nothing else is queued yet.
     let _ = out.send(Sent::Message(hello)).await;

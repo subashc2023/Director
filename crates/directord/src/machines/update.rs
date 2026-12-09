@@ -531,6 +531,7 @@ mod tests {
                 shares: vec![],
                 lock: LockState::Off,
                 build,
+                hardware: None,
             };
             let hello = tungstenite::Message::text(serde_json::to_string(&hello).unwrap());
             socket.send(hello).await.unwrap();
@@ -888,6 +889,7 @@ mod tests {
                     shares: vec![],
                     lock: LockState::Off,
                     build,
+                    hardware: None,
                 };
                 let hello = serde_json::to_string(&hello).unwrap();
                 link.send(tungstenite::Message::text(hello)).await.unwrap();

@@ -42,6 +42,7 @@
 
 mod account;
 mod config;
+mod hardware;
 mod link;
 mod own_user;
 mod service;

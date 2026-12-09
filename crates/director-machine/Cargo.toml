@@ -54,7 +54,8 @@ test-passkey = ["dep:aws-lc-rs", "dep:base64"]
 # local drives `join` offers to share (`GetLogicalDrives`, `GetDriveTypeW` and its `DRIVE_*`
 # values); and the pseudo-console `terminal_send` types into (`pty`: `Console` and `Pipes`); and
 # the scheduled task's job, and the process list its script and conhost are found in (`service`:
-# `ToolHelp`). Already in the build, at this version.
+# `ToolHelp`); and what the machine has and whether it's free (`hardware`, `free`: `Registry`,
+# `SystemInformation`, `Power`, `KeyboardAndMouse`). Already in the build, at this version.
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -63,8 +64,12 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
     "Win32_System_Pipes",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_WindowsProgramming",
+    "Win32_UI_Input_KeyboardAndMouse",
 ] }
 
 [target.'cfg(unix)'.dependencies]
