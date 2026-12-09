@@ -1006,9 +1006,7 @@ pub fn report(conn: &Connection, agent: &AgentRef) -> rusqlite::Result<Option<St
         _ => None,
     };
     let text = match answer {
-        Some(text) if at_limit => format!(
-            "{REPORT}{agent}, whose reply hit the token limit and may be cut off:\n\n{text}"
-        ),
+        Some(text) if at_limit => format!("{REPORT}{agent}{CUT_OFF}\n\n{text}"),
         Some(text) => format!("{REPORT}{agent}:\n\n{text}"),
         None => {
             let why = notice
@@ -1025,6 +1023,49 @@ pub fn report(conn: &Connection, agent: &AgentRef) -> rusqlite::Result<Option<St
 
 /// How a report with a final answer starts: one that doesn't start so says how its turn stopped.
 pub(crate) const REPORT: &str = "Report from ";
+
+/// What follows the agent's name in a report whose reply hit its token limit.
+const CUT_OFF: &str = ", whose reply hit the token limit and may be cut off:";
+
+/// Whether `report` is a final answer in full, which can wait for the hirer's other hires
+/// (`Chat::pass_on`): not one cut off at the token limit, and not how a turn stopped without one.
+pub fn plain_report(report: &str) -> bool {
+    let first = report.lines().next().unwrap_or_default();
+    first.starts_with(REPORT) && !first.ends_with(CUT_OFF)
+}
+
+/// Whether a report waits in `hirer`'s queue from a hire of its the user hasn't stopped: a
+/// stopped hire's report wakes no one.
+pub fn holds_report(conn: &Connection, hirer: i64) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM chat_queue q JOIN chat_sessions s ON s.id = q.from_session_id
+                        WHERE q.session_id = ?1 AND s.parent_id = ?1
+                          AND ifnull(s.paused, '') <> 'stopped')",
+        [hirer],
+        |row| row.get(0),
+    )
+}
+
+/// Every agent below `hirer` that isn't archived, each with whether it will go on by itself with
+/// no turn running: a message is queued for it, its timer is set or its command runs in the
+/// background, and it is neither paused nor waiting for a decision on a call.
+pub fn below(conn: &Connection, hirer: i64) -> rusqlite::Result<Vec<(i64, bool)>> {
+    conn.prepare_cached(
+        "WITH RECURSIVE below(id) AS (
+             SELECT id FROM chat_sessions WHERE parent_id = ?1 AND archived_at IS NULL
+             UNION ALL
+             SELECT c.id FROM chat_sessions c JOIN below ON c.parent_id = below.id
+             WHERE c.archived_at IS NULL
+         )
+         SELECT s.id, s.paused IS NULL AND s.awaiting_call_id IS NULL AND (
+             EXISTS (SELECT 1 FROM chat_queue WHERE session_id = s.id)
+             OR EXISTS (SELECT 1 FROM chat_timers WHERE session_id = s.id)
+             OR EXISTS (SELECT 1 FROM shell_jobs WHERE session_id = s.id AND ended_at IS NULL))
+         FROM below JOIN chat_sessions s ON s.id = below.id",
+    )?
+    .query_map([hirer], |row| Ok((row.get(0)?, row.get(1)?)))?
+    .collect()
+}
 
 /// "Worker #12 (Fix the login form)".
 fn capitalized(agent: &AgentRef) -> String {

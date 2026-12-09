@@ -968,8 +968,8 @@ impl Chat {
                         drop(reservation);
                         // A denial that runs no turn: an agent reports when a turn of its ends,
                         // and this is where its turn ended.
-                        if let Some(hirer) = self.report(agent).await? {
-                            self.wake(hirer).await?;
+                        if let Some(reported) = self.report(agent).await? {
+                            self.pass_on(reported, agent).await?;
                         }
                     }
                     None => {
