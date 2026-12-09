@@ -66,7 +66,7 @@ For tickets ([agents](agents.md#tickets)); `hardware.rs` and `free.rs` in `direc
   couldn't be read.
 - **On the server** (`Relay::free`, `Machines::is_free`), a machine is free by what it last said,
   while its link is open. One that never said, as an older program never does, is free while
-  online; an offline one isn't ("offline"). The lock doesn't count. A link opening or closing, or
+  online; an offline or locked one isn't ("offline", "locked"). A link opening or closing, or
   a `Free`, tells the ticket queue to look again (`Machines::free_changed`).
 - **Where it shows:** Settings → Machines, and `GET /api/machines` (`hardware`, `free`,
   `not_free`).

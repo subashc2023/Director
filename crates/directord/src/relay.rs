@@ -552,12 +552,16 @@ impl Relay {
 
     /// Whether `machine` is free for tickets, and why not: by what it last said, while its link
     /// is open. One that hasn't said, as an older program never does, is free while online;
-    /// offline, it isn't.
+    /// offline or locked, it isn't.
     pub fn free(&self, machine: i64) -> (bool, Option<String>) {
-        match self.lock().lines.get(&machine) {
-            None => (false, Some("offline".to_owned())),
-            Some(line) => line.free.clone().unwrap_or((true, None)),
+        let said = match self.lock().lines.get(&machine) {
+            None => return (false, Some("offline".to_owned())),
+            Some(line) => line.free.clone(),
+        };
+        if self.lock_state(machine) == LockState::Locked {
+            return (false, Some("locked".to_owned()));
         }
+        said.unwrap_or((true, None))
     }
 
     /// Keeps what `machine` last said of whether it is free, while its link is open.
@@ -730,7 +734,7 @@ mod tests {
     }
 
     /// A machine's lock, by its last report: an unlock counts down, then reads as locked; a
-    /// `NeedsUnlock` answer says it's locked; offline, it's off.
+    /// `NeedsUnlock` answer says it's locked; offline, it's off. Locked, it isn't free.
     #[tokio::test(start_paused = true)]
     async fn a_line_keeps_its_machines_lock_and_counts_an_unlock_down() {
         use director_machine::lock::LockState;
@@ -750,9 +754,12 @@ mod tests {
         );
         tokio::time::advance(Duration::from_secs(60)).await;
         assert_eq!(relay.lock_state(LAPTOP), LockState::Locked);
+        // A locked machine takes no tickets.
+        assert_eq!(relay.free(LAPTOP), (false, Some("locked".to_owned())));
 
         // An answer that says it's locked, or how it stands, is kept.
         relay.set_lock(LAPTOP, LockState::Unlocked { for_secs: 50 });
+        assert_eq!(relay.free(LAPTOP), (true, None));
         let asked = relay.call(LAPTOP, list(), TOOL);
         tokio::pin!(asked);
         let taken = tokio::select! {
