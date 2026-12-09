@@ -15,6 +15,7 @@ const session = (fields) => ({
   running: false,
   archived: false,
   schedule_id: null,
+  ticket_id: null,
   shared: false,
   shared_by: null,
   ...fields,
@@ -60,8 +61,9 @@ test("a chat with the Director counts as paused only once it has hired someone",
   assert.equal(needsYou([hirer, hired]), 1);
 });
 
-test("a scheduled run that paused counts even though it hired no one", () => {
+test("a scheduled run or a ticket that paused counts even though it hired no one", () => {
   assert.equal(needsYou([session({ paused: "unattended", schedule_id: 3 })]), 1);
   assert.equal(needsYou([session({ paused: "unattended", schedule_id: 3, running: true })]), 0);
   assert.equal(needsYou([session({ paused: "unattended", schedule_id: 3, archived: true })]), 0);
+  assert.equal(needsYou([session({ paused: "budget", ticket_id: 4 })]), 1);
 });

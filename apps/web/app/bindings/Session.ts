@@ -124,6 +124,10 @@ autopilot: boolean,
  */
 schedule_id: number | null, 
 /**
+ * The ticket (`GET /api/tickets`) this chat runs; `null` for any other chat.
+ */
+ticket_id: number | null, 
+/**
  * Shared with its team, which reads it and its hires (`plans/chat-sharing.md`): set on a
  * chat nobody hired only, by its owner (`SessionUpdate::shared`).
  */

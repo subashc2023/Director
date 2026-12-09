@@ -43,7 +43,8 @@ Code: `notifications.rs` and `notifications/` (`send.rs`, `presence.rs`, `sweep.
 
 - **What it reads,** for each account with a device (or email on): its held asks
   (`agents::held_asks`) and its agents paused for money ("Waiting for money in the team's
-  pool"), or for their turns before the pool. A Stopped pause isn't sent.
+  pool"), or for their turns before the pool: agents the board lists, so a schedule's or a
+  ticket's run that hired no one too. A Stopped pause isn't sent.
 - **Once each.** Each is sent once while the account is away, keyed in `chat_sessions.notified`
   (`ask:<call id>`, `paused:<kind>`), which the sweep clears once it's decided or lifted. So an ask
   still waiting when the user walks away reaches them then.

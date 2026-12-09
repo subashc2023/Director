@@ -43,7 +43,7 @@ pub struct News {
 
 /// What waits for `user`, as `needs-you.ts` counts it: each ask they hold (`agents::held_asks`),
 /// and each paused agent the board lists (one that hired someone or was hired, or a schedule's
-/// run) with no ask waiting in it, outside an archived tree.
+/// or a ticket's run) with no ask waiting in it, outside an archived tree.
 pub fn waiting(conn: &Connection, user: UserId) -> rusqlite::Result<Waiting> {
     let asks = crate::agents::held_asks(conn, user)?;
     let mut waiting = Waiting::default();
@@ -63,6 +63,7 @@ pub fn waiting(conn: &Connection, user: UserId) -> rusqlite::Result<Waiting> {
              WHERE user_id = ?1 AND paused IS NOT NULL AND role IS NOT NULL
                AND awaiting_call_id IS NULL
                AND (parent_id IS NOT NULL OR schedule_id IS NOT NULL
+                    OR EXISTS (SELECT 1 FROM tickets t WHERE t.session_id = s.id)
                     OR EXISTS (SELECT 1 FROM chat_sessions c WHERE c.parent_id = s.id))
              ORDER BY id",
         )?
@@ -465,6 +466,40 @@ mod tests {
         );
         notifier.sweep(Instant::now()).await.unwrap();
         assert!(opened(&got, &key).is_empty(), "each once");
+    }
+
+    /// A ticket's chat that hired nobody, paused for money, is sent as a scheduled run's is: nobody
+    /// watched it start. The same chat without its ticket is just a chat, and sends nothing.
+    #[tokio::test]
+    async fn a_tickets_chat_paused_for_money_is_sent() {
+        let (db, ada, got, key, notifier) = team().await;
+        db.call(move |conn| {
+            insert_agent(conn, 3, ada, None, "foreman");
+            conn.execute("UPDATE chat_sessions SET paused = 'budget' WHERE id = 3", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        notifier.sweep(Instant::now()).await.unwrap();
+        assert!(opened(&got, &key).is_empty(), "just a chat");
+
+        db.call(move |conn| {
+            conn.execute(
+                "INSERT INTO tickets (user_id, team_id, title, spec, priority, state, session_id)
+                 VALUES (?1, ?2, 'Lint', '{}', 'now', 'running', 3)",
+                params![ada.0, crate::sessions::tests::owner(conn, ada).team.id],
+            )
+        })
+        .await
+        .unwrap();
+        notifier.sweep(Instant::now()).await.unwrap();
+        let paused = serde_json::json!({
+            "title": "Agent 3", "body": "Waiting for money in the team's pool", "url": "/chat/3", "count": 1
+        });
+        assert_eq!(
+            opened(&got, &key),
+            [("normal".into(), "chat-3".into(), paused)]
+        );
     }
 
     #[tokio::test]

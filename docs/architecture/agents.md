@@ -295,7 +295,7 @@ is an account's work for later, run when the machines it needs are free.
   toolset, hirers only): a title, the brief, a priority, a machine by name, folders there and
   `gpu_gb`. Its ticket names it (`added_by`). An account has at most 200 waiting.
 - **The queue** (`Chat::run_tickets`) looks once a minute, and at once when a ticket is added,
-  dropped or ends, or a machine links, unlinks or says whether it is free
+  dropped or ends (any turn's end or a Stop), or a machine links, unlinks or says whether it is free
   (`Machines::free_changed`). First it ends each running ticket whose chat no longer works or
   waits: done, with the reply that ended the work (`tickets::answer`), or failed. Then it starts
   the waiting ones it can, soonest then oldest (`tickets::takeable`):
@@ -308,7 +308,9 @@ is an account's work for later, run when the machines it needs are free.
   ("Ticket #12: …, added by agent #40, not by the user. Nobody watched it start: end with a short
   report…") and then the brief. One that can't start fails, saying why.
 - **Its state** is `waiting`, `running`, `done`, `failed` or `dropped`. Needs you is read from a
-  running ticket's chat: an ask waits in it, or it is paused.
+  running ticket's chat: an ask waits in it, or it is paused. Its chat names it
+  (`Session::ticket_id`), and, like a schedule's run, is listed on the board and pushed when
+  paused even if it hired no one.
 - **While it runs,** its tree's calls to a machine's model server take one lane of it, and its
   steps wait while a machine it uses isn't free ([turns](turns.md#tickets-give-way)).
 - **The routes.** `GET /api/tickets` lists waiting and running ones first, soonest then oldest,

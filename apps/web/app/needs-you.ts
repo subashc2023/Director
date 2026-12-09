@@ -7,8 +7,8 @@ import type { Session } from "./bindings/Session";
  *
  * An ask is yours while no agent holds it (`awaiting_with`). A paused agent counts when no turn
  * runs in it and no ask waits in it, and when the board lists it: a chat with the Director that
- * hired no one is just a chat, so it is left out, except a scheduled run (`schedule_id`), which
- * nobody is there to read: it counts either way. An archived agent, and everything below it, was
+ * hired no one is just a chat, so it is left out, except a scheduled run (`schedule_id`) or a
+ * ticket's (`ticket_id`), which nobody is there to read: it counts either way. An archived agent, and everything below it, was
  * stopped and waits for nothing.
  */
 export function needsYou(sessions: Session[]): number {
@@ -48,6 +48,6 @@ export function waitsForYou(session: Session, hirers: ReadonlySet<number>): bool
     session.paused !== null &&
     !session.running &&
     session.role !== null &&
-    (session.parent_id !== null || hirers.has(session.id) || session.schedule_id !== null)
+    (session.parent_id !== null || hirers.has(session.id) || session.schedule_id !== null || session.ticket_id !== null)
   );
 }

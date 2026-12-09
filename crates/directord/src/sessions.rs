@@ -226,6 +226,8 @@ pub struct Session {
     /// The schedule (`GET /api/schedules`) whose run this chat is; `null` for any other chat and
     /// once that schedule is deleted.
     pub schedule_id: Option<i64>,
+    /// The ticket (`GET /api/tickets`) this chat runs; `null` for any other chat.
+    pub ticket_id: Option<i64>,
     /// Shared with its team, which reads it and its hires (`plans/chat-sharing.md`): set on a
     /// chat nobody hired only, by its owner (`SessionUpdate::shared`).
     pub shared: bool,
@@ -600,6 +602,8 @@ const COLUMNS: &str = "id, title, role, budget_nanos, parent_id, paused, model, 
                         SELECT r.autopilot FROM chat_sessions r \
                         WHERE r.id = (SELECT id FROM up WHERE parent_id IS NULL)) \
                            AS tree_autopilot, \
+                       (SELECT id FROM tickets WHERE session_id = chat_sessions.id) \
+                           AS ticket_id, \
                        (SELECT due_at FROM chat_timers WHERE session_id = chat_sessions.id) \
                            AS timer_due_at, \
                        (SELECT note FROM chat_timers WHERE session_id = chat_sessions.id) \
@@ -649,6 +653,7 @@ fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
         archived: row.get::<_, Option<String>>("archived_at")?.is_some(),
         autopilot: row.get("tree_autopilot")?,
         schedule_id: row.get("schedule_id")?,
+        ticket_id: row.get("ticket_id")?,
         shared: row.get::<_, Option<String>>("shared_at")?.is_some(),
         shared_by: None,
         running: false,

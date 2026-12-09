@@ -114,6 +114,7 @@ export function session(overrides: Partial<Session> = {}): Session {
     archived: false,
     autopilot: false,
     schedule_id: null,
+    ticket_id: null,
     shared: false,
     shared_by: null,
     running: false,

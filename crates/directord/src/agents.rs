@@ -569,13 +569,14 @@ pub fn board(conn: &Connection, scope: Scope, busy: &HashSet<i64>) -> rusqlite::
     const OLD: &str = "SELECT *, COALESCE(newest, created_at)
                               < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2) AS old FROM";
     let (sql, key, top_level) = match scope {
-        // A chat with the Director that hired no one is just a chat, unless a schedule started
-        // it: nobody watched it start. A manager the user started is listed from the start, as
-        // its project's.
+        // A chat with the Director that hired no one is just a chat, unless a schedule or a
+        // ticket started it: nobody watched it start. A manager the user started is listed from
+        // the start, as its project's.
         Scope::Account(user) => (
             format!(
                 "{OLD} ({SELECT} WHERE s.user_id = ?1 AND s.role IS NOT NULL
                    AND (s.parent_id IS NOT NULL OR s.role = 'manager' OR s.schedule_id IS NOT NULL
+                        OR EXISTS (SELECT 1 FROM tickets t WHERE t.session_id = s.id)
                         OR EXISTS (SELECT 1 FROM chat_sessions c WHERE c.parent_id = s.id)))"
             ),
             user.0,

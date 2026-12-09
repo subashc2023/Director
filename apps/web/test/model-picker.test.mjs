@@ -249,6 +249,7 @@ const tests = {
       model_machine_id: null,
       parent_id: null,
       schedule_id: null,
+      ticket_id: null,
       shared: false,
       shared_by: null,
       updated_at,
