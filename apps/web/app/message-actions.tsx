@@ -1,12 +1,14 @@
-import { Copy, PenLine, RotateCw } from "lucide-react";
+import { Copy, PenLine, RotateCw, TicketPlus } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState, type HTMLAttributes, type ReactNode } from "react";
 import { imageType } from "./attachments";
 import type { ChatEntry } from "./bindings/ChatEntry";
+import { useNavigate } from "react-router";
 import type { FileInfo } from "./bindings/FileInfo";
 import { COPY_LABEL, CopyButton, CopyFace, useCopy } from "./copy";
 import { FileChip, fileUrl, MessageFiles } from "./file-chips";
 import { ICON_SIZE } from "./icons";
 import { formatBytes } from "./storage";
+import { ticketDraft } from "./tickets-section";
 
 export type UserEntry = Extract<ChatEntry, { kind: "user" }>;
 type Reply = Extract<ChatEntry, { kind: "assistant" }>;
@@ -29,10 +31,11 @@ export interface MessageActions {
 }
 
 /**
- * A user message with its files, Copy, Edit and Retry, and arrows between its versions when it
- * has several. On a touch screen, holding the message opens Copy, Edit and Retry in a sheet
- * instead. Retry sends the files again; Edit can drop some, but not add any. Without `actions` (a
- * chat shared with you), only Copy.
+ * A user message with its files, Copy, Edit, Retry and Save as ticket, and arrows between its
+ * versions when it has several. On a touch screen, holding the message opens them in a sheet
+ * instead. Retry sends the files again; Edit can drop some, but not add any. Save as ticket opens
+ * the Agents page's ticket form with the text as the brief. Without `actions` (a chat shared with
+ * you), only Copy.
  */
 export function UserMessage({
   sessionId,
@@ -48,6 +51,7 @@ export function UserMessage({
   const [kept, setKept] = useState<FileInfo[]>(entry.files);
   const [sheet, setSheet] = useState(false);
   const hold = useHold(() => setSheet(true));
+  const navigate = useNavigate();
   const position = entry.versions.indexOf(entry.id);
   const previous = entry.versions[position - 1];
   const next = entry.versions[position + 1];
@@ -73,6 +77,10 @@ export function UserMessage({
       entry.text,
       entry.files.map((file) => file.id),
     );
+  }
+
+  function saveAsTicket() {
+    void navigate("/agents", { state: ticketDraft(entry.text) });
   }
 
   if (editing) {
@@ -185,6 +193,17 @@ export function UserMessage({
             >
               <RotateCw className="icon" size={ICON_SIZE.menu} aria-hidden="true" />
             </button>
+            {entry.text !== "" && (
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="Save as ticket"
+                title="Save as ticket"
+                onClick={saveAsTicket}
+              >
+                <TicketPlus className="icon" size={ICON_SIZE.menu} aria-hidden="true" />
+              </button>
+            )}
           </>
         )}
       </div>
@@ -216,6 +235,10 @@ export function UserMessage({
               >
                 <RotateCw className="icon" size={ICON_SIZE.menu} aria-hidden="true" />
                 Retry
+              </button>
+              <button type="button" onClick={saveAsTicket}>
+                <TicketPlus className="icon" size={ICON_SIZE.menu} aria-hidden="true" />
+                Save as ticket
               </button>
               {resendBlocked !== null && <p className="muted small">{resendBlocked}</p>}
             </>

@@ -16,6 +16,7 @@ import { Loaded, useLoad } from "../load";
 import { modelAlias } from "../model-picker";
 import { formatUsd } from "../money";
 import { SchedulesSection } from "../schedules-section";
+import { TicketsSection } from "../tickets-section";
 import { useChatList, useCatalogs } from "../shell-state";
 import { WARN_FROM } from "../storage";
 import type { UsableTeam } from "../teams";
@@ -27,8 +28,9 @@ const CARD_HIRES = 8;
 /**
  * The swarm view (`GET /api/agents`): what needs you, the asks you hold with Allow and Deny and
  * the paused agents; then every agent of the account as cards (`projects.ts`), one for each chat
- * with the Director and each manager, what needs you first. It reads the page again whenever the
- * session list stream sends a list, which it does as turns start and end and asks are answered.
+ * with the Director and each manager, what needs you first; then the tickets and the schedules.
+ * It reads the page again whenever the session list stream sends a list, which it does as turns
+ * start and end and asks are answered.
  */
 export const handle = { title: "Agents" };
 
@@ -106,6 +108,7 @@ export default function Agents() {
         {board.idle_left_out > 0 && <p className="muted small">{board.idle_left_out} idle for a week, not listed.</p>}
         {board.past_the_cap > 0 && <p className="muted small">{board.past_the_cap} more past the first 200.</p>}
       </section>
+      <TicketsSection tick={tick} />
       <SchedulesSection tick={tick} />
       <section>
         <h2>Papercuts</h2>

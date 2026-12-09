@@ -284,6 +284,32 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE pools ADD COLUMN refill_to_nanos INTEGER
          CHECK (refill_to_nanos IS NULL OR refill_to_nanos > 0);
      ALTER TABLE pools ADD COLUMN refilled_week TEXT;",
+    // 87: tickets (`plans/work-queue.md`, 2): packets of work a team's account adds, by hand or
+    // through its agents, that wait until the machines they need are free, then run as a new
+    // chat with the Director (`session_id`). `spec` is the chat's request, as a schedule saves
+    // one (`schedules::Spec`); `gpu_gb`, a GPU of at least that much memory it needs, on
+    // whichever machine has one when it names none; `state` is where it is, a running ticket's
+    // needing the user read from its chat.
+    "CREATE TABLE tickets (
+         id         INTEGER PRIMARY KEY,
+         user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+         team_id    INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+         title      TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 80),
+         spec       TEXT NOT NULL CHECK (json_valid(spec)),
+         priority   TEXT NOT NULL CHECK (priority IN ('now', 'soon', 'whenever')),
+         gpu_gb     INTEGER CHECK (gpu_gb IS NULL OR gpu_gb BETWEEN 1 AND 1024),
+         added_by   INTEGER REFERENCES chat_sessions(id) ON DELETE SET NULL,
+         state      TEXT NOT NULL DEFAULT 'waiting'
+             CHECK (state IN ('waiting', 'running', 'done', 'failed', 'dropped')),
+         session_id INTEGER REFERENCES chat_sessions(id) ON DELETE SET NULL,
+         result     TEXT,
+         created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+         started_at TEXT,
+         ended_at   TEXT
+     ) STRICT;
+     CREATE INDEX tickets_by_state ON tickets (state, user_id);
+     CREATE INDEX tickets_by_session ON tickets (session_id);
+     CREATE INDEX tickets_by_adder ON tickets (added_by);",
 ];
 
 /// A migration's step that SQL can't do, run right after that migration's SQL, in its

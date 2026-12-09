@@ -135,6 +135,25 @@ pub enum Tool {
     /// the hire (`sessions::ask_hirer`) until its next report, which begins with it and wakes
     /// the hirer at once. At most `MAX_TELL_CHARS`. Only Director's own database, as `Tasks` is.
     HirerAsk(String),
+    /// A ticket for later (`plans/work-queue.md`, 2): it waits until the machine it names is
+    /// free, then runs as a new chat with the Director (`tickets`).
+    TicketsAdd(TicketArgs),
+}
+
+/// What `tickets_add` takes, checked but for the machine's name, which the call resolves.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TicketArgs {
+    pub title: String,
+    pub brief: String,
+    #[serde(default)]
+    pub priority: crate::tickets::Priority,
+    #[serde(default)]
+    pub machine: Option<String>,
+    #[serde(default)]
+    pub folders: Vec<String>,
+    #[serde(default)]
+    pub gpu_gb: Option<u32>,
 }
 
 /// Longest a message to the user (`user_tell`) can be, in characters.
@@ -1033,6 +1052,15 @@ const TOOLSETS: &[Toolset] = &[
         directors_only: false,
         hired_only: true,
     },
+    // The account's queue of work for later (`tickets`), for the agents that hire.
+    Toolset {
+        id: "tickets",
+        label: "Tickets",
+        needs_folder: false,
+        hirers_only: true,
+        directors_only: false,
+        hired_only: false,
+    },
 ];
 
 /// What a client and the daemon know of a built-in tool besides its spec: a row of `TOOLS`.
@@ -1120,6 +1148,7 @@ const TOOLS: &[ToolFacts] = &[
     tool("rules_set", "rules", "Set rules for every agent", WRITES, None),
     tool("user_tell", "user", "Tell the user now", WRITES, None),
     tool("hirer_ask", "hirer", "Ask your hirer", WRITES, None),
+    tool("tickets_add", "tickets", "Add a ticket for later", WRITES, None),
 ];
 
 /// Built-in tool `name`'s row, if there is such a tool.
@@ -1265,6 +1294,7 @@ pub fn specs() -> Vec<ToolSpec> {
         rules_specs,
         user_specs,
         hirer_specs,
+        tickets_specs,
     ]
     .into_iter()
     .flat_map(|toolset_specs| toolset_specs())
@@ -1785,7 +1815,7 @@ fn wake_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "wake_after".into(),
-            description: "Be woken in this chat after `minutes`, with `note` as a message from yourself, or sooner when someone else writes `page` in the team's wiki. End your turn after setting it: you'll be woken even if nobody writes. One timer per chat: a new one replaces it. A report from an agent you hired wakes you by itself. While it is set you count as working: a hire's report waits for it, so cancel it when you finish first. A wake is an unattended turn, spending from the same allowance.".into(),
+            description: "Be woken in this chat after `minutes`, with `note` as a message from yourself, or sooner when someone else writes `page` in the team's wiki. End your turn after setting it: you'll be woken even if nobody writes. One timer per chat: a new one replaces it. A report from an agent you hired wakes you by itself. While it is set you count as working: a hire's report waits for it, so cancel it when you finish first. A wake's calls draw on the team's pool like any other.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -2024,6 +2054,50 @@ fn rules_specs() -> Vec<ToolSpec> {
                 }
             },
             "required": ["rules"],
+            "additionalProperties": false,
+        }),
+    }]
+}
+
+/// The `tickets` toolset's tools, in the order `TOOLSETS` lists them.
+fn tickets_specs() -> Vec<ToolSpec> {
+    vec![ToolSpec {
+        name: "tickets_add".into(),
+        description: "Queue work for later: it waits until its machine is free, then runs as a new chat with the Director. For a follow-up that isn't this job, such as a flaky test you saw.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "maxLength": crate::tickets::MAX_TITLE_CHARS,
+                    "description": "A few words naming it."
+                },
+                "brief": {
+                    "type": "string",
+                    "maxLength": crate::tickets::MAX_BRIEF_CHARS,
+                    "description": "What to do, standing alone, as a brief."
+                },
+                "priority": {
+                    "type": "string",
+                    "enum": ["now", "soon", "whenever"],
+                    "description": "Default: soon."
+                },
+                "machine": {
+                    "type": "string",
+                    "description": "The machine it needs, as agents_overview names it. Default: none."
+                },
+                "folders": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Its folders there."
+                },
+                "gpu_gb": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "GB of GPU it needs; without machine, any machine with that."
+                }
+            },
+            "required": ["title", "brief"],
             "additionalProperties": false,
         }),
     }]
@@ -2386,6 +2460,19 @@ impl Tool {
             "hirer_ask" => {
                 let args: AskArguments = serde_json::from_str(arguments).map_err(invalid)?;
                 args.check()
+            }
+            "tickets_add" => {
+                let args: TicketArgs = serde_json::from_str(arguments).map_err(invalid)?;
+                if args.title.trim().is_empty() || args.brief.trim().is_empty() {
+                    return Err("give a title and a brief".to_owned());
+                }
+                if args.folders.iter().any(|folder| folder.trim().is_empty()) {
+                    return Err("a folder is blank".to_owned());
+                }
+                if !args.folders.is_empty() && args.machine.is_none() {
+                    return Err("folders need the machine they're on".to_owned());
+                }
+                Ok(Tool::TicketsAdd(args))
             }
             _ if mcp_toolset(name).is_some() => {
                 match serde_json::from_str::<Value>(arguments).map_err(invalid)? {
@@ -2854,7 +2941,8 @@ mod tests {
                 "tasks_update",
                 "rules_set",
                 "user_tell",
-                "hirer_ask"
+                "hirer_ask",
+                "tickets_add"
             ]
         );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
@@ -2921,14 +3009,16 @@ mod tests {
                 .collect()
         };
         // The tools every chat has, which these tests leave out to show the agents' alone.
-        let others = ["history", "wake", "context", "web", "llm", "wiki", "tasks"];
+        let others = [
+            "history", "wake", "context", "web", "llm", "wiki", "tasks", "tickets",
+        ];
         assert_eq!(
             offered(&others, true),
             ["agents_delegate", "agents_overview", "agents_decide"]
         );
         assert!(offered(&others, false).is_empty());
         assert!(offered(&[&others[..], &["agents"]].concat(), true).is_empty());
-        assert!(hirers_only("agents") && !hirers_only("files"));
+        assert!(hirers_only("agents") && hirers_only("tickets") && !hirers_only("files"));
     }
 
     #[test]
@@ -3323,6 +3413,7 @@ mod tests {
                 ("rules_set".to_owned(), Policy::Allow),
                 ("user_tell".to_owned(), Policy::Allow),
                 ("hirer_ask".to_owned(), Policy::Allow),
+                ("tickets_add".to_owned(), Policy::Allow),
             ])
         );
     }
@@ -3471,6 +3562,7 @@ mod tests {
             "rules_set" => r#"{"rules":"x"}"#,
             "user_tell" => r#"{"text":"x"}"#,
             "hirer_ask" => r#"{"question":"x"}"#,
+            "tickets_add" => r#"{"title":"x","brief":"y"}"#,
             _ => "{}",
         }
     }

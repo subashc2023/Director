@@ -3,7 +3,7 @@
 A self-hosted chief of staff for a business's AI workforce. One always-on daemon pools every
 token source the business has (API keys, OpenRouter, subscriptions such as Claude Code and Codex,
 local models), and a Director agent the human talks to starts projects, staffs them with manager
-and worker agents, and keeps spending inside budget.
+and worker agents, and spends what the team puts in its pool.
 
 This repository is the start of that: the daemon, the web UI and `director-machine`, the program
 that runs on each computer, wired together end to end. They support these features:
@@ -33,8 +33,12 @@ that runs on each computer, wired together end to end. They support these featur
     a machine (Settings → Director → Memory).
   - It hires managers and workers that report back to it. Managers hire managers and workers,
     down to six levels below the Director.
-  - Each of your messages lets a chat and its agents spend up to its allowance ($5 by default,
-    Settings → Director) before it pauses for your next one.
+  - Their paid calls draw on the team's pool, money you put in (Settings → Usage), with a weekly
+    top-up if you like. No agent has a budget of its own. Past the team's most an hour ($5
+    unless set), paid calls wait for the next hour, or until you say Go on; an empty pool waits
+    for money. Calls on your machines' models cost nothing and never wait.
+  - A turn has no limit of calls or time: it stops when it repeats the same calls with the same
+    results three times.
   - Stop on an agent stops and pauses everything below it too.
   - Agents can also search and read the web (search with a Tavily key), run one prompt over many
     items on a cheap model, keep a Python session and drive a terminal on your machines, and
@@ -54,10 +58,15 @@ that runs on each computer, wired together end to end. They support these featur
     turning them on in that app.
   - With mail set up, they can come by email too, at most one an hour for each chat.
 - **Schedules** (the Agents page) start a chat with the Director from a saved message on the days
-  and at the time you pick, with a budget for each run: a nightly wiki lint, a weekly report. You
-  hear about each run as about any chat, and about one that couldn't start.
-- **Usage** (Settings → Usage, or Usage in the account menu): what each team you manage spent,
-  then the ledger, your chats' model calls over the last 30 days, by the team that paid and where
+  and at the time you pick: a nightly wiki lint, a weekly report. You hear about each run as about
+  any chat, and about one that couldn't start.
+- **Tickets** (the Agents page) are work for later: you add them (or Save as ticket on a message),
+  and so can the Director and its managers. Each waits, by priority, until the machine it needs
+  is free (on power and idle, say, by rules you set there), or one with a big enough GPU, then
+  runs as a new chat, one a machine at a time. When you come back to the machine, it starts
+  nothing new there until it's free again.
+- **Usage** (Settings → Usage, or Usage in the account menu): the pool of each team you manage
+  and what it spent, then the ledger, your chats' model calls over the last 30 days, by the team that paid and where
   each went (a provider, a machine, the sentinel), then by model (input, cached and output tokens,
   cost) or by agent tree or chat. Settings → Providers
   shows OpenRouter's credit balance and this key's spend, limit and budgets, read-only.
@@ -65,7 +74,8 @@ that runs on each computer, wired together end to end. They support these featur
   `director-machine`, which keeps a link open to the daemon and serves only the folders shared on
   it. A machine can also offer its model server, its MCP servers, and Claude Code or Codex to your
   chats, and a passkey can lock it against a stolen login (not against the server itself, which
-  serves the page that asks for the passkey). See [docs/machines.md](docs/machines.md).
+  serves the page that asks for the passkey). It tells the server what it has (CPU, memory, GPUs)
+  and whether it's free for tickets. See [docs/machines.md](docs/machines.md).
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) is the map of how it fits together and the decisions
 behind it, with a page for each area in [docs/architecture/](docs/architecture/).

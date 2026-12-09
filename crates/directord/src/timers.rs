@@ -2,9 +2,8 @@
 //! model sets it with `wake_after` and ends its turn, and once it is due the chat's firing task
 //! (`Chat::run_timers`) turns it into a message from the chat itself (`chat_store::queue_from`
 //! with the chat's own id), which wakes the chat as a report wakes the agent it's for. So it is
-//! never the user's word: it renews no allowance (`budget`), the sentinel never shows it to its
-//! reviewer as the user's, and each turn it starts counts against its tree's unattended turns
-//! (`sessions::count_unattended`). Stop cancels the timers of the chats it stops
+//! never the user's word: the sentinel never shows it to its reviewer as the user's, and its
+//! calls draw on the team's pool like any other's. Stop cancels the timers of the chats it stops
 //! (`sessions::stop_tree`); the user's message leaves one as it is.
 //!
 //! A timer may wait on a page of its chat's team's wiki (`plans/shared-pages.md`, 5): a write to

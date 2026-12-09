@@ -8,6 +8,7 @@ import {
   History,
   Layers,
   ListChecks,
+  ListTodo,
   MessageCircle,
   MessageCircleQuestion,
   Network,
@@ -45,6 +46,7 @@ const TOOLSET_ICONS: Partial<Record<string, LucideIcon>> = {
   rules: ScrollText,
   user: MessageCircle,
   hirer: MessageCircleQuestion,
+  tickets: ListTodo,
 };
 
 /** A toolset's icon: Plug for an MCP server, and the wrench for an id the table above doesn't know yet. */

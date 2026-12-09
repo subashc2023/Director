@@ -650,6 +650,7 @@ mod tests {
                 "shell",
                 "tasks",
                 "terminal",
+                "tickets",
                 "user",
                 "wake",
                 "web",

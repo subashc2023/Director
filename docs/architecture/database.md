@@ -47,7 +47,7 @@ before the baseline name them by number.
 
 - **`Db::call`** runs a closure with it on a blocking thread, so disk I/O never stalls the async
   runtime, and counts how long it waited for the connection.
-- **It serializes.** A read that decides a write sees nothing change in between: a budget's check
+- **It serializes.** A read that decides a write sees nothing change in between: the pool's check
   and hold, a claim on a chat, queueing a message, a compare-and-set on an ask. These stay on the
   writer.
 - **A panic while holding it** poisons the lock, and every later request would panic too. So the
@@ -101,8 +101,8 @@ CREATE INDEX chat_entries_spend ON chat_entries (session_id, created_at)
 CREATE INDEX tool_reviews_by_session ON tool_reviews (session_id, created_at);
 ```
 
-- **Partial,** on the two kinds of entry that hold a cost (`chat_entries`' CHECK), so a budget's
-  sum reads a tree's calls, not its tool results and messages.
+- **Partial,** on the two kinds of entry that hold a cost (`chat_entries`' CHECK), so an agent's
+  spend reads its tree's calls, not its tool results and messages.
 - **The ledger's window.** Its `p.at >= ?2`, pushed into each arm of `SPEND`, seeks to the window
   instead of reading every entry. A test holds the ledger's query plan to these indexes, as
   `EXPLAIN QUERY PLAN` shows it.
@@ -120,6 +120,11 @@ statement that writes, cascades included:
 - A wiki revision's bytes, plus 100, go into its page's `revision_bytes`, and the page's text plus
   those into `teams.wiki_bytes`.
 - There are two levels so that a cascade's order doesn't matter.
+
+**A team's pool** ([spend](spend.md#the-pool)) is kept the same way: a cost stored in
+`chat_entries`, `tool_reviews` or `tool_spend` adds to its team's `pools.spent_nanos` and to that
+clock hour's `pool_hours` row, which keeps a day; and a new team gets its pool, with $5
+(`teams_have_a_pool`). So the check before a call reads one row, not the team's spend.
 
 **The wiki's search index** (`wiki_fts`, [wiki](wiki.md#search)) follows `wiki_pages`: a live page
 joins it when it is written, and leaves it, as it was, when it changes, is deleted or goes with its

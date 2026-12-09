@@ -42,7 +42,8 @@ Code: `notifications.rs` and `notifications/` (`send.rs`, `presence.rs`, `sweep.
 `paused` changes.
 
 - **What it reads,** for each account with a device (or email on): its held asks
-  (`agents::held_asks`) and its Budget or Unattended pauses. A Stopped pause isn't sent.
+  (`agents::held_asks`) and its agents paused for money ("Waiting for money in the team's
+  pool"), or for their turns before the pool. A Stopped pause isn't sent.
 - **Once each.** Each is sent once while the account is away, keyed in `chat_sessions.notified`
   (`ask:<call id>`, `paused:<kind>`), which the sweep clears once it's decided or lifted. So an ask
   still waiting when the user walks away reaches them then.
@@ -53,7 +54,7 @@ Code: `notifications.rs` and `notifications/` (`send.rs`, `presence.rs`, `sweep.
 ## Finished work
 
 - When a root chat's turn ends (not a compaction asked for by hand) and nothing in its tree runs,
-  waits on an ask, a timer or a job, or is paused for its budget or turns,
+  waits on an ask, a timer or a job, or is paused for money,
   `Chat::tell_if_finished` tells the notifier (`Chat::watch_finished`).
 - It sends the reply's first 80 characters while the owner is away and has Finished work on
   (`users.notify_finished`, on by default).

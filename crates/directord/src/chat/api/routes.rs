@@ -80,6 +80,7 @@ pub fn routes() -> Router<Arc<Chat>> {
         .route("/prompt", get(prompt_view))
         .merge(super::memory::routes())
         .merge(super::schedules::routes())
+        .merge(super::tickets::routes())
 }
 
 /// `GET /api/prompt?kind=director|<type>&team=<id>`: what every new chat of that kind is told
@@ -768,7 +769,8 @@ mod tests {
                 ("tasks", "Tasks"),
                 ("rules", "Rules"),
                 ("user", "User"),
-                ("hirer", "Hirer")
+                ("hirer", "Hirer"),
+                ("tickets", "Tickets")
             ]
         );
         let needs: Vec<(bool, bool, bool)> = body
@@ -805,7 +807,9 @@ mod tests {
                 // user
                 (false, false, true),
                 // hirer, for hires alone (`hired_only`)
-                (false, false, false)
+                (false, false, false),
+                // tickets
+                (false, true, false)
             ]
         );
         let tools: Vec<&Value> = body
@@ -855,7 +859,8 @@ mod tests {
                 ("tasks_update", true),
                 ("rules_set", true),
                 ("user_tell", true),
-                ("hirer_ask", true)
+                ("hirer_ask", true),
+                ("tickets_add", true)
             ]
         );
         assert_eq!(body[3]["tools"].as_array().unwrap().len(), 5);

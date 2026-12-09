@@ -560,6 +560,17 @@ pre.wiki-text {
   margin-top: var(--space-2);
 }
 
+/* A ticket that waits on you is the accent's, as an ask is. */
+.tag.needs-you {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.ticket-result > summary {
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
 /* What waits for you is the accent's: an ask's card has its edge. */
 .ask-card {
   margin-bottom: var(--space-6);

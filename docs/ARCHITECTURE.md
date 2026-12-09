@@ -75,8 +75,9 @@ With them, the cookie would have to be third-party, and webviews block or partit
 **8. An agent turn is a durable log, not a request.** `POST /api/sessions/:id/messages` starts a
 turn and returns at once, and each model reply and tool result is committed as it happens. A call
 that touches a disk is marked running before it runs, so after a crash it is answered "outcome
-unknown", never run twice. Nothing resumes on its own, except what an agent's own tools ask for
-and the user's schedules, and both are bounded. See [turns](architecture/turns.md).
+unknown", never run twice. Nothing resumes on its own, except what an agent's own tools ask for,
+schedules and tickets, and a team's pool bounds what they spend. See
+[turns](architecture/turns.md).
 *Rejected:* a blocking request per turn. Closing the tab would cancel a turn mid-step, and turns
 outlast HTTP timeouts.
 
@@ -94,8 +95,8 @@ outlast HTTP timeouts.
 | The chat | `chat.rs` and `chat/` (below), `sessions.rs`, `chat_store.rs`, `context.rs`, `compaction.rs`, `files.rs`, `summaries.rs` |
 | Tools | `tools.rs`, `web.rs`, `fanout.rs`, `tasks.rs`, `timers.rs`, `jobs.rs`, `capped.rs` |
 | The sentinel | `sentinel.rs`, `sentinel_eval.rs` |
-| Agents | `agents.rs`, `agent_types.rs` and `agent_types/*.md`, `director.rs`, `schedules.rs`, `wiki.rs` and `wiki/` (search and links), `notes.rs`, `memory.rs` and `memory/` |
-| Spend | `money.rs`, `budget.rs`, `ledger.rs` |
+| Agents | `agents.rs`, `agent_types.rs` and `agent_types/*.md`, `director.rs`, `schedules.rs`, `tickets.rs`, `wiki.rs` and `wiki/` (search and links), `notes.rs`, `memory.rs` and `memory/` |
+| Spend | `money.rs`, `pool.rs`, `budget.rs`, `ledger.rs` |
 | Machines | `machines.rs` and `machines/`, `relay.rs`, `harness.rs` and `harness/` |
 | Notifications | `notifications.rs` and `notifications/`, `push.rs` |
 
@@ -112,7 +113,7 @@ three areas, each a folder with one file per job:
   - `prompt.rs`: the context, the tools offered and the frozen prompt;
   - `folders.rs`: checking a chat's folders, making one, and reading their files;
   - `live.rs`: the call in flight;
-  - `wake.rs`: wakes, timers, agents' messages and reports;
+  - `wake.rs`: wakes, timers, agents' messages and reports, and chats that waited for money;
   - `summaries.rs`: the summarizer, which labels long messages;
   - `finished.rs`: telling the notifier a chat's work is done.
 - `calls/`, what a tool call does: `tool_calls.rs` (answering calls, `run_tool`), `hiring.rs`,
@@ -120,7 +121,8 @@ three areas, each a folder with one file per job:
 - `api/`, what a request does: `routes.rs` (the handlers), `messages.rs` (send, unqueue, decide,
   run anyway, compact, branch), `settings.rs` (readiness, team, machine, create, update),
   `export.rs` and `prompt_view.rs` (the request view, the exports, the Prompt tab), `team.rs` (the
-  team view and its stream), `schedules.rs` and `streams.rs` (the event streams).
+  team view and its stream), `schedules.rs`, `tickets.rs` (the ticket queue and its routes) and
+  `streams.rs` (the event streams).
 - Shared: `owned.rs` (`Mine`, `Readable`), `error.rs` (`SessionError` and its texts) and
   `test_support.rs`.
 
@@ -142,8 +144,9 @@ How the areas are held apart:
 `crates/director-machine`, the program each machine runs:
 
 - **Commands:** `config` (`machine.json`), `account` (join, lock), `share`, `setup` (models,
-  shell, MCP, harnesses), `status`, `link` (`run`, with `link/update` and `link/shutdown`) and
-  `service` (`install`, `uninstall`; `service_files`).
+  shell, MCP, harnesses), `free` (when it is free for tickets, checked every 30 s), `status`,
+  `link` (`run`, with `link/update` and `link/shutdown`) and `service` (`install`, `uninstall`;
+  `service_files`). `hardware` reads what it has, for its hello.
 - **What a server asks:** `protocol.rs` (`Op`, `Answer`, `serve`).
 - **What it serves:** `file_tools` and `fs_scope` (every path's one check), `folders`, `context`
   (instruction files, skills, types), `shell`, `jobs`, `kernels` with `kernel.py`, `terminal` over
@@ -168,18 +171,19 @@ significant change, indexed by [plans/README.md](../plans/README.md).
  slot: an agent's turn waits for one of its team's 3 agent slots; every turn for one of its
        team's 4, then one of the server's 16 (DIRECTOR_MAX_TURNS). Stop ends the wait.
    v
- ┌─> before each model call: stopped? 200 calls or 2 hours? store what is queued;
- │   compact when the context is past the account's share of the window
+ ┌─> before each model call: stopped? the same calls and results 3 times? a ticket's
+ │   machine not free (wait)? store what is queued; compact when the context is past the
+ │   account's share of the window
  │     v
- │   hold: storage under its limit; the call's worst case fits every budget above the chat,
- │         and is held (`reserved_nanos`), in one transaction on the writer
+ │   hold: storage under its limit; the call's worst case fits the team's pool and the
+ │         hour's most, and is held (`reserved_nanos`), in one transaction on the writer
  │     v
  │   model call: streams into memory (`live`); a failure that passes is retried
  │               after 2, 4 and 8 s, with a notice each time
  │     v
  │   store the reply; its real cost takes the hold's place
  │     v
- │   tool calls? ── none ─> anything queued? ── yes: go on with fresh limits ─────┐
+ │   tool calls? ── none ─> anything queued? ── yes: go on ───────────────────────┐
  │     │                              └─ no: the turn ends; a hire reports up     │
  │     v                                                                          │
  │   each call, in order: deny: refused. ask: stored on the session, turn ends.   │
@@ -207,10 +211,9 @@ Detail: [turns](architecture/turns.md), [context](architecture/context.md) (comp
  the nearest hirer above that may decide (offered agents_decide, not denied it):
    held there (`awaiting_with`) and queued in its chat as a message, which wakes it
    │ agents_decide
-   ├─ allow ─ the call runs in the agent's turn; it counts as a turn without the user,
-   │          and past the tree's limit the ask goes to the user instead
+   ├─ allow ─ the call runs in the agent's turn
    ├─ deny ── the note is the call's error, and the agent's turn starts again from it
-   │          (or ends, while the agent is paused or its tree is past its limit)
+   │          (or ends, while the agent is paused)
    └─ pass ── on to the next hirer up that may decide; from a chat with the Director,
               to the user
 
@@ -232,15 +235,15 @@ leaves waits as above. Detail: [tools](architecture/tools.md#asks-go-up),
 | [providers](architecture/providers.md) | Providers and wires, streaming, prompt caching, thinking, effort, reply length, files in calls, cost, supply |
 | [chat](architecture/chat.md) | Sessions, versions and branches, files, the request view and exports, titles and labels, star, archive, delete |
 | [context](architecture/context.md) | The system entry, checkpoints, instruction files and skills, compaction, recall, the context endpoint |
-| [turns](architecture/turns.md) | Turns as a durable log, slots, the queue, event streams, restarts, Stop, shutdown, retries, limits |
+| [turns](architecture/turns.md) | Turns as a durable log, slots, the queue, event streams, restarts, Stop, shutdown, tickets giving way, retries, limits |
 | [tools](architecture/tools.md) | Toolsets, tool settings and policies, asks and how they go up |
 | [sentinel](architecture/sentinel.md) | The review before a call runs, write then run, what it doesn't see, Autopilot |
-| [agents](architecture/agents.md) | The Director, managers and workers, hiring, the board and team view, agent types, tiers, pausing, waking, schedules |
+| [agents](architecture/agents.md) | The Director, managers and workers, hiring, the board and team view, agent types, tiers, pausing, waking, schedules, tickets |
 | [wiki](architecture/wiki.md) | The team wiki, the Director's notes, the built-in manual |
-| [spend](architecture/spend.md) | Nanodollars, what a call costs, budgets and the hold, deleted chats' spend, the ledger |
-| [machines](architecture/machines.md) | The link, kernels and terminals, MCP servers, harness workers, the lock, shared models |
+| [spend](architecture/spend.md) | Nanodollars, what a call costs, the pool, the check before a call, waiting for money, deleted chats' spend, the ledger |
+| [machines](architecture/machines.md) | The link, what a machine has and when it's free, kernels and terminals, MCP servers, harness workers, the lock, shared models |
 | [notifications](architecture/notifications.md) | Web Push, presence, the sweep, finished work, email |
-| [web app](architecture/web-app.md) | The shell, the chat list, Settings, the Agents page, the team view, streams and state |
+| [web app](architecture/web-app.md) | The shell, the chat list, Settings, the Agents page and its tickets, the team view, streams and state |
 
 For people running Director: [hosting.md](hosting.md) (a server), [machines.md](machines.md)
 (linking a computer) and [machine-isolation.md](machine-isolation.md) (running it as its own

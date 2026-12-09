@@ -32,8 +32,9 @@ const STARTING: &str = "another run was starting";
 
 /// What a run's chat starts with besides its request (`Chat::create_as`).
 pub(super) struct Scheduled {
-    pub(super) schedule: i64,
-    /// The schedule's name and the date (`schedules::run_title`).
+    /// The schedule it runs; `None` for a ticket's (`super::tickets`).
+    pub(super) schedule: Option<i64>,
+    /// The schedule's name and the date (`schedules::run_title`), or the ticket's title.
     pub(super) title: String,
 }
 
@@ -191,7 +192,7 @@ impl Chat {
             spec.text
         );
         let scheduled = Scheduled {
-            schedule: run.id,
+            schedule: Some(run.id),
             title: schedules::run_title(&run.name, run.due),
         };
         let input = spec.into_new_session(run.team, text);
@@ -208,7 +209,7 @@ impl Chat {
     /// Checks what a schedule of `user`'s would start, as far as can be told before a run: the
     /// provider and model, the reply limit, the team, the model's machine, the key and the
     /// folders' machine. Not whether that machine is online or unlocked, nor storage. The team.
-    async fn check_request(
+    pub(super) async fn check_request(
         &self,
         user: UserId,
         team: Option<i64>,
@@ -256,7 +257,7 @@ impl Chat {
 }
 
 /// What a client is told for `err`.
-fn api_error(err: SessionError) -> ApiError {
+pub(super) fn api_error(err: SessionError) -> ApiError {
     match err.status_and_message() {
         Ok((status, message)) => ApiError::new(status, message),
         Err(err) => ApiError::from(err),

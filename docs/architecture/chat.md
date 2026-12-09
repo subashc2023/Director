@@ -151,8 +151,8 @@ first and archived ones last.
 | Star, rename, delete | A chat nobody hired (400 on a hire) |
 | Archive | Any agent |
 
-Why not a hire: a hire's spend counts against every budget above it, so deleting one would hand
-that money back unseen, and its hirer named it and finds it by that name.
+Why not a hire: its spend is part of every agent's above it, which deleting it alone would drop
+unseen, and its hirer named it and finds it by that name.
 
 - **Archive** stops the agent and every agent below it as Stop does: a running turn ends and
   reports "stopped" to its hirer. Only the agent itself is marked.

@@ -14,7 +14,7 @@ use crate::budget;
 use crate::chat::engine::turn::notice;
 use crate::chat::engine::turn_call::with_default_reply_limit;
 use crate::chat::engine::turns::{StopReason, stop_asked};
-use crate::chat::error::SessionError;
+use crate::chat::error::{SessionError, told};
 use crate::chat::{Chat, MAX_TOOL_CALLS_PER_REPLY, NOT_IN_TEAM};
 use crate::chat_completions::ToolCall;
 use crate::chat_store;
@@ -693,6 +693,74 @@ async fn daemon_tool(
             })
             .await?;
             chat.tell_user(session, text).await?;
+            Ok(CallStep::Answered)
+        }
+        // Work for later: a ticket in the account's queue (`tickets`), which runs as a new chat
+        // once its machine is free, saying who added it.
+        Tool::TicketsAdd(args) => {
+            let started = Instant::now();
+            let (Some(user), Some(team)) = (settings.user, settings.team) else {
+                store_result(
+                    db,
+                    session,
+                    call,
+                    Outcome::error(format!("not run: {NOT_IN_TEAM}")),
+                    None,
+                )
+                .await?;
+                return Ok(CallStep::Answered);
+            };
+            let machine = match args.machine.clone() {
+                Some(name) => {
+                    let found = db
+                        .call(move |conn| agents::machine_named(conn, user, &name))
+                        .await?;
+                    match found {
+                        Some(machine) => Some(machine),
+                        None => {
+                            let why = format!(
+                                "no machine named {:?}; agents_overview lists them",
+                                args.machine.unwrap_or_default()
+                            );
+                            store_result(db, session, call, Outcome::error(why), None).await?;
+                            return Ok(CallStep::Answered);
+                        }
+                    }
+                }
+                None => None,
+            };
+            let new = crate::tickets::NewTicket {
+                title: args.title,
+                priority: args.priority,
+                team_id: Some(team.id),
+                gpu_gb: args.gpu_gb,
+                spec: crate::schedules::Spec {
+                    text: args.brief,
+                    machine_id: machine.as_ref().map(|machine| machine.id),
+                    folders: args.folders,
+                    ..crate::schedules::Spec::default()
+                },
+            };
+            let outcome = match chat.add_ticket(user, new, Some(session)).await {
+                Ok(ticket) => {
+                    let place = match (machine, ticket.gpu_gb) {
+                        (Some(machine), _) => format!("when {} is free", machine.name),
+                        (None, Some(gb)) => {
+                            format!("when a free machine has a GPU of {gb} GB or more")
+                        }
+                        (None, None) => {
+                            "as soon as no other ticket without a machine runs".to_owned()
+                        }
+                    };
+                    Outcome::ok(format!(
+                        "Added ticket #{}: it runs {place}, as a new chat. Its result is under \
+                         Tickets on the user's Agents page.",
+                        ticket.id
+                    ))
+                }
+                Err(err) => Outcome::error(told(err)?),
+            };
+            store_result(db, session, call, outcome, Some(started.elapsed())).await?;
             Ok(CallStep::Answered)
         }
         // A question for the agent that hired it: kept until its report, which begins with it

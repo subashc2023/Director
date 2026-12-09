@@ -10,7 +10,9 @@ import type { UpdateProgram } from "./bindings/UpdateProgram";
 import { CopyField } from "./copy";
 import { confirmDialog } from "./dialogs";
 import { downloadPath, guessTarget, joinLines, TARGET_LABELS } from "./machine-downloads";
+import type { MachineHardware } from "./bindings/MachineHardware";
 import { LockButton, timeLeft } from "./machine-lock";
+import { formatBytes } from "./storage";
 import { HARNESS_LABELS } from "./harnesses";
 import { errorText, Loaded, useAction } from "./load";
 import { useCatalogs } from "./shell-state";
@@ -20,6 +22,14 @@ import { StatusDot } from "./status-dot";
 
 /** How often the list reloads while the tab is open, so a machine that joins or stops shows. */
 const REFRESH_MS = 5000;
+
+/** What a machine has, in a few words: its GPUs, else its CPU, with its memory. */
+function hardwareLine(hardware: MachineHardware | null): string | null {
+  if (hardware === null) return null;
+  const gpus = hardware.gpus.map((gpu) => `${gpu.name} ${formatBytes(gpu.memory_bytes)}`);
+  const memory = `${formatBytes(hardware.memory_bytes)} RAM`;
+  return [...(gpus.length > 0 ? gpus : [hardware.cpu]), memory].filter(Boolean).join(", ");
+}
 
 /** What a machine's row says of its program, against the build this server offers for it. */
 const PROGRAM_LABELS: Record<Exclude<Program, "no_build">, string> = {
@@ -246,6 +256,13 @@ function MachineRow({
             <span className="muted">Offline · last seen {formatDateTime(machine.last_seen_at)}</span>
           )}
         </span>
+        {machine.online && (machine.hardware !== null || !machine.free) && (
+          <div className="small muted">
+            {[hardwareLine(machine.hardware), machine.free ? "Free" : `Busy · ${machine.not_free ?? "not free"}`]
+              .filter(Boolean)
+              .join(" · ")}
+          </div>
+        )}
         {machine.online && machine.lock.state !== "off" && (
           <div className="row">
             <span>{machine.lock.state === "locked" ? "Locked" : `Unlocked · ${timeLeft(machine.lock.for_secs)}`}</span>

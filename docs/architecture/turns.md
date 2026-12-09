@@ -17,15 +17,15 @@ Code: `chat/engine/` (`turns.rs`, `slots.rs`, `turn.rs`, `turn_call.rs`, `live.r
   answers a call still marked running "outcome unknown", and every other unfinished call "not
   run".
 - **No automatic resume,** since resuming on its own would spend money with nobody watching. A
-  turn stopped to ask about a tool call resumes only on an allow. Two things do start turns
-  unasked, each bounded:
-  - an agent's report, a timer an agent set (`wake_after`) and a background command's end
-    (`shell_start`). Each spends from the allowance since the user's last message, which they
-    never renew, and past the account's limit of such turns in a tree since the user's last word
-    (100 by default, Settings → Director) the chat pauses ([agents](agents.md#pausing));
-  - a schedule, the user's own word written ahead. Each run is a new chat with a budget of its
-    own, so it is bounded by that budget times the runs, and only a full login may save one
-    ([agents](agents.md#scheduled-runs)).
+  turn stopped to ask about a tool call resumes only on an allow. Some things do start turns
+  unasked, each bounded by the team's pool and its most an hour ([spend](spend.md#the-pool)), and
+  by the loop check (below):
+  - an agent's report, a timer an agent set (`wake_after`), a background command's end
+    (`shell_start`), and the pool having room again for a chat that waited for it;
+  - a schedule, the user's own word written ahead, which only a full login may save
+    ([agents](agents.md#scheduled-runs));
+  - a ticket, once the machines it needs are free ([agents](agents.md#tickets)). An agent's
+    ticket is told it isn't the user's word.
 - **Untrusted output.** Model output, tool names and arguments included, is parsed into typed
   values before anything runs.
 - *Rejected:* a blocking request per turn. Closing the tab would cancel a turn mid-step, and turns
@@ -47,7 +47,7 @@ Code: `chat/engine/` (`turns.rs`, `slots.rs`, `turn.rs`, `turn_call.rs`, `live.r
 
 - **Steering.** A message sent while a session's turn runs is queued for it. The turn stores what
   is queued before its next model call, and a turn that would end with an answer takes what is
-  queued and goes on, with fresh limits.
+  queued and goes on.
 - A turn that ends otherwise leaves its queue for the next message, which stores it first.
   `DELETE /api/sessions/:id/queue/:id` takes one back.
 - **A table.** The queue is `chat_queue`, so it outlives a restart. The session's `turn` says what
@@ -95,7 +95,7 @@ draws them.
   turn was interrupted…") for its parent. A turn a shutdown stopped has queued its report already.
 - **Once the server listens,** every chat an agent's message waits in is woken, and a timer that
   came due meanwhile fires, saying how late it is.
-- Holds left on budgets are let go ([spend](spend.md#budgets-and-the-hold)).
+- Holds left on the pools are let go ([spend](spend.md#before-each-call)).
 
 ## Stop
 
@@ -127,6 +127,20 @@ On a server, systemd holds the listening socket (`deploy/directord.socket`) and 
 what arrives during a restart waits for the next daemon instead of being refused
 ([hosting.md](../hosting.md)).
 
+## Tickets give way
+
+A ticket runs on machines its owner also uses, so its work yields to theirs
+(`plans/work-queue.md`, 5).
+
+- **One lane.** A call from a ticket's tree to a machine's model server first takes that
+  machine's ticket lane (`Chat::ticket_lanes`, `TICKET_LANES`: 1), so a ticket's agents have at
+  most one call in flight there. The user's own chats never wait for it. Stop ends the wait.
+- **Giving way.** Before each step, a chat working for a running ticket (`tickets::in_ticket`: its
+  tree's top is a ticket's chat) checks the machines it works and calls its model on (`give_way`).
+  While one isn't free, it starts nothing new: it says once why ("Waiting: TOWER isn't free (on
+  battery). This ticket goes on when it is.") and looks again every 5 s. What already runs there
+  finishes: a reply being written, a command, a background job. Stop ends the wait.
+
 ## Retries and limits
 
 **A failed model call is tried again, visibly.** A network failure, rate limit, 5xx or overloaded
@@ -136,8 +150,10 @@ the turn at once.
 
 **Hard limits:**
 
-- per turn, 200 model calls and 2 hours, checked before each call; a message starts a new turn
-  with fresh limits;
+- no most of model calls or time a turn. Before each call, a turn stops when it repeats itself:
+  its newest 3 steps since the newest message each made the same tool calls, with the same
+  arguments, and got the same results (`chat_store::repeats`). Its notice says so, and a message
+  goes on. A harness worker's turn, whose steps are the CLI's own, has 2 hours;
 - 64 tool calls per reply;
 - per call, the session's reply length (unless it sets one, 32,768 output tokens or less by its
   model, [providers](providers.md#reply-length)), and 120 s per
@@ -149,8 +165,9 @@ the turn at once.
   history silently;
 - the account's storage, checked before each call: at the limit the turn ends with a notice
   ([accounts](accounts.md#storage-limits));
-- the budget or allowance, held before each call ([spend](spend.md#budgets-and-the-hold)).
+- the team's pool and its most an hour, checked before each paid call
+  ([spend](spend.md#before-each-call)).
 
 Plans: `plans/director-chat.md`, `plans/harness-core.md`, `plans/stop-cancels-the-call.md`,
 `plans/restart-gap.md`, `plans/host-load-and-tenancy.md`, `plans/managed-deployment.md`,
-`plans/scheduled-agents.md`.
+`plans/scheduled-agents.md`, `plans/work-queue.md`.

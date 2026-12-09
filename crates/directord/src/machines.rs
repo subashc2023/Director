@@ -118,6 +118,9 @@ pub struct Machines {
     /// (`take_jobs`), to wake: the chat takes them (`take_woken`), as `Machines` can't reach it.
     woken: mpsc::UnboundedSender<i64>,
     woken_rx: Mutex<Option<mpsc::UnboundedReceiver<i64>>>,
+    /// Told when a machine links, unlinks or says whether it is free, so the tickets' task looks
+    /// again (`Chat::run_tickets`).
+    pub free_changed: tokio::sync::Notify,
 }
 
 /// A machine a session's folders are on.
@@ -163,9 +166,54 @@ pub struct Machine {
     /// What its owner says it is for, at most `MAX_ABOUT_CHARS`; every agent of theirs is told it
     /// with the machine's stored facts (`context::machines_block`). Empty when unsaid.
     pub about: String,
+    /// What it has, as it said when its link opened; `None` while offline, or from a program
+    /// older than that.
+    pub hardware: Option<MachineHardware>,
+    /// Whether it is free for tickets by its own rules (`director-machine free`): online, and
+    /// not on battery, in use or busy as its rules say.
+    pub free: bool,
+    /// Why it isn't free, as it said: "on battery", "in use (idle 2 min)", "offline".
+    pub not_free: Option<String>,
     /// When its link last opened or closed. UTC, RFC 3339 with milliseconds.
     pub last_seen_at: String,
     pub created_at: String,
+}
+
+/// What a machine has (`director_machine::protocol::Hardware`), for its owner to see.
+#[derive(Clone, Debug, PartialEq, Serialize, TS)]
+#[ts(export)]
+pub struct MachineHardware {
+    pub cpu: String,
+    /// Logical processors.
+    pub cores: u32,
+    pub memory_bytes: u64,
+    pub gpus: Vec<MachineGpu>,
+}
+
+/// One of a machine's GPUs: Apple silicon's chip with its unified memory, or an Nvidia card.
+#[derive(Clone, Debug, PartialEq, Serialize, TS)]
+#[ts(export)]
+pub struct MachineGpu {
+    pub name: String,
+    pub memory_bytes: u64,
+}
+
+impl From<director_machine::protocol::Hardware> for MachineHardware {
+    fn from(hardware: director_machine::protocol::Hardware) -> Self {
+        Self {
+            cpu: hardware.cpu,
+            cores: hardware.cores,
+            memory_bytes: hardware.memory_bytes,
+            gpus: hardware
+                .gpus
+                .into_iter()
+                .map(|gpu| MachineGpu {
+                    name: gpu.name,
+                    memory_bytes: gpu.memory_bytes,
+                })
+                .collect(),
+        }
+    }
 }
 
 /// An MCP server a machine runs, for its owner to see.
@@ -239,6 +287,7 @@ impl Machines {
             downloads: Vec::new(),
             woken,
             woken_rx: Mutex::new(Some(woken_rx)),
+            free_changed: tokio::sync::Notify::new(),
         }
     }
 
@@ -402,6 +451,21 @@ impl Machines {
         self.relay.is_online(id)
     }
 
+    /// Whether machine `id` is free for tickets now (`Relay::free`).
+    pub fn is_free(&self, id: i64) -> bool {
+        self.relay.free(id).0
+    }
+
+    /// Whether machine `id` is free for tickets now, and why not (`Relay::free`).
+    pub fn free_why(&self, id: i64) -> (bool, Option<String>) {
+        self.relay.free(id)
+    }
+
+    /// What machine `id` has, while its link is open.
+    pub fn hardware(&self, id: i64) -> Option<director_machine::protocol::Hardware> {
+        self.relay.hardware(id)
+    }
+
     /// Ends every machine's link and fails every waiting call: the daemon is shutting down.
     pub fn close(&self) {
         self.relay.close();
@@ -415,8 +479,12 @@ impl Machines {
     /// `machine` as its link has it now: online or not, and offering models or not.
     fn as_linked(&self, machine: Machine) -> Machine {
         let online = self.is_online(machine.id);
+        let (free, not_free) = self.relay.free(machine.id);
         Machine {
             online,
+            hardware: self.relay.hardware(machine.id).map(MachineHardware::from),
+            free,
+            not_free,
             offers_models: self.offered(machine.id).is_some(),
             shares: self.relay.shares(machine.id),
             lock: self.relay.lock_state(machine.id),
@@ -545,6 +613,9 @@ async fn list(
                             .collect(),
                         harnesses: read_harnesses(id, row.get(6)?),
                         program: None,
+                        hardware: None,
+                        free: false,
+                        not_free: None,
                         about: row.get(7)?,
                         last_seen_at: row.get(3)?,
                         created_at: row.get(4)?,
@@ -705,6 +776,9 @@ async fn update(
                                 .collect(),
                             harnesses: read_harnesses(id, row.get(6)?),
                             program: None,
+                            hardware: None,
+                            free: false,
+                            not_free: None,
                             about: row.get(7)?,
                             last_seen_at: row.get(3)?,
                             created_at: row.get(4)?,

@@ -17,7 +17,7 @@ use axum::body::Bytes;
 use director_machine::folders::SharedFolder;
 use director_machine::lock::LockState;
 use director_machine::protocol::{
-    Answer, Build, FromMachine, Offered, Op, Reply, Request, Sent, ToMachine,
+    Answer, Build, FromMachine, Hardware, Offered, Op, Reply, Request, Sent, ToMachine,
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
@@ -132,6 +132,11 @@ struct Line {
     lock: (LockState, Instant),
     /// The program it runs, as its hello said; `None` when it couldn't read its own file.
     build: Option<Build>,
+    /// What it has, as its hello said; `None` from a program older than that.
+    hardware: Option<Hardware>,
+    /// Whether it is free for tickets by its own rules, and why not, as it last said
+    /// (`FromMachine::Free`); `None` before it says, which an older program never does.
+    free: Option<(bool, Option<String>)>,
     /// Not taken yet, oldest first.
     queued: VecDeque<(Request, Waiter)>,
     /// Taken, waiting for their answer or the rest of their response.
@@ -187,6 +192,8 @@ impl Relay {
             shares: Vec::new(),
             lock: (LockState::Off, Instant::now()),
             build: None,
+            hardware: None,
+            free: None,
             queued: VecDeque::new(),
             handed: HashMap::new(),
             aborts: Vec::new(),
@@ -531,6 +538,39 @@ impl Relay {
         }
     }
 
+    /// What `machine` has, as its hello said, while its link is open.
+    pub fn hardware(&self, machine: i64) -> Option<Hardware> {
+        self.lock().lines.get(&machine)?.hardware.clone()
+    }
+
+    /// Keeps `hardware` as what `machine` has, while its link is open.
+    pub fn set_hardware(&self, machine: i64, hardware: Option<Hardware>) {
+        if let Some(line) = self.lock().lines.get_mut(&machine) {
+            line.hardware = hardware;
+        }
+    }
+
+    /// Whether `machine` is free for tickets, and why not: by what it last said, while its link
+    /// is open. One that hasn't said, as an older program never does, is free while online;
+    /// offline or locked, it isn't.
+    pub fn free(&self, machine: i64) -> (bool, Option<String>) {
+        let said = match self.lock().lines.get(&machine) {
+            None => return (false, Some("offline".to_owned())),
+            Some(line) => line.free.clone(),
+        };
+        if self.lock_state(machine) == LockState::Locked {
+            return (false, Some("locked".to_owned()));
+        }
+        said.unwrap_or((true, None))
+    }
+
+    /// Keeps what `machine` last said of whether it is free, while its link is open.
+    pub fn set_free(&self, machine: i64, free: bool, why: Option<String>) {
+        if let Some(line) = self.lock().lines.get_mut(&machine) {
+            line.free = Some((free, why));
+        }
+    }
+
     /// Keeps `shares` as what `machine` shares now, the first `MAX_SHARES` of them, while its
     /// link is open.
     pub fn set_shares(&self, machine: i64, mut shares: Vec<SharedFolder>) {
@@ -694,7 +734,7 @@ mod tests {
     }
 
     /// A machine's lock, by its last report: an unlock counts down, then reads as locked; a
-    /// `NeedsUnlock` answer says it's locked; offline, it's off.
+    /// `NeedsUnlock` answer says it's locked; offline, it's off. Locked, it isn't free.
     #[tokio::test(start_paused = true)]
     async fn a_line_keeps_its_machines_lock_and_counts_an_unlock_down() {
         use director_machine::lock::LockState;
@@ -714,9 +754,12 @@ mod tests {
         );
         tokio::time::advance(Duration::from_secs(60)).await;
         assert_eq!(relay.lock_state(LAPTOP), LockState::Locked);
+        // A locked machine takes no tickets.
+        assert_eq!(relay.free(LAPTOP), (false, Some("locked".to_owned())));
 
         // An answer that says it's locked, or how it stands, is kept.
         relay.set_lock(LAPTOP, LockState::Unlocked { for_secs: 50 });
+        assert_eq!(relay.free(LAPTOP), (true, None));
         let asked = relay.call(LAPTOP, list(), TOOL);
         tokio::pin!(asked);
         let taken = tokio::select! {

@@ -31,6 +31,7 @@ servers' tools, `mcp__<server>__<tool>`.
 | `python` | `python_run` | The chat's Python kernel on its machine (`Op::Python`) |
 | `terminal` | `terminal_send` | Types keys into the chat's terminal and answers with its screen (`Op::Terminal`) |
 | `tasks` | `tasks_update` | Below |
+| `tickets` | `tickets_add` | Only an agent that hires: work for later, run when its machines are free ([agents](agents.md#tickets)) |
 | `mcp__<server>` | the server's tools | An MCP server on the chat's machine ([machines](machines.md#mcp-servers)) |
 
 The machine keeps a chat's kernel and terminal ([machines](machines.md#kernels-and-terminals)).
@@ -49,8 +50,8 @@ so it survives a wait for approval.
 
 **`llm_map`** (`chat/calls/fanout.rs`, `fanout.rs`) runs one prompt over up to 100 items inline,
 or 1,000 from a `.jsonl` file in the folders (`Op::ReadText`): a model call each, 8 at a time, at
-the model's lowest thinking level. Its worst case is held against the budget before any call. Its
-results come back inline or as a `.jsonl` file in the folders.
+the model's lowest thinking level. Its worst case is held against the team's pool before any
+call. Its results come back inline or as a `.jsonl` file in the folders.
 
 **`tasks_update`** (`tasks.rs`) replaces the chat's task list (`chat_sessions.tasks`), in one
 transaction with its result.
@@ -135,7 +136,7 @@ A hired agent's ask goes first to the nearest hirer above it that may decide (`a
   - allow runs the call in the agent's turn;
   - deny gives the agent the note as its error and starts its turn again from it
     (`tool_calls::denied`; a CLI is told by `harness_turn::unseen`), or ends it while the agent
-    is paused or its tree is past its unattended turns;
+    is paused;
   - pass moves the ask up, and from a chat with the Director to the user.
 - **Safe answers.** Each answer is a compare-and-set on the waiting call and its holder, so a
   stale or second answer changes nothing, and the user may answer any ask first.
@@ -144,8 +145,6 @@ A hired agent's ask goes first to the nearest hirer above it that may decide (`a
 - **Why it waits** is named (`agents::Ask`): its policy, the sentinel's referral, or protected.
   A protected ask always goes to the user, and so does every ask when the account says so
   (`director_settings.asks_go_to`, Settings → Director).
-- **The turns limit.** An agent's allow counts as one of the tree's turns without the user, and
-  past them the ask goes to the user instead.
 
 The user's asks show on the Agents page's Needs you ([web app](web-app.md#needs-you)) and reach
 their devices ([notifications](notifications.md)).

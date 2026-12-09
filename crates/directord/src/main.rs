@@ -54,6 +54,7 @@ mod storage;
 mod summaries;
 mod tasks;
 mod teams;
+mod tickets;
 mod tiers;
 mod timers;
 mod tools;
@@ -419,6 +420,7 @@ async fn run() -> Result<(), BoxError> {
         .map_err(|err| format!("waking the agents with messages waiting: {err}"))?;
     tokio::spawn(Arc::clone(&chat).run_timers());
     tokio::spawn(Arc::clone(&chat).run_schedules());
+    tokio::spawn(Arc::clone(&chat).run_tickets());
     tokio::spawn(Arc::clone(&chat).run_woken());
     tokio::spawn(Arc::clone(&chat).run_memory());
     if let Some(models) = summary_models {

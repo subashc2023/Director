@@ -1,6 +1,6 @@
 -- The schema a new database has. `cargo test` writes this file
 -- (db.rs, `schema_sql_is_what_a_new_database_has`); don't edit it.
--- user_version 86
+-- user_version 87
 
 CREATE TABLE projects (
         id         INTEGER PRIMARY KEY,
@@ -932,3 +932,27 @@ CREATE TRIGGER tool_spend_draws_on_the_pool AFTER INSERT ON tool_spend
              VALUES (NEW.team_id, strftime('%Y-%m-%dT%H', 'now'), NEW.cost_nanos)
              ON CONFLICT DO UPDATE SET spent_nanos = spent_nanos + excluded.spent_nanos;
      END;
+
+CREATE TABLE tickets (
+         id         INTEGER PRIMARY KEY,
+         user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+         team_id    INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+         title      TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 80),
+         spec       TEXT NOT NULL CHECK (json_valid(spec)),
+         priority   TEXT NOT NULL CHECK (priority IN ('now', 'soon', 'whenever')),
+         gpu_gb     INTEGER CHECK (gpu_gb IS NULL OR gpu_gb BETWEEN 1 AND 1024),
+         added_by   INTEGER REFERENCES chat_sessions(id) ON DELETE SET NULL,
+         state      TEXT NOT NULL DEFAULT 'waiting'
+             CHECK (state IN ('waiting', 'running', 'done', 'failed', 'dropped')),
+         session_id INTEGER REFERENCES chat_sessions(id) ON DELETE SET NULL,
+         result     TEXT,
+         created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+         started_at TEXT,
+         ended_at   TEXT
+     ) STRICT;
+
+CREATE INDEX tickets_by_state ON tickets (state, user_id);
+
+CREATE INDEX tickets_by_session ON tickets (session_id);
+
+CREATE INDEX tickets_by_adder ON tickets (added_by);

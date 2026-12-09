@@ -1,10 +1,11 @@
 # Machines, inside
 
 A machine is a computer running `director-machine`. This page covers how the server and the
-program work together: the link, what runs on the machine, MCP servers, harness workers, the lock
-and shared models. Part of the [architecture map](../ARCHITECTURE.md). Setting a machine up, what
-it shares, its lock and its updates, as a user sees them, are in [machines.md](../machines.md);
-running it as its own user in [machine-isolation.md](../machine-isolation.md).
+program work together: the link, what a machine has and when it's free, what runs on the machine,
+MCP servers, harness workers, the lock and shared models. Part of the
+[architecture map](../ARCHITECTURE.md). Setting a machine up, what it shares, when it's free, its
+lock and its updates, as a user sees them, are in [machines.md](../machines.md); running it as its
+own user in [machine-isolation.md](../machine-isolation.md).
 
 Code, in `directord`: `machines.rs` and `machines/` (`link`, `folders`, `lock`, `update`,
 `sharing`, `own`, and `testing`, the tests' helpers), `relay.rs`, `harness.rs` and `harness/`,
@@ -28,14 +29,47 @@ Such a chat names no machine. A server with a public URL offers that disk to nob
 - **What it serves:** the chats' file tools and shell in the folders shared on it; a model server
   it reaches, as supply; its owner's MCP servers; and its harnesses (below). Only its owner's
   chats use its folders.
-- **Its hello** says which build it runs. Update on the Machines page has it fetch the server's
-  build on its token, check it, and restart in place (`Op::Update`,
+- **Its hello** says which build it runs, and what the machine has (below). Update on the Machines
+  page has it fetch the server's build on its token, check it, and restart in place (`Op::Update`,
   `director-machine/src/link/update.rs`). A program whose hello names no build (one from before
   updates, or one that can't read its own file) is `Program::Unknown`, and the page says "Can't
   tell its build".
 - **Its config** (`machine.json`) is read again every 2 s, so a share change, the shell switch and
   MCP servers apply without a restart; a new server, token or model server needs one
   ([machines.md](../machines.md)).
+
+## What it has, and when it's free
+
+For tickets ([agents](agents.md#tickets)); `hardware.rs` and `free.rs` in `director-machine`.
+
+- **What it has** (`Hardware`), read once at startup and sent in its hello: the OS, the CPU, its
+  logical cores, its memory, and each GPU with its memory. The CPU and memory from macOS
+  `sysctl`, Linux `/proc/cpuinfo` and `/proc/meminfo`, or Windows' registry and
+  `GlobalMemoryStatusEx`; GPUs from `nvidia-smi` where there is one, and on Apple silicon the chip,
+  with all the memory its GPU shares. What can't be read is left empty or 0. The server keeps it
+  while the link is open (`Relay::hardware`).
+- **Its rules** are set at the computer, as its lock is, and kept in `machine.json` (`FreeRules`):
+  `director-machine free --on-power --idle 15m --gpu-below 10 --model-idle`. With none it is
+  always free (`free --always`). `free` alone prints the rules and whether it is free now, and
+  `status` prints them with what it has.
+- **Reading them,** only those set; one that can't be read counts as not met:
+  - on power: macOS `pmset -g batt`, Linux `/sys/class/power_supply` (no battery is on power),
+    Windows `GetSystemPowerStatus`;
+  - idle: macOS `ioreg`'s `HIDIdleTime`, Windows `GetLastInputInfo`, Linux logind's `IdleHint`,
+    which only a desktop session sets;
+  - GPU below: `nvidia-smi`'s use, the highest of the GPUs;
+  - model idle: the model server it offers (`director-machine models`), llama.cpp's `/slots` or
+    else an MLX-style `/health`.
+- **`Free { free, why }`.** A running program checks every 30 s, with its rules as `machine.json`
+  has them then, and tells the server when the answer or its reason changes: "on battery", "in
+  use (idle 2 min)", "GPU at 85%". A rule known to be unmet is the reason ahead of one that
+  couldn't be read.
+- **On the server** (`Relay::free`, `Machines::is_free`), a machine is free by what it last said,
+  while its link is open. One that never said, as an older program never does, is free while
+  online; an offline or locked one isn't ("offline", "locked"). A link opening or closing, or
+  a `Free`, tells the ticket queue to look again (`Machines::free_changed`).
+- **Where it shows:** Settings → Machines, and `GET /api/machines` (`hardware`, `free`,
+  `not_free`).
 
 ## Kernels and terminals
 
@@ -161,4 +195,4 @@ models on it, over its link and free; its folders, shell and lock stay the owner
 Plans: `plans/organizations-and-machines.md`, `plans/machines-as-supply.md`,
 `plans/mcp-on-machines.md`, `plans/subscription-workers.md`, `plans/machine-trust.md`,
 `plans/machine-self-update.md`, `plans/shared-machine-models.md`, `plans/robust-tools.md`,
-`plans/workspaces-and-tools.md`.
+`plans/workspaces-and-tools.md`, `plans/work-queue.md`.
