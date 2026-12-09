@@ -1,6 +1,6 @@
 -- The schema a new database has. `cargo test` writes this file
 -- (db.rs, `schema_sql_is_what_a_new_database_has`); don't edit it.
--- user_version 87
+-- user_version 88
 
 CREATE TABLE projects (
         id         INTEGER PRIMARY KEY,
@@ -956,3 +956,32 @@ CREATE INDEX tickets_by_state ON tickets (state, user_id);
 CREATE INDEX tickets_by_session ON tickets (session_id);
 
 CREATE INDEX tickets_by_adder ON tickets (added_by);
+
+CREATE TABLE key_balances (
+         team_id       INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+         provider      TEXT NOT NULL CHECK (length(provider) BETWEEN 1 AND 40),
+         balance_nanos INTEGER NOT NULL CHECK (balance_nanos >= 0),
+         spent_nanos   INTEGER NOT NULL DEFAULT 0 CHECK (spent_nanos >= 0),
+         as_of         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+         expires_on    TEXT CHECK (expires_on IS NULL OR date(expires_on) IS expires_on),
+         read_from     TEXT NOT NULL CHECK (read_from IN ('provider', 'user')),
+         PRIMARY KEY (team_id, provider)
+     ) STRICT;
+
+CREATE TRIGGER chat_entries_draw_on_the_key AFTER INSERT ON chat_entries
+         WHEN NEW.cost_nanos > 0 AND NEW.team_id IS NOT NULL BEGIN
+         UPDATE key_balances SET spent_nanos = spent_nanos + NEW.cost_nanos
+             WHERE team_id = NEW.team_id AND provider = NEW.provider;
+     END;
+
+CREATE TRIGGER tool_reviews_draw_on_the_key AFTER INSERT ON tool_reviews
+         WHEN NEW.cost_nanos > 0 AND NEW.team_id IS NOT NULL BEGIN
+         UPDATE key_balances SET spent_nanos = spent_nanos + NEW.cost_nanos
+             WHERE team_id = NEW.team_id AND provider = 'openrouter';
+     END;
+
+CREATE TRIGGER tool_spend_draws_on_the_key AFTER INSERT ON tool_spend
+         WHEN NEW.cost_nanos > 0 AND NEW.team_id IS NOT NULL BEGIN
+         UPDATE key_balances SET spent_nanos = spent_nanos + NEW.cost_nanos
+             WHERE team_id = NEW.team_id AND provider = NEW.provider;
+     END;

@@ -6,6 +6,8 @@
 //! the clock hour (`Pool::hourly`), unless someone said go on (`go_on`): a guard against a loop
 //! spending fast, not a ration.
 
+pub mod keys;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use ts_rs::TS;
