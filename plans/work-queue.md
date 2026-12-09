@@ -270,3 +270,16 @@ Each step is one or two commits of about 200 lines, with tests.
   model for a ticket's calls, the Tickets section and Save as ticket, a machine's hardware and
   free rules, and a ticket giving way. Step 10: the architecture pages, the README and the manual
   describe them.
+- 2026-12-09: merged in #77 and deployed as director-0.1.0-5e9fcd97cb (schema 87), with a $5
+  pool for each of teams 1 to 3.
+- 2026-12-09, open after a review against the code:
+  - not built: a ticket's time limit (Design 3); schedules that add tickets (Design 2); `gpu_gb`
+    in the web form; a ticket's model from `tickets_add`; spend, time and tokens per ticket on
+    the list; matching a folder by share; naming a GPU;
+  - partly: a paused ticket's chat doesn't notify (the sweep wants a parent, a schedule or a
+    hire); only a turn's calls take the ticket's lane, not `llm_map`, compaction or memory;
+  - the gate is one lane for tickets, not Design 5's "your chats first, one lane kept for
+    yours", so on a one-lane machine a ticket can hold it;
+  - a ticket ending doesn't wake the tickets' task, though `chat/api/tickets.rs` says it does;
+  - tickets that name no machine share one place across all accounts, so they run one at a
+    time on the whole server.

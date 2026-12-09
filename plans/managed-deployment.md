@@ -3,9 +3,8 @@
 Status: **approved 2026-11-15 with the four picks. Steps 1 to 6 are built and pushed (to
 371f81f). Step 7, deploy day, moved to the netcup box: items 1-6 done 2026-11-15, item 7's
 off-server copies 2026-11-16 (storing `secret.key` apart is yours), item 8's restore drill
-and item 9's ceiling 2026-11-17 UTC (none at 64 turns, settled there for now); 10 waits for
-your approval
-(Progress, step 7).** Parent plan: `plans/v1-roadmap.md`, phase E.
+and item 9's ceiling 2026-11-17 UTC (none at 64 turns, settled there for now); 10, the first
+invite, done by 2026-12-02 (Progress, step 7).** Parent plan: `plans/v1-roadmap.md`, phase E.
 Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOWER's 7777.
 
 ## Progress
@@ -459,7 +458,8 @@ Follows phase D (`plans/foreman.md`), which is built, pushed and deployed to TOW
        - **Settled at 64 for now,** your call on 2026-11-17. Real use is a few people, and 64
          turns at once left the box at a load of 1.42. The 256 re-run waits until use grows
          toward it; it needs a new harness (Python, since the box has no node).
-    10. **The first invite.**
+    10. **The first invite: done.** A second account joined on 2026-12-02, and no invite is
+        left waiting (checked on the server 2026-12-09).
   - **Risks this adds** to the ones below:
     - **Reloads touch every site.** Reloading the front Caddy re-reads the config for every site
       on the box. It drops their streaming connections (WebSockets and event streams, pandecta's

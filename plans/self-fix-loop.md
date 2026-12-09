@@ -406,7 +406,8 @@ The paid end-to-end check (step 7, with your OK), on the live server:
 - **After you merge** (or comment), a second pass: the merged papercut's page is deleted, or the
   comment's changes land on the same branch.
 - **First budget:** the fixer at $2 and the Director chat's allowance as you have it. The
-  measured spend sets the budget the description names.
+  measured spend sets the budget the description names. (Since work-queue step 2, 5fcbb07,
+  hires have no budget and chats no allowance: every call draws on the team's pool.)
 
 ## Steps
 

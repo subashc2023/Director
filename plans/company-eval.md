@@ -542,4 +542,7 @@ are scored with the hidden tests as fixed after run 5 (below) and by #71.
 - [x] Run 1 on Haiku 5.5, read and fixed: $1.16 (Findings)
 - [x] Run 2 on Haiku 5.5 with shared pages, read: $1.19 (Findings)
 - [x] Run 5 on Haiku 5.5 with a hire following its hirer's pages, read: $1.31 (Findings)
-- [ ] Runs of the mix, read and fixed, until one is clean
+- [x] Runs 3 and 4 on Haiku 5.5, read in `plans/reports-together.md` (Findings, run 3 and run 4)
+- [ ] Runs of the mix, read and fixed, until one is clean. The Status line's "run 2, the mix" was
+  written before runs 2 to 5 went to Haiku instead: the mix hasn't run, and its first run waits
+  for your OK at its cap (Cost) (2026-12-09).
