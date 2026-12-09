@@ -165,6 +165,14 @@ pub enum Delta<'a> {
     Thinking(&'a str),
     /// More of its answer text.
     Text(&'a str),
+    /// What the prompt came to, as the provider said before its reply (Anthropic's
+    /// `message_start`): every prompt token, those read from the cache and those written to it.
+    /// A reply cut by Stop is priced from it (`Inference::complete`).
+    Prompt {
+        tokens: u32,
+        cached: u32,
+        written: u32,
+    },
 }
 
 /// Where a call's deltas go. Called from the task making the call, between reads of the stream,
@@ -2705,6 +2713,7 @@ mod tests {
             let (kind, more) = match delta {
                 Delta::Thinking(more) => ("thinking", more),
                 Delta::Text(more) => ("text", more),
+                Delta::Prompt { .. } => return,
             };
             let mut seen = self.0.lock().unwrap();
             match seen.last_mut() {

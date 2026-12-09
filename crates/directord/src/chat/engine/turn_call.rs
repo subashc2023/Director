@@ -738,6 +738,7 @@ impl Turn<'_> {
             self.live.send_modify(|live| match delta {
                 Delta::Thinking(more) => live.thinking.push_str(more),
                 Delta::Text(more) => live.text.push_str(more),
+                Delta::Prompt { .. } => {}
             });
         };
         let call = Call {
@@ -1017,6 +1018,7 @@ impl Turn<'_> {
             self.live.send_modify(|live| match delta {
                 Delta::Thinking(more) => live.thinking.push_str(more),
                 Delta::Text(more) => live.text.push_str(more),
+                Delta::Prompt { .. } => {}
             });
         };
         let call = Call {

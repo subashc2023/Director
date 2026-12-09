@@ -235,6 +235,23 @@ impl Assembly {
                 self.model = message["model"].as_str().map(str::to_owned);
                 if let Some(Value::Object(usage)) = message.get("usage") {
                     self.usage.clone_from(usage);
+                    // As `Completion` counts the prompt: the cached and written apart too.
+                    let count = |field: &str| {
+                        usage
+                            .get(field)
+                            .and_then(Value::as_u64)
+                            .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX))
+                    };
+                    let (input, cached, written) = (
+                        count("input_tokens"),
+                        count("cache_read_input_tokens"),
+                        count("cache_creation_input_tokens"),
+                    );
+                    on_delta(Delta::Prompt {
+                        tokens: input.saturating_add(cached).saturating_add(written),
+                        cached,
+                        written,
+                    });
                 }
             }
             Some("content_block_start") => {
@@ -1327,6 +1344,7 @@ mod tests {
         assert_eq!(
             deltas.into_inner().unwrap(),
             [
+                "Prompt { tokens: 3210, cached: 3000, written: 200 }",
                 r#"Thinking("Hmm, ")"#,
                 r#"Thinking("two.")"#,
                 r#"Text("Check")"#,
