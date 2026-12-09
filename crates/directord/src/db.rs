@@ -188,11 +188,7 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE chat_timers ADD COLUMN page TEXT
          CHECK (page IS NULL OR length(page) BETWEEN 1 AND 200);
      ALTER TABLE chat_timers ADD COLUMN changed TEXT CHECK (changed IS NULL OR page IS NOT NULL);",
-    // 83: a hire whose reports wake its hirer at once, not with the hirer's other hires'
-    // (`plans/reports-together.md`, 2): `agents_delegate`'s `report`.
-    "ALTER TABLE chat_sessions ADD COLUMN report_at_once INTEGER
-         CHECK (report_at_once IS NULL OR (report_at_once = 1 AND parent_id IS NOT NULL));",
-    // 84: a hire's question for its hirer (`hirer_ask`, `plans/reports-together.md`, 2), kept
+    // 83: a hire's question for its hirer (`hirer_ask`, `plans/reports-together.md`, 2), kept
     // until its next report, which begins with it and wakes the hirer at once.
     "ALTER TABLE chat_sessions ADD COLUMN asks_hirer TEXT
          CHECK (asks_hirer IS NULL

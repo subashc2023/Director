@@ -1,6 +1,7 @@
 # Reports arrive together
 
-Status: built 2026-12-08, approved that day for every hirer; not yet measured by an eval run. Written after reading the company eval's
+Status: built 2026-12-08, approved that day for every hirer. Run 3 (`c3`) didn't measure it: the
+Director asked for every report at once, and that option is now gone (Findings). Written after reading the company eval's
 run 2 (`plans/company-eval.md`) and how other agent products wake a lead agent.
 
 ## The problem
@@ -94,9 +95,6 @@ user's message, its own timer, an ask. It shows on the board (`newest_report`) a
   report begins with the question. A worker's and a manager's prompt name it where they now say
   "stop and say so in your report". A hire that writes its question in its report without the
   tool is heard with the rest: late, not lost.
-- **A hire the hirer asked to hear from at once.** `agents_delegate` takes `report`: `"together"`
-  (the default) or `"at once"`, for a hire whose result the next work waits on. It is kept on the
-  hire (`chat_sessions.report_at_once`) and a later brief may change it.
 
 ### 3. Nothing is left queued with no one to wake
 
@@ -110,8 +108,7 @@ it is, while a report is held.
 
 ### 4. What agents are told
 
-- **The hirer:** reports from hires at work together arrive together, when the last one is in;
-  `report: "at once"` on a hire whose result you need before the others finish. It no longer
+- **The hirer:** reports from hires at work together arrive together, when the last one is in. It no longer
   needs to be told to end a report's turn with no text for the common case, though the text stays.
 - **The hire:** `hirer_ask` when blocked.
 - The manual's `roles-and-hiring` and `tools`, and `architecture/agents.md`.
@@ -121,6 +118,9 @@ it is, while a report is held.
 - **A state on every report, written by the hire** (done, progress, blocked). Three of the four
   states are the server's to know already; the fourth is the one tool. A field every report must
   fill is one more thing for a weak model to get wrong.
+- **An option on the brief, `report: "at once"`,** for a hire whose result the next work waits
+  on. Built, then removed after run 3: the Director gave it on 66 of 93 briefs, and all 17 of its
+  hires ended up reporting at once, so nothing was held. The model can't be given the choice.
 - **`"at once"` as the default.** It is today's behavior, and run 2 measures it: 16 idle turns
   against 4 briefs that would have waited.
 - **A tool the hirer calls to wait** (`wait_for_reports`). It holds a turn and a slot while it
@@ -135,7 +135,6 @@ it is, while a report is held.
 - A cut-off reply, a stop without a final answer, a budget stop and an ask each wake it at once.
 - `hirer_ask` marks the next report, which wakes the hirer and begins with the question; the one
   after is plain again. A chat the user started isn't offered the tool.
-- `report: "at once"` wakes on that hire's report alone, and a later brief can set it back.
 - A stopped or archived last hire wakes the hirer for the reports it holds.
 - The user's message delivers held reports with it.
 - The work isn't marked finished while a report is held.
@@ -147,9 +146,9 @@ Each step is one commit of about 200 lines.
 
 1. **Holding the report:** the rule in `Chat::report`, the wake when a hire stops without
    reporting, and tests.
-2. **`report` on `agents_delegate`:** migration 83 (`chat_sessions.report_at_once`), the
-   parameter, the manual and tests.
-3. **`hirer_ask`:** the tool, the mark (migration 84, `chat_sessions.asks_hirer`), the report's
+2. **`report` on `agents_delegate`:** built, then removed after run 3 with its migration, which
+   no release had.
+3. **`hirer_ask`:** the tool, the mark (migration 83, `chat_sessions.asks_hirer`), the report's
    first lines, the prompts, the manual and tests.
 4. **The docs:** `architecture/agents.md`, `architecture/tools.md`.
 5. **The eval reads it:** scorecard lines for turns agents start, those that do nothing while a
@@ -160,14 +159,14 @@ Each step is one commit of about 200 lines.
 ## Risks and rollback
 
 - **Work that waited on one report now waits on all.** The Director hires a long job and a short
-  one, and the next brief needs only the short one's result. `report: "at once"` is for that, but
-  a model may not use it. The eval's minutes for the script measure it; if they rise, the default
-  for a hire briefed alone in a turn can become `"at once"`.
+  one, and the next brief needs only the short one's result. The eval's minutes for the script
+  measure it; if they rise, the server can wake the hirer at once for a hire briefed alone in a
+  turn.
 - **A blocked hire that doesn't call `hirer_ask`** waits for the others. It is not lost, and the
   scorecard counts questions found in held reports.
 - **A stranded report.** Section 3, with its tests.
-- **Schema:** two nullable columns on `chat_sessions`. Rolling back is reverting the commits; the
-  columns stay unused.
+- **Schema:** one nullable column on `chat_sessions`. Rolling back is reverting the commits; the
+  column stays unused.
 
 ## Decided
 
@@ -175,10 +174,27 @@ Each step is one commit of about 200 lines.
 2. **The tool's name:** `hirer_ask`, beside `user_tell` (my pick; not objected to).
 3. **A manager's report to the Director waits for the Director's workers too:** one rule.
 
+## Findings
+
+### Run 3 (`c3`): Haiku 5.5 with `report: "at once"` on offer, $1.44
+
+Fourteen messages in 64 minutes (run 2: 62, $1.19), 22 agents (run 2: 11).
+
+- **The rule was barely tried.** 66 of 93 briefs asked for the report at once, and all 17 of the
+  Director's hires were set so. Turns agents started in its chat: 4.1 per message of the user's
+  (run 2: 3.5; target 2.3). 5 began with more than one message. Idle ones: 11 (run 2: 17).
+- **Managers hired:** 2 of 8, with the same model in every seat.
+- **`hirer_ask`:** no calls.
+- **The rest:** decisions followed everywhere 6 of 7, as in run 2; recall 22 of 28 (run 2: 24).
+
+So the option is removed, and the next run measures the rule.
+
 ## Progress
 
 - [x] Holding the report
-- [x] `report` on `agents_delegate`
+- [x] `report` on `agents_delegate`, then removed after run 3
 - [x] `hirer_ask`
 - [x] The docs
 - [x] The eval's lines
+- [x] Run 3, read: $1.44 (Findings)
+- [ ] Run 4, without the option

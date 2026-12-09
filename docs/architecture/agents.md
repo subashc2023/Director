@@ -172,10 +172,9 @@ older ones or Claude Code's).
   of the 48 turns reports started in the Director's chat came while another hire worked, and 16
   of those did nothing.
 - **What wakes the hirer at once:** a report that isn't a final answer in full (cut off at the
-  token limit, or how a turn stopped: `agents::plain_report`), a budget's stop, an ask, a hire
-  briefed with `agents_delegate`'s `report: "at once"` (`chat_sessions.report_at_once`, migration
-  83), and a hire that called `hirer_ask` since its last report (`chat_sessions.asks_hirer`,
-  migration 84), whose report begins with the question (`agents::take_report`). `hirer_ask` is
+  token limit, or how a turn stopped: `agents::plain_report`), a budget's stop, an ask,
+  and a hire that called `hirer_ask` since its last report (`chat_sessions.asks_hirer`,
+  migration 83), whose report begins with the question (`agents::take_report`). `hirer_ask` is
   offered to hired agents only (the `hirer` toolset).
 - **No held report is stranded.** A turn's end passes its report on before the turn is taken out
   and checks again after, for two hires that end at once and each see the other's turn. Stop and

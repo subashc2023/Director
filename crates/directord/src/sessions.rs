@@ -1089,16 +1089,6 @@ pub fn set_rules(
     })
 }
 
-/// Sets whether hire `id`'s reports wake its hirer at once (`agents_delegate`'s `report`), not
-/// with the reports of the hirer's other hires.
-pub fn report_at_once(conn: &Connection, id: i64, at_once: bool) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE chat_sessions SET report_at_once = ?2 WHERE id = ?1",
-        params![id, at_once.then_some(1)],
-    )?;
-    Ok(())
-}
-
 /// Keeps hire `id`'s question for the agent that hired it (`hirer_ask`) until its next report
 /// (`agents::take_report`); a later one replaces it.
 pub fn ask_hirer(conn: &Connection, id: i64, question: &str) -> rusqlite::Result<()> {
@@ -1107,15 +1097,6 @@ pub fn ask_hirer(conn: &Connection, id: i64, question: &str) -> rusqlite::Result
         params![id, question],
     )?;
     Ok(())
-}
-
-/// Whether hire `id`'s reports wake its hirer at once (`report_at_once`).
-pub fn reports_at_once(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT report_at_once IS NOT NULL FROM chat_sessions WHERE id = ?1",
-        [id],
-        |row| row.get(0),
-    )
 }
 
 /// Most wiki pages a hire follows: a brief's first links (`follow`).
