@@ -13,6 +13,17 @@ import { Segmented } from "./segmented";
 export const PRIORITIES: Record<TicketPriority, string> = { now: "Now", soon: "Soon", whenever: "Whenever" };
 const PRIORITY_OPTIONS = (Object.keys(PRIORITIES) as TicketPriority[]).map((id) => ({ id, label: PRIORITIES[id] }));
 
+/** The most GB of GPU a ticket can ask for (`NewTicket::gpu_gb`). */
+const MAX_GPU_GB = 1024;
+
+/** A ticket's GPU from its field: `null` when blank, `undefined` when it isn't 1 to 1,024 GB. */
+function gpuOf(text: string): number | null | undefined {
+  const trimmed = text.trim();
+  if (trimmed === "") return null;
+  const gb = Number(trimmed);
+  return Number.isInteger(gb) && gb >= 1 && gb <= MAX_GPU_GB ? gb : undefined;
+}
+
 /** A title from a brief: its first line, when that is short enough to be one. */
 function titleOf(brief: string): string {
   const first = brief.trim().split("\n", 1)[0]?.trim() ?? "";
@@ -21,13 +32,14 @@ function titleOf(brief: string): string {
 
 /**
  * A new ticket's form (`POST /api/tickets`): its title, its brief (starting at `brief`), its
- * priority, and where it works and on which model, with the chat's own pickers as the schedule
+ * priority, the GPU it needs, and where it works and on which model, with the chat's own pickers as the schedule
  * form has them (`draft-setup.ts`). `done` closes it; `saved` runs once the daemon has taken it.
  */
 export function TicketEditor({ brief, done, saved }: { brief: string; done: () => void; saved: () => void }) {
   const [title, setTitle] = useState(() => titleOf(brief));
   const [text, setText] = useState(brief);
   const [priority, setPriority] = useState<TicketPriority>("soon");
+  const [gpu, setGpu] = useState("");
   const { setup, view, teamId } = useDraftView(setupOf(null, null), false);
   const [problem, setProblem] = useState<string | null>(null);
   const action = useAction(saved);
@@ -38,10 +50,13 @@ export function TicketEditor({ brief, done, saved }: { brief: string; done: () =
     if (trimmed === "" || trimmed.length > MAX_NAME) return setProblem(`Name it, in up to ${MAX_NAME} characters.`);
     if (text.trim() === "") return setProblem("Write the brief.");
     if (text.length > MAX_TEXT) return setProblem(`The brief is over ${MAX_TEXT.toLocaleString("en-US")} characters.`);
+    const gpuGb = gpuOf(gpu);
+    if (gpuGb === undefined) return setProblem(`GPU is whole GB, 1 to ${MAX_GPU_GB.toLocaleString("en-US")}.`);
     setProblem(null);
     const body: NewTicket = {
       title: trimmed,
       priority,
+      ...(gpuGb === null ? {} : { gpu_gb: gpuGb }),
       ...(teamId === null ? {} : { team_id: teamId }),
       spec: { text, ...specOf(setup) },
     };
@@ -60,6 +75,10 @@ export function TicketEditor({ brief, done, saved }: { brief: string; done: () =
         <textarea rows={5} value={text} maxLength={MAX_TEXT} onChange={(event) => setText(event.target.value)} />
       </label>
       <Segmented label="Priority" options={PRIORITY_OPTIONS} value={priority} onChange={setPriority} />
+      <label>
+        GPU <span className="muted small">GB; empty for none</span>
+        <input inputMode="numeric" value={gpu} onChange={(event) => setGpu(event.target.value)} />
+      </label>
       <div className="config-chips" role="group" aria-label="Model, folders and team">
         <FolderMenu view={view} />
         <ModelMenu view={view} />

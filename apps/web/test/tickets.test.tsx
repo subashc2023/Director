@@ -128,7 +128,7 @@ test("Save as ticket on a message opens the form with its text as the brief", as
   expect(within(form).getByLabelText<HTMLTextAreaElement>("Brief").value).toBe(text);
 });
 
-test("Add ticket sends the title, priority, team and brief, and reads the list again", async () => {
+test("Add ticket sends the title, priority, GPU, team and brief, and reads the list again", async () => {
   const sent: { path: string; method: string; body: unknown }[] = [];
   const { paths } = stubFetch((path, init) => {
     if (init?.method) sent.push({ path, method: init.method, body: JSON.parse(String(init.body)) });
@@ -144,6 +144,10 @@ test("Add ticket sends the title, priority, team and brief, and reads the list a
   fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Re-run the benchmark" } });
   fireEvent.change(screen.getByLabelText("Brief"), { target: { value: "Run it again." } });
   fireEvent.click(screen.getByRole("radio", { name: "Now" }));
+  fireEvent.change(screen.getByLabelText(/GPU/), { target: { value: "2000" } });
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
+  expect((await screen.findByRole("alert")).textContent).toBe("GPU is whole GB, 1 to 1,024.");
+  fireEvent.change(screen.getByLabelText(/GPU/), { target: { value: "24" } });
   fireEvent.click(screen.getByRole("button", { name: "Add" }));
 
   // Added, the form closes and the list reads again.
@@ -156,6 +160,7 @@ test("Add ticket sends the title, priority, team and brief, and reads the list a
       body: {
         title: "Re-run the benchmark",
         priority: "now",
+        gpu_gb: 24,
         team_id: 1,
         spec: {
           text: "Run it again.",

@@ -147,7 +147,8 @@ width (one column on a phone), those that need you first; then the tickets and t
   its result, folded past a short line; Open chat; and Drop on a waiting one. Ended ones follow,
   five shown and the rest folded. The list reads again with the board, and every 30 s.
 - **Add ticket** opens its form (`ticket-editor.tsx`): a title, the brief, a priority (Now, Soon
-  or Whenever), and the chat's own folder and model menus, as the schedule form has them
+  or Whenever), the GB of GPU it needs (empty for none), and the chat's own folder and model
+  menus, as the schedule form has them
   (`draft-setup.ts`).
 - **Save as ticket,** on a message of yours (`message-actions.tsx`), opens that form on the
   Agents page with the message as its brief.
