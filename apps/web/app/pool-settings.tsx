@@ -8,11 +8,13 @@ import { Loaded, useAction, useLoad } from "./load";
 import { formatUsd } from "./money";
 import { dollarsText, parseDollars } from "./schedule-form";
 import type { UsableTeam } from "./teams";
+import { KeyBalances } from "./key-balances";
 
 /**
  * Settings → Usage, Pool: the money each team you manage puts in for its paid calls
  * (`GET /api/teams/:id/pool`). What is left, this hour against its most, Go on once the hour is
- * spent, and forms to add money, set the most an hour and the weekly top-up.
+ * spent, and forms to add money, set the most an hour and the top-up: weekly, or whenever it runs
+ * low within a most a month. Then its keys' balances (`KeyBalances`).
  */
 export function PoolSection({ teams }: { teams: UsableTeam[] }) {
   return (
@@ -61,6 +63,15 @@ function TeamPool({ team }: { team: UsableTeam }) {
             )}
           </dd>
         </div>
+        {pool.keep_full_most !== null && (
+          <div>
+            <dt>Topped up</dt>
+            <dd>
+              {formatUsd(pool.topped_this_month)}{" "}
+              <span className="muted">of {formatUsd(pool.keep_full_most)} this month</span>
+            </dd>
+          </div>
+        )}
       </dl>
       <DollarForm
         label="Add"
@@ -83,14 +94,24 @@ function TeamPool({ team }: { team: UsableTeam }) {
         }}
       />
       <DollarForm
-        label="Weekly top-up to"
-        hint="Mondays; empty for none"
+        label="Top up to"
+        hint={pool.keep_full_most === null ? "Mondays; empty for none" : "Below a fifth; empty for none"}
         button="Save"
         shown={pool.refill_to}
         empty
         pending={action.pending}
         save={(refill) => void patch({ refill_to: refill ?? 0 })}
       />
+      <DollarForm
+        label="Most a month"
+        hint="Keeps it full; empty for weekly"
+        button="Save"
+        shown={pool.keep_full_most}
+        empty
+        pending={action.pending}
+        save={(most) => void patch({ keep_full_most: most ?? 0 })}
+      />
+      <KeyBalances team={team.id} />
       {action.error && (
         <p role="alert" className="error small">
           {action.error}

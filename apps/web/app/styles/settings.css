@@ -754,3 +754,15 @@ tfoot :is(th, td) {
 .facts .strong {
   font-size: var(--text-xl);
 }
+
+/* Settings → Usage, a pool's keys (key-balances.tsx). */
+.key-balances ul {
+  list-style: none;
+  margin: 0 0 var(--space-3);
+  padding: 0;
+}
+
+.key-balances .budget-form {
+  align-items: center;
+  flex-wrap: wrap;
+}
