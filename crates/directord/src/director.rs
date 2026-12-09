@@ -22,12 +22,6 @@ use crate::memory;
 use crate::sessions;
 use crate::tools::{self, Policy, ToolSettings};
 
-/// The turns agents' messages may start in a tree since the user last wrote in it, for an
-/// account that hasn't set them; the next pauses the chat (`sessions::count_unattended`).
-pub const DEFAULT_UNATTENDED_TURNS: u32 = 100;
-/// What an account may set them to; migration 48's check on the column says the same.
-pub const UNATTENDED_TURNS: RangeInclusive<u32> = 10..=10_000;
-
 /// Who answers a hired agent's ask first (`agents::wait`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -71,18 +65,6 @@ pub fn asks_go_to(conn: &Connection, user: UserId) -> rusqlite::Result<AsksGoTo>
                 )
             })
     })
-}
-
-/// The turns agents' messages may start in one of `user`'s trees since they last wrote in it.
-pub fn unattended_turns(conn: &Connection, user: UserId) -> rusqlite::Result<u32> {
-    let stored = conn
-        .query_row(
-            "SELECT unattended_turns FROM director_settings WHERE user_id = ?1",
-            [user.0],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(stored.unwrap_or(DEFAULT_UNATTENDED_TURNS))
 }
 
 /// When `user`'s chats are warned that their context is filling up, and when they compact by
@@ -144,9 +126,6 @@ pub struct DirectorSettings {
     /// Who answers a hired agent's ask first. Some asks go to the user either way
     /// (`agents::Ask::Protected`).
     pub asks_go_to: AsksGoTo,
-    /// The turns agents' messages may start in a tree since the user last wrote in it; the next
-    /// pauses the chat it would start in.
-    pub unattended_turns: u32,
     /// The account's `compaction::ContextLimits`: a chat is first warned that its context is
     /// filling up at the smaller of `context_warn_tokens` and `context_warn_percent` of its
     /// model's window, then every `context_warn_every_percent` of it, and compacts by itself at
@@ -180,10 +159,6 @@ pub struct DirectorUpdate {
     /// Applies to asks made from now on; one already waiting stays with whoever holds it.
     #[ts(optional)]
     pub asks_go_to: Option<AsksGoTo>,
-    /// 10 to 10,000. Applies from the next turn an agent's message would start, against the
-    /// turns each tree has run already.
-    #[ts(optional)]
-    pub unattended_turns: Option<u32>,
     /// 10,000 to 10,000,000. This and the four below apply from each chat's next model call.
     #[ts(optional)]
     pub context_warn_tokens: Option<u32>,
@@ -243,11 +218,6 @@ async fn update(
     Extension(user): Extension<UserId>,
     Json(input): Json<DirectorUpdate>,
 ) -> Result<Json<DirectorSettings>, ApiError> {
-    check_range(
-        "unattended_turns",
-        input.unattended_turns,
-        &UNATTENDED_TURNS,
-    )?;
     let warn_tokens = input.context_warn_tokens;
     let warn_percent = input.context_warn_percent;
     let every_percent = input.context_warn_every_percent;
@@ -284,7 +254,6 @@ async fn update(
     }
     let policies = input.tool_policies;
     let asks_go_to = input.asks_go_to.map(AsksGoTo::as_str);
-    let turns = input.unattended_turns;
     let compaction = input.compaction.map(Compactor::as_str);
     let memory = input.memory;
     Ok(Json(
@@ -303,21 +272,19 @@ async fn update(
                      tool_policies = CASE WHEN ?3 IS NULL THEN tool_policies
                                           ELSE json_patch(tool_policies, ?3) END,
                      asks_go_to = COALESCE(?4, asks_go_to),
-                     unattended_turns = COALESCE(?5, unattended_turns),
-                     context_warn_tokens = COALESCE(?6, context_warn_tokens),
-                     context_warn_percent = COALESCE(?7, context_warn_percent),
-                     context_warn_every_percent = COALESCE(?8, context_warn_every_percent),
-                     context_compact_percent = COALESCE(?9, context_compact_percent),
-                     compaction = COALESCE(?10, compaction),
-                     memory = COALESCE(?11, memory),
-                     context_compact_tokens = COALESCE(?12, context_compact_tokens)
+                     context_warn_tokens = COALESCE(?5, context_warn_tokens),
+                     context_warn_percent = COALESCE(?6, context_warn_percent),
+                     context_warn_every_percent = COALESCE(?7, context_warn_every_percent),
+                     context_compact_percent = COALESCE(?8, context_compact_percent),
+                     compaction = COALESCE(?9, compaction),
+                     memory = COALESCE(?10, memory),
+                     context_compact_tokens = COALESCE(?11, context_compact_tokens)
                  WHERE user_id = ?1",
                 params![
                     user.0,
                     hidden.as_deref().map(sessions::list_json),
                     policies.as_ref().map(sessions::policies_patch),
                     asks_go_to,
-                    turns,
                     warn_tokens,
                     warn_percent,
                     every_percent,
@@ -343,7 +310,6 @@ pub fn load(conn: &Connection, user: UserId) -> rusqlite::Result<DirectorSetting
         tool_policies: tools.all_policies(),
         hidden_toolsets: tools.hidden_toolsets,
         asks_go_to: asks_go_to(conn, user)?,
-        unattended_turns: unattended_turns(conn, user)?,
         context_warn_tokens: context.warn_tokens,
         context_warn_percent: context.warn_percent,
         context_warn_every_percent: context.warn_every_percent,
@@ -514,10 +480,10 @@ mod tests {
         assert_eq!(after, body);
     }
 
-    /// Who answers asks and the turns without the user start at the hirer and 100; turns outside
-    /// 10 to 10,000, or an unknown answerer, change nothing.
+    /// Who answers asks starts at the hirer; an unknown answerer changes nothing, and the turns
+    /// without the user are no longer a setting.
     #[tokio::test]
-    async fn an_account_sets_who_answers_asks_and_its_turns_without_it() {
+    async fn an_account_sets_who_answers_asks() {
         let db = Db::open_in_memory().unwrap();
         let ada = db
             .call(|conn| Ok(insert_user(conn, "ada@example.com")))
@@ -525,41 +491,25 @@ mod tests {
             .unwrap();
         let app = routes().layer(Extension(ada)).with_state(db.clone());
         let (_, start) = send(&app, Method::GET, None).await;
-        assert_eq!(
-            (&start["asks_go_to"], &start["unattended_turns"]),
-            (&json!("hirer"), &json!(100))
-        );
+        assert_eq!(start["asks_go_to"], json!("hirer"));
+        assert_eq!(start.get("unattended_turns"), None);
 
-        let set = json!({ "asks_go_to": "user", "unattended_turns": 10 });
+        let set = json!({ "asks_go_to": "user" });
         let (status, body) = send(&app, Method::PATCH, Some(set)).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
-            (&body["asks_go_to"], &body["unattended_turns"]),
-            (&json!("user"), &json!(10))
+            (status, &body["asks_go_to"]),
+            (StatusCode::OK, &json!("user"))
         );
-        let stored = db
-            .call(move |conn| Ok((asks_go_to(conn, ada)?, unattended_turns(conn, ada)?)))
-            .await
-            .unwrap();
-        assert_eq!(stored, (AsksGoTo::User, 10));
+        let stored = db.call(move |conn| asks_go_to(conn, ada)).await.unwrap();
+        assert_eq!(stored, AsksGoTo::User);
 
-        for turns in [9, 10_001] {
-            let (status, reply) = send(
-                &app,
-                Method::PATCH,
-                Some(json!({ "asks_go_to": "hirer", "unattended_turns": turns })),
-            )
-            .await;
-            assert_eq!(
-                (status, reply["error"].as_str()),
-                (
-                    StatusCode::BAD_REQUEST,
-                    Some("unattended_turns must be 10 to 10000")
-                )
-            );
+        for bad in [
+            json!({ "asks_go_to": "anyone" }),
+            json!({ "unattended_turns": 10 }),
+        ] {
+            let (status, _) = send(&app, Method::PATCH, Some(bad.clone())).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
         }
-        let (status, _) = send(&app, Method::PATCH, Some(json!({ "asks_go_to": "anyone" }))).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         let (_, after) = send(&app, Method::GET, None).await;
         assert_eq!(after, body);
     }

@@ -23,21 +23,18 @@ export interface Dot {
 export const PAUSED: Record<Paused, string> = {
   stopped: "Stopped",
   unattended: "Out of turns",
-  budget: "Out of budget",
+  budget: "Waiting for money",
 };
 
-/** The turns on their own a chat has before it pauses, until the account's own limit has loaded. */
-const USUAL_TURNS = 100;
-
 /**
- * Why a paused agent waits, above its composer. `turns` is the account's limit on turns on their
- * own (`DirectorSettings::unattended_turns`), null while it loads. Every paid call draws on the
- * team's pool (pool.rs).
+ * Why a paused agent waits, above its composer. A chat waiting for money goes on by itself once
+ * the team's pool has room (pool.rs); one that ran its turns on its own paused before that limit
+ * went.
  */
-export function pausedNote(paused: Paused, turns: number | null): string {
+export function pausedNote(paused: Paused): string {
   if (paused === "stopped") return "Paused: you stopped it. A message resumes it.";
-  if (paused === "unattended") return `Paused after ${turns ?? USUAL_TURNS} turns on its own. A message resumes it.`;
-  return "Paused: the team's pool ran short. Add to it in Settings, then send a message.";
+  if (paused === "unattended") return "Paused after its turns on its own. A message resumes it.";
+  return "Waiting for money: goes on once the team's pool has room.";
 }
 
 const WORKING: Dot = { tone: "info", shape: "pulse", label: "Working" };

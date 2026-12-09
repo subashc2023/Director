@@ -1206,18 +1206,6 @@ pub(super) async fn paused_of(h: &Harness, session: i64) -> Option<Paused> {
         .unwrap()
 }
 
-pub(super) async fn unattended_of(h: &Harness, session: i64) -> i64 {
-    h.db.call(move |conn| {
-        conn.query_row(
-            "SELECT unattended_turns FROM chat_sessions WHERE id = ?1",
-            [session],
-            |row| row.get(0),
-        )
-    })
-    .await
-    .unwrap()
-}
-
 /// The text and author of the user message at `index` in `session`'s transcript.
 pub(super) async fn message_at(h: &Harness, session: i64, index: usize) -> (String, Option<i64>) {
     match &h.transcript_of(session).await[index] {

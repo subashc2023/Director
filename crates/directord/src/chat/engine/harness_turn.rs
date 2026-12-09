@@ -188,7 +188,7 @@ pub(super) async fn drive_turn(
     // When the turn was interrupted (Stop, its limits), and why; it is ended once the grace is
     // over.
     let mut interrupted: Option<(Instant, String)> = None;
-    let deadline = tokio::time::Instant::from_std(started + env.limits.time);
+    let deadline = tokio::time::Instant::from_std(started + env.limits.harness_time);
     // Started again at most once, in a new conversation, when the one to resume is gone.
     loop {
         let (launch, mut cli): (Launch, Box<dyn Cli>) = match kind {
@@ -217,7 +217,11 @@ pub(super) async fn drive_turn(
             folders: settings.folders.clone(),
             launch: Box::new(launch),
         };
-        let mut streamed = match env.machines.stream(machine.id, op, env.limits.time).await {
+        let mut streamed = match env
+            .machines
+            .stream(machine.id, op, env.limits.harness_time)
+            .await
+        {
             Ok(streamed) => streamed,
             Err(err) => {
                 let why = machines::unavailable_harness(&machine.name, &err);
@@ -342,10 +346,12 @@ pub(super) async fn drive_turn(
                     return notice(db, session, said).await;
                 }
             }
-            if turn.stats.model_calls as usize >= env.limits.model_calls && interrupted.is_none() {
+            if let Some(most) = env.limits.model_calls
+                && turn.stats.model_calls as usize >= most
+                && interrupted.is_none()
+            {
                 let why = format!(
-                    "The turn reached its limit of {} replies; {label} was interrupted.",
-                    env.limits.model_calls
+                    "The turn reached its limit of {most} replies; {label} was interrupted."
                 );
                 interrupted = Some((Instant::now(), why));
                 write(cli.interrupt()).await;

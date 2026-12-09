@@ -22,11 +22,6 @@ tool_policies?: { [key in string]: Policy },
  */
 asks_go_to?: AsksGoTo, 
 /**
- * 10 to 10,000. Applies from the next turn an agent's message would start, against the
- * turns each tree has run already.
- */
-unattended_turns?: number, 
-/**
  * 10,000 to 10,000,000. This and the four below apply from each chat's next model call.
  */
 context_warn_tokens?: number, 

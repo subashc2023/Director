@@ -641,8 +641,7 @@ impl Chat {
     /// Runs `call`, an `agents_decide` of agent `session`: answers the ask of agent
     /// `decision.agent`, which `session` must hold (`agents::holds`).
     /// - Allow resumes the asker's turn at the call, as the user's Allow does, but as an agent's
-    ///   turn: it counts against the tree's turns without the user (`count_unattended`), and past
-    ///   them the ask goes to the user instead. A paused asker is the user's to resume.
+    ///   turn. A paused asker is the user's to resume.
     /// - Deny gives the call an error result naming `session` and ends the asker's turn, which
     ///   reports to its hirer.
     /// - Pass moves the ask up (`agents::decider_from`): queued in the next holder's chat, which it
@@ -726,39 +725,19 @@ impl Chat {
                         if !agents::decided(&tx, session, agent, &waited)? {
                             return Ok(None);
                         }
-                        let (launched, result) = match sessions::count_unattended(&tx, agent)? {
-                            Ok(()) => {
-                                chat_store::insert_notice(
-                                    &tx,
-                                    agent,
-                                    &format!("Allowed by {decider}{said}"),
-                                )?;
-                                chat_store::begin_turn(&tx, agent, TurnKind::Messages)?;
-                                let result = format!(
-                                    "Allowed: {asker} runs the call now, and its report comes \
-                                     back as usual."
-                                );
-                                (true, result)
-                            }
-                            // Agents ran their turns without the user: this one is theirs.
-                            Err(turns) => {
-                            sessions::set_awaiting(&tx, agent, &waited, None)?;
-                            chat_store::insert_notice(
-                                &tx,
-                                agent,
-                                &format!(
-                                    "{PASSED}{decider} to the user: agents in this tree have run \
-                                     {turns} turns since the user last wrote.",
-                                    PASSED = agents::PASSED
-                                ),
-                            )?;
-                            let result = format!(
-                                "Not run: agents below the user's chat have run {turns} turns \
-                                 since they last wrote, so the user decides this ask."
-                            );
-                            (false, result)
-                            }
-                        };
+                        chat_store::insert_notice(
+                            &tx,
+                            agent,
+                            &format!("Allowed by {decider}{said}"),
+                        )?;
+                        chat_store::begin_turn(&tx, agent, TurnKind::Messages)?;
+                        let (launched, result) = (
+                            true,
+                            format!(
+                                "Allowed: {asker} runs the call now, and its report comes back as \
+                                 usual."
+                            ),
+                        );
                         let outcome = Outcome::ok(result);
                         let ran_for = Some(started.elapsed());
                         chat_store::insert_tool_result(&tx, session, &stored, &outcome, ran_for)?;
@@ -803,18 +782,10 @@ impl Chat {
                             let outcome = Outcome::error(why);
                             chat_store::insert_tool_result(&tx, agent, &pending, &outcome, None)?;
                         }
-                        // Not while the user holds it paused, nor once agents in its tree have
-                        // run their turns without the user: then it ends, as an ask passed to the
-                        // user would wait.
-                        let ended = match sessions::paused(&tx, agent)? {
-                            Some(_) => Some(format!("{asker} is paused")),
-                            None => sessions::count_unattended(&tx, agent)?.err().map(|turns| {
-                                format!(
-                                    "agents below the user's chat have run {turns} turns since \
-                                     they last wrote"
-                                )
-                            }),
-                        };
+                        // Not while the user holds it paused: then it ends, as an ask passed to
+                        // the user would wait.
+                        let ended =
+                            sessions::paused(&tx, agent)?.map(|_| format!("{asker} is paused"));
                         let result = match &ended {
                             None => {
                                 chat_store::insert_notice(
@@ -1516,7 +1487,7 @@ mod tests {
     /// One turn per message, so no two turns call the fake at once and the script's order holds.
     fn one_call_a_turn() -> TurnLimits {
         TurnLimits {
-            model_calls: 1,
+            model_calls: Some(1),
             ..retrying_after(Duration::ZERO)
         }
     }
@@ -2664,7 +2635,7 @@ mod tests {
                             "budget_usd": 0.01 });
         let commit = json!({ "command": "git add notes.md; git commit -q -m \"Add notes\"" });
         let limits = TurnLimits {
-            model_calls: 1,
+            model_calls: Some(1),
             ..retrying_after(Duration::ZERO)
         };
         let mut h = harness(vec![

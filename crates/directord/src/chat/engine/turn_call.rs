@@ -1169,16 +1169,6 @@ fn retry_notice(err: &ChatError, wait: Duration, attempt: u32, streamed: bool) -
     )
 }
 
-/// `time` in words: whole hours as hours, anything else in minutes.
-pub(super) fn hours_or_minutes(time: Duration) -> String {
-    let minutes = time.as_secs() / 60;
-    match (minutes / 60, minutes % 60) {
-        (1, 0) => "1 hour".to_owned(),
-        (hours, 0) if hours > 0 => format!("{hours} hours"),
-        _ => format!("{minutes} minutes"),
-    }
-}
-
 /// The reply a call cut by Stop leaves: the text and thinking that had streamed (blank is
 /// `None`), which is what the user saw. No tool calls: their arguments may be cut short, and a
 /// stored call would need a result. No native content: a thinking block without its signature

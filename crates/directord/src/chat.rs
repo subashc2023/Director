@@ -2,8 +2,8 @@
 //!
 //! `POST /api/sessions/:id/messages` stores the user's message and starts a turn on a background
 //! task, then answers at once. The turn is a loop: send the session's conversation to its model,
-//! store the reply, run the tool calls it asked for, repeat until it answers in plain text or a
-//! limit is hit (`TurnLimits`). A model call that fails in a way that passes is tried again after
+//! store the reply, run the tool calls it asked for, repeat until it answers in plain text or
+//! repeats itself (`chat_store::repeats`). A model call that fails in a way that passes is tried again after
 //! a wait, with a notice each time (`retry_wait`). Every step is appended to SQLite as it happens
 //! (`chat_store`), so clients just poll and a restart loses nothing but the call in flight. A turn
 //! is never resumed after a crash: that would spend money with nobody watching.
@@ -66,25 +66,26 @@ pub use self::engine::summaries::Summarizer;
 use self::engine::turns::{TurnState, Turns};
 use self::error::SessionError;
 
-/// How far one turn may go before it stops and says so, and how long it waits to retry a failed
-/// model call. A new message starts a new turn with fresh limits, as does a resumed one.
+/// How long a turn waits to retry a failed model call. A turn has no most of calls or time: it
+/// stops when it repeats itself (`chat_store::repeats`), and money guards the rest (`pool`).
 #[derive(Clone, Copy, Debug)]
 struct TurnLimits {
-    /// Model calls in one turn that got a reply, however the turn goes. Failed attempts don't
-    /// count: there are at most `MODEL_ATTEMPTS` per call.
-    model_calls: usize,
-    /// Checked before each model call: a model call or tool call already running finishes.
-    time: Duration,
+    /// Model calls in one turn that got a reply: only a test sets a most, to keep a fake's script
+    /// in order.
+    model_calls: Option<usize>,
+    /// The longest a harness worker's turn runs (`harness_turn`): its steps are the CLI's own,
+    /// which Director doesn't see to tell a loop by.
+    harness_time: Duration,
     /// The wait before the first retry of a failed model call; each later one doubles
     /// (`retry_wait`).
     first_retry_wait: Duration,
 }
 
-/// 200 calls is the long end of a real coding task (pi, Claude Code and Codex set no cap); the
-/// 2 hours bound what a turn nobody is watching can spend. Retries wait 2, 4, then 8 s, as pi's.
+/// A harness turn's 2 hours bound what a CLI nobody watches can do. Retries wait 2, 4, then 8 s,
+/// as pi's.
 const TURN_LIMITS: TurnLimits = TurnLimits {
-    model_calls: 200,
-    time: Duration::from_secs(2 * 60 * 60),
+    model_calls: None,
+    harness_time: Duration::from_secs(2 * 60 * 60),
     first_retry_wait: Duration::from_secs(2),
 };
 /// Attempts at one model call: the first and up to three retries, for errors that pass (a
@@ -332,8 +333,7 @@ mod tests {
         let page = include_str!("../../../docs/manual/limits.md");
         let first = TURN_LIMITS.first_retry_wait.as_secs();
         for says in [
-            format!("at most {} model calls", TURN_LIMITS.model_calls),
-            format!("and {} hours", TURN_LIMITS.time.as_secs() / 3600),
+            format!("the same calls {} times", crate::chat_store::REPEATS),
             format!("at most {MODEL_ATTEMPTS} tries"),
             format!("waiting {first}, {}, then {} seconds", first * 2, first * 4),
             format!("up to {} seconds", MAX_RETRY_WAIT.as_secs()),

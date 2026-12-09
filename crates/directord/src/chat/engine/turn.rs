@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use tokio::sync::watch;
-use tokio::time::Instant;
 
 use super::finished;
 use super::harness_turn;
@@ -12,8 +11,7 @@ use super::prompt::offered_tools;
 use super::slots::Slot;
 use super::turn_call::{
     Called, Compacted, SMALLEST_REPLY_TOKENS, Turn, call_options, callable, cut_reply,
-    default_reply_limit, head_tokens, hours_or_minutes, read_request, request_messages, window_of,
-    with_reply_limit,
+    default_reply_limit, head_tokens, read_request, request_messages, window_of, with_reply_limit,
 };
 use super::turns::{Start, StopReason, TurnState, stop_asked, stop_reason};
 use crate::budget;
@@ -205,7 +203,6 @@ pub(super) async fn drive_turn(
     let Some(_slot) = take_slot(chat, session, &start, live, stop).await? else {
         return Ok(());
     };
-    let mut started = Instant::now();
     let turn = Turn {
         chat,
         db,
@@ -232,10 +229,11 @@ pub(super) async fn drive_turn(
     let mut nudged = false;
     let mut timer_told = false;
     'calls: loop {
-        if calls == limits.model_calls {
+        // Only a test sets a most.
+        if limits.model_calls == Some(calls) {
             let why = format!(
-                "Stopped after {} model calls without a final answer. Send a message to continue.",
-                limits.model_calls
+                "Stopped after {calls} model calls without a final answer. Send a message to \
+                 continue."
             );
             return notice(db, session, why).await;
         }
@@ -243,11 +241,14 @@ pub(super) async fn drive_turn(
         if let Some(reason) = stop_asked(stop) {
             return notice(db, session, format!("{}.", reason.stopped())).await;
         }
-        if started.elapsed() >= limits.time {
+        if db
+            .call(move |conn| chat_store::repeats(conn, session))
+            .await?
+        {
             let why = format!(
-                "Stopped after {} without a final answer: the turn's time limit. Send a message \
-                 to continue.",
-                hours_or_minutes(limits.time)
+                "Stopped: the last {} steps made the same calls and got the same results. Send a \
+                 message to go on.",
+                chat_store::REPEATS
             );
             return notice(db, session, why).await;
         }
@@ -562,7 +563,6 @@ pub(super) async fn drive_turn(
             }
             chat.summaries_due();
             calls = 0;
-            started = Instant::now();
             continue;
         }
 
@@ -716,21 +716,17 @@ pub(in crate::chat) async fn notice(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
 
     use serde_json::json;
 
     use super::*;
     use crate::chat::test_support::{
-        SEARCH, SESSION, assert_valid, brief_by_hand, calls_reply, harness, harness_limited, hire,
-        kinds, make_foreman, notice_text, paused_of, read_prices_from_the_fake, reply, results,
-        team_of, text_reply, unattended_of, until, vendor_model_prices,
+        SEARCH, assert_valid, calls_reply, harness, kinds, notice_text, reply, results, team_of,
+        text_reply,
     };
-    use crate::chat::{TURN_LIMITS, TurnLimits};
+
     use crate::chat_store::ChatEntry;
     use crate::context;
-    use crate::director;
-    use crate::sessions::Paused;
 
     #[tokio::test]
     async fn a_plain_answer_is_stored_with_model_cost_and_tokens() {
@@ -795,43 +791,27 @@ mod tests {
         );
     }
 
+    /// A turn has no limit on its calls or its time, but stops when its last three steps made
+    /// the same calls and got the same results; a message starts the count again
+    /// (`plans/work-queue.md`, 1).
     #[tokio::test]
-    async fn the_200th_model_call_is_the_last_and_a_notice_says_how_to_go_on() {
-        let calls = TURN_LIMITS.model_calls;
-        let script = (0..=calls)
+    async fn a_turn_that_repeats_itself_three_times_stops_and_a_message_goes_on() {
+        let script = (0..6)
             .map(|i| calls_reply(&[(&format!("c{i}"), "history_search", SEARCH)]))
             .collect();
         let h = harness(script).await;
         let entries = h.say("loop forever").await;
 
-        assert_eq!(h.fake.seen().len(), calls);
-        assert_eq!(entries.len(), 1 + 2 * calls + 1);
+        assert_eq!(h.fake.seen().len(), 3);
+        assert_eq!(entries.len(), 1 + 2 * 3 + 1);
         assert_eq!(
             notice_text(entries.last().unwrap()),
-            "Stopped after 200 model calls without a final answer. Send a message to continue."
+            "Stopped: the last 3 steps made the same calls and got the same results. Send a \
+             message to go on."
         );
         assert_valid(&entries);
-    }
-
-    #[tokio::test]
-    async fn a_turn_past_its_time_limit_makes_no_more_model_calls() {
-        let limits = TurnLimits {
-            time: Duration::ZERO,
-            ..TURN_LIMITS
-        };
-        let h = harness_limited(vec![text_reply("never sent")], limits).await;
-        let entries = h.say("go").await;
-
-        assert!(h.fake.seen().is_empty());
-        assert_eq!(kinds(&entries), ["user", "notice"]);
-        assert_eq!(
-            notice_text(&entries[1]),
-            "Stopped after 0 minutes without a final answer: the turn's time limit. Send a \
-             message to continue."
-        );
-        assert_eq!(hours_or_minutes(TURN_LIMITS.time), "2 hours");
-        assert_eq!(hours_or_minutes(Duration::from_secs(3600)), "1 hour");
-        assert_eq!(hours_or_minutes(Duration::from_secs(90 * 60)), "90 minutes");
+        h.say("go on").await;
+        assert_eq!(h.fake.seen().len(), 6, "three more before it stops again");
     }
 
     /// An empty reply is kept, with its cost and a notice. One that reached its token limit while
@@ -914,82 +894,6 @@ mod tests {
                     .to_owned(),
                 true
             )
-        );
-    }
-
-    /// Past the turns an account allows (100 by default) in a tree since your last word in it, an agent's message
-    /// pauses its chat with a notice, and no call. Your message there resumes it and starts the
-    /// count again.
-    #[tokio::test]
-    async fn too_many_unattended_turns_pause_with_a_notice_and_your_message_resets_the_count() {
-        let mut h = harness(vec![
-            vendor_model_prices(),
-            text_reply("Done."),
-            text_reply("Noted."),
-        ])
-        .await;
-        read_prices_from_the_fake(&mut h);
-        make_foreman(&h, SESSION, 100_000_000).await;
-        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
-        h.db.call(|conn| {
-            conn.execute(
-                "UPDATE chat_sessions SET unattended_turns = ?2 WHERE id = ?1",
-                rusqlite::params![SESSION, director::DEFAULT_UNATTENDED_TURNS],
-            )
-        })
-        .await
-        .unwrap();
-
-        brief_by_hand(&h, worker, SESSION).await;
-        assert_eq!(paused_of(&h, worker).await, Some(Paused::Unattended));
-        let entries = h.transcript_of(worker).await;
-        assert_eq!(kinds(&entries), ["notice"]);
-        assert_eq!(
-            notice_text(&entries[0]),
-            "Paused: agents in this chat's tree have run 100 turns on their own since your last \
-             message there. Send a message to go on."
-        );
-        assert_eq!(h.fake.seen().len(), 0, "no call, so no price list either");
-
-        // Your message takes the brief too; the worker's report then wakes the foreman, which
-        // counts one turn.
-        let entries = h.say_in(worker, "carry on").await;
-        assert_eq!(kinds(&entries), ["notice", "user", "user", "assistant"]);
-        until(&h, SESSION, &["user", "assistant"]).await;
-        h.chat.wait_idle().await;
-        assert_eq!(paused_of(&h, worker).await, None);
-        assert_eq!(unattended_of(&h, SESSION).await, 1);
-    }
-
-    /// The turns without you are the account's setting: a tree at 10 of 10 pauses on the next
-    /// agent's message, and the notice names them.
-    #[tokio::test]
-    async fn the_turns_without_you_are_the_account_s_setting() {
-        let mut h = harness(vec![vendor_model_prices()]).await;
-        read_prices_from_the_fake(&mut h);
-        make_foreman(&h, SESSION, 100_000_000).await;
-        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
-        let user = h.user;
-        h.db.call(move |conn| {
-            conn.execute(
-                "INSERT INTO director_settings (user_id, unattended_turns) VALUES (?1, 10)",
-                [user.0],
-            )?;
-            conn.execute(
-                "UPDATE chat_sessions SET unattended_turns = 10 WHERE id = ?1",
-                [SESSION],
-            )
-        })
-        .await
-        .unwrap();
-
-        brief_by_hand(&h, worker, SESSION).await;
-        assert_eq!(paused_of(&h, worker).await, Some(Paused::Unattended));
-        let entries = h.transcript_of(worker).await;
-        assert_eq!(
-            notice_text(&entries[0]),
-            "Paused: agents in this chat's tree have run 10 turns on their own since your last \
-             message there. Send a message to go on."
         );
     }
 }

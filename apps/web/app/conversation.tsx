@@ -135,7 +135,6 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
   const memory = session?.memory ?? draftMemory;
   const saveDirector = director.save;
   /** The account's limit on turns on their own, for the pause note; the usual one until it has loaded. */
-  const unattendedTurns = director.settings.status === "ready" ? director.settings.data.unattended_turns : null;
 
   // The open chat as the list has it, which is fresher than this page for a turn an agent's
   // message starts, and for a pause made from a chat above it.
@@ -735,7 +734,7 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
         error={error}
         stopLabel={agents.length > 0 ? "Stop all" : "Stop"}
         agentsWorking={agentsWorking}
-        note={paused === null ? null : pausedNote(paused, unattendedTurns)}
+        note={paused === null ? null : pausedNote(paused)}
         timer={timer}
         onCancelTimer={() => void cancelTimer()}
         jobs={jobs}

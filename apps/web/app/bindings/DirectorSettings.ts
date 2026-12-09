@@ -21,11 +21,6 @@ tool_policies: { [key in string]: Policy },
  */
 asks_go_to: AsksGoTo, 
 /**
- * The turns agents' messages may start in a tree since the user last wrote in it; the next
- * pauses the chat it would start in.
- */
-unattended_turns: number, 
-/**
  * The account's `compaction::ContextLimits`: a chat is first warned that its context is
  * filling up at the smaller of `context_warn_tokens` and `context_warn_percent` of its
  * model's window, then every `context_warn_every_percent` of it, and compacts by itself at

@@ -805,6 +805,58 @@ pub fn set_usage(
     Ok(())
 }
 
+/// Steps in a row that repeat themselves before a turn stops (`repeats`).
+pub const REPEATS: usize = 3;
+
+/// Whether the newest `REPEATS` steps on the branch on screen, since its newest message, each
+/// asked for the same tool calls, with the same arguments, and each got the same results: an
+/// agent in a loop, which a turn stops for rather than for its length (`plans/work-queue.md`, 1).
+/// A message, the user's or an agent's, starts the count again.
+pub fn repeats(conn: &Connection, session: i64) -> rusqlite::Result<bool> {
+    let steps: Vec<(i64, String)> = conn
+        .prepare_cached(&format!(
+            "{PATH} SELECT id, tool_calls FROM chat_entries
+             WHERE id IN path AND kind = 'assistant'
+               AND id > (SELECT COALESCE(MAX(id), 0) FROM chat_entries
+                         WHERE id IN path AND kind = 'user')
+             ORDER BY id DESC LIMIT ?2"
+        ))?
+        .query_map(params![session, REPEATS as i64], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    if steps.len() < REPEATS {
+        return Ok(false);
+    }
+    let mut seen: Option<Vec<(String, String, Option<String>)>> = None;
+    for (_, calls) in steps {
+        let calls = parse_tool_calls(&calls)?;
+        if calls.is_empty() {
+            return Ok(false);
+        }
+        let mut step = Vec::with_capacity(calls.len());
+        for call in calls {
+            let result: Option<String> = conn
+                .query_row(
+                    "SELECT text FROM chat_entries
+                     WHERE session_id = ?1 AND kind = 'tool_result' AND tool_call_id = ?2
+                     ORDER BY id DESC LIMIT 1",
+                    params![session, call.id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            step.push((call.name, call.arguments, result));
+        }
+        match &seen {
+            Some(first) if *first != step => return Ok(false),
+            Some(_) => {}
+            None => seen = Some(step),
+        }
+    }
+    Ok(true)
+}
+
 /// The names of the tool calls in a stored `chat_entries.tool_calls` value, in order.
 pub fn tool_names(tool_calls_json: &str) -> rusqlite::Result<Vec<String>> {
     Ok(parse_tool_calls(tool_calls_json)?

@@ -26,9 +26,6 @@ const COMPACTORS: { by: Compactor; label: string }[] = [
   { by: "fast", label: "Fast tier" },
 ];
 
-/** The turns without you an account may set (director.rs `UNATTENDED_TURNS`). */
-const TURNS = { min: 10, max: 10000 };
-
 /** The context limits an account may set (compaction.rs `WARN_TOKENS` and the rest). */
 const WARN_TOKENS_K = { min: 10, max: 10000 };
 const WARN_PERCENT = { min: 10, max: 90 };
@@ -154,14 +151,6 @@ export function DirectorSettings() {
             ))}
           </select>
         </Row>
-        <NumberRow
-          label="Turns without you"
-          hint="Agent turns since your last message, then it pauses"
-          shown={String(settings.data.unattended_turns)}
-          field={{ ...integer, ...TURNS }}
-          parse={whole(TURNS)}
-          save={(turns) => director.save({ unattended_turns: turns })}
-        />
       </section>
       <section>
         <h3>Context</h3>

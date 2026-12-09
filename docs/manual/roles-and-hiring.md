@@ -78,7 +78,7 @@ agents_overview shows the user's machines, each with the folders it shares while
 
 It also lists every agent below you, each right after the one that hired it, with its level, type, model, machine and folders, what it is doing (working, waiting on a decision and who holds it, paused, waiting for a timer, idle), its spend, when it was last active, and the first paragraph of its last report. In a chat with the Director, that is every agent of the user's, under each chat that hired any, and each project's manager the user started. Agents idle for 7 days with nothing newer below them are counted rather than listed, and so is every agent past the first 200.
 
-Agents' messages may start at most 100 turns by default in a tree of agents since the user last wrote in it (the user sets 10 to 10,000 in Settings, Director); the next pauses the chat until the user writes again, so nothing loops unwatched.
+A turn that makes the same calls with the same results three times running stops, so nothing loops unwatched; money is guarded by the team's pool and its most an hour ([[director/limits]]).
 
 ## Asks
 

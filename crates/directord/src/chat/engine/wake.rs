@@ -37,9 +37,8 @@ impl Chat {
     /// an agent slot (`Start::Woken`), or, while a turn starts or runs there, marks it to wake
     /// the session again when it ends. Starts nothing while the session is paused, or waits for
     /// the user's decision on a tool call (which resumes a turn that takes the queue), or when
-    /// nothing is queued: a wake the running turn already answered costs no model call. The turn
-    /// counts against its tree's unattended turns (`sessions::count_unattended`); past the most,
-    /// the session pauses (`Paused::Unattended`) with a notice instead. Whether a turn started,
+    /// nothing is queued: a wake the running turn already answered costs no model call. Whether a
+    /// turn started,
     /// or the running one will take what is queued.
     pub(crate) async fn wake(self: &Arc<Self>, id: i64) -> rusqlite::Result<bool> {
         // Busy: the turn takes it, or wakes the session again when it ends. Shutting down: what
@@ -71,16 +70,6 @@ impl Chat {
             .call(move |conn| {
                 let tx = conn.transaction()?;
                 chat_store::repair(&tx, id)?;
-                if let Err(turns) = sessions::count_unattended(&tx, id)? {
-                    sessions::pause(&tx, id, Paused::Unattended)?;
-                    let why = format!(
-                        "Paused: agents in this chat's tree have run {turns} turns on their own \
-                         since your last message there. Send a message to go on."
-                    );
-                    chat_store::insert_notice(&tx, id, &why)?;
-                    tx.commit()?;
-                    return Ok(false);
-                }
                 chat_store::deliver_queued(&tx, id)?;
                 chat_store::refresh_context(&tx, id, context, read)?;
                 chat_store::begin_turn(&tx, id, TurnKind::Messages)?;
@@ -379,11 +368,11 @@ mod tests {
         Gated, Harness, SEARCH, SESSION, app, app_as, asks_go_to_the_user, brief_by_hand, call,
         calls_reply, delta, gated, harness, hire, kinds, make_foreman, message_at, notice_text,
         patch_tools, paused_of, queued_of, read_prices_from_the_fake, reply, results,
-        streams_then_holds, text_reply, unattended_of, until, vendor_model_prices,
+        streams_then_holds, text_reply, until, vendor_model_prices,
     };
     use crate::chat_completions::fake::{FakeEndpoint, Reply};
     use crate::chat_store::ChatEntry;
-    use crate::director;
+
     use crate::money::UsdNanos;
     use crate::sessions::tests::insert_user;
 
@@ -850,7 +839,7 @@ mod tests {
 
     /// `wake_after` sets the chat's timer and says when it fires. The firing task, told a timer
     /// changed, wakes the chat once it's due: a turn starts by itself on the note, a message from
-    /// the chat itself, and counts as unattended. The task ends once the chat has shut down.
+    /// the chat itself. The task ends once the chat has shut down.
     #[tokio::test]
     async fn a_timer_wakes_its_chat_with_its_note_as_a_message_from_itself() {
         let h = harness(vec![
@@ -899,7 +888,6 @@ mod tests {
         assert_eq!(from, Some(SESSION));
         assert_eq!(h.request_messages(2).last().unwrap()["content"], text);
         assert_eq!(timer_of(&h, SESSION).await, None);
-        assert_eq!(unattended_of(&h, SESSION).await, 1);
 
         h.chat.shutdown().await;
         tokio::time::timeout(Duration::from_secs(5), firing)
@@ -951,36 +939,10 @@ mod tests {
         assert_eq!(timer_of(&h, SESSION).await, None);
     }
 
-    /// A wake starts a turn nobody asked for, so it counts against the tree's unattended turns:
-    /// past the most, the chat pauses with a notice instead, and the wake's message waits.
-    #[tokio::test]
-    async fn a_wake_past_the_unattended_turns_pauses_the_chat_and_its_message_waits() {
-        let h = harness(vec![]).await;
-        make_foreman(&h, SESSION, 100_000_000).await;
-        h.db.call(|conn| {
-            conn.execute(
-                "UPDATE chat_sessions SET unattended_turns = ?2 WHERE id = ?1",
-                rusqlite::params![SESSION, director::DEFAULT_UNATTENDED_TURNS],
-            )?;
-            timers::set(conn, SESSION, 5, "Check CI.", None)
-        })
-        .await
-        .unwrap();
-        due_ago(&h, SESSION, 0).await;
-
-        h.chat.fire_timers().await.unwrap();
-        assert_eq!(paused_of(&h, SESSION).await, Some(Paused::Unattended));
-        assert_eq!(kinds(&h.transcript().await), ["notice"]);
-        let queued = queued_of(&h, SESSION).await;
-        assert_eq!(queued.len(), 1);
-        assert_eq!(queued[0].1, Some(SESSION));
-        assert_eq!(h.fake.seen().len(), 0);
-    }
-
     /// A wake isn't the user's word: the allowance still counts from the user's message before
     /// it, so the wake's turn spends from the same allowance.
     #[tokio::test]
-    async fn a_wake_spends_from_the_allowance_and_doesnt_renew_it() {
+    async fn a_wake_spends_from_the_pool() {
         let mut h = harness(vec![
             vendor_model_prices(),
             wake_call("w", 5, "Check CI."),

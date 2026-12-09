@@ -68,15 +68,14 @@ pub fn waiting(conn: &Connection, user: UserId) -> rusqlite::Result<Waiting> {
         )?
         .query_map([user.0], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let limit = crate::director::unattended_turns(conn, user)?;
     for (session, title, paused) in paused {
         if crate::sessions::archived_in_chain(conn, session)? {
             continue;
         }
         waiting.count += 1;
         let body = match paused.as_str() {
-            "budget" => "Paused: out of budget".to_owned(),
-            "unattended" => format!("Paused: {limit} turns on its own (your limit)"),
+            "budget" => "Waiting for money in the team's pool".to_owned(),
+            "unattended" => "Paused: ran its turns on its own".to_owned(),
             // Stopped by you or an agent: not news.
             _ => continue,
         };
@@ -452,7 +451,7 @@ mod tests {
         let mut sent = opened(&got, &key);
         sent.sort_by(|a, b| a.1.cmp(&b.1));
         let paused = serde_json::json!({
-            "title": "Agent 3", "body": "Paused: out of budget", "url": "/chat/3", "count": 1
+            "title": "Agent 3", "body": "Waiting for money in the team's pool", "url": "/chat/3", "count": 1
         });
         let failed = serde_json::json!({
             "title": "Wiki lint", "body": "Didn't run: no key", "url": "/agents", "count": 1
@@ -538,12 +537,12 @@ mod tests {
                 (
                     "normal".into(),
                     "chat-4".into(),
-                    "Paused: out of budget".into()
+                    "Waiting for money in the team's pool".into()
                 ),
                 (
                     "normal".into(),
                     "chat-5".into(),
-                    "Paused: 100 turns on its own (your limit)".into()
+                    "Paused: ran its turns on its own".into()
                 ),
             ]
         );

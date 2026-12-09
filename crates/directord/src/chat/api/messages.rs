@@ -630,7 +630,7 @@ mod tests {
         priced_harness, queue, results, streams_then_holds, team_of, text_reply, texts, timed,
         vendor_model_prices, wait_on, waiting,
     };
-    use crate::chat::{MAX_USER_CHARS, TURN_LIMITS, TurnSlots, routes};
+    use crate::chat::{MAX_USER_CHARS, TurnSlots, routes};
     use crate::chat_completions::CallOptions;
     use crate::chat_completions::fake::FakeEndpoint;
     use crate::context;
@@ -1510,31 +1510,6 @@ mod tests {
             h.chat.decide(h.mine(SESSION).await, again).await,
             Err(SessionError::NotWaiting)
         ));
-    }
-
-    #[tokio::test]
-    async fn a_resumed_turn_gets_a_fresh_model_call_budget() {
-        let mut script = vec![calls_reply(&[("ask", "history_search", SEARCH)])];
-        script.extend(
-            (0..=TURN_LIMITS.model_calls)
-                .map(|i| calls_reply(&[(&format!("g{i}"), "wiki_list", "{}")])),
-        );
-        let h = harness(script).await;
-        patch_tools(
-            &h,
-            SESSION,
-            json!({ "tool_policies": { "history_search": "ask" } }),
-        )
-        .await;
-        h.say("go").await;
-        assert_eq!(h.fake.seen().len(), 1);
-
-        decide_call(&h, "ask", true).await;
-        // The resumed turn made its own 200 model calls before it gave up.
-        assert_eq!(h.fake.seen().len(), 1 + TURN_LIMITS.model_calls);
-        let entries = h.transcript().await;
-        assert!(notice_text(entries.last().unwrap()).contains("200 model calls"));
-        assert_valid(&entries);
     }
 
     #[tokio::test]

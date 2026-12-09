@@ -296,7 +296,7 @@ mod tests {
     use crate::chat::test_support::{
         Harness, SESSION, app, app_as, brief_by_hand, call, calls_reply, give_folder, harness,
         hire, kinds, make_foreman, message_at, on_machine, queued_of, read_prices_from_the_fake,
-        results, screen_reply, text_reply, unattended_of, until, vendor_model_prices,
+        results, screen_reply, text_reply, until, vendor_model_prices,
     };
     use crate::machines;
     use crate::sessions::tests::insert_user;
@@ -383,7 +383,6 @@ mod tests {
             "{text}"
         );
         assert_eq!(from, Some(SESSION));
-        assert_eq!(unattended_of(&h, SESSION).await, 1);
         assert_eq!(jobs_of(&h, SESSION).await, [(1, true)]);
         let here = h.chat.env.machines.jobs_here();
         eventually("this computer forgets it", async || {

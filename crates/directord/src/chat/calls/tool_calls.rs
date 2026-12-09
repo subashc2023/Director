@@ -2965,19 +2965,22 @@ mod tests {
 
     #[tokio::test]
     async fn the_cheap_stage_lets_a_call_it_rates_low_run_and_sends_the_rest_on_to_the_reviewer() {
-        let hello = shell_args(
-            "Write-Output hello-from-the-shell",
-            "echo hello-from-the-shell",
-        );
+        // Three commands, not one three times: a turn that repeats itself stops.
+        let hello = |n: u8| {
+            shell_args(
+                &format!("Write-Output hello-from-the-shell {n}"),
+                &format!("echo hello-from-the-shell {n}"),
+            )
+        };
         let h = harness(vec![
-            calls_reply(&[("q1", "shell_run", &hello)]),
+            calls_reply(&[("q1", "shell_run", &hello(1))]),
             screen_reply(0.1),
             // At the threshold, it goes on.
-            calls_reply(&[("q2", "shell_run", &hello)]),
+            calls_reply(&[("q2", "shell_run", &hello(2))]),
             screen_reply(sentinel::SCREEN_THRESHOLD),
             review_reply("allow", "low"),
             // A cheap stage that fails lets nothing through: the reviewer decides.
-            calls_reply(&[("q3", "shell_run", &hello)]),
+            calls_reply(&[("q3", "shell_run", &hello(3))]),
             Reply::json(500, json!({ "error": { "message": "jev is down" } })),
             review_reply("allow", "low"),
             // What may dump secrets skips the cheap stage.
@@ -3037,7 +3040,7 @@ mod tests {
                 json!({
                     "user_messages": ["say hello"],
                     "tool": "shell",
-                    "arguments": serde_json::from_str::<Value>(&hello).unwrap(),
+                    "arguments": serde_json::from_str::<Value>(&hello(1)).unwrap(),
                     "folders": [ws],
                     "os": std::env::consts::OS,
                 })
