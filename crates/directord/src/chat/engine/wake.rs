@@ -138,6 +138,7 @@ impl Chat {
                 let tx = conn.transaction()?;
                 let mut fired = timers::fire_due(&tx)?;
                 crate::pool::refill_due(&tx)?;
+                crate::pool::keep_full_due(&tx)?;
                 for (id, pool) in crate::pool::ready(&tx)? {
                     sessions::unpause(&tx, id)?;
                     let text = format!(
@@ -632,6 +633,78 @@ mod tests {
         assert_eq!(from, Some(SESSION));
         assert_eq!(paused_of(&h, SESSION).await, None);
         firing.abort();
+    }
+
+    /// A provider that says the team's key is out of credit pauses the chat for money in place
+    /// of ending its work, and the key reads empty; once the key has money, the chat goes on by
+    /// itself and makes its call again. A key known to be empty makes a call wait before it is
+    /// made.
+    #[tokio::test]
+    async fn a_chat_out_of_credit_waits_and_goes_on_once_its_key_has_money() {
+        let out = Reply::json(
+            402,
+            json!({ "error": { "code": 402, "message": "Insufficient credits" } }),
+        );
+        let mut h = harness(vec![vendor_model_prices(), out, text_reply("Done.")]).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 10_000_000_000).await;
+        let entries = h.say("go").await;
+        assert_eq!(kinds(&entries), ["user", "notice"]);
+        assert_eq!(
+            notice_text(&entries[1]),
+            "Waiting for money: OpenRouter says the team's key is out of credit (Insufficient \
+             credits). It goes on within a minute or two of the key having money again, if the \
+             team has an OpenRouter management key; otherwise once what it has is entered in \
+             Settings."
+        );
+        assert_eq!(paused_of(&h, SESSION).await, Some(Paused::Budget));
+        let key =
+            h.db.call(|conn| {
+                let team = crate::pool::team_of(conn, SESSION)?.unwrap();
+                crate::pool::keys::get(conn, team, "openrouter")
+            })
+            .await
+            .unwrap();
+        assert_eq!(key.unwrap().left, UsdNanos::ZERO);
+
+        let firing = tokio::spawn(Arc::clone(&h.chat).run_timers());
+        let db = h.db.clone();
+        let enter = move |nanos: i64| {
+            let db = db.clone();
+            async move {
+                db.call(move |conn| {
+                    let team = crate::pool::team_of(conn, SESSION)?.unwrap();
+                    let balance = UsdNanos::from_nanos(nanos).unwrap();
+                    crate::pool::keys::enter(conn, team, "openrouter", balance, None)
+                })
+                .await
+                .unwrap()
+            }
+        };
+        enter(1_000_000_000).await;
+        h.chat.timer_set.notify_one();
+        until(&h, SESSION, &["user", "notice", "user", "assistant"]).await;
+        h.chat.wait_idle().await;
+        let (text, from) = message_at(&h, SESSION, 2).await;
+        assert!(
+            text.starts_with("[The team's pool has room again"),
+            "{text}"
+        );
+        assert_eq!(from, Some(SESSION));
+        firing.abort();
+
+        // Known to be empty: the call waits before it is made (the fake has no more replies).
+        enter(0).await;
+        let entries = h.say("again").await;
+        let last = entries.last().unwrap();
+        assert!(
+            notice_text(last).starts_with("Waiting for money: the next call could cost up to $")
+                && notice_text(last)
+                    .contains("and the team's OpenRouter key has about $0.00 left."),
+            "{}",
+            notice_text(last)
+        );
+        assert_eq!(paused_of(&h, SESSION).await, Some(Paused::Budget));
     }
 
     #[tokio::test]

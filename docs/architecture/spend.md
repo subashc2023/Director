@@ -42,12 +42,12 @@ calls.
 
 ## The pool
 
-A team's money (`pool.rs`, migrations 84 to 86). Every paid call of its chats draws on it: turns,
-hires, compaction, memory, the sentinel's reviews, `llm_map` and web searches. No agent has a
-budget of its own, and nothing renews with the user's messages. `chat_sessions.budget_nanos` is
-still written, as its CHECK wants, and never read.
+A team's money (`pool.rs`, migrations 84 to 86 and 89). Every paid call of its chats draws on
+it: turns, hires, compaction, memory, the sentinel's reviews, `llm_map` and web searches. No
+agent has a budget of its own, and nothing renews with the user's messages.
+`chat_sessions.budget_nanos` is still written, as its CHECK wants, and never read.
 
-- **What it has:** what was put in (`pool_entries`: its start, money added, a weekly top-up), less
+- **What it has:** what was put in (`pool_entries`: its start, money added, top-ups), less
   what the team's calls have cost (`pools.spent_nanos`) and what its calls in flight hold
   (`chat_sessions.reserved_nanos`). Triggers on `chat_entries`, `tool_reviews` and `tool_spend`
   add each cost as it is stored, so a check reads one row. A stored cost never changes, and a
@@ -56,11 +56,19 @@ still written, as its CHECK wants, and never read.
   the largest allowance its members had, or $5, so nothing stopped that day.
 - **The routes** (`orgs.rs`), for the org's owners and admins and a personal team's owner, a
   change from a full login only: `GET /api/teams/:id/pool` (`pool::Pool`: added, spent, held,
-  left, this hour's spend and its most, go on, the top-up); `POST` adds money; `PATCH` sets the
-  most an hour and the weekly top-up (0 stops it); `POST .../pool/go-on`.
+  left, this hour's spend and its most, go on, the top-up and this month's top-ups); `POST` adds
+  money; `PATCH` sets the most an hour, the top-up's level (`refill_to`, 0 stops it) and kept
+  full's most a month (`keep_full_most`, 0 goes back to weekly); `POST .../pool/go-on`.
 - **The weekly top-up.** In the first minute the server runs each week (from Monday, UTC), a pool
   with one gets what brings what was put in, less what was spent, back to its level; a pool with
   more is left as it is (`pool::refill_due`, run with the timers).
+- **Kept full** (`plans/pool-sources.md`, 3): with a most a month set, a pool whose left falls
+  below a fifth of its level gets what brings it back there (`pool::keep_full`), checked before
+  each call and once a minute with the timers, as long as this calendar month's top-ups (UTC)
+  stay within the most. Past it, calls wait for money, and the notice says the month's top-ups
+  are used up. A pool kept full has no weekly top-up.
+- **Not real money.** A top-up raises what Director may spend; it buys nothing. A provider's own
+  auto top-up is set in its console.
 - **The most an hour.** The same triggers add up each clock hour's spend (UTC, `pool_hours`, kept a
   day). Once it reaches the team's most (`pools.hourly_nanos`, $5 unless set), paid calls wait
   for the next hour. Go on lifts it for the rest of the hour (`go_on_hour`).
@@ -68,6 +76,28 @@ still written, as its CHECK wants, and never read.
   model spends at most an hour's most before it waits, and never more than the pool has.
 - **Free calls never wait.** A call that costs nothing (a machine's model server, Ollama, a
   harness) goes however little is left and whatever the hour has spent (`budget::decide`).
+
+## Keys' balances
+
+What a team's paid keys really have (`pool/keys.rs`, migration 88, `plans/pool-sources.md`). The
+pool is the ceiling the team sets; a key's balance is the money behind it at one provider.
+
+- **What it has:** a balance as of a time (`key_balances`), less what the team's calls on that
+  provider have cost since, which triggers add up as the pool's do. The sentinel's reviews count
+  against OpenRouter, whose key they use.
+- **Read or entered.** OpenRouter's is read from its credits (`OpenRouter::read_balances`, once a
+  minute for the teams due): a team never read or only entered, one read over 15 minutes ago with
+  spend in the last hour, and one read empty, so its chats go on soon after it is topped up. It
+  needs the team's management key; a team without one costs no request, and a failed read waits
+  15 minutes. Any paid provider's can be entered from its console, with the day it expires; an
+  entered balance is Director's own count from then, shown as "about".
+- **Pace**, in a listing only: what the team's calls on the provider cost in the last 7 days and,
+  for a balance that expires, what that pace would leave unused by its day.
+- **The routes** (`orgs.rs`), for whoever manages the pool: `GET /api/teams/:id/pool/keys`; `PUT`
+  and `DELETE .../pool/keys/:provider` enter one (balance and `expires_on`) and forget it.
+- **Gaps.** Calls Director doesn't see (the key used elsewhere) aren't counted, so an entered
+  balance reads high; a 402 corrects it to 0. A BYOK call through OpenRouter counts what the
+  upstream provider billed, though OpenRouter's credit pays only its fee, until the next read.
 
 ## Before each call
 
@@ -88,13 +118,14 @@ still written, as its CHECK wants, and never read.
 2. **The check and the hold** are one transaction on the writer
    ([database](database.md#the-writer)). What the team has spent, what its other calls in flight
    hold, and the worst case must fit what was put in, and the hour must have room
-   (`budget::reserve`). The worst case is then held. So of two calls that each fit alone but not
-   together, one runs and the other waits. **A reply limit the pool can't pay for is cut**
-   (`Turn::reserve`): to the longest reply whose worst case fits what is left (`budget::room`),
-   in the same transaction, but not below 4,096 tokens (`SMALLEST_REPLY_TOKENS`, or the chat's own
-   limit if that is less), under which a reply that thinks first often runs out before it acts.
-   A reply cut short at that limit is told the limit it had. The summaries of long tool results
-   in a compaction aren't cut: each is short already.
+   (`budget::reserve`). The worst case is then held. A key whose balance is known must have it
+   too: a call that could cost more than its key has left waits for money. So of two calls that
+   each fit alone but not together, one runs and the other waits. **A reply limit the pool can't pay
+   for is cut** (`Turn::reserve`): to the longest reply whose worst case fits what is left of the
+   pool and the key (`budget::room`), in the same transaction, but not below 4,096 tokens
+   (`SMALLEST_REPLY_TOKENS`, or the chat's own limit if that is less), under which a reply that
+   thinks first often runs out before it acts. A reply cut short at that limit is told the limit it
+   had. The summaries of long tool results in a compaction aren't cut: each is short already.
 3. **The reply's real cost** takes the hold's place when it is stored. The turn's end, and
    startup, let go of whatever is left.
 
@@ -111,10 +142,18 @@ and waits for its pool (`pool_waits`, migration 85):
 
 - **Empty:** "Waiting for money: the next call could cost up to $…, and the team's pool of $… has
   $… left. It goes on once money is added in Settings."
+- **The key empty:** "Waiting for money: the next call could cost up to $…, and the team's
+  Anthropic key has about $… left." Then how it goes on: within a minute or two of OpenRouter
+  showing money, where the team has a management key; otherwise once what it has is entered.
+- **Out of credit at the provider:** a 402, or Anthropic's 400 that says the credit balance is too
+  low (`chat_completions::error_for_status`), sets the key's balance to 0 and pauses the chat in
+  place of ending its work (`Turn::out_of_credit`): "Waiting for money: OpenRouter says the team's
+  key is out of credit (…)". A plain chat, in no role, still ends its turn with the error.
 - **The hour spent:** "Waiting for the next hour: the team's calls have cost $… this hour, its
   most. It goes on at the hour, or now if you say go on in Settings."
 - **Going on by itself.** Once a minute (`Chat::fire_timers`, `pool::ready`), each waiting chat
-  whose pool has money left and room in the hour is unpaused and woken by a message from itself:
+  whose pool has money left and room in the hour, and whose key for the chat's provider has money
+  left when its balance is known, is unpaused and woken by a message from itself:
   "[The team's pool has room again, with $… left. Go on where you stopped.]" So it goes on within
   a minute of money added, the hour turning, or Go on.
 - **Held up:** when only what other calls in flight hold is short, it doesn't pause. Once those

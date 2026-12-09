@@ -1072,7 +1072,8 @@ fn cause(err: &reqwest::Error) -> Option<String> {
 }
 
 /// Maps an HTTP status (or an `error.code` the endpoint put in a 200 body) to the error. `key` is
-/// the slot of the key the request carried.
+/// the slot of the key the request carried. Anthropic refuses a call on an account without credit
+/// with a 400 that says its credit balance is too low: that is out of credits too.
 pub(crate) fn error_for_status(
     status: u16,
     message: String,
@@ -1081,6 +1082,9 @@ pub(crate) fn error_for_status(
     match status {
         401 | 403 => ChatError::Rejected { key, message },
         402 => ChatError::PaymentRequired(message),
+        400 if message.to_lowercase().contains("credit balance is too low") => {
+            ChatError::PaymentRequired(message)
+        }
         429 => ChatError::RateLimited {
             message,
             retry_after: None,
@@ -2407,6 +2411,21 @@ mod tests {
                 Some(UsdNanos::from_nanos(300_000).unwrap()),
             ]
         );
+    }
+
+    /// Anthropic's refusal for an account without credit is out of credits; another 400 isn't.
+    #[test]
+    fn a_400_for_a_low_credit_balance_is_out_of_credits() {
+        let low = "Your credit balance is too low to access the Anthropic API. Please go to Plans \
+                   & Billing to upgrade or purchase credits.";
+        assert_eq!(
+            error_for_status(400, low.into(), None),
+            ChatError::PaymentRequired(low.into())
+        );
+        assert!(matches!(
+            error_for_status(400, "prompt is too long".into(), None),
+            ChatError::Refused { status: 400, .. }
+        ));
     }
 
     #[tokio::test]

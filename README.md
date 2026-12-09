@@ -33,10 +33,15 @@ that runs on each computer, wired together end to end. They support these featur
     a machine (Settings → Director → Memory).
   - It hires managers and workers that report back to it. Managers hire managers and workers,
     down to six levels below the Director.
-  - Their paid calls draw on the team's pool, money you put in (Settings → Usage), with a weekly
-    top-up if you like. No agent has a budget of its own. Past the team's most an hour ($5
-    unless set), paid calls wait for the next hour, or until you say Go on; an empty pool waits
-    for money. Calls on your machines' models cost nothing and never wait.
+  - Their paid calls draw on the team's pool, money you put in (Settings → Usage), topped up
+    weekly or kept full up to a most a month if you like. No agent has a budget of its own.
+    Past the team's most an hour ($5 unless set), paid calls wait for the next hour, or until
+    you say Go on; an empty pool waits for money. Calls on your machines' models cost nothing
+    and never wait.
+  - Each paid key can show what it really has: OpenRouter's read from OpenRouter, or what you
+    enter from a provider's console, with the day it expires and what this week's pace would
+    leave unused. A key that runs out makes its calls wait for money rather than fail, and they
+    go on once it has money again.
   - A turn has no limit of calls or time: it stops when it repeats the same calls with the same
     results three times.
   - Stop on an agent stops and pauses everything below it too.

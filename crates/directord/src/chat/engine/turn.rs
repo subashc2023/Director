@@ -448,6 +448,12 @@ pub(super) async fn drive_turn(
                     }
                 }
             }
+            Called::Failed(ChatError::PaymentRequired(message))
+                if settings.role.is_some() && settings.team.is_some() =>
+            {
+                let why = turn.out_of_credit(&route, &message).await?;
+                return notice(db, session, why).await;
+            }
             Called::Failed(err) => {
                 return notice(db, session, format!("The model call failed: {err}")).await;
             }

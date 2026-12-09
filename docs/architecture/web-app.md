@@ -106,7 +106,11 @@ A dialog over the page (`settings-dialog.tsx`), its pages grouped by whose setti
 - **Settings → Usage** shows the account's storage, then for each team it manages its pool
   (`pool-settings.tsx`, [spend](spend.md#the-pool)): what is left of what was put in, this hour's
   spend against its most with Go on once it's spent, and forms to add money, set the most an hour
-  and set a weekly top-up (Mondays; empty for none). Then the teams' spend and the ledger.
+  and a top-up: "Top up to" a level, weekly, or kept full with "Most a month" (and what this
+  month's top-ups put in). Under it, its keys (`key-balances.tsx`,
+  [spend](spend.md#keys-balances)): a line each ("Anthropic: about $41.00 left · expires Jan 31 ·
+  about $20.00 unused at this pace"), Forget, and a form to enter one with its expiry. Then the
+  teams' spend and the ledger.
 - **Settings → Appearance** is per device (`prefs.ts`, in `localStorage`): the mode, the palettes,
   the accent, tinted backgrounds, Corners (Square, or Round from `styles/corners.css`, the one
   file that sets a radius), and how tool calls, your messages and the chat's width show.

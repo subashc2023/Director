@@ -64,6 +64,7 @@ deploy is a tag and a GitHub release (docs/hosting.md), not a commit to the plan
 | [organizations-and-machines](organizations-and-machines.md) | done | architecture/accounts.md; architecture/machines.md; docs/hosting.md; docs/machines.md |
 | [ownership-by-type](ownership-by-type.md) | done; deployed as director-0.1.0-3807e674c2 | architecture/security.md (an id from outside); `chat/owned.rs`, `machines/own.rs` |
 | [polish-run](polish-run.md) | done | README; the map (principle 7: the retired desktop app) |
+| [pool-sources](pool-sources.md) | active | architecture/spend.md (the pool, keys' balances, waiting for money); architecture/web-app.md (Settings → Usage); README; the manual's limits.md |
 | [prompt-layers](prompt-layers.md) | done; deployed as director-0.1.0-15a1fd6321 | architecture/context.md (the system entry) |
 | [providers-and-tool-policy](providers-and-tool-policy.md) | done | architecture/tools.md; architecture/accounts.md (keys); architecture/providers.md |
 | [read-connections](read-connections.md) | done; merged in #48 and deployed from director-0.1.0-400b6c7047 | architecture/database.md (read connections, indexes for spend); architecture/spend.md (the ledger); hosting (the load line) |

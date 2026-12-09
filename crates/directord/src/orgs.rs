@@ -24,6 +24,7 @@ use crate::http::ApiError;
 use crate::keys::Keys;
 use crate::ledger::SPEND;
 use crate::money::{PeriodSpend, UsdNanos, money_from_nanos};
+use crate::pool::keys::KeyBalance;
 use crate::pool::{self, Pool};
 use crate::teams;
 
@@ -254,6 +255,11 @@ pub fn routes() -> Router<Arc<Orgs>> {
             get(team_pool).post(add_to_pool).patch(set_pool),
         )
         .route("/teams/{id}/pool/go-on", post(go_on))
+        .route("/teams/{id}/pool/keys", get(key_balances))
+        .route(
+            "/teams/{id}/pool/keys/{provider}",
+            put(enter_key_balance).delete(forget_key_balance),
+        )
         .route(
             "/teams/{id}/members/{user}",
             put(add_team_member).delete(remove_team_member),
@@ -609,6 +615,10 @@ pub struct PoolUpdate {
     /// Left out: unchanged. What the pool is topped up to each week, in nanodollars; 0 stops it.
     #[ts(optional)]
     pub refill_to: Option<UsdNanos>,
+    /// Left out: unchanged. Keeps the pool full, topped up to `refill_to` whenever it falls below
+    /// a fifth of it, at most this much a calendar month, in nanodollars; 0 goes back to weekly.
+    #[ts(optional)]
+    pub keep_full_most: Option<UsdNanos>,
 }
 
 /// Sets the team's most an hour and its weekly top-up, for its org's owners and admins (and a
@@ -627,6 +637,12 @@ async fn set_pool(
     if input.refill_to.is_some_and(|to| to < UsdNanos::ZERO) {
         return Err(ApiError::bad_request("refill_to must be 0 or more"));
     }
+    if input
+        .keep_full_most
+        .is_some_and(|most| most < UsdNanos::ZERO)
+    {
+        return Err(ApiError::bad_request("keep_full_most must be 0 or more"));
+    }
     let pool = in_tx(&orgs.db, move |tx| {
         let id = require_team(tx, user, id)?.admin()?.team();
         if let Some(hourly) = input.hourly {
@@ -634,6 +650,10 @@ async fn set_pool(
         }
         if let Some(to) = input.refill_to {
             pool::set_refill(tx, id, (to > UsdNanos::ZERO).then_some(to))?;
+        }
+        if let Some(most) = input.keep_full_most {
+            pool::set_keep_full(tx, id, (most > UsdNanos::ZERO).then_some(most))?;
+            pool::keep_full(tx, id)?;
         }
         pool::of(tx, id)?
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "the team has no pool"))
@@ -659,6 +679,86 @@ async fn go_on(
     .await?;
     tracing::info!(team_id = id, user_id = user.0, "pool goes on past its hour");
     Ok(Json(pool))
+}
+
+/// The team's keys' balances (`pool::keys`), for whoever sees its pool.
+async fn key_balances(
+    State(orgs): State<Arc<Orgs>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<KeyBalance>>, ApiError> {
+    let balances = in_tx(&orgs.db, move |tx| {
+        let id = require_team(tx, user, id)?.admin()?.team();
+        Ok(pool::keys::list(tx, id)?)
+    })
+    .await?;
+    Ok(Json(balances))
+}
+
+/// A key's balance as a person read it in the provider's console.
+#[derive(Deserialize, TS)]
+#[ts(export)]
+#[serde(deny_unknown_fields)]
+pub struct KeyBalanceInput {
+    /// 0 or more, in nanodollars.
+    pub balance: UsdNanos,
+    /// The day it expires, `YYYY-MM-DD`; left out, it doesn't.
+    #[ts(optional)]
+    pub expires_on: Option<String>,
+}
+
+/// Sets the team's balance on `provider`'s key as of now, for whoever manages its pool.
+async fn enter_key_balance(
+    State(orgs): State<Arc<Orgs>>,
+    Extension(user): Extension<UserId>,
+    Extension(caller): Extension<Caller>,
+    Path((id, provider)): Path<(i64, String)>,
+    Json(input): Json<KeyBalanceInput>,
+) -> Result<Json<KeyBalance>, ApiError> {
+    caller.require_full()?;
+    if !pool::keys::is_paid(&provider) {
+        return Err(ApiError::bad_request("not a provider a key pays for"));
+    }
+    if input.balance < UsdNanos::ZERO {
+        return Err(ApiError::bad_request("balance must be 0 or more"));
+    }
+    let balance = in_tx(&orgs.db, move |tx| {
+        let id = require_team(tx, user, id)?.admin()?.team();
+        if let Some(day) = &input.expires_on {
+            let valid: bool = tx.query_row("SELECT date(?1) IS ?1", [day], |row| row.get(0))?;
+            if !valid {
+                return Err(ApiError::bad_request(
+                    "expires_on must be a day, YYYY-MM-DD",
+                ));
+            }
+        }
+        Ok(pool::keys::enter(
+            tx,
+            id,
+            &provider,
+            input.balance,
+            input.expires_on.as_deref(),
+        )?)
+    })
+    .await?;
+    Ok(Json(balance))
+}
+
+/// Forgets the team's balance on `provider`'s key; its calls are checked by the pool alone.
+async fn forget_key_balance(
+    State(orgs): State<Arc<Orgs>>,
+    Extension(user): Extension<UserId>,
+    Extension(caller): Extension<Caller>,
+    Path((id, provider)): Path<(i64, String)>,
+) -> Result<StatusCode, ApiError> {
+    caller.require_full()?;
+    in_tx(&orgs.db, move |tx| {
+        let id = require_team(tx, user, id)?.admin()?.team();
+        pool::keys::forget(tx, id, &provider)?;
+        Ok(())
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Puts a member of the team's org in it; already in it is fine.
@@ -2003,6 +2103,87 @@ mod tests {
         assert_eq!(reply["team_id"], bobs_own);
     }
 
+    /// A team's managers enter what a paid key has, with when it expires, and forget it; a
+    /// member can't, and only a provider a key pays for, with a real day, is taken.
+    #[tokio::test]
+    async fn a_teams_managers_enter_and_forget_a_keys_balance() {
+        let state = test_state();
+        let app = router(state, None).unwrap();
+        let ada = sign_up_as(&app, EMAIL).await;
+        let (_, [everyone, _], token) = acme_with_invite(&app, &ada, "member").await;
+        let (_, _, bob) = sign_up_invited(&app, "bob@example.com", &token).await;
+        let keys = format!("/api/teams/{everyone}/pool/keys");
+        let anthropic = format!("{keys}/anthropic");
+        let body = |balance: i64, expires: &str| {
+            Some(json!({ "balance": balance, "expires_on": expires }))
+        };
+
+        let (status, reply) = as_account(
+            &app,
+            &ada,
+            Method::PUT,
+            &anthropic,
+            body(40_000_000_000, "2027-01-31"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(
+            (&reply["left"], &reply["expires_on"], &reply["read_from"]),
+            (
+                &json!(40_000_000_000_i64),
+                &json!("2027-01-31"),
+                &json!("user")
+            )
+        );
+        for (path, body, error) in [
+            (
+                format!("{keys}/ollama"),
+                body(1, "2027-01-31"),
+                "not a provider a key pays for",
+            ),
+            (
+                anthropic.clone(),
+                body(1, "2027-02-30"),
+                "expires_on must be a day, YYYY-MM-DD",
+            ),
+            (
+                anthropic.clone(),
+                body(-1, "2027-01-31"),
+                "balance must be 0 or more",
+            ),
+        ] {
+            let (status, reply) = as_account(&app, &ada, Method::PUT, &path, body).await;
+            assert_eq!(
+                (status, reply["error"].as_str()),
+                (StatusCode::BAD_REQUEST, Some(error))
+            );
+        }
+        let (status, reply) = as_account(&app, &ada, Method::GET, &keys, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply.as_array().map(Vec::len), Some(1));
+        for (method, body) in [
+            (Method::GET, None),
+            (Method::PUT, body(1, "2027-01-31")),
+            (Method::DELETE, None),
+        ] {
+            let path = if method == Method::GET {
+                &keys
+            } else {
+                &anthropic
+            };
+            let (status, _) = as_account(&app, &bob, method, path, body).await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "a member neither sees nor sets"
+            );
+        }
+        let (status, _) = as_account(&app, &ada, Method::DELETE, &anthropic, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, reply) = as_account(&app, &ada, Method::GET, &keys, None).await;
+        assert_eq!(reply, json!([]));
+    }
+
     #[tokio::test]
     async fn money_is_put_into_a_teams_pool_by_its_managers_and_only_they_see_it() {
         let state = test_state();
@@ -2067,6 +2248,17 @@ mod tests {
             assert_eq!((status, &reply["refill_to"]), (StatusCode::OK, &set));
             assert_eq!(reply["hourly"], json!(2_000_000_000), "left out, it stays");
         }
+        // Kept full, and 0 to go back to weekly.
+        let body =
+            Some(json!({ "refill_to": 20_000_000_000_i64, "keep_full_most": 50_000_000_000_i64 }));
+        let (status, reply) = as_account(&app, &ada, Method::PATCH, &pool, body).await;
+        assert_eq!(
+            (status, &reply["keep_full_most"]),
+            (StatusCode::OK, &json!(50_000_000_000_i64))
+        );
+        let body = Some(json!({ "refill_to": 0, "keep_full_most": 0 }));
+        let (_, reply) = as_account(&app, &ada, Method::PATCH, &pool, body).await;
+        assert_eq!(reply["keep_full_most"], json!(null));
         let go_on = format!("{pool}/go-on");
         let (status, reply) = as_account(&app, &ada, Method::POST, &go_on, None).await;
         assert_eq!((status, &reply["go_on"]), (StatusCode::OK, &json!(true)));
@@ -2554,6 +2746,27 @@ mod tests {
                 "go_on",
                 Method::POST,
                 format!("/api/teams/{everyone}/pool/go-on"),
+                None,
+                true,
+            ),
+            (
+                "key_balances",
+                Method::GET,
+                format!("/api/teams/{everyone}/pool/keys"),
+                None,
+                false,
+            ),
+            (
+                "enter_key_balance",
+                Method::PUT,
+                format!("/api/teams/{everyone}/pool/keys/anthropic"),
+                Some(json!({ "balance": 1 })),
+                true,
+            ),
+            (
+                "forget_key_balance",
+                Method::DELETE,
+                format!("/api/teams/{everyone}/pool/keys/anthropic"),
                 None,
                 true,
             ),

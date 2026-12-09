@@ -310,6 +310,41 @@ const MIGRATIONS: &[&str] = &[
      CREATE INDEX tickets_by_state ON tickets (state, user_id);
      CREATE INDEX tickets_by_session ON tickets (session_id);
      CREATE INDEX tickets_by_adder ON tickets (added_by);",
+    // 88: what a team's paid keys really have (`plans/pool-sources.md`, 1): a balance read from
+    // the provider or entered by a person, as of `as_of`, and what the team's calls on that
+    // provider have cost since (`spent_nanos`, which these triggers add up as costs are stored,
+    // as the pool's do). The sentinel's reviews go to OpenRouter on the team's key.
+    "CREATE TABLE key_balances (
+         team_id       INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+         provider      TEXT NOT NULL CHECK (length(provider) BETWEEN 1 AND 40),
+         balance_nanos INTEGER NOT NULL CHECK (balance_nanos >= 0),
+         spent_nanos   INTEGER NOT NULL DEFAULT 0 CHECK (spent_nanos >= 0),
+         as_of         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+         expires_on    TEXT CHECK (expires_on IS NULL OR date(expires_on) IS expires_on),
+         read_from     TEXT NOT NULL CHECK (read_from IN ('provider', 'user')),
+         PRIMARY KEY (team_id, provider)
+     ) STRICT;
+     CREATE TRIGGER chat_entries_draw_on_the_key AFTER INSERT ON chat_entries
+         WHEN NEW.cost_nanos > 0 AND NEW.team_id IS NOT NULL BEGIN
+         UPDATE key_balances SET spent_nanos = spent_nanos + NEW.cost_nanos
+             WHERE team_id = NEW.team_id AND provider = NEW.provider;
+     END;
+     CREATE TRIGGER tool_reviews_draw_on_the_key AFTER INSERT ON tool_reviews
+         WHEN NEW.cost_nanos > 0 AND NEW.team_id IS NOT NULL BEGIN
+         UPDATE key_balances SET spent_nanos = spent_nanos + NEW.cost_nanos
+             WHERE team_id = NEW.team_id AND provider = 'openrouter';
+     END;
+     CREATE TRIGGER tool_spend_draws_on_the_key AFTER INSERT ON tool_spend
+         WHEN NEW.cost_nanos > 0 AND NEW.team_id IS NOT NULL BEGIN
+         UPDATE key_balances SET spent_nanos = spent_nanos + NEW.cost_nanos
+             WHERE team_id = NEW.team_id AND provider = NEW.provider;
+     END;",
+    // 89: a pool kept full (`plans/pool-sources.md`, 3): with `refill_to_nanos` set, money is put
+    // in to bring it back to that level whenever it falls below a fifth of it, as `refill`
+    // entries, while this calendar month's (UTC) stay within `keep_full_most_nanos`. A pool kept
+    // full has no weekly top-up.
+    "ALTER TABLE pools ADD COLUMN keep_full_most_nanos INTEGER
+         CHECK (keep_full_most_nanos IS NULL OR keep_full_most_nanos > 0);",
 ];
 
 /// A migration's step that SQL can't do, run right after that migration's SQL, in its
@@ -1516,6 +1551,7 @@ mod tests {
                 "chat_entries_by_sender",
                 "chat_entries_by_session",
                 "chat_entries_by_team",
+                "chat_entries_draw_on_the_key",
                 "chat_entries_draw_on_the_pool",
                 "chat_entries_spend",
                 "chat_entries_stored_delete",

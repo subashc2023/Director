@@ -172,7 +172,8 @@ The rest, budgets and the ledger, is in [spend](spend.md).
 - the credit balance (`GET /api/openrouter/balance`, which needs the management key);
 - this key's spend, limit and budgets (`GET /api/openrouter/key`, which needs the inference key).
 
-Each is its own route, so one failure doesn't blank the other. OpenRouter's activity, its BYOK
+Each is its own route, so one failure doesn't blank the other. The same credits are also read once
+a minute for the teams due one, into the team's key's balance ([spend](spend.md#keys-balances)). OpenRouter's activity, its BYOK
 keys, the model catalog page and the per-model provider pages were removed: the ledger has
 activity for every supply. The catalog's parsing stays, since pricing reads it.
 
