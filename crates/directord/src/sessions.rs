@@ -2112,6 +2112,7 @@ pub mod tests {
                     ("llm_map", Policy::Allow),
                     ("python_run", Policy::Allow),
                     ("terminal_send", Policy::Allow),
+                    ("tickets_add", Policy::Allow),
                     ("tasks_update", Policy::Allow),
                     ("rules_set", Policy::Allow),
                     ("user_tell", Policy::Allow),

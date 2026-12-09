@@ -2059,7 +2059,8 @@ mod tests {
                     "llm_map",
                     "tasks_update",
                     "rules_set",
-                    "user_tell"
+                    "user_tell",
+                    "tickets_add"
                 ]
                 .map(String::from)
             )
@@ -2372,7 +2373,7 @@ mod tests {
             session["hidden_toolsets"],
             json!([
                 "agents", "context", "history", "llm", "notes", "python", "rules", "tasks",
-                "terminal", "user", "wake", "web", "wiki"
+                "terminal", "tickets", "user", "wake", "web", "wiki"
             ])
         );
         assert_eq!(

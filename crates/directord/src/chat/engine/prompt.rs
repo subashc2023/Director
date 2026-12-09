@@ -1597,10 +1597,10 @@ mod tests {
         .await;
         read_prices_from_the_fake(&mut h);
         h.say("first").await;
-        // What migration 41 does to it; the Director's agents, notes, rules and user hidden, so no
+        // What migration 41 does to it; the Director's agents, notes, rules, tickets and user hidden, so no
         // tool is new.
         make_foreman(&h, SESSION, 100_000_000).await;
-        set_director_tools(&h, r#"["agents","notes","rules","user"]"#, "{}").await;
+        set_director_tools(&h, r#"["agents","notes","rules","tickets","user"]"#, "{}").await;
         h.say("second").await;
 
         let systems: Vec<String> = h
@@ -1629,8 +1629,9 @@ mod tests {
     /// 2026-12-03 to 29,500 for rules_set, the user's rules for every agent in a chat's tree,
     /// which briefs retold instead (`plans/tree-rules.md`). Raised 2026-12-04 to 30,100 for
     /// user_tell, the Director's message to the user while agents work, since the user no longer
-    /// reads its replies to agents (`plans/shared-pages.md`).
-    const MOST_DIRECTOR_TOOL_CHARS: usize = 30_100;
+    /// reads its replies to agents (`plans/shared-pages.md`). Raised 2026-12-09 to 30,600 for
+    /// tickets_add, work for later that runs when its machine is free (`plans/work-queue.md`).
+    const MOST_DIRECTOR_TOOL_CHARS: usize = 30_600;
 
     #[test]
     fn the_directors_tools_stay_within_their_size_limit() {

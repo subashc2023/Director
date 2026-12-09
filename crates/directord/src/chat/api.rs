@@ -14,3 +14,4 @@ pub(super) mod schedules;
 pub(super) mod settings;
 pub(super) mod streams;
 pub(super) mod team;
+pub(super) mod tickets;

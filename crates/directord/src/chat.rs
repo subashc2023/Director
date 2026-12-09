@@ -192,6 +192,9 @@ pub struct Chat {
     timer_set: Arc<Notify>,
     /// Told when a schedule is saved, so the schedules' task (`run_schedules`) looks again.
     schedules_changed: Notify,
+    /// Told when a ticket is added, dropped or ends, so the tickets' task (`run_tickets`) looks
+    /// again.
+    tickets_changed: Notify,
     /// The schedules whose run is starting now, by the loop or Run now: one at a time.
     starting: Mutex<HashSet<i64>>,
     /// Told when a user message is stored, so the summarizer (`run_summaries`) looks again.
@@ -247,6 +250,7 @@ impl Chat {
             streams: Arc::default(),
             timer_set: Arc::new(Notify::new()),
             schedules_changed: Notify::new(),
+            tickets_changed: Notify::new(),
             starting: Mutex::default(),
             summaries_wake: Notify::new(),
             memory_wake: Notify::new(),
