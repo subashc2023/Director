@@ -453,7 +453,8 @@ async fn open_link(url: &str, token: &str) -> Result<Socket, LinkError> {
 }
 
 /// Serves an open link until it drops or Ctrl+C. It says first what this machine shares and
-/// offers (`Hello`), then what its MCP servers offer once they have all started (`Mcp`), and
+/// offers (`Hello`), whether it is free (`Free`, again whenever that changes), then what its MCP
+/// servers offer once they have all started (`Mcp`), and
 /// again whenever that changes, and which background commands it runs and how those the server
 /// hasn't forgotten ended (`Jobs`), at once and whenever that changes. Each request is answered
 /// on its own task, and what they send is written as it is ready by a writer of their own, so
