@@ -376,15 +376,19 @@ impl Turn<'_> {
         Ok(held.map(|()| reply).map_err(|short| {
             // A chat the user started has an allowance per message (`budget`), which their next
             // message renews, unless one call can cost more than all of it.
-            let allowance = short.allowance;
-            let (kind, per) = match allowance {
-                true => ("allowance", " per message"),
-                false => ("budget", ""),
-            };
-            let whose = if short.agent.id == session {
-                format!("this chat's {kind}")
-            } else {
-                format!("the {kind} of {}", short.agent)
+            let (allowance, kind, per, whose) = match &short.whose {
+                budget::Whose::Pool => (false, "pool", "", "the team's pool".to_owned()),
+                budget::Whose::Agent { agent, allowance } => {
+                    let (kind, per) = match allowance {
+                        true => ("allowance", " per message"),
+                        false => ("budget", ""),
+                    };
+                    let whose = match agent.id == session {
+                        true => format!("this chat's {kind}"),
+                        false => format!("the {kind} of {agent}"),
+                    };
+                    (*allowance, kind, per, whose)
+                }
             };
             let what_next = match short.held_up {
                 true => "while other calls in flight hold the rest. The next report from an \
@@ -392,6 +396,9 @@ impl Turn<'_> {
                     .to_owned(),
                 false if allowance && worst <= short.budget => {
                     "left. Send a message to go on.".to_owned()
+                }
+                false if kind == "pool" => {
+                    "left. Add to it in Settings, then send a message to go on.".to_owned()
                 }
                 false => format!("left. Raise the {kind}, then send a message to go on."),
             };
@@ -2967,6 +2974,53 @@ mod tests {
             (status, &body["budget"]),
             (StatusCode::OK, &json!(20_000_000))
         );
+    }
+
+    /// The team's pool caps a call as an allowance does: a chat with room in its allowance stops
+    /// before a call its pool can't hold, and goes on once money is added (`plans/work-queue.md`).
+    #[tokio::test]
+    async fn a_chat_stops_before_a_call_its_teams_pool_cant_hold_and_goes_on_once_it_is_added_to() {
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            search_costing(0.008),
+            text_reply("Done."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 1_000_000_000).await;
+        let team =
+            h.db.call(|conn| {
+                let team = crate::pool::team_of(conn, SESSION)?.expect("the chat's team");
+                conn.execute(
+                    "UPDATE pool_entries SET amount_nanos = 12000000 WHERE team_id = ?1",
+                    [team],
+                )?;
+                Ok(team)
+            })
+            .await
+            .unwrap();
+
+        let entries = h.say("go").await;
+        assert_eq!(
+            kinds(&entries),
+            ["user", "assistant", "tool_result", "notice"]
+        );
+        let notice = notice_text(&entries[3]);
+        assert!(
+            notice.ends_with(
+                "and the team's pool of $0.012 has $0.004 left. Add to it in Settings, then send \
+                 a message to go on."
+            ),
+            "{notice}"
+        );
+        assert_eq!(paused_of(&h, SESSION).await, Some(Paused::Budget));
+
+        let added = UsdNanos::from_nanos(1_000_000_000).unwrap();
+        h.db.call(move |conn| crate::pool::add(conn, team, added, None))
+            .await
+            .unwrap();
+        let entries = h.say("go on").await;
+        assert_eq!(kinds(&entries)[4..], ["user", "assistant"]);
     }
 
     #[tokio::test]

@@ -1054,8 +1054,8 @@ pub(super) async fn search(
         .await?;
     if let Err(short) = held {
         let why = format!(
-            "not run: a search costs ${price}, and the budget of {} has ${} left",
-            short.agent, short.left
+            "not run: a search costs ${price}, and {} has ${} left",
+            short.whose, short.left
         );
         return skip(db, session, call, &why).await;
     }

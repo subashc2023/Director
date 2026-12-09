@@ -496,9 +496,8 @@ impl Chat {
                 Ok(match held {
                     Ok(()) => Held::Yes,
                     Err(short) => Held::No(format!(
-                        "remembering it could cost up to ${worst}, and the budget of {} has ${} \
-                         left",
-                        short.agent, short.left
+                        "remembering it could cost up to ${worst}, and {} has ${} left",
+                        short.whose, short.left
                     )),
                 })
             })

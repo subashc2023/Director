@@ -23,7 +23,8 @@ use crate::db::Db;
 use crate::http::ApiError;
 use crate::keys::Keys;
 use crate::ledger::SPEND;
-use crate::money::{PeriodSpend, money_from_nanos};
+use crate::money::{PeriodSpend, UsdNanos, money_from_nanos};
+use crate::pool::{self, Pool};
 use crate::teams;
 
 /// The team a new org starts with, its maker in it.
@@ -248,6 +249,7 @@ pub fn routes() -> Router<Arc<Orgs>> {
         .route("/orgs/{id}/invites/{invite}", delete(revoke_invite))
         .route("/teams/{id}", patch(rename_team).delete(delete_team))
         .route("/teams/{id}/spend", get(team_spend))
+        .route("/teams/{id}/pool", get(team_pool).post(add_to_pool))
         .route(
             "/teams/{id}/members/{user}",
             put(add_team_member).delete(remove_team_member),
@@ -542,6 +544,53 @@ async fn team_spend(
     })
     .await?;
     Ok(Json(spend))
+}
+
+/// The team's pool (`pool::Pool`), for its org's owners and admins; a personal team's owner sees
+/// their own.
+async fn team_pool(
+    State(orgs): State<Arc<Orgs>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<i64>,
+) -> Result<Json<Pool>, ApiError> {
+    let pool = in_tx(&orgs.db, move |tx| {
+        let id = require_team(tx, user, id)?.admin()?.team();
+        pool::of(tx, id)?
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "the team has no pool"))
+    })
+    .await?;
+    Ok(Json(pool))
+}
+
+/// Money put into a team's pool.
+#[derive(Deserialize, TS)]
+#[ts(export)]
+pub struct PoolAdd {
+    /// More than 0, in nanodollars.
+    pub amount: UsdNanos,
+}
+
+/// Puts money into the team's pool, for its org's owners and admins (and a personal team's
+/// owner), and answers with the pool.
+async fn add_to_pool(
+    State(orgs): State<Arc<Orgs>>,
+    Extension(user): Extension<UserId>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<i64>,
+    Json(input): Json<PoolAdd>,
+) -> Result<Json<Pool>, ApiError> {
+    caller.require_full()?;
+    if input.amount <= UsdNanos::ZERO {
+        return Err(ApiError::bad_request("amount must be more than 0"));
+    }
+    let pool = in_tx(&orgs.db, move |tx| {
+        let id = require_team(tx, user, id)?.admin()?.team();
+        pool::add(tx, id, input.amount, Some(user.0))?
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "the team has no pool"))
+    })
+    .await?;
+    tracing::info!(team_id = id, user_id = user.0, "added to the pool");
+    Ok(Json(pool))
 }
 
 /// Puts a member of the team's org in it; already in it is fine.
@@ -1887,6 +1936,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn money_is_put_into_a_teams_pool_by_its_managers_and_only_they_see_it() {
+        let state = test_state();
+        let app = router(state, None).unwrap();
+        let ada = sign_up_as(&app, EMAIL).await;
+        let (_, [everyone, _], token) = acme_with_invite(&app, &ada, "member").await;
+        let (_, _, bob) = sign_up_invited(&app, "bob@example.com", &token).await;
+        let pool = format!("/api/teams/{everyone}/pool");
+        let add = |amount: i64| Some(json!({ "amount": amount }));
+
+        let (status, reply) = as_account(&app, &ada, Method::GET, &pool, None).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["left"], json!(5_000_000_000_i64), "a new team's $5");
+        let (status, reply) =
+            as_account(&app, &ada, Method::POST, &pool, add(20_000_000_000)).await;
+        assert_eq!(
+            (status, &reply["added"], &reply["left"]),
+            (
+                StatusCode::OK,
+                &json!(25_000_000_000_i64),
+                &json!(25_000_000_000_i64)
+            )
+        );
+        for nothing in [0, -1] {
+            let (status, reply) = as_account(&app, &ada, Method::POST, &pool, add(nothing)).await;
+            assert_eq!(
+                (status, reply["error"].as_str()),
+                (StatusCode::BAD_REQUEST, Some("amount must be more than 0"))
+            );
+        }
+        for (method, body) in [(Method::GET, None), (Method::POST, add(1))] {
+            let (status, _) = as_account(&app, &bob, method, &pool, body).await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "a member neither sees nor adds"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_teams_spend_is_the_calls_it_paid_for_and_only_its_managers_see_it() {
         let state = test_state();
         let db = state.db.clone();
@@ -2340,6 +2429,20 @@ mod tests {
                 format!("/api/teams/{everyone}/spend"),
                 None,
                 false,
+            ),
+            (
+                "team_pool",
+                Method::GET,
+                format!("/api/teams/{everyone}/pool"),
+                None,
+                false,
+            ),
+            (
+                "add_to_pool",
+                Method::POST,
+                format!("/api/teams/{everyone}/pool"),
+                Some(json!({ "amount": 1_000_000_000 })),
+                true,
             ),
             (
                 "add_team_member",

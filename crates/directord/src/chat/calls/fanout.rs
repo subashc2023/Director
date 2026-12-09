@@ -324,8 +324,8 @@ impl Chat {
             .await?;
         Ok(held.map_err(|short| {
             format!(
-                "the map could cost up to ${worst}, and the budget of {} has ${} left",
-                short.agent, short.left
+                "the map could cost up to ${worst}, and {} has ${} left",
+                short.whose, short.left
             )
         }))
     }

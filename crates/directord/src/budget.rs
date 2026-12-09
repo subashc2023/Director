@@ -21,15 +21,32 @@ use ts_rs::TS;
 use crate::chat_store::{self, StepNote};
 use crate::ledger::SPEND;
 use crate::money::{UsdNanos, money_from_nanos};
+use crate::pool;
 use crate::sessions::{self, AgentRef, DOWN};
+
+/// Whose budget a call is checked against.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Whose {
+    /// An agent's: an allowance per message from the user, as a chat the user started has;
+    /// else a hire's budget for its lifetime.
+    Agent { agent: AgentRef, allowance: bool },
+    /// The pool of the chat's team (`pool`), which a call that costs nothing always fits.
+    Pool,
+}
+
+impl std::fmt::Display for Whose {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Whose::Agent { agent, .. } => write!(f, "the budget of {agent}"),
+            Whose::Pool => f.write_str("the team's pool"),
+        }
+    }
+}
 
 /// A budget a call is checked against: whose it is, and what its tree has spent and holds.
 #[derive(Clone, Debug)]
 pub struct Cap {
-    pub agent: AgentRef,
-    /// An allowance per message from the user, as a chat the user started has; else a hire's
-    /// budget for its lifetime.
-    pub allowance: bool,
+    pub whose: Whose,
     pub budget: UsdNanos,
     pub spent: UsdNanos,
     /// Held for calls in flight in its tree, other than the one being checked.
@@ -51,9 +68,7 @@ impl Cap {
 /// The budget a call didn't fit, and what it has left.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Short {
-    pub agent: AgentRef,
-    /// `Cap::allowance`.
-    pub allowance: bool,
+    pub whose: Whose,
     pub budget: UsdNanos,
     pub left: UsdNanos,
     /// Whether the call would fit every cap once the calls in flight land: only what they hold
@@ -63,18 +78,19 @@ pub struct Short {
 
 /// Whether a call that can cost up to `worst` fits every cap in `chain` (the chat's own budget
 /// first, then each above it): when what is spent, what is held and `worst` together are within
-/// each one's budget. `Err` with the first it doesn't fit.
+/// each one's budget. A call that costs nothing fits a pool however little is left in it: a
+/// machine's own model never waits for money. `Err` with the first it doesn't fit.
 pub fn decide(chain: &[Cap], worst: UsdNanos) -> Result<(), Short> {
     let fits = |cap: &Cap, held: UsdNanos| {
-        i128::from(cap.spent.nanos()) + i128::from(held.nanos()) + i128::from(worst.nanos())
-            <= i128::from(cap.budget.nanos())
+        (cap.whose == Whose::Pool && worst == UsdNanos::ZERO)
+            || i128::from(cap.spent.nanos()) + i128::from(held.nanos()) + i128::from(worst.nanos())
+                <= i128::from(cap.budget.nanos())
     };
     let Some(short) = chain.iter().find(|cap| !fits(cap, cap.reserved)) else {
         return Ok(());
     };
     Err(Short {
-        agent: short.agent.clone(),
-        allowance: short.allowance,
+        whose: short.whose.clone(),
         budget: short.budget,
         left: short.left(),
         held_up: chain.iter().all(|cap| fits(cap, UsdNanos::ZERO)),
@@ -101,16 +117,26 @@ pub fn reserve(conn: &Connection, id: i64, worst: UsdNanos) -> rusqlite::Result<
     Ok(Ok(()))
 }
 
-/// The most session `id`'s next model call can hold (`reserve`): the least that its budget and
-/// every budget above it have left. `None` for a chat with no budget.
+/// The most session `id`'s next model call can hold (`reserve`): the least that its budget, every
+/// budget above it and its team's pool have left. `None` for a chat with neither.
 pub fn room(conn: &Connection, id: i64) -> rusqlite::Result<Option<UsdNanos>> {
     Ok(chain_for_call(conn, id)?.iter().map(Cap::left).min())
 }
 
-/// `chain`, less what session `id` holds: its next call takes the place of that, in every tree
-/// the chat is in, as a chat has one call in flight at most.
+/// `chain`, then the pool of the chat's team when it has one, less what session `id` holds: its
+/// next call takes the place of that, in every tree the chat is in and in its team's pool, as a
+/// chat has one call in flight at most.
 fn chain_for_call(conn: &Connection, id: i64) -> rusqlite::Result<Vec<Cap>> {
-    let chain = chain(conn, id)?;
+    let mut chain = chain(conn, id)?;
+    let team = pool::team_of(conn, id)?;
+    if let Some(pool) = team.map(|team| pool::of(conn, team)).transpose()?.flatten() {
+        chain.push(Cap {
+            whose: Whose::Pool,
+            budget: pool.added,
+            spent: pool.spent,
+            reserved: pool.held,
+        });
+    }
     if chain.is_empty() {
         return Ok(chain);
     }
@@ -220,7 +246,10 @@ pub fn of(conn: &Connection, id: i64) -> rusqlite::Result<Option<AgentBudget>> {
         spent: own.spent,
         reserved: own.reserved,
         left: tightest.unwrap_or(own).left(),
-        capped_by: tightest.map(|cap| cap.agent.clone()),
+        capped_by: tightest.and_then(|cap| match &cap.whose {
+            Whose::Agent { agent, .. } => Some(agent.clone()),
+            Whose::Pool => None,
+        }),
     }))
 }
 
@@ -385,8 +414,10 @@ fn cap(
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     Ok(Cap {
-        agent,
-        allowance: per_message,
+        whose: Whose::Agent {
+            agent,
+            allowance: per_message,
+        },
         budget: money_from_nanos(budget)?,
         spent: money_from_nanos(spent)?,
         reserved: money_from_nanos(reserved)?,
@@ -410,10 +441,19 @@ mod tests {
         }
     }
 
+    fn agent_of(cap: &Cap) -> AgentRef {
+        match &cap.whose {
+            Whose::Agent { agent, .. } => agent.clone(),
+            Whose::Pool => unreachable!("only agents' caps here"),
+        }
+    }
+
     fn cap(budget: i64, spent: i64, reserved: i64) -> Cap {
         Cap {
-            agent: agent(budget * 100 + spent * 10 + reserved),
-            allowance: false,
+            whose: Whose::Agent {
+                agent: agent(budget * 100 + spent * 10 + reserved),
+                allowance: false,
+            },
             budget: usd(budget),
             spent: usd(spent),
             reserved: usd(reserved),
@@ -456,8 +496,10 @@ mod tests {
                     .iter()
                     .all(|cap| cap.spent.nanos() + worst <= cap.budget.nanos());
                 let expected = first_short.map(|cap| Short {
-                    agent: cap.agent.clone(),
-                    allowance: false,
+                    whose: Whose::Agent {
+                        agent: agent_of(cap),
+                        allowance: false,
+                    },
                     budget: cap.budget,
                     left: usd(
                         (cap.budget.nanos() - cap.spent.nanos() - cap.reserved.nanos()).max(0),
@@ -480,8 +522,10 @@ mod tests {
         assert_eq!(
             decide(&chain, usd(6)),
             Err(Short {
-                agent: chain[0].agent.clone(),
-                allowance: false,
+                whose: Whose::Agent {
+                    agent: agent_of(&chain[0]),
+                    allowance: false,
+                },
                 budget: usd(10),
                 left: usd(5),
                 // Without the 2 held, 3 + 6 fits.
@@ -494,13 +538,38 @@ mod tests {
         assert_eq!(
             decide(&passed, usd(0)),
             Err(Short {
-                agent: passed[0].agent.clone(),
-                allowance: false,
+                whose: Whose::Agent {
+                    agent: agent_of(&passed[0]),
+                    allowance: false,
+                },
                 budget: usd(10),
                 left: usd(0),
                 held_up: false,
             })
         );
+    }
+
+    /// A pool with nothing left still takes a call that costs nothing, a machine's own model's,
+    /// where an agent's budget past its end takes none.
+    #[test]
+    fn an_empty_pool_takes_a_free_call_and_no_other() {
+        let pool = Cap {
+            whose: Whose::Pool,
+            budget: usd(10),
+            spent: usd(12),
+            reserved: usd(0),
+        };
+        assert_eq!(decide(std::slice::from_ref(&pool), usd(0)), Ok(()));
+        assert_eq!(
+            decide(&[pool], usd(1)),
+            Err(Short {
+                whose: Whose::Pool,
+                budget: usd(10),
+                left: usd(0),
+                held_up: false,
+            })
+        );
+        assert!(decide(&[cap(10, 12, 0)], usd(0)).is_err());
     }
 
     /// A worker (budget 8) hired by a foreman (budget 10): each holds its call against its own
@@ -570,8 +639,10 @@ mod tests {
         assert_eq!(
             past_its_own,
             Err(Short {
-                agent: worker,
-                allowance: false,
+                whose: Whose::Agent {
+                    agent: worker,
+                    allowance: false,
+                },
                 budget: usd(8),
                 left: usd(8),
                 held_up: false,
@@ -591,8 +662,10 @@ mod tests {
         assert_eq!(
             past_the_foremans,
             Err(Short {
-                agent: foreman,
-                allowance: true,
+                whose: Whose::Agent {
+                    agent: foreman,
+                    allowance: true,
+                },
                 budget: usd(10),
                 left: usd(5),
                 held_up: false,

@@ -193,6 +193,47 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE chat_sessions ADD COLUMN asks_hirer TEXT
          CHECK (asks_hirer IS NULL
                 OR (parent_id IS NOT NULL AND length(asks_hirer) BETWEEN 1 AND 4000));",
+    // 84: a team's pool (`plans/work-queue.md`, 1): what was put in it (`pool_entries`) less
+    // what the team's calls cost since, which the triggers add up as each cost is stored, so a
+    // check before a call reads one row. A team starts with the most its members had as an
+    // allowance, or $5; a new team with $5. Costs are never changed once stored.
+    "CREATE TABLE pools (
+         team_id     INTEGER PRIMARY KEY REFERENCES teams(id) ON DELETE CASCADE,
+         spent_nanos INTEGER NOT NULL DEFAULT 0 CHECK (spent_nanos >= 0)
+     ) STRICT;
+     CREATE TABLE pool_entries (
+         id           INTEGER PRIMARY KEY,
+         team_id      INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+         amount_nanos INTEGER NOT NULL CHECK (amount_nanos > 0),
+         kind         TEXT NOT NULL CHECK (kind IN ('start', 'added', 'refill')),
+         user_id      INTEGER REFERENCES users(id) ON DELETE SET NULL,
+         created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+     ) STRICT;
+     CREATE INDEX pool_entries_by_team ON pool_entries (team_id, id);
+     INSERT INTO pools (team_id) SELECT id FROM teams;
+     INSERT INTO pool_entries (team_id, amount_nanos, kind)
+         SELECT t.id,
+                COALESCE((SELECT MAX(d.allowance_nanos) FROM team_members m
+                          JOIN director_settings d ON d.user_id = m.user_id
+                          WHERE m.team_id = t.id), 5000000000),
+                'start'
+         FROM teams t;
+     CREATE TRIGGER teams_have_a_pool AFTER INSERT ON teams BEGIN
+         INSERT INTO pools (team_id) VALUES (NEW.id);
+         INSERT INTO pool_entries (team_id, amount_nanos, kind) VALUES (NEW.id, 5000000000, 'start');
+     END;
+     CREATE TRIGGER chat_entries_draw_on_the_pool AFTER INSERT ON chat_entries
+         WHEN NEW.cost_nanos > 0 AND NEW.team_id IS NOT NULL BEGIN
+         UPDATE pools SET spent_nanos = spent_nanos + NEW.cost_nanos WHERE team_id = NEW.team_id;
+     END;
+     CREATE TRIGGER tool_reviews_draw_on_the_pool AFTER INSERT ON tool_reviews
+         WHEN NEW.cost_nanos > 0 AND NEW.team_id IS NOT NULL BEGIN
+         UPDATE pools SET spent_nanos = spent_nanos + NEW.cost_nanos WHERE team_id = NEW.team_id;
+     END;
+     CREATE TRIGGER tool_spend_draws_on_the_pool AFTER INSERT ON tool_spend
+         WHEN NEW.cost_nanos > 0 AND NEW.team_id IS NOT NULL BEGIN
+         UPDATE pools SET spent_nanos = spent_nanos + NEW.cost_nanos WHERE team_id = NEW.team_id;
+     END;",
 ];
 
 /// A migration's step that SQL can't do, run right after that migration's SQL, in its
@@ -1399,6 +1440,7 @@ mod tests {
                 "chat_entries_by_sender",
                 "chat_entries_by_session",
                 "chat_entries_by_team",
+                "chat_entries_draw_on_the_pool",
                 "chat_entries_spend",
                 "chat_entries_stored_delete",
                 "chat_entries_stored_insert",
@@ -2190,6 +2232,38 @@ mod tests {
         }
         let conn = Connection::open(&path).unwrap();
         assert_eq!(rows::<i64>(&conn, "SELECT count(*) FROM later"), [1]);
+    }
+
+    /// Migration 84 starts each team's pool at the most its members had as an allowance, and a
+    /// team whose members set none at $5; a team made after it starts at $5.
+    #[test]
+    fn each_pool_starts_at_its_members_allowance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = database_at(dir.path(), BASELINE_VERSION);
+        let mut conn = Connection::open(&path).unwrap();
+        // Migration 84 is the seventeenth.
+        migrate(&mut conn, &MIGRATIONS[..16], BACKFILLS).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (id, name, email, password_hash)
+                 VALUES (1, 'a', 'a@x', 'h'), (2, 'b', 'b@x', 'h');
+             INSERT INTO orgs (id, name) VALUES (1, 'o');
+             INSERT INTO teams (id, org_id, name) VALUES (1, 1, 'both'), (2, 1, 'none');
+             INSERT INTO team_members (team_id, user_id) VALUES (1, 1), (1, 2);
+             INSERT INTO director_settings (user_id, allowance_nanos)
+                 VALUES (1, 2000000000), (2, 7000000000);",
+        )
+        .unwrap();
+        migrate(&mut conn, MIGRATIONS, BACKFILLS).unwrap();
+        conn.execute(
+            "INSERT INTO teams (id, org_id, name) VALUES (3, 1, 'new')",
+            [],
+        )
+        .unwrap();
+        let left = |team| crate::pool::of(&conn, team).unwrap().unwrap().left.nanos();
+        assert_eq!(
+            (left(1), left(2), left(3)),
+            (7_000_000_000, 5_000_000_000, 5_000_000_000)
+        );
     }
 
     /// Migration 80 keeps the rules a chat had, and lets them be 8,000 characters, on a chat
