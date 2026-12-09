@@ -1,6 +1,6 @@
 # Pool sources: real balances, a top-up that keeps it full, and credits that expire
 
-Status: proposed 2026-12-09, not approved. It builds on `work-queue` (Phase 1, the pool), deployed
+Status: active (approved 2026-12-09, with the answers under Questions). It builds on `work-queue` (Phase 1, the pool), deployed
 as director-0.1.0-5e9fcd97cb.
 
 ## The problem
@@ -160,16 +160,17 @@ About 200 lines a step, step 5 the most.
   can't go; the notice names the key, and `key_status` tells them apart where it can.
 - **Anthropic's low-credit message changes.** Then its refusal ends the turn as now; nothing worse.
 
-## Questions
+## Questions, as decided on 2026-12-09
 
-1. **Groq:** prepaid credit, or its free tier? Prepaid with a Groq key in OpenRouter (BYOK) would
-   need its own entered balance, which this design can't tie to Groq's calls, as OpenRouter is the
-   provider Director sees. Recommended: Groq's models paid from OpenRouter credit, unless the Groq
-   credit is free.
-2. **Your wife's key:** her own account and team in Director (she manages its pool), or a team of
-   yours with her key? Recommended: her team, so its pool and the key's balance are hers to set.
-3. **The kept-full trigger:** a fifth of the level, or a set amount? Recommended: a fifth, with no
-   setting.
+1. **Groq:** the free tier, used through OpenRouter with BYOK. So it has no balance of its own
+   here: OpenRouter's credit pays only OpenRouter's fee on those calls, and the balance read from
+   OpenRouter already counts that. One gap stays: OpenRouter reports a BYOK call's cost with
+   what Groq would bill, so the pool counts free-tier calls at Groq's list price. The pool reads
+   high on Groq work, never low.
+2. **The wife's key:** on a team of the user's, a second one beside the team with their own
+   Anthropic key, as a team holds one key per provider. That team's pool and balance are the
+   user's to set.
+3. **Kept full:** at a fifth of the level, with no setting.
 
 ## Progress
 
