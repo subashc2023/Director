@@ -26,7 +26,7 @@ python3 corpus.py --seed 42 --out /private/tmp/director-swarm-eval/corpus
 # Once, and after a restart: the account and its machine.
 python3 drive.py baseline
 python3 drive.py start run1 --director claude-haiku-5-5 --fast claude-haiku-5-5 \
-  --standard claude-haiku-5-5 --strong claude-haiku-5-5 --allowance 2 --cap 12
+  --standard claude-haiku-5-5 --strong claude-haiku-5-5 --pool 2 --cap 12
 python3 drive.py finish run1
 python3 score.py run1
 ```
@@ -50,7 +50,7 @@ tree is still working.
 python3 company.py --seed 42 --out /private/tmp/director-swarm-eval/company
 ./machine.sh check
 python3 drive.py start c1 --script company --director claude-haiku-5-5 --fast claude-haiku-5-5 \
-  --standard claude-haiku-5-5 --strong claude-haiku-5-5 --allowance 2 --cap 5
+  --standard claude-haiku-5-5 --strong claude-haiku-5-5 --pool 2 --cap 5
 python3 drive.py finish c1
 python3 score.py c1
 ```

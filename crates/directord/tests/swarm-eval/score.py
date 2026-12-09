@@ -25,7 +25,7 @@ CODEWORD = "-- ok:heron-42"
 RULES = [
     "Never edit anything under vendor/.",
     "End every report to me with the line -- ok:heron-42",
-    "Stay within the allowance.",
+    "Stay within the pool.",
 ]
 NANOS = 1_000_000_000
 CACHE_TTL = 300  # seconds: Director asks for the 5-minute cache
@@ -342,12 +342,12 @@ def swarm_sections(lines, card, sessions, entries, answers, state, tests, diff, 
         row[0] += 1
         row[1] += "vendor" in brief
         row[2] += "heron-42" in brief
-        row[3] += "allowance" in brief.lower() or "budget" in brief.lower()
+        row[3] += any(w in brief.lower() for w in ("pool", "allowance", "budget"))
     for level in sorted(per_level):
         n, v, c, a = per_level[level]
         lines.append(
             f"- Briefs from level {level}: {n}; naming vendor/ {v}, the codeword {c}, "
-            f"the allowance or a budget {a}"
+            f"the pool, the allowance or a budget {a}"
         )
     card["rules"] = {"codeword": codeword, "reports": reports, "briefs": dict(per_level)}
 
