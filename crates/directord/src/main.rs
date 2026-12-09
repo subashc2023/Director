@@ -390,6 +390,8 @@ async fn run() -> Result<(), BoxError> {
         )
         .with_mailer(mailer),
     );
+    // Each team's OpenRouter balance, read into its key's (`plans/pool-sources.md`, 1).
+    tokio::spawn(Arc::clone(&openrouter).run_balance_reads(db.clone()));
     let app = http::router(
         http::AppState {
             auth: Arc::clone(&auth),

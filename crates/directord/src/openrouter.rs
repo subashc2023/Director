@@ -9,6 +9,7 @@
 //! environment. Each call sends only the key it needs, and only to the fixed base URL. Nothing is
 //! cached: every call reads OpenRouter live.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,10 +24,12 @@ use ts_rs::TS;
 
 use crate::capped::{self, Over};
 use crate::chat_completions::Effort;
+use crate::db::Db;
 use crate::http::ApiError;
 use crate::keys::Keys;
 use crate::money::{PeriodSpend, UsdNanos};
-use crate::providers::missing_key_message;
+use crate::pool;
+use crate::providers::{DEFAULT_PROVIDER, missing_key_message};
 use crate::secret::Secret;
 use crate::teams::Team;
 
@@ -40,6 +43,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
 /// The catalog is under 1 MiB today.
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// How often the teams' balances are looked at (`run_balance_reads`).
+const BALANCE_READS: Duration = Duration::from_secs(60);
+/// How long a team whose balance read failed waits before it is tried again.
+const READ_AGAIN: Duration = Duration::from_secs(15 * 60);
 /// Longest piece of OpenRouter's own error text passed on to the UI.
 const UPSTREAM_MESSAGE_CHARS: usize = 300;
 /// A price in dollars per token times 10^15 is nanodollars per million tokens (1e9 * 1e6).
@@ -305,6 +312,49 @@ impl OpenRouter {
             used,
             remaining,
         })
+    }
+
+    /// Reads the OpenRouter balance of each team due a read (`pool::keys::due_reads`) into its
+    /// key's balance, but a team whose read failed in the last `READ_AGAIN` (`failed`). A team
+    /// without a management key is passed over without a request. The teams read.
+    pub async fn read_balances(
+        &self,
+        db: &Db,
+        failed: &mut HashMap<i64, Instant>,
+    ) -> rusqlite::Result<Vec<i64>> {
+        failed.retain(|_, at| at.elapsed() < READ_AGAIN);
+        let mut due = db.call(|conn| pool::keys::due_reads(conn)).await?;
+        due.retain(|team| !failed.contains_key(&team.id));
+        let mut read = Vec::new();
+        for team in due {
+            match self.balance(team).await {
+                Ok(balance) => {
+                    db.call(move |conn| {
+                        pool::keys::read(conn, team.id, DEFAULT_PROVIDER, balance.remaining)
+                    })
+                    .await?;
+                    read.push(team.id);
+                }
+                Err(OpenRouterError::NotConfigured { .. }) => {}
+                Err(err) => {
+                    tracing::warn!(team_id = team.id, error = %err, "couldn't read the OpenRouter balance");
+                    failed.insert(team.id, Instant::now());
+                }
+            }
+        }
+        Ok(read)
+    }
+
+    /// Reads the teams' OpenRouter balances once a minute (`read_balances`), for as long as the
+    /// server runs.
+    pub async fn run_balance_reads(self: Arc<Self>, db: Db) {
+        let mut failed = HashMap::new();
+        loop {
+            if let Err(err) = self.read_balances(&db, &mut failed).await {
+                tracing::error!(error = %err, "couldn't read the OpenRouter balances");
+            }
+            tokio::time::sleep(BALANCE_READS).await;
+        }
     }
 
     /// The public model catalog with each entry's prompt-size price tiers. Needs no key.
@@ -1344,6 +1394,74 @@ mod tests {
             "No OpenRouter API key: add one in Settings → Providers."
         );
         assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// A team due a read gets OpenRouter's balance as its key's; a read isn't repeated while it's
+    /// fresh and the team spends nothing; a failed one waits before it's tried again; and a team
+    /// without a management key is passed over without a request.
+    #[tokio::test]
+    async fn the_teams_openrouter_balances_are_read_when_due() {
+        let (base, seen) = fake_openrouter(&all_answers()).await;
+        let db = Db::open_in_memory().unwrap();
+        db.call(|conn| {
+            conn.execute_batch(
+                "INSERT INTO users (id, email, name, password_hash)
+                     VALUES (1, 'ann@example.com', 'Ann', 'not a hash');
+                 INSERT INTO orgs (id, name, operator, personal_of) VALUES (1, 'o', 1, 1);
+                 INSERT INTO orgs (id, name) VALUES (2, 'p');
+                 INSERT INTO teams (id, org_id, name) VALUES (1, 1, 't'), (2, 2, 'u');",
+            )
+        })
+        .await
+        .unwrap();
+        let mut failed = HashMap::new();
+        let client = client(base.clone(), false, true);
+        let read = client.read_balances(&db, &mut failed).await.unwrap();
+        assert_eq!(
+            read,
+            [1],
+            "team 2 isn't the operator's, so it has no management key"
+        );
+        let balance = db
+            .call(|conn| pool::keys::get(conn, 1, "openrouter"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (balance.left, balance.read_from),
+            (
+                UsdNanos::from_nanos(74_250_000_000).unwrap(),
+                pool::keys::ReadFrom::Provider
+            )
+        );
+        let asked = seen.lock().unwrap().len();
+        assert_eq!(asked, 1);
+        let again = client.read_balances(&db, &mut failed).await.unwrap();
+        assert!(again.is_empty(), "fresh, and nothing spent");
+        assert_eq!(seen.lock().unwrap().len(), asked);
+
+        // Rejected: not tried again for a while.
+        db.call(|conn| pool::keys::forget(conn, 1, "openrouter"))
+            .await
+            .unwrap();
+        let (base, seen) = fake_openrouter(&[("/credits", 401, "{}")]).await;
+        let client =
+            OpenRouter::new(base, Keys::detached(&[(MANAGEMENT_KEY_VAR, MANAGEMENT)])).unwrap();
+        assert!(
+            client
+                .read_balances(&db, &mut failed)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            client
+                .read_balances(&db, &mut failed)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1, "once, then it waits");
     }
 
     #[tokio::test]
