@@ -13,6 +13,7 @@
 //!     director-machine shell on|off
 //!     director-machine lock on [--hours <1-72>]
 //!     director-machine lock off
+//!     director-machine free [--always | [--on-power] [--idle <minutes>] [--gpu-below <percent>] [--model-idle]]
 //!     director-machine mcp add <name> [--env KEY=VALUE]... [--cwd <folder>] -- <command> [<arg>...]
 //!     director-machine mcp remove <name>
 //!     director-machine harness add claude|codex [--program <path>]
@@ -29,6 +30,8 @@
 //! says the machine was removed, so the service isn't started again.
 //! Asked from the Machines page, `run` replaces itself with the server's build and restarts in
 //! place (`update`); `version` says which build it is.
+//! `free` sets when this machine is free to take queued work (`free`), which `run` tells its
+//! server.
 //! `mcp add` sets up an MCP server that `run` runs here, whose tools the owner's chats on this
 //! machine are offered (`mcp_servers`). `harness add` offers the owner's chats Claude Code or
 //! Codex, signed in here by the owner (`harness`).
@@ -42,6 +45,8 @@
 
 mod account;
 mod config;
+mod free;
+mod hardware;
 mod link;
 mod own_user;
 mod service;
@@ -52,6 +57,7 @@ mod status;
 mod support;
 
 use crate::account::{join, lock_off, lock_on, parse_join};
+use crate::free::{free, parse_free};
 use crate::link::run;
 use crate::service::{install, uninstall};
 use crate::setup::{
@@ -82,6 +88,7 @@ const USAGE: &str = "usage:
   director-machine shell on|off
   director-machine lock on [--hours <1-72>]
   director-machine lock off
+  director-machine free [--always | [--on-power] [--idle <minutes>] [--gpu-below <percent>] [--model-idle]]
   director-machine mcp add <name> [--env KEY=VALUE]... [--cwd <folder>] -- <command> [<arg>...]
   director-machine mcp remove <name>
   director-machine harness add claude|codex [--program <path>]
@@ -104,6 +111,7 @@ fn main() -> ExitCode {
         ["lock", "on"] => lock_on(None),
         ["lock", "on", "--hours", hours] => lock_on(Some(hours)),
         ["lock", "off"] => lock_off(),
+        ["free", ref rest @ ..] => parse_free(rest).and_then(free),
         ["models", url] => models(url, None),
         ["models", url, "--window", tokens] => models(url, Some(tokens)),
         ["mcp", "add", ref rest @ ..] => parse_mcp_add(rest).and_then(mcp_add),

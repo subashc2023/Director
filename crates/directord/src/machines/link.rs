@@ -133,11 +133,13 @@ async fn read_hello(
         return None;
     };
     match serde_json::from_str(text.as_str()) {
+        // The server reads the hardware in a later step (plans/work-queue.md, step 11).
         Ok(FromMachine::Hello {
             models,
             shares,
             lock,
             build,
+            hardware: _,
         }) => Some(Hello {
             offered: models,
             shares,
@@ -175,6 +177,8 @@ async fn read_link(machines: &Arc<Machines>, machine: i64, mut stream: SplitStre
                     store_harnesses(db, machine, harnesses).await;
                     continue;
                 }
+                // The server reads it in a later step (plans/work-queue.md, step 12).
+                Ok(FromMachine::Free { .. }) => continue,
                 Ok(FromMachine::Jobs { jobs }) => {
                     let first = std::mem::replace(&mut first_jobs, false);
                     machines.take_jobs(Some(machine), jobs, first).await;
@@ -569,6 +573,7 @@ mod tests {
                 shares: vec![],
                 lock: director_machine::lock::LockState::Off,
                 build: None,
+                hardware: None,
             })
             .unwrap();
             socket
@@ -740,6 +745,7 @@ mod tests {
             shares: vec![],
             lock: LockState::Off,
             build: None,
+            hardware: None,
         };
         socket.send(send(hello)).await.unwrap();
         let tool = |name: &str| McpTool {
@@ -906,6 +912,7 @@ mod tests {
             shares: vec![],
             lock: LockState::Off,
             build: None,
+            hardware: None,
         };
         socket.send(send(hello)).await.unwrap();
         let queued = || {
@@ -1335,6 +1342,7 @@ mod tests {
                 target: "linux-x86_64".to_owned(),
                 sha256: "ab".repeat(32),
             }),
+            hardware: None,
         })
         .unwrap();
         assert_eq!(listed(&app, &cookie).await[0]["program"], json!(null));

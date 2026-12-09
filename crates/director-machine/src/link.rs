@@ -1,6 +1,7 @@
 //! `run`: the link to the server, and what answers each request that comes over it.
 
 use crate::config::{Config, ModelsConfig, config_path, load, server_origin};
+use crate::free::{self, FreeNow};
 use crate::service;
 use crate::share::{listed, listed_shares};
 use crate::{CALL_TIMEOUT, MAX_BODY_BYTES, client, error_message, own_path, runtime};
@@ -10,8 +11,8 @@ use director_machine::lock::LockState;
 use director_machine::mcp_servers::{self, Servers};
 use director_machine::models::{self, ModelServer};
 use director_machine::protocol::{
-    self, Answer, Build, FromMachine, ModelCall, Offered, Op, Reply, Request, Sent, Shared,
-    ToMachine,
+    self, Answer, Build, FromMachine, Hardware, ModelCall, Offered, Op, Reply, Request, Sent,
+    Shared, ToMachine,
 };
 use director_machine::{harness_runs, mcp};
 use futures_util::{SinkExt, StreamExt};
@@ -22,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::net::TcpStream;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode, header};
@@ -88,7 +89,7 @@ pub(crate) fn run() -> Result<(), String> {
         Roots::Under(config.roots.clone()),
         config.limits()?,
     ));
-    let watch = ConfigWatch::new(path, stamp, &config);
+    let watch = ConfigWatch::new(path.clone(), stamp, &config);
     let exe = own_path()?;
     let build = match director_machine::update::this_build(&exe) {
         Ok(build) => Some(build),
@@ -101,10 +102,15 @@ pub(crate) fn run() -> Result<(), String> {
             None
         }
     };
+    let runtime = runtime()?;
+    let hardware = runtime.block_on(crate::hardware::read());
+    let (free_now, free) = watch::channel(None);
     let started = Started {
         link,
         offer,
         build,
+        hardware,
+        free,
         exe,
         download: format!(
             "{origin}/api/machine/download/{}",
@@ -115,15 +121,22 @@ pub(crate) fn run() -> Result<(), String> {
         updating: Arc::default(),
         shutdown: Arc::default(),
     };
-    // The runtime is gone before a restart: its threads end, and nothing it ran is left.
-    let after = runtime()?.block_on(async {
+    let after = runtime.block_on(async {
         watch_for_shutdown(&started.shutdown);
+        tokio::spawn(free::keep_checking(
+            path,
+            config.clone(),
+            free::CHECK_EVERY,
+            free_now,
+        ));
         let servers = Servers::new(mcp::PROBE_WAIT, mcp_servers::RESTART_EVERY);
         servers.apply(&config.mcp);
         let harnesses = Harnesses::new();
         harnesses.apply(&config.harnesses);
         serve_server(config, &started, shared, watch, servers, harnesses).await
     });
+    // The runtime is gone before a restart: its threads end, and nothing it ran is left.
+    drop(runtime);
     match after {
         After::Exit => Ok(()),
         After::Restart => {
@@ -151,6 +164,10 @@ struct Started {
     offer: Option<Offer>,
     /// This program's build, which each link's hello says; `None` if its file couldn't be read.
     build: Option<Build>,
+    /// What the computer has, read once here, which each link's hello says.
+    hardware: Hardware,
+    /// Whether the machine is free now (`free::keep_checking`); `None` until first checked.
+    free: watch::Receiver<Option<FreeNow>>,
     /// This program's own file, as found at startup: once an update has replaced it, the OS may
     /// name the running program's file differently (Linux adds " (deleted)").
     exe: PathBuf,
@@ -436,7 +453,8 @@ async fn open_link(url: &str, token: &str) -> Result<Socket, LinkError> {
 }
 
 /// Serves an open link until it drops or Ctrl+C. It says first what this machine shares and
-/// offers (`Hello`), then what its MCP servers offer once they have all started (`Mcp`), and
+/// offers (`Hello`), whether it is free (`Free`, again whenever that changes), then what its MCP
+/// servers offer once they have all started (`Mcp`), and
 /// again whenever that changes, and which background commands it runs and how those the server
 /// hasn't forgotten ended (`Jobs`), at once and whenever that changes. Each request is answered
 /// on its own task, and what they send is written as it is ready by a writer of their own, so
@@ -485,9 +503,14 @@ async fn serve_link(
         shares: watch.shares.clone(),
         lock: lock_state(shared),
         build: started.build.clone(),
+        hardware: Some(started.hardware.clone()),
     };
     // The writer has room: nothing else is queued yet.
     let _ = out.send(Sent::Message(hello)).await;
+    let mut free = started.free.clone();
+    if let Some(now) = free.borrow_and_update().clone() {
+        let _ = out.send(Sent::Message(free_message(now))).await;
+    }
     let mut catalog = servers.catalog();
     if let Some(listed) = catalog.borrow_and_update().clone() {
         let _ = out
@@ -549,6 +572,13 @@ async fn serve_link(
                         // An error means the link dropped: the next one sends it.
                         let message = FromMachine::Harnesses { harnesses: reports };
                         let _ = out.send(Sent::Message(message)).await;
+                    }
+                    continue;
+                }
+                Ok(()) = free.changed() => {
+                    if let Some(now) = free.borrow_and_update().clone() {
+                        // An error means the link dropped: the next one sends it.
+                        let _ = out.send(Sent::Message(free_message(now))).await;
                     }
                     continue;
                 }
@@ -827,6 +857,13 @@ async fn answer(request: Request, shared: Arc<Shared>) -> Option<Reply> {
     }
 }
 
+fn free_message(now: FreeNow) -> FromMachine {
+    FromMachine::Free {
+        free: now.free,
+        why: now.why,
+    }
+}
+
 /// How `shared`'s lock stands now; `Off` while it serves nothing (a config that doesn't parse),
 /// since every request then says why itself.
 fn lock_state(shared: &Shared) -> LockState {
@@ -928,6 +965,7 @@ mod tests {
             lock: None,
             mcp: BTreeMap::new(),
             harnesses: BTreeMap::new(),
+            free: crate::free::FreeRules::default(),
         };
         save(&path, &config).unwrap();
         let shared = Shared::new(dir.path().join("data"), Roots::Under(config.roots.clone()));
@@ -1039,6 +1077,7 @@ mod tests {
             }),
             mcp: BTreeMap::new(),
             harnesses: BTreeMap::new(),
+            free: crate::free::FreeRules::default(),
         };
         save(&path, &config).unwrap();
         let back = load(&path).unwrap();
@@ -1152,6 +1191,7 @@ mod tests {
             lock: None,
             mcp: BTreeMap::new(),
             harnesses: BTreeMap::new(),
+            free: crate::free::FreeRules::default(),
         };
         save(&path, &config).unwrap();
         let shared = Shared::new(dir.path().join("data"), Roots::Under(vec![a.clone()]));
@@ -1201,6 +1241,7 @@ mod tests {
             lock: None,
             mcp: BTreeMap::new(),
             harnesses: BTreeMap::new(),
+            free: crate::free::FreeRules::default(),
         };
         save(&path, &config).unwrap();
         let shared = Shared::new(dir.path().join("data"), Roots::Under(vec![a.clone()]));
