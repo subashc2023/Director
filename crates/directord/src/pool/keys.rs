@@ -8,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::db::Db;
 use crate::money::{UsdNanos, money_from_nanos};
 use crate::providers::{self, Pricing};
 use crate::teams::Team;
@@ -175,6 +176,28 @@ pub fn read(
     Ok(get(conn, team, provider)?.expect("just written"))
 }
 
+/// A paid provider refused one of team `team`'s calls for want of credit
+/// (`ChatError::PaymentRequired`), whichever call it was: a turn's or a compaction's, a title's,
+/// `llm_map`'s, memory's or the sentinel's. Its key has nothing left as of now, so the team's next
+/// calls on it wait for money (`pool::ready`) until a read or a person says it has some. Nothing
+/// for a provider no key pays for.
+pub fn out_of_credit(conn: &Connection, team: i64, provider: &str) -> rusqlite::Result<()> {
+    if is_paid(provider) {
+        read(conn, team, provider, UsdNanos::ZERO)?;
+    }
+    Ok(())
+}
+
+/// `out_of_credit` from a caller that goes on either way: a failure to write it is logged.
+pub async fn refused_for_credit(db: &Db, team: i64, provider: &'static str) {
+    if let Err(err) = db
+        .call(move |conn| out_of_credit(conn, team, provider))
+        .await
+    {
+        tracing::warn!(team, provider, error = %err, "an empty key couldn't be marked so");
+    }
+}
+
 /// The teams whose OpenRouter balance is due a read from OpenRouter: one never read, or only
 /// entered by a person (a read is the truth, where the team has a management key); one read over
 /// 15 minutes ago whose calls cost anything in the last hour; and one read empty over a minute
@@ -213,7 +236,6 @@ pub fn forget(conn: &Connection, team: i64, provider: &str) -> rusqlite::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::Db;
 
     fn usd(nanos: i64) -> UsdNanos {
         UsdNanos::from_nanos(nanos).unwrap()
@@ -340,5 +362,32 @@ mod tests {
         assert!(is_paid("openrouter") && is_paid("anthropic") && is_paid("openai"));
         assert!(!is_paid("ollama") && !is_paid("machine") && !is_paid("claude-code"));
         assert!(!is_paid("nobody"));
+    }
+
+    /// A refusal for want of credit empties the team's key on that provider, read from the
+    /// provider as of now; a free provider's has no balance to empty.
+    #[tokio::test]
+    async fn out_of_credit_empties_a_paid_key_only() {
+        let db = Db::open_in_memory().unwrap();
+        let (emptied, free) = db
+            .call(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO orgs (id, name) VALUES (1, 'o');
+                     INSERT INTO teams (id, org_id, name) VALUES (1, 1, 't');",
+                )?;
+                enter(conn, 1, "anthropic", usd(1000), Some("2099-01-31"))?;
+                out_of_credit(conn, 1, "anthropic")?;
+                out_of_credit(conn, 1, "ollama")?;
+                Ok((get(conn, 1, "anthropic")?, get(conn, 1, "ollama")?))
+            })
+            .await
+            .unwrap();
+        let emptied = emptied.unwrap();
+        assert_eq!(
+            (emptied.left, emptied.read_from),
+            (UsdNanos::ZERO, ReadFrom::Provider)
+        );
+        assert_eq!(emptied.expires_on.as_deref(), Some("2099-01-31"));
+        assert!(free.is_none());
     }
 }

@@ -21,6 +21,7 @@ use crate::memory::transcript::{self, Transcript};
 use crate::memory::{self, MAX_PAGES, Outcome};
 use crate::money::UsdNanos;
 use crate::notes::{MAX_NOTE_CHARS, Note};
+use crate::pool::keys as key_balances;
 use crate::sessions;
 use crate::teams;
 use crate::wiki::{self, Author, Refused};
@@ -446,7 +447,17 @@ impl Chat {
             }
             Err(ChatError::RateLimited { retry_after, .. }) => Err(Failed::Pause(retry_after)),
             Err(ChatError::Unavailable(_)) => Err(Failed::Pause(None)),
-            Err(err) => Err(Failed::Error(err.to_string())),
+            Err(err) => {
+                if let ChatError::PaymentRequired(_) = err {
+                    key_balances::refused_for_credit(
+                        &self.db,
+                        run.route.team.id,
+                        run.route.provider.id,
+                    )
+                    .await;
+                }
+                Err(Failed::Error(err.to_string()))
+            }
         }
     }
 

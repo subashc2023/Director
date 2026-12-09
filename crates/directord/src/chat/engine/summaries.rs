@@ -13,6 +13,7 @@ use crate::chat::{Chat, NOT_IN_TEAM};
 use crate::chat_completions::{Call, CallOptions, ChatError, Effort, Message};
 use crate::inference::{Ended, Route};
 use crate::openrouter::{self, OpenRouter, OpenRouterError};
+use crate::pool::keys as key_balances;
 use crate::providers::{self, Base};
 use crate::summaries::{self, Outcome, SummaryModel, Waiting};
 use crate::teams::Team;
@@ -410,11 +411,15 @@ impl Chat {
                 }
                 Ok(Ended::Stopped { .. }) => ChatError::Timeout(pacing.call_limit).to_string(),
                 // The key, not the message: wait for it to change rather than give up on each.
-                Err(
-                    ChatError::NotConfigured(_)
-                    | ChatError::Rejected { .. }
-                    | ChatError::PaymentRequired(_),
-                ) => return Tried::Skip,
+                Err(ChatError::NotConfigured(_) | ChatError::Rejected { .. }) => {
+                    return Tried::Skip;
+                }
+                // So too out of credit, which empties the key for the team's other calls.
+                Err(ChatError::PaymentRequired(_)) => {
+                    key_balances::refused_for_credit(&self.db, route.team.id, route.provider.id)
+                        .await;
+                    return Tried::Skip;
+                }
                 // The next model may answer; the most any limited one asked to wait.
                 Err(ChatError::RateLimited { retry_after, .. }) => {
                     paused = Some(paused.flatten().max(retry_after));

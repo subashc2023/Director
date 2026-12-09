@@ -146,9 +146,12 @@ and waits for its pool (`pool_waits`, migration 85):
   Anthropic key has about $… left." Then how it goes on: within a minute or two of OpenRouter
   showing money, where the team has a management key; otherwise once what it has is entered.
 - **Out of credit at the provider:** a 402, or Anthropic's 400 that says the credit balance is too
-  low (`chat_completions::error_for_status`), sets the key's balance to 0 and pauses the chat in
-  place of ending its work (`Turn::out_of_credit`): "Waiting for money: OpenRouter says the team's
-  key is out of credit (…)". A plain chat, in no role, still ends its turn with the error.
+  low (`chat_completions::error_for_status`), sets the key's balance to 0
+  (`pool::keys::out_of_credit`) whichever call it refused: a turn's or a compaction's, a long
+  result's summary, `llm_map`'s, a title's, memory's or the sentinel's. So the team's next calls
+  on that key wait for money instead of each being refused. A turn's own call also pauses the chat
+  in place of ending its work (`Turn::out_of_credit`): "Waiting for money: OpenRouter says the
+  team's key is out of credit (…)". A plain chat, in no role, still ends its turn with the error.
 - **The hour spent:** "Waiting for the next hour: the team's calls have cost $… this hour, its
   most. It goes on at the hour, or now if you say go on in Settings."
 - **Going on by itself.** Once a minute (`Chat::fire_timers`, `pool::ready`), each waiting chat
