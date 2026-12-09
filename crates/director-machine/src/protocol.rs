@@ -76,6 +76,9 @@ pub enum FromMachine {
         /// The program's own build; `None` when it couldn't read its own file.
         #[serde(default)]
         build: Option<Build>,
+        /// What the computer has, read once at startup; `None` from a program older than this.
+        #[serde(default)]
+        hardware: Option<Hardware>,
     },
     /// What the machine shares now, and how its lock stands, after its config changed under it
     /// (`share`, `unshare`, `shell`, `lock`, or an edit); no shares while the config doesn't
@@ -99,6 +102,13 @@ pub enum FromMachine {
     /// asked what it offers, and again whenever that changes.
     Harnesses {
         harnesses: Vec<HarnessReport>,
+    },
+    /// Whether the machine is free to take queued work, by the rules set at it (`director-machine
+    /// free`; none: always free), and why not ("on battery", "idle time unknown"): sent after
+    /// `Hello` once first checked, and again whenever either changes.
+    Free {
+        free: bool,
+        why: Option<String>,
     },
     Reply(Reply),
     /// Model call `id`'s response began: its HTTP status, whether it is an event stream, and its
@@ -150,6 +160,30 @@ pub struct Build {
     pub target: String,
     /// The SHA-256 of its file, 64 lowercase hex digits.
     pub sha256: String,
+}
+
+/// What a machine's computer has, read once at startup (`director-machine`'s `hardware`). What
+/// it couldn't read is empty or 0.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hardware {
+    /// `std::env::consts::OS`: "linux", "macos", "windows", ...
+    pub os: String,
+    /// The CPU's name, as the OS gives it: "AMD Ryzen 9 7950X 16-Core Processor", "Apple M4 Max".
+    pub cpu: String,
+    /// Logical processors: as many as a build may run at once.
+    pub cores: u32,
+    /// Total memory.
+    pub memory_bytes: u64,
+    /// Each GPU: NVIDIA's from `nvidia-smi`, and Apple silicon's chip with its unified memory.
+    pub gpus: Vec<Gpu>,
+}
+
+/// A GPU in a machine's `Hardware`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gpu {
+    pub name: String,
+    /// Its own memory; on Apple silicon, the memory it shares with the CPU.
+    pub memory_bytes: u64,
 }
 
 /// A model server a machine offers (`director-machine models`). Its address stays on the machine.
@@ -1652,12 +1686,23 @@ pub(crate) mod tests {
                     target: "linux-x86_64".to_owned(),
                     sha256: "ab".repeat(32),
                 }),
+                hardware: Some(Hardware {
+                    os: "windows".to_owned(),
+                    cpu: "AMD Ryzen 9 7950X 16-Core Processor".to_owned(),
+                    cores: 32,
+                    memory_bytes: 64 << 30,
+                    gpus: vec![Gpu {
+                        name: "NVIDIA GeForce RTX 4090".to_owned(),
+                        memory_bytes: 24_564 << 20,
+                    }],
+                }),
             },
             FromMachine::Hello {
                 models: None,
                 shares: vec![],
                 lock: LockState::Off,
                 build: None,
+                hardware: None,
             },
             FromMachine::Changed {
                 shares,
@@ -1678,6 +1723,14 @@ pub(crate) mod tests {
                     problems: vec!["x: skipped".to_owned()],
                 }],
             },
+            FromMachine::Free {
+                free: false,
+                why: Some("on battery".to_owned()),
+            },
+            FromMachine::Free {
+                free: true,
+                why: None,
+            },
             FromMachine::Head {
                 id: 4,
                 status: 429,
@@ -1693,11 +1746,17 @@ pub(crate) mod tests {
             let back: FromMachine = serde_json::from_str(&json).unwrap();
             assert_eq!(serde_json::to_string(&back).unwrap(), json);
         }
-        // A hello without shares, lock or build reads with their defaults.
+        // A hello without shares, lock, build or hardware reads with their defaults.
         let old = serde_json::json!({ "type": "hello", "models": null });
         assert!(matches!(
             serde_json::from_value(old).unwrap(),
-            FromMachine::Hello { models: None, shares, lock: LockState::Off, build: None }
+            FromMachine::Hello {
+                models: None,
+                shares,
+                lock: LockState::Off,
+                build: None,
+                hardware: None,
+            }
                 if shares.is_empty()
         ));
         // A model call's body: its id, then its bytes; too short to hold an id, it is refused.

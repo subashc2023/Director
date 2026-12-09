@@ -327,6 +327,36 @@ at the computer, so a stolen login, a copied database or a bug in the server can
   a shell's startup file. Share only folders you'd let the server change, run the program as its
   own user (below) so its writes can't reach yours, or don't link the machine.
 
+## When it's free, and what it has
+
+A linked machine tells the server what it has: its OS, CPU, cores, memory and GPUs (NVIDIA's from
+`nvidia-smi`; on Apple silicon, the chip with its unified memory). `status` prints it.
+
+It also says whether it's free to take queued work, by rules set at that computer:
+
+```bash
+director-machine free --on-power --idle 15m --gpu-below 10 --model-idle
+```
+
+- **Each flag is a rule;** the machine is free while every one holds. Setting rules replaces the
+  old ones, `free --always` clears them, and a machine with no rules is always free.
+- **`free` alone** prints the rules and whether the machine is free now, or why not ("on
+  battery", "in use (idle 2 min)", "GPU at 85%", "model serving").
+- **A running `director-machine`** checks every 30 seconds and tells the server when the answer
+  or its reason changes. A rule it can't read counts as not met ("idle time unknown").
+- **What each rule reads:**
+  - `--on-power`: macOS `pmset -g batt`; Linux `/sys/class/power_supply`; Windows
+    `GetSystemPowerStatus`. A computer with no battery is on power.
+  - `--idle <minutes>` (`15`, `15m`, `2h`): time since the last key or mouse input. macOS
+    `ioreg` (`HIDIdleTime`); Windows `GetLastInputInfo`, in the session the program runs in;
+    Linux logind's idle hint for the program's user, which only a desktop session sets, so on a
+    server or under its own user it's unknown.
+  - `--gpu-below <percent>`: the busiest NVIDIA GPU's use, from `nvidia-smi`. Without one, it's
+    unknown.
+  - `--model-idle`: the model server this machine offers (`models`). llama.cpp's `/slots` (busy
+    while any slot is processing, the server's own calls through this machine included), else an
+    MLX-style `/health` that counts its guests apart, where only the host's requests count.
+
 ## Running it as its own user
 
 By default the program runs as you, so a chat's shell can read whatever you can. Run as a

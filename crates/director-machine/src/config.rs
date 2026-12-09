@@ -1,5 +1,6 @@
 //! `machine.json`: what this program is set up with, and reading and writing it.
 
+use crate::free::FreeRules;
 use director_machine::harness::{HarnessConfig, HarnessKind};
 use director_machine::lock::{AccountPasskey, Lock};
 use director_machine::mcp_servers::McpConfig;
@@ -35,6 +36,10 @@ pub(crate) struct Config {
     /// `director-machine harness add`, by kind.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) harnesses: BTreeMap<HarnessKind, HarnessConfig>,
+    /// `director-machine free`: when this machine is free to take queued work. Written only
+    /// when there are rules.
+    #[serde(default, skip_serializing_if = "FreeRules::is_always")]
+    pub(crate) free: FreeRules,
 }
 
 /// `director-machine lock on`.
@@ -280,6 +285,7 @@ mod tests {
                 },
             )]),
             harnesses: BTreeMap::new(),
+            free: FreeRules::default(),
         };
         save(&path, &config).unwrap();
         assert!(
@@ -307,15 +313,18 @@ mod tests {
         )
         .unwrap();
         // ... and before there was a shell switch, as the shell on; before MCP and harnesses, as
-        // running and offering none.
+        // running and offering none; before `free`, as always free.
         let old = load(&path).unwrap();
         assert!(old.models.is_none() && old.shell && old.mcp.is_empty());
-        assert!(old.harnesses.is_empty());
-        // On, the switch isn't written, nor are no MCP servers or harnesses.
+        assert!(old.harnesses.is_empty() && old.free.is_always());
+        // On, the switch isn't written, nor are no MCP servers, harnesses or rules.
         save(&path, &old).unwrap();
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(
-            !saved.contains("shell") && !saved.contains("mcp") && !saved.contains("harnesses"),
+            !saved.contains("shell")
+                && !saved.contains("mcp")
+                && !saved.contains("harnesses")
+                && !saved.contains("free"),
             "{saved}"
         );
         #[cfg(unix)]
@@ -351,6 +360,7 @@ mod tests {
             lock: None,
             mcp: BTreeMap::new(),
             harnesses: BTreeMap::new(),
+            free: FreeRules::default(),
         };
         save(&path, &config).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
