@@ -1,13 +1,15 @@
 # Agents
 
 A chat with a role is an agent. This page covers the roles, hiring, what a hirer sees of its
-agents, agent types, how agents talk, and what pauses, wakes and schedules them. Part of the
-[architecture map](../ARCHITECTURE.md). Budgets are in [spend](spend.md); asks in
+agents, agent types, how agents talk, what pauses, wakes and schedules them, and tickets. Part of
+the [architecture map](../ARCHITECTURE.md). The pool their calls draw on is in [spend](spend.md);
+asks in
 [tools](tools.md#asks-go-up); the team wiki and the Director's notes in [wiki](wiki.md); how
 agents are told to work, in the manual's `director/roles-and-hiring`.
 
 Code: `agents.rs`, `chat/calls/hiring.rs`, `agent_types.rs`, `sessions.rs` (roles, pausing),
-`chat/engine/wake.rs`, `timers.rs`, `jobs.rs`, `schedules.rs`, `chat/api/team.rs`.
+`chat/engine/wake.rs`, `timers.rs`, `jobs.rs`, `schedules.rs`, `tickets.rs`,
+`chat/api/tickets.rs`, `chat/api/team.rs`.
 
 ## Roles
 
@@ -20,21 +22,20 @@ Code: `agents.rs`, `chat/calls/hiring.rs`, `agent_types.rs`, `sessions.rs` (role
   (`sessions::top_role`, at creation and at every folder change), at the top of its own tree.
   - It is told the manager type's text and its own lines (`STARTED_MANAGER_PROMPT`), and the
     notes a hire is told, without the notes tools.
-  - It has the Director's tool settings and an allowance. Its asks go to the user, and it reports
-    to no one.
+  - It has the Director's tool settings. Its asks go to the user, and it reports to no one.
   - The app tags it with its project, its first folder's name.
 - **Hired managers and workers.** Each names the agent that hired it (`parent_id`, in the same
   account), so agents form a tree under their chat. The tree runs in one team: moving the chat
   moves the tree, and a hired agent can't move alone.
 - **Depth.** Managers go at most five levels below the Director, workers six.
-- **Plain chats,** with neither role nor budget and never checked, are only a test's now. Every
+- **Plain chats,** with no role and never checked against the pool, are only a test's now. Every
   chat nobody hired is a Director's or a manager's.
-- **Agents are rows, runs are processes.** An agent is a row of its own (role, hirer, budget, tool
+- **Agents are rows, runs are processes.** An agent is a row of its own (role, hirer, tool
   settings). A model runs only while an agent has work, and its turn then ends. Nothing burns
   tokens idling.
-- **Budgets.** An agent's budget covers its tree. A hire's is for its lifetime; a chat the user
-  started has an allowance that each of the user's messages renews. The check and hold before
-  each call are in [spend](spend.md#budgets-and-the-hold).
+- **Money.** No agent has a budget. Every paid call of every agent draws on its team's pool, checked
+  and held before the call ([spend](spend.md#the-pool)). An agent's spend, its tree's included,
+  is shown to its hirer and on the Agents page.
 
 ## Hiring
 
@@ -42,8 +43,8 @@ Code: `agents.rs`, `chat/calls/hiring.rs`, `agent_types.rs`, `sessions.rs` (role
 or a manager, or briefs one the hirer hired. It returns at once.
 
 - **What a hire gets:** the hirer's tool settings and, unless the call names others, its machine,
-  folders and model (and on the same model its thinking level and reply limit), and a budget no
-  larger than the hirer's own.
+  folders and model (and on the same model its thinking level and reply limit). A `budget_usd`,
+  which a chat whose tools were frozen before the pool still offers, is taken and ignored.
 - **A title** is needed to hire, at most 60 characters. A chat whose frozen tools predate that is
   told the brief's first line is the default, and gets it, cut at a word boundary before 48
   characters (`tools::title_needed`).
@@ -69,13 +70,12 @@ or a manager, or briefs one the hirer hired. It returns at once.
 
 **`agents_overview`** shows:
 
-- the hirer's budget; for a chat the user started, also what its tree spent across all of the
-  user's messages (`budget::in_all`), which the allowance forgets; and what its own calls cost
-  since it began (`budget::itself`);
+- what the hirer's tree has spent since it began (`budget::of`), what its own calls cost
+  (`budget::itself`), and what its team's pool has left;
 - the account's machines, and those shared with its team for models only, named `gufo (Ana)`,
   which `agents_delegate`'s `on` takes;
 - the models it may hire with: its own, the tiers' and the account's pinned ones, each once, with
-  list prices per million tokens and windows (the budget check counts the dearer prices of long
+  list prices per million tokens and windows (the pool's check counts the dearer prices of long
   prompts and cache writes);
 - the tiers;
 - its agents, as the board, where a hire whose hires spent also has its own calls' cost apart
@@ -87,7 +87,7 @@ Director, every agent of the account and each manager the user started, in tree 
 has:
 
 - its folders, and what it is doing (an ask names who holds it);
-- its budget and spend, the spend of the agents below it included, and when it was last active;
+- its spend, the agents' below it included, and when it was last active;
 - its last report's first paragraph (600 characters at most);
 - how full its context is (its newest call's tokens since its last compaction), and the share of
   its last 20 calls' prompt read from the cache;
@@ -172,7 +172,7 @@ older ones or Claude Code's).
   of the 48 turns reports started in the Director's chat came while another hire worked, and 16
   of those did nothing.
 - **What wakes the hirer at once:** a report that isn't a final answer in full (cut off at the
-  token limit, or how a turn stopped: `agents::plain_report`), a budget's stop, an ask,
+  token limit, or how a turn stopped: `agents::plain_report`), a stop for money, an ask,
   and a hire that called `hirer_ask` since its last report (`chat_sessions.asks_hirer`,
   migration 83), whose report begins with the question (`agents::take_report`). `hirer_ask` is
   offered to hired agents only (the `hirer` toolset).
@@ -208,18 +208,18 @@ older ones or Claude Code's).
 ## Pausing
 
 A paused agent (`Session::paused`) starts no turn on an agent's message until the user's next
-message, decision or run anyway in its chat, or a brief from the agent that hired it.
+message, decision or run anyway in its chat, or a brief from the agent that hired it. One paused
+for money also goes on by itself once its pool has room.
 
 | Why (`paused`) | When |
 | --- | --- |
 | `stopped` | Stop on an agent stops it and every agent below it, and pauses them all. The stopped agent's report is queued for its parent but wakes no one. |
-| `budget` | A call didn't fit its budget or one above it, or had no known price ([spend](spend.md#budgets-and-the-hold)). |
-| `unattended` | Its tree ran the turns its account allows without the user. |
+| `budget` | Its next paid call didn't fit its team's pool or the hour's most, or had no known price ([spend](spend.md#waiting-for-money)). |
+| `unattended` | From before the pool: its tree ran the turns its account allowed without the user. Nothing pauses so now. |
 
-**Turns without the user.** Every turn an agent's message starts counts on its tree's root
-(`unattended_turns`), which the user's word anywhere in the tree sets back to 0. Past the
-account's limit (`director_settings.unattended_turns`, 100 by default, 10 to 10,000 in Settings →
-Director), the woken chat pauses with a notice, so free models can't loop unwatched.
+**No count of turns.** A tree runs any number of turns without the user. A turn that repeats
+itself stops ([turns](turns.md#retries-and-limits)), and the pool's guards bound what paid calls
+spend.
 
 Archiving stops a tree too, without pausing it ([chat](chat.md#star-rename-archive-and-delete)).
 
@@ -243,16 +243,15 @@ Archiving stops a tree too, without pausing it ([chat](chat.md#star-rename-archi
   (`shell_jobs`).
 - **The wake.** When the timer is due or the command ends, its message is queued from the chat
   itself (`from_session_id` its own id) and wakes it as a report does. So it is never the user's
-  word: it renews no allowance, the sentinel never hears it as the user, and it counts as an
-  unattended turn.
+  word, and the sentinel never hears it as the user.
 - **No end lost.** A machine reports its jobs in a snapshot (`FromMachine::Jobs`) after `Hello`
   and on every change, and keeps each end until told to forget it (`Op::Forget`), so no end is
   lost to a dropped link or a restart. `jobs::reconcile` takes each once, and a new link's first
   report loses the jobs the machine had said started that it no longer names.
 - **Its hirer waits.** A hire that waits on a timer or a job doesn't report, and its hirer counts
   it as working, until the turn its wake starts ends with nothing to wait for. A hire paused for
-  its budget reports at once, waiting or not, as do its agents' reports: no wake starts its next
-  turn, so only its hirer can let it go on.
+  money reports at once, waiting or not, as do its agents' reports: its hirer may brief it, and
+  it goes on by itself once its pool has room.
 - **Ending them.** Stop, archive and delete cancel the tree's timers and stop its jobs. This
   computer's jobs end with the server, and startup reports them lost. A session lists its timer
   and running jobs (`Session::timer`, `Session::jobs`); `DELETE /api/sessions/:id/timer` and
@@ -261,15 +260,14 @@ Archiving stops a tree too, without pausing it ([chat](chat.md#star-rename-archi
 ## Scheduled runs
 
 `schedules.rs`, `chat/api/schedules.rs`. A schedule is an account's saved new-chat request
-(`spec`, read leniently so a change to `NewSession` never breaks one), a team, days of the week, a
-minute of the day in UTC, and a budget per run. An account has at most 20.
+(`spec`, read leniently so a change to `NewSession` never breaks one), a team, days of the week and
+a minute of the day in UTC. A run's calls draw on its team's pool. An account has at most 20.
 
 - **Time.** The web app shows the time in the user's zone, so a run moves an hour on their clock
   with daylight saving.
 - **Starting a run.** `Chat::run_schedules` sleeps until the next is due (at most a minute) and
   starts it through `create`'s own checks: a chat with the Director whose first message is the
-  saved one after a line naming the schedule and the time, with the schedule's budget as its
-  allowance and `chat_sessions.schedule_id` set.
+  saved one after a line naming the schedule and the time, with `chat_sessions.schedule_id` set.
 - **At most once.** One transaction moves `next_run_at` past now before the run starts, so a crash
   loses a run rather than starting it twice. Runs missed while the server was down start once,
   late. A shutdown leaves a due run due.
@@ -281,7 +279,42 @@ minute of the day in UTC, and a budget per run. An account has at most 20.
 - **Who.** A limited login may list, switch off, delete and Run now, never save. Deleting a
   schedule keeps its runs; deleting its team deletes it.
 
+## Tickets
+
+`tickets.rs` (the store), `chat/api/tickets.rs` (the queue and the routes), migration 87. A ticket
+is an account's work for later, run when the machines it needs are free.
+
+- **What it is:** a title (at most 80 characters); its request, as a schedule saves one
+  (`schedules::Spec`), whose text is the brief (at most 19,500); a priority (now, soon or whenever,
+  soon unless said); the team whose keys and pool pay; and a GPU it needs, of at least `gpu_gb` GB.
+- **What it needs** (`Ticket::needs`): its folders' machine and its model's machine, each free
+  ([machines](machines.md#free)). One that needs neither runs on the server.
+- **Who adds them.** The user, on the Agents page or with Save as ticket on a message
+  (`POST /api/tickets`, a full login only). An agent that hires, with `tickets_add` (the `tickets`
+  toolset, hirers only): a title, the brief, a priority, a machine by name, folders there and
+  `gpu_gb`. Its ticket names it (`added_by`). An account has at most 200 waiting.
+- **The queue** (`Chat::run_tickets`) looks once a minute, and at once when a ticket is added,
+  dropped or ends, or a machine links, unlinks or says whether it is free
+  (`Machines::free_changed`). First it ends each running ticket whose chat no longer works or
+  waits: done, with the reply that ended the work (`tickets::answer`), or failed. Then it starts
+  the waiting ones it can, soonest then oldest (`tickets::takeable`):
+  - every machine it needs is free and runs no other ticket: one ticket a machine at a time;
+  - with `gpu_gb`, its machine's largest GPU has that much memory; naming no machine, it takes the
+    first free one of its account's that has, which its request then names;
+  - one that needs no machine runs one at a time on the server.
+- **Running one** is a new chat from its account, as a schedule's run is: with the Director, or a
+  project's manager when its request names folders. Its first message is a line naming it
+  ("Ticket #12: …, added by agent #40, not by the user. Nobody watched it start: end with a short
+  report…") and then the brief. One that can't start fails, saying why.
+- **Its state** is `waiting`, `running`, `done`, `failed` or `dropped`. Needs you is read from a
+  running ticket's chat: an ask waits in it, or it is paused.
+- **While it runs,** its tree's calls to a machine's model server take one lane of it, and its
+  steps wait while a machine it uses isn't free ([turns](turns.md#tickets-give-way)).
+- **The routes.** `GET /api/tickets` lists waiting and running ones first, soonest then oldest,
+  then the rest, newest first, at most 100. `DELETE /api/tickets/:id` drops a waiting one; a
+  running one ends when its chat is stopped.
+
 Plans: `plans/foreman.md`, `plans/director-chats.md`, `plans/director-rename.md`,
 `plans/unified-director.md`, `plans/superagent.md`, `plans/the-company.md`,
 `plans/hire-new-folder.md`, `plans/team-view.md`, `plans/wake-timers.md`,
-`plans/scheduled-agents.md`, `plans/shared-pages.md`.
+`plans/scheduled-agents.md`, `plans/shared-pages.md`, `plans/work-queue.md`.
