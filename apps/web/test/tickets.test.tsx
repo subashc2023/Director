@@ -1,12 +1,14 @@
-// Tests for the Agents page's tickets (app/tickets-section.tsx).
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+// Tests for the Agents page's tickets (app/tickets-section.tsx) and a message's Save as ticket.
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { Route, Routes } from "react-router";
 import { expect, test } from "vitest";
 import type { Machine } from "../app/bindings/Machine";
 import type { Ticket } from "../app/bindings/Ticket";
+import { type MessageActions, type UserEntry, UserMessage } from "../app/message-actions";
 import { TicketsSection } from "../app/tickets-section";
 import type { UsableTeam } from "../app/teams";
 import { ok, stubFetch } from "./support/fetch";
-import { InShell, shellState } from "./support/shell";
+import { InShell, shellState, userEntry } from "./support/shell";
 
 const AT = "2026-12-09T10:00:00Z";
 const OWN: UsableTeam = { id: 1, label: "Personal", name: "Personal", manages: true, personal: true };
@@ -95,6 +97,31 @@ test("Drop deletes a waiting ticket and reads the list again", async () => {
   fireEvent.click(await screen.findByRole("button", { name: "Drop" }));
   await waitFor(() => expect(paths()).toEqual(["/tickets", "/tickets/1", "/tickets"]));
   expect(sent).toEqual([{ path: "/tickets/1", method: "DELETE" }]);
+});
+
+test("Save as ticket on a message opens the form with its text as the brief", async () => {
+  stubFetch(() => ok([]));
+  const text = "Re-run the benchmark\nOn the 4090, and compare.";
+  const entry = userEntry(3, text) as UserEntry;
+  const actions: MessageActions = {
+    resendBlocked: null,
+    switchBlocked: null,
+    showVersion: () => {},
+    sendVersion: async () => true,
+  };
+  render(
+    <InShell value={shellState()} at="/chat/7">
+      <Routes>
+        <Route path="/chat/7" element={<UserMessage sessionId={7} entry={entry} actions={actions} />} />
+        <Route path="/agents" element={<TicketsSection tick={0} />} />
+      </Routes>
+    </InShell>,
+  );
+
+  fireEvent.click(screen.getByRole("button", { name: "Save as ticket" }));
+  const form = await screen.findByRole("form", { name: "New ticket" });
+  expect(within(form).getByLabelText<HTMLInputElement>("Title").value).toBe("Re-run the benchmark");
+  expect(within(form).getByLabelText<HTMLTextAreaElement>("Brief").value).toBe(text);
 });
 
 test("Add ticket sends the title, priority, team and brief, and reads the list again", async () => {
