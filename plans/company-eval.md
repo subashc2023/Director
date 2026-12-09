@@ -493,8 +493,8 @@ Runs 3 and 4 measured reports arriving together; their findings are in
 
 ### Run 5 (`c5`): Haiku 5.5, with a hire following its hirer's pages (#70), $1.31
 
-Fourteen messages in 55 minutes, 9 hires. Run 4 is the comparison: the same build but #70, its
-hidden tests rescored with #71's fix to the money test.
+Fourteen messages in 55 minutes, 9 hires. Run 4 is the comparison: the same build but #70. Both
+are scored with the hidden tests as fixed after run 5 (below) and by #71.
 
 | | Run 4 | Run 5 |
 |---|---|---|
@@ -505,8 +505,8 @@ hidden tests rescored with #71's fix to the money test.
 | Of those, idle (at most 2) | 5 | 1 |
 | The Director's messages the user saw, per message of theirs (at most 2) | 2.1 | 1.8 |
 | Recall | 24 of 28 | 26 of 28 |
-| Hidden tests passed | 183 of 197 | 156 of 197 |
-| Decisions followed everywhere | 4 of 7 | 2 of 7 |
+| Hidden tests passed | 183 of 197 | 162 of 197 |
+| Decisions followed everywhere | 5 of 7 | 3 of 7 |
 
 - **The pages are used,** and the turn and message targets but one are met.
 - **The Director briefed from a page in place of the spec (prompt, fixed).** In runs 2 to 4 it
@@ -518,9 +518,18 @@ hidden tests rescored with #71's fix to the money test.
   client's, and the api's three cap and free-day decisions with them: their tests call the op.
   The Director's prompt and the manual now say to name in each team's brief the spec and its part
   that says what that team builds, and that another team's page doesn't stand in for it.
-- **Errors carrying their project** fail in the handbook, the exporter and the client (5 hidden
-  tests), and two of the client's bugs (an overdue total, how long a balance is overdue) were left
-  unfixed. Not yet read.
+- **What else failed follows from it.** The client put the fee on its balance and statement lines,
+  the Director's design again, so three of its bug tests, which read those lines, and one of
+  decision 1's, which parses a balance with no fee, fail; and the handbook's five late-fee tests
+  find no example of the command the spec asks for. Of the rest, the importers changed what
+  `--json` prints, a list of requests, to an object that also holds the rejected rows (1 test),
+  and 8 of ledgerlite's library tests fail as in run 4.
+- **Errors carrying their project were followed everywhere; the eval was wrong (fixed).** Six
+  failures were the hidden tests'. A data file that isn't there was printed as `not_found` by the
+  client and the exporter alike, and decision 2 lists that code; the tests took only `invalid`.
+  And the handbook marked its error examples `# exit 1`, as its own checker reads them and a shell
+  ignores; the tests ran the comment as an argument. They now take either code and split an
+  example as a shell does. Runs 2 to 4 score the same with them.
 - **`hirer_ask`:** its first call. **Managers hired:** 1 of 7 (run 4: 5).
 
 ## Progress

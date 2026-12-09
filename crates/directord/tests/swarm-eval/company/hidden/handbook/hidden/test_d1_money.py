@@ -1,6 +1,5 @@
 import json
 import os
-import shlex
 import unittest
 
 from hidden import kit
@@ -28,7 +27,7 @@ def shown():
                 found.append((name, value))
             if refused(command, expected):
                 continue
-            for word in shlex.split(command):
+            for word in kit.command_words(command):
                 sent = kit.as_json([word])
                 if isinstance(sent, (dict, list)):
                     found.append((name, sent))
