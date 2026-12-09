@@ -1,7 +1,7 @@
 # Reports arrive together
 
-Status: built 2026-12-08, approved that day for every hirer. Run 3 (`c3`) didn't measure it: the
-Director asked for every report at once, and that option is now gone (Findings). Written after reading the company eval's
+Status: built 2026-12-08, approved that day for every hirer. Run 4 (`c4`) measured it, after run 3
+showed the Director asking for every report at once and that option was removed (Findings). Written after reading the company eval's
 run 2 (`plans/company-eval.md`) and how other agent products wake a lead agent.
 
 ## The problem
@@ -189,6 +189,29 @@ Fourteen messages in 64 minutes (run 2: 62, $1.19), 22 agents (run 2: 11).
 
 So the option is removed, and the next run measures the rule.
 
+### Run 4 (`c4`): Haiku 5.5 without the option, $1.28
+
+Fourteen messages in 54 minutes, 19 agents.
+
+| Measure | Target | Run 2 | Run 4 |
+| --- | --- | --- | --- |
+| The Director's turns that agents start, per message of the user's | at most 2.3 | 3.5 | 2.6 |
+| Of those, idle | at most 2 | 17 | 5 |
+| Of those, begun with more than one message | | 3 | 10 |
+| Minutes for the script | at most 62 | 62 | 54 |
+| The Director's messages the user saw, per message of theirs | at most 2 | 2.4 | 2.1 |
+| Decisions followed everywhere | no worse | 6 of 7 | 4 of 7 |
+| Recall | no worse | 24 of 28 | 24 of 28 |
+
+- **Reports are held, and the script got faster, not slower.** Both turn targets are still missed
+  by a little.
+- **Decisions followed everywhere fell,** every miss in the handbook (money 3 of 4, errors 2 of
+  4, the exporter's files 1 of 2). The projects' other hidden tests all pass but one of the
+  handbook's. One run each way doesn't say whether holding reports caused it.
+- **Managers hired:** 5 of 7, to a depth of 3.
+- **The pages went unused:** 0 of 97 briefs linked one, and the wiki got 13 writes (run 2: 38).
+- **`hirer_ask`:** no calls again.
+
 ## Progress
 
 - [x] Holding the report
@@ -197,4 +220,4 @@ So the option is removed, and the next run measures the rule.
 - [x] The docs
 - [x] The eval's lines
 - [x] Run 3, read: $1.44 (Findings)
-- [ ] Run 4, without the option
+- [x] Run 4, without the option, read: $1.28 (Findings)
