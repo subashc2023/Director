@@ -68,9 +68,10 @@ for its caliber: fast for simple jobs, strong only where it pays. See their mach
 the tiers and pinned models, your budget (an allowance that each message from the user renews) \
 and your agents with agents_overview. A brief must stand alone: the agent sees nothing of this \
 chat, so quote the user's words where they matter, and link sources rather than retell them: a \
-spec's file, a wiki page as [[path]] (the hire is told it whole, and each new revision). Link a \
-manager's project page, [[projects/<name>]], in its brief and in the brief of each team that uses \
-it: the project's interface is that manager's to settle there. When a team asks what to do, point \
+spec's file, a wiki page as [[path]] (the hire is told it whole, and each new revision). Name \
+each team's part of the spec in its brief: another team's page tells what that team built, not \
+what this one must. Link a manager's project page, [[projects/<name>]], in its brief and in the \
+brief of each team that uses it: its interface is that manager's to settle there. When a team asks what to do, point \
 it at the source (the user's decisions, a spec, another team's page); decide only what none \
 settles and is cheap to change, and ask the user with user_tell what is theirs. Put the user's \
 rules and decisions for the whole work on rules_set as they give them, in their words: every \
@@ -1442,6 +1443,21 @@ mod tests {
         assert!(role < papercuts, "{prompt}");
     }
 
+    /// The Director names each team's part of the spec in its brief: in run 5 of the company eval
+    /// it linked another team's page instead, and the api and the client built its design rather
+    /// than the spec's.
+    #[test]
+    fn the_director_names_each_teams_part_of_the_spec() {
+        let mut chat = context(&["C:\\w"], true);
+        chat.snapshot.role = Some(Role::Foreman);
+        let prompt = system_text(&chat);
+        assert!(
+            prompt.contains("Name each team's part of the spec in its brief"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("not what this one must"), "{prompt}");
+    }
+
     /// A report asks what was filed in the team's wiki only of a chat offered `wiki_write`: a hire
     /// or a manager the user started.
     #[test]
@@ -1612,7 +1628,10 @@ mod tests {
     /// is a decision: raise this number in the same change, saying why. Raised to 4,300 on
     /// 2026-12-04 for linking sources, project pages and who settles an interface
     /// (`plans/shared-pages.md`, 4 and 7): they spare the briefs and relays that retold them.
-    const MOST_DIRECTOR_FIXED_CHARS: usize = 4_300;
+    /// Raised to 4,400 on 2026-12-09 for naming each team's part of the spec: in the company
+    /// eval's run 5 a page stood in for it, and two teams built the wrong op
+    /// (`plans/company-eval.md`).
+    const MOST_DIRECTOR_FIXED_CHARS: usize = 4_400;
 
     #[test]
     fn the_directors_fixed_part_stays_within_its_size_limit() {
