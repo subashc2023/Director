@@ -421,6 +421,18 @@ pub struct Delegation {
     /// What the agent is told: not blank, at most 20,000 characters, as written.
     pub brief: String,
     pub to: Hire,
+    /// When the agent's reports wake its hirer, if the call says: at once, or with the hirer's
+    /// other hires' (`Chat::pass_on`). `None` leaves a hire as it is, and a new one together.
+    pub report: Option<ReportWhen>,
+}
+
+/// `agents_delegate`'s `report`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub enum ReportWhen {
+    #[serde(rename = "together")]
+    Together,
+    #[serde(rename = "at once")]
+    AtOnce,
 }
 
 /// Whom an `agents_delegate` call briefs.
@@ -489,6 +501,7 @@ struct DelegateArguments {
     model: Option<ModelChoice>,
     tier: Option<Tier>,
     budget_usd: Option<f64>,
+    report: Option<ReportWhen>,
 }
 
 /// Longest `agents_delegate` title, in characters.
@@ -532,7 +545,8 @@ pub fn fallback_title(brief: &str) -> String {
 }
 
 /// What `agents_delegate` with `agent` refuses past what a brief may give.
-const BRIEF_ONLY: &str = "with agent, give only brief, budget_usd, folders and model or tier";
+const BRIEF_ONLY: &str =
+    "with agent, give only brief, budget_usd, folders, report and model or tier";
 
 impl DelegateArguments {
     fn check(self) -> Result<Delegation, String> {
@@ -610,6 +624,7 @@ impl DelegateArguments {
         Ok(Delegation {
             brief: self.brief,
             to,
+            report: self.report,
         })
     }
 }
@@ -1637,7 +1652,7 @@ fn agents_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "agents_delegate".into(),
-            description: "Hire an agent to work on its own, or give one you hired more work. It returns at once, and the agent's report comes back to you as a message when its turn ends. The agent sees nothing of this chat: put everything it needs in the brief.".into(),
+            description: "Hire an agent to work on its own, or give one you hired more work. It returns at once, and the agent's report comes back to you as a message after its turn ends (see report). The agent sees nothing of this chat: put everything it needs in the brief.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1701,6 +1716,11 @@ fn agents_specs() -> Vec<ToolSpec> {
                         "type": "number",
                         "exclusiveMinimum": 0,
                         "description": "What it and the agents it hires may spend in all, in dollars, at most your own budget past what it has spent. A cap, not a charge: what it doesn't spend stays yours, and one that runs out stops mid-job until you raise it, so give room, about twice what you expect. Needed to hire; with agent, its new budget in all."
+                    },
+                    "report": {
+                        "type": "string",
+                        "enum": ["together", "at once"],
+                        "description": "When its report wakes you. together, the default: with the others', once no agent below you still works. at once: when its turn ends, for a result your next step waits on. Trouble wakes you at once either way."
                     }
                 },
                 "required": ["brief"],
@@ -2876,6 +2896,7 @@ mod tests {
                     tier: None,
                     budget: UsdNanos::from_usd(0.5).unwrap(),
                 })),
+                report: None,
             }))
         );
         let Ok(Tool::Delegate(Delegation {
@@ -2916,10 +2937,14 @@ mod tests {
                     tier: None,
                     budget: UsdNanos::from_usd(2.0).unwrap(),
                 })),
+                report: None,
             }))
         );
         assert_eq!(
-            Tool::parse("agents_delegate", r#"{"brief":"More.","agent":7}"#),
+            Tool::parse(
+                "agents_delegate",
+                r#"{"brief":"More.","agent":7,"report":"together"}"#
+            ),
             Ok(Tool::Delegate(Delegation {
                 brief: "More.".into(),
                 to: Hire::Agent {
@@ -2929,6 +2954,7 @@ mod tests {
                     model: None,
                     tier: None,
                 },
+                report: Some(ReportWhen::Together),
             }))
         );
         let Ok(Tool::Delegate(Delegation {
@@ -3005,6 +3031,10 @@ mod tests {
             (
                 r#"{"brief":"x","budget_usd":1,"tier":"huge"}"#,
                 "unknown variant `huge`",
+            ),
+            (
+                r#"{"brief":"x","budget_usd":1,"report":"soon"}"#,
+                "unknown variant `soon`, expected `together` or `at once`",
             ),
             (
                 r#"{"brief":"x","budget_usd":1,"boss":true}"#,

@@ -1625,8 +1625,10 @@ mod tests {
     /// 2026-12-03 to 29,500 for rules_set, the user's rules for every agent in a chat's tree,
     /// which briefs retold instead (`plans/tree-rules.md`). Raised 2026-12-04 to 30,100 for
     /// user_tell, the Director's message to the user while agents work, since the user no longer
-    /// reads its replies to agents (`plans/shared-pages.md`).
-    const MOST_DIRECTOR_TOOL_CHARS: usize = 30_100;
+    /// reads its replies to agents (`plans/shared-pages.md`). Raised 2026-12-08 to 30,400 for
+    /// agents_delegate's report, which says when a hire's report wakes its hirer
+    /// (`plans/reports-together.md`).
+    const MOST_DIRECTOR_TOOL_CHARS: usize = 30_400;
 
     #[test]
     fn the_directors_tools_stay_within_their_size_limit() {

@@ -188,6 +188,10 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE chat_timers ADD COLUMN page TEXT
          CHECK (page IS NULL OR length(page) BETWEEN 1 AND 200);
      ALTER TABLE chat_timers ADD COLUMN changed TEXT CHECK (changed IS NULL OR page IS NOT NULL);",
+    // 83: a hire whose reports wake its hirer at once, not with the hirer's other hires'
+    // (`plans/reports-together.md`, 2): `agents_delegate`'s `report`.
+    "ALTER TABLE chat_sessions ADD COLUMN report_at_once INTEGER
+         CHECK (report_at_once IS NULL OR (report_at_once = 1 AND parent_id IS NOT NULL));",
 ];
 
 /// A migration's step that SQL can't do, run right after that migration's SQL, in its

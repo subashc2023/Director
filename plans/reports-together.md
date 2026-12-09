@@ -176,7 +176,7 @@ Each step is one commit of about 200 lines.
 ## Progress
 
 - [x] Holding the report
-- [ ] `report` on `agents_delegate`
+- [x] `report` on `agents_delegate`
 - [ ] `hirer_ask`
 - [ ] The docs
 - [ ] The eval's lines

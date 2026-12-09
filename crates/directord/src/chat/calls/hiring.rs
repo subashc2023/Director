@@ -31,7 +31,7 @@ use crate::providers::{self, Base};
 use crate::sessions::{self, AgentRef, Paused, Role, SessionUpdate};
 use crate::tasks;
 use crate::tiers::{self, Tier};
-use crate::tools::{self, Delegation, Hire, NewAgent, Policy};
+use crate::tools::{self, Delegation, Hire, NewAgent, Policy, ReportWhen};
 
 /// A brief to an agent the caller hired (`Chat::brief`).
 struct Briefing<'a> {
@@ -44,6 +44,8 @@ struct Briefing<'a> {
     tier: Option<Tier>,
     /// What it is told, as written.
     text: &'a str,
+    /// Whether its reports wake its hirer at once from now on, if the call says.
+    report: Option<ReportWhen>,
 }
 
 impl Chat {
@@ -60,7 +62,8 @@ impl Chat {
     ) -> rusqlite::Result<()> {
         let done = match delegation.to {
             Hire::New(new) => {
-                self.hire(session, settings, call, &delegation.brief, *new)
+                let report = delegation.report;
+                self.hire(session, settings, call, &delegation.brief, report, *new)
                     .await?
             }
             Hire::Agent {
@@ -77,6 +80,7 @@ impl Chat {
                     model,
                     tier,
                     text: &delegation.brief,
+                    report: delegation.report,
                 };
                 self.brief(session, settings, call, briefing).await?
             }
@@ -135,6 +139,7 @@ impl Chat {
         settings: &sessions::Settings,
         call: &ToolCall,
         brief: &str,
+        report: Option<ReportWhen>,
         new: NewAgent,
     ) -> rusqlite::Result<Result<(), String>> {
         let started = Instant::now();
@@ -415,6 +420,9 @@ impl Chat {
                 }
                 chat_store::queue_from(&tx, child.id, parent, &text)?;
                 sessions::follow(&tx, child.id, &text)?;
+                if report == Some(ReportWhen::AtOnce) {
+                    sessions::report_at_once(&tx, child.id, true)?;
+                }
                 let agent = AgentRef {
                     id: child.id,
                     title: child.title,
@@ -466,6 +474,7 @@ impl Chat {
             model,
             tier,
             text: brief,
+            report,
         } = briefing;
         let (Some(user), Some(own)) = (settings.user, settings.budget) else {
             return Ok(Err(format!("not run: {NOT_IN_TEAM}")));
@@ -621,6 +630,9 @@ impl Chat {
                 )?;
                 // Its next message reads them, a checkpoint when they changed.
                 sessions::follow(&tx, id, &brief)?;
+                if let Some(when) = report {
+                    sessions::report_at_once(&tx, id, when == ReportWhen::AtOnce)?;
+                }
                 let new_model = switched
                     .map(|now_on| format!(", now on {now_on}"))
                     .unwrap_or_default();
@@ -2186,6 +2198,50 @@ mod tests {
         );
     }
 
+    /// `report` on a hire is kept with the agent, a later brief may set it back, and one that
+    /// doesn't say leaves it.
+    #[tokio::test]
+    async fn a_delegates_report_is_kept_on_the_hire_and_a_later_brief_may_change_it() {
+        let mut h = harness(vec![]).await;
+        make_foreman(&h, SESSION, 100_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        let at_once = |h: &Harness, id: i64| {
+            let db = h.db.clone();
+            async move {
+                db.call(move |conn| sessions::reports_at_once(conn, id))
+                    .await
+                    .unwrap()
+            }
+        };
+        let new = json!({ "brief": "Help.", "title": "Help", "budget_usd": 0.01,
+                          "report": "at once" });
+        let soon = json!({ "brief": "Quick.", "agent": worker, "report": "at once" });
+        let same = json!({ "brief": "Again.", "agent": worker });
+        let back = json!({ "brief": "Slow.", "agent": worker, "report": "together" });
+        let brief =
+            |id: &str, args: &Value| calls_reply(&[(id, "agents_delegate", &args.to_string())]);
+        // Each call of the foreman's, then the rest of its turn beside the hire's, and the turn
+        // the report starts.
+        let mut script = vec![vendor_model_prices()];
+        for (id, args) in [("a", &new), ("b", &soon), ("c", &same), ("d", &back)] {
+            script.push(brief(id, args));
+            script.extend((0..3).map(|_| text_reply("Done.")));
+        }
+        h.fake = FakeEndpoint::start(script).await;
+        read_prices_from_the_fake(&mut h);
+
+        h.say("hire").await;
+        h.chat.wait_idle().await;
+        let hired = hired_by(&h, SESSION).await;
+        assert!(at_once(&h, hired[1]).await);
+        assert!(!at_once(&h, worker).await);
+        for (text, expected) in [("soon", true), ("same", true), ("back", false)] {
+            h.say(text).await;
+            h.chat.wait_idle().await;
+            assert_eq!(at_once(&h, worker).await, expected, "{text}");
+        }
+    }
+
     /// The ids of the agents `parent` hired.
     async fn hired_by(h: &Harness, parent: i64) -> Vec<i64> {
         h.db.call(move |conn| agents::hired_by(conn, parent))
@@ -3726,7 +3782,9 @@ mod tests {
             )
         );
         assert!(
-            said[5].contains("with agent, give only brief, budget_usd, folders and model or tier"),
+            said[5].contains(
+                "with agent, give only brief, budget_usd, folders, report and model or tier"
+            ),
             "{}",
             said[5]
         );
