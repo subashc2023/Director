@@ -193,7 +193,9 @@ older ones or Claude Code's).
   checkpoint (`chat_store::checkpoint`): each agent's next message gets a fresh system prompt.
 - **Pages a brief links** (`plans/shared-pages.md`). A brief's `[[path]]` links, its first 8 in
   the order it links them and the index left out, become the pages its hire follows
-  (`sessions::follow`, `chat_sessions.pages`); a brief without links keeps them. They are told in
+  (`sessions::follow`, `chat_sessions.pages`); a brief without links keeps them. After them come
+  its hirer's: the pages the hirer follows and the `projects/` pages the hirer wrote, as they are
+  at the brief, so a manager's hires are told its project's page unasked. They are told in
   the hire's prompt ([wiki](wiki.md#pages-a-brief-links)), so the Director links a spec or another
   team's page rather than retelling it.
 - **Project pages and short reports.** A manager keeps its project's page (`projects/<name>`): its
