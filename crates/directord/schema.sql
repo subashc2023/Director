@@ -1,6 +1,6 @@
 -- The schema a new database has. `cargo test` writes this file
 -- (db.rs, `schema_sql_is_what_a_new_database_has`); don't edit it.
--- user_version 85
+-- user_version 86
 
 CREATE TABLE projects (
         id         INTEGER PRIMARY KEY,
@@ -876,7 +876,8 @@ CREATE TABLE pools (
          team_id     INTEGER PRIMARY KEY REFERENCES teams(id) ON DELETE CASCADE,
          spent_nanos INTEGER NOT NULL DEFAULT 0 CHECK (spent_nanos >= 0)
      , hourly_nanos INTEGER NOT NULL DEFAULT 5000000000
-         CHECK (hourly_nanos > 0), go_on_hour TEXT) STRICT;
+         CHECK (hourly_nanos > 0), go_on_hour TEXT, refill_to_nanos INTEGER
+         CHECK (refill_to_nanos IS NULL OR refill_to_nanos > 0), refilled_week TEXT) STRICT;
 
 CREATE TABLE pool_entries (
          id           INTEGER PRIMARY KEY,

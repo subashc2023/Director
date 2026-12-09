@@ -602,11 +602,17 @@ async fn add_to_pool(
 #[ts(export)]
 #[serde(deny_unknown_fields)]
 pub struct PoolUpdate {
-    /// The most the team's calls may cost in a clock hour: more than 0, in nanodollars.
-    pub hourly: UsdNanos,
+    /// Left out: unchanged. The most the team's calls may cost in a clock hour: more than 0, in
+    /// nanodollars.
+    #[ts(optional)]
+    pub hourly: Option<UsdNanos>,
+    /// Left out: unchanged. What the pool is topped up to each week, in nanodollars; 0 stops it.
+    #[ts(optional)]
+    pub refill_to: Option<UsdNanos>,
 }
 
-/// Sets the team's most an hour, for its org's owners and admins (and a personal team's owner).
+/// Sets the team's most an hour and its weekly top-up, for its org's owners and admins (and a
+/// personal team's owner).
 async fn set_pool(
     State(orgs): State<Arc<Orgs>>,
     Extension(user): Extension<UserId>,
@@ -615,12 +621,21 @@ async fn set_pool(
     Json(input): Json<PoolUpdate>,
 ) -> Result<Json<Pool>, ApiError> {
     caller.require_full()?;
-    if input.hourly <= UsdNanos::ZERO {
+    if input.hourly.is_some_and(|hourly| hourly <= UsdNanos::ZERO) {
         return Err(ApiError::bad_request("hourly must be more than 0"));
+    }
+    if input.refill_to.is_some_and(|to| to < UsdNanos::ZERO) {
+        return Err(ApiError::bad_request("refill_to must be 0 or more"));
     }
     let pool = in_tx(&orgs.db, move |tx| {
         let id = require_team(tx, user, id)?.admin()?.team();
-        pool::set_hourly(tx, id, input.hourly)?
+        if let Some(hourly) = input.hourly {
+            pool::set_hourly(tx, id, hourly)?;
+        }
+        if let Some(to) = input.refill_to {
+            pool::set_refill(tx, id, (to > UsdNanos::ZERO).then_some(to))?;
+        }
+        pool::of(tx, id)?
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "the team has no pool"))
     })
     .await?;
@@ -2042,6 +2057,16 @@ mod tests {
         let zero = Some(json!({ "hourly": 0 }));
         let (status, _) = as_account(&app, &ada, Method::PATCH, &pool, zero).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+        // A weekly top-up, and 0 to stop it.
+        for (to, set) in [
+            (20_000_000_000_i64, json!(20_000_000_000_i64)),
+            (0, json!(null)),
+        ] {
+            let body = Some(json!({ "refill_to": to }));
+            let (status, reply) = as_account(&app, &ada, Method::PATCH, &pool, body).await;
+            assert_eq!((status, &reply["refill_to"]), (StatusCode::OK, &set));
+            assert_eq!(reply["hourly"], json!(2_000_000_000), "left out, it stays");
+        }
         let go_on = format!("{pool}/go-on");
         let (status, reply) = as_account(&app, &ada, Method::POST, &go_on, None).await;
         assert_eq!((status, &reply["go_on"]), (StatusCode::OK, &json!(true)));

@@ -127,9 +127,9 @@ impl Chat {
         }
     }
 
-    /// Fires the timers due now and wakes their chats, and the chats paused for their team's
-    /// pool that may go on (`pool::ready`): money was added, the hour turned, or someone said go
-    /// on. Each is told so as a message from itself. How long until the next timer is due, at
+    /// Fires the timers due now and wakes their chats, tops up the pools due their weekly top-up
+    /// (`pool::refill_due`), and wakes the chats paused for their team's pool that may go on
+    /// (`pool::ready`): money was added, the hour turned, or someone said go on. Each is told so as a message from itself. How long until the next timer is due, at
     /// most `TIMER_CHECK`.
     async fn fire_timers(self: &Arc<Self>) -> rusqlite::Result<Duration> {
         let (mut fired, next) = self
@@ -137,6 +137,7 @@ impl Chat {
             .call(|conn| {
                 let tx = conn.transaction()?;
                 let mut fired = timers::fire_due(&tx)?;
+                crate::pool::refill_due(&tx)?;
                 for (id, pool) in crate::pool::ready(&tx)? {
                     sessions::unpause(&tx, id)?;
                     let text = format!(

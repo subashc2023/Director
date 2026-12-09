@@ -707,6 +707,8 @@ def fill_pool(api, usd):
     more = int(usd * NANOS) - left
     if more > 0:
         api.call("POST", f"/teams/{team}/pool", {"amount": more})
+    # The run's cap stops it; the most an hour shouldn't before that.
+    api.call("PATCH", f"/teams/{team}/pool", {"hourly": int(usd * NANOS)})
 
 
 def resume(args):

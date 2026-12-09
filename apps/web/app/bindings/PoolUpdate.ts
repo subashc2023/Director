@@ -6,6 +6,11 @@ import type { UsdNanos } from "./UsdNanos";
  */
 export type PoolUpdate = { 
 /**
- * The most the team's calls may cost in a clock hour: more than 0, in nanodollars.
+ * Left out: unchanged. The most the team's calls may cost in a clock hour: more than 0, in
+ * nanodollars.
  */
-hourly: UsdNanos, };
+hourly?: UsdNanos, 
+/**
+ * Left out: unchanged. What the pool is topped up to each week, in nanodollars; 0 stops it.
+ */
+refill_to?: UsdNanos, };

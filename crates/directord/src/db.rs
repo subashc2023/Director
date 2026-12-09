@@ -278,6 +278,12 @@ const MIGRATIONS: &[&str] = &[
              VALUES (NEW.team_id, strftime('%Y-%m-%dT%H', 'now'), NEW.cost_nanos)
              ON CONFLICT DO UPDATE SET spent_nanos = spent_nanos + excluded.spent_nanos;
      END;",
+    // 86: a pool's weekly top-up (`plans/work-queue.md`, 1): in the first minute the server runs
+    // each week (from Monday, UTC), money is put in to bring the pool back to `refill_to_nanos`;
+    // `refilled_week` is the week it last did, as `strftime('%Y-%W')` gives it.
+    "ALTER TABLE pools ADD COLUMN refill_to_nanos INTEGER
+         CHECK (refill_to_nanos IS NULL OR refill_to_nanos > 0);
+     ALTER TABLE pools ADD COLUMN refilled_week TEXT;",
 ];
 
 /// A migration's step that SQL can't do, run right after that migration's SQL, in its

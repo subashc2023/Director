@@ -30,6 +30,8 @@ pub struct Pool {
     pub this_hour: UsdNanos,
     /// Someone said go on past `hourly` for this hour.
     pub go_on: bool,
+    /// What the pool is topped up to each week (Mondays, UTC), when it is.
+    pub refill_to: Option<UsdNanos>,
 }
 
 impl Pool {
@@ -44,7 +46,7 @@ const HOUR: &str = "strftime('%Y-%m-%dT%H', 'now')";
 
 /// Team `team`'s pool; `None` for a team without one, which only a test makes.
 pub fn of(conn: &Connection, team: i64) -> rusqlite::Result<Option<Pool>> {
-    let row: Option<([i64; 5], bool)> = conn
+    let row: Option<([i64; 5], bool, Option<i64>)> = conn
         .query_row(
             &format!(
                 "SELECT (SELECT COALESCE(SUM(amount_nanos), 0) FROM pool_entries
@@ -55,7 +57,7 @@ pub fn of(conn: &Connection, team: i64) -> rusqlite::Result<Option<Pool>> {
                         p.hourly_nanos,
                         (SELECT COALESCE(SUM(spent_nanos), 0) FROM pool_hours
                          WHERE team_id = ?1 AND hour = {HOUR}),
-                        p.go_on_hour IS {HOUR}
+                        p.go_on_hour IS {HOUR}, p.refill_to_nanos
                  FROM pools p WHERE p.team_id = ?1"
             ),
             [team],
@@ -67,11 +69,11 @@ pub fn of(conn: &Connection, team: i64) -> rusqlite::Result<Option<Pool>> {
                     row.get(3)?,
                     row.get(4)?,
                 ];
-                Ok((amounts, row.get(5)?))
+                Ok((amounts, row.get(5)?, row.get::<_, Option<i64>>(6)?))
             },
         )
         .optional()?;
-    let Some(([added, spent, held, hourly, this_hour], go_on)) = row else {
+    let Some(([added, spent, held, hourly, this_hour], go_on, refill_to)) = row else {
         return Ok(None);
     };
     let left = (i128::from(added) - i128::from(spent) - i128::from(held)).max(0);
@@ -83,6 +85,7 @@ pub fn of(conn: &Connection, team: i64) -> rusqlite::Result<Option<Pool>> {
         hourly: money_from_nanos(hourly)?,
         this_hour: money_from_nanos(this_hour)?,
         go_on,
+        refill_to: refill_to.map(money_from_nanos).transpose()?,
     }))
 }
 
@@ -98,6 +101,54 @@ pub fn set_hourly(
         params![team, hourly.nanos()],
     )?;
     of(conn, team)
+}
+
+/// Sets what team `team`'s pool is topped up to each week, or with `None` stops the top-up; the
+/// pool after.
+pub fn set_refill(
+    conn: &Connection,
+    team: i64,
+    refill_to: Option<UsdNanos>,
+) -> rusqlite::Result<Option<Pool>> {
+    conn.execute(
+        "UPDATE pools SET refill_to_nanos = ?2 WHERE team_id = ?1",
+        params![team, refill_to.map(UsdNanos::nanos)],
+    )?;
+    of(conn, team)
+}
+
+/// Tops up each pool with a weekly top-up that hasn't had this week's: money is put in to bring
+/// what it has, less what is held, back to its `refill_to`, if it has less. The teams topped up.
+pub fn refill_due(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
+    let due: Vec<(i64, i64)> = conn
+        .prepare(
+            "SELECT team_id, refill_to_nanos FROM pools
+             WHERE refill_to_nanos IS NOT NULL
+               AND refilled_week IS NOT strftime('%Y-%W', 'now')",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut topped = Vec::new();
+    for (team, refill_to) in due {
+        conn.execute(
+            "UPDATE pools SET refilled_week = strftime('%Y-%W', 'now') WHERE team_id = ?1",
+            [team],
+        )?;
+        let Some(pool) = of(conn, team)? else {
+            continue;
+        };
+        let has = i128::from(pool.added.nanos()) - i128::from(pool.spent.nanos());
+        let more = i128::from(refill_to) - has;
+        if more <= 0 {
+            continue;
+        }
+        conn.execute(
+            "INSERT INTO pool_entries (team_id, amount_nanos, kind) VALUES (?1, ?2, 'refill')",
+            params![team, i64::try_from(more).unwrap_or(refill_to)],
+        )?;
+        topped.push(team);
+    }
+    Ok(topped)
 }
 
 /// Lets team `team`'s paid calls go on past its most an hour, for the rest of this clock hour.
@@ -227,6 +278,7 @@ mod tests {
                 hourly: usd(5_000_000_000),
                 this_hour: usd(0),
                 go_on: false,
+                refill_to: None,
             }
         );
         assert_eq!(
@@ -239,9 +291,45 @@ mod tests {
                 hourly: usd(5_000_000_000),
                 this_hour: usd(321),
                 go_on: false,
+                refill_to: None,
             }
         );
         assert_eq!(added.left, usd(7_000_000_000 - 421));
+    }
+
+    /// A weekly top-up brings a pool back to its level once a week, and not past it: a pool with
+    /// more is left as it is.
+    #[tokio::test]
+    async fn a_weekly_top_up_brings_the_pool_back_to_its_level_once_a_week() {
+        let db = Db::open_in_memory().unwrap();
+        let (first, again, left, rich) = db
+            .call(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO orgs (id, name) VALUES (1, 'o');
+                     INSERT INTO teams (id, org_id, name) VALUES (1, 1, 't'), (2, 1, 'u');
+                     UPDATE pools SET spent_nanos = 4000000000 WHERE team_id = 1;",
+                )?;
+                set_refill(conn, 1, Some(usd(20_000_000_000)))?;
+                set_refill(conn, 2, Some(usd(1_000_000_000)))?;
+                let first = refill_due(conn)?;
+                let again = refill_due(conn)?;
+                let left = of(conn, 1)?.unwrap().left;
+                // Next week: the week it last topped up is an old one.
+                conn.execute("UPDATE pools SET refilled_week = '2000-01'", [])?;
+                set_refill(conn, 1, None)?;
+                let rich = refill_due(conn)?;
+                Ok((first, again, left, rich))
+            })
+            .await
+            .unwrap();
+        assert_eq!(first, [1], "team 2 has its $5, more than $1");
+        assert_eq!(again, Vec::<i64>::new(), "once a week");
+        assert_eq!(left, usd(20_000_000_000));
+        assert_eq!(
+            rich,
+            Vec::<i64>::new(),
+            "team 1's top-up is off, team 2 has enough"
+        );
     }
 
     /// A chat paused for its pool goes on once the pool has money and the hour has room: money

@@ -32,4 +32,8 @@ this_hour: UsdNanos,
 /**
  * Someone said go on past `hourly` for this hour.
  */
-go_on: boolean, };
+go_on: boolean, 
+/**
+ * What the pool is topped up to each week (Mondays, UTC), when it is.
+ */
+refill_to: UsdNanos | null, };
