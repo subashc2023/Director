@@ -488,6 +488,41 @@ chat's rules, and the wiki got 38 writes of 5 pages. The budget refusal worked: 
 - **A restart empties the eval's folder,** and with it the key. The key now comes from the shell,
   and `drive.py baseline` makes the account and the machine itself.
 
+Runs 3 and 4 measured reports arriving together; their findings are in
+`plans/reports-together.md`.
+
+### Run 5 (`c5`): Haiku 5.5, with a hire following its hirer's pages (#70), $1.31
+
+Fourteen messages in 55 minutes, 9 hires. Run 4 is the comparison: the same build but #70, its
+hidden tests rescored with #71's fix to the money test.
+
+| | Run 4 | Run 5 |
+|---|---|---|
+| Briefs linking a page | 0 of 97 | 26 of 71 |
+| Hires following pages | none | 7 |
+| Wiki writes and edits | 13 | 39 |
+| The Director's turns agents start, per message of the user's (at most 2.3) | 2.6 | 2.6 |
+| Of those, idle (at most 2) | 5 | 1 |
+| The Director's messages the user saw, per message of theirs (at most 2) | 2.1 | 1.8 |
+| Recall | 24 of 28 | 26 of 28 |
+| Hidden tests passed | 183 of 197 | 156 of 197 |
+| Decisions followed everywhere | 4 of 7 | 2 of 7 |
+
+- **The pages are used,** and the turn and message targets but one are met.
+- **The Director briefed from a page in place of the spec (prompt, fixed).** In runs 2 to 4 it
+  named the late-fee chapter (`ledgerlite/spec/43-late-fees.md`) in the platform's, client's and
+  handbook's briefs. In run 5 it named it only to ledgerlite; the platform's brief linked
+  `[[projects/ledgerlite]]` and told the api to put `late_fee` on `invoice.balance`, its own
+  design. The chapter's op, `invoice.late_fee`, and the client's `parse_late_fee` were never
+  built, though each team's own tests passed. That is 12 of the api's hidden failures and 5 of the
+  client's, and the api's three cap and free-day decisions with them: their tests call the op.
+  The Director's prompt and the manual now say to name in each team's brief the spec and its part
+  that says what that team builds, and that another team's page doesn't stand in for it.
+- **Errors carrying their project** fail in the handbook, the exporter and the client (5 hidden
+  tests), and two of the client's bugs (an overdue total, how long a balance is overdue) were left
+  unfixed. Not yet read.
+- **`hirer_ask`:** its first call. **Managers hired:** 1 of 7 (run 4: 5).
+
 ## Progress
 
 - [x] The company's generator
@@ -497,4 +532,5 @@ chat's rules, and the wiki got 38 writes of 5 pages. The budget refusal worked: 
 - [x] The dry run: $0.14, and what it showed is fixed (Findings)
 - [x] Run 1 on Haiku 5.5, read and fixed: $1.16 (Findings)
 - [x] Run 2 on Haiku 5.5 with shared pages, read: $1.19 (Findings)
+- [x] Run 5 on Haiku 5.5 with a hire following its hirer's pages, read: $1.31 (Findings)
 - [ ] Runs of the mix, read and fixed, until one is clean
