@@ -173,22 +173,30 @@ pub fn wait(conn: &Connection, id: i64) -> rusqlite::Result<()> {
 }
 
 /// The chats paused for their pool (`wait`) that may go on now, each with its pool: still
-/// paused, in a team whose pool has money left and room in the hour. Takes them off the list,
+/// paused, in a team whose pool has money left and room in the hour, and whose key for the
+/// chat's provider has money left, when its balance is known (`keys`). Takes them off the list,
 /// and any no longer paused; the caller unpauses and wakes them.
 pub fn ready(conn: &Connection) -> rusqlite::Result<Vec<(i64, Pool)>> {
-    let waiting: Vec<(i64, Option<i64>, bool)> = conn
+    let waiting: Vec<(i64, Option<i64>, String, bool)> = conn
         .prepare(
-            "SELECT w.session_id, s.team_id, s.paused IS 'budget' FROM pool_waits w
+            "SELECT w.session_id, s.team_id, s.provider, s.paused IS 'budget' FROM pool_waits w
              JOIN chat_sessions s ON s.id = w.session_id ORDER BY w.session_id",
         )?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
         .collect::<rusqlite::Result<_>>()?;
     let mut ready = Vec::new();
-    for (id, team, paused) in waiting {
+    for (id, team, provider, paused) in waiting {
         let pool = team.map(|team| of(conn, team)).transpose()?.flatten();
+        let key = match team {
+            Some(team) => keys::get(conn, team, &provider)?,
+            None => None,
+        };
         let room = pool
             .as_ref()
-            .is_none_or(|pool| pool.left > UsdNanos::ZERO && pool.hour_has_room());
+            .is_none_or(|pool| pool.left > UsdNanos::ZERO && pool.hour_has_room())
+            && key.is_none_or(|key| key.left > UsdNanos::ZERO);
         if paused && !room {
             continue;
         }

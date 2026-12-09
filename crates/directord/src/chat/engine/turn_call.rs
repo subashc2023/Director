@@ -31,7 +31,8 @@ use crate::inference::{Ended, Inference, Route};
 use crate::keys::Keys;
 use crate::machines::OnMachine;
 use crate::money::UsdNanos;
-use crate::providers::{self, Base, ProviderDef};
+use crate::pool::keys::{self as key_balances, KeyBalance};
+use crate::providers::{self, Base, DEFAULT_PROVIDER, ProviderDef};
 use crate::sessions::{self, Paused};
 use crate::storage;
 use crate::teams::Team;
@@ -219,6 +220,23 @@ pub(super) enum Called {
     Failed(ChatError),
 }
 
+/// Why a call waits for money: its team's pool, or its team's key (`pool::keys`).
+enum Short {
+    Pool(budget::Short),
+    Key(KeyBalance),
+}
+
+/// How a chat waiting on `provider`'s key goes on: OpenRouter's balance is read once a minute
+/// while it is empty, where the team has a management key; any other's is entered.
+fn topped_up(provider: &str) -> &'static str {
+    if provider == DEFAULT_PROVIDER {
+        "It goes on within a minute or two of the key having money again, if the team has an \
+         OpenRouter management key; otherwise once what it has is entered in Settings."
+    } else {
+        "It goes on once it is topped up and what it has is entered in Settings."
+    }
+}
+
 /// How a compaction ended.
 pub(super) enum Compacted {
     /// Stored.
@@ -390,20 +408,35 @@ impl Turn<'_> {
             Ok(by_reply) => by_reply,
             Err(why) => return self.unpriced(model, &why.to_string()).await.map(Err),
         };
+        let (team, provider) = (route.team.id, route.provider.id);
         let held = self
             .db
             .call(move |conn| {
                 let tx = conn.transaction()?;
-                // In one step with the hold, so the room can't change between them.
-                let reply = match budget::room(&tx, session)? {
+                // In one step with the hold, so the room can't change between them. The team's
+                // key, when its balance is known, is room too (`pool::keys`).
+                let key = key_balances::get(&tx, team, provider)?;
+                let room = match (budget::room(&tx, session)?, key.as_ref()) {
+                    (Some(room), Some(key)) => Some(room.min(key.left)),
+                    (room, key) => room.or(key.map(|key| key.left)),
+                };
+                let reply = match room {
                     Some(room) => by_reply.reply_within(room).clamp(least, most),
                     None => most,
                 };
                 let Some(worst) = by_reply.with_reply(reply) else {
                     return Ok(None);
                 };
-                let held = budget::reserve(&tx, session, worst)?;
-                if held.as_ref().is_err_and(|short| !short.held_up) {
+                let held = match key.filter(|key| worst > key.left) {
+                    Some(key) => Err(Short::Key(key)),
+                    None => budget::reserve(&tx, session, worst)?.map_err(Short::Pool),
+                };
+                let waits = match &held {
+                    Err(Short::Pool(short)) => !short.held_up,
+                    Err(Short::Key(_)) => true,
+                    Ok(()) => false,
+                };
+                if waits {
                     sessions::pause(&tx, session, Paused::Budget)?;
                     crate::pool::wait(&tx, session)?;
                 }
@@ -415,7 +448,19 @@ impl Turn<'_> {
             let why = "it is past the most a cost can be";
             return self.unpriced(model, why).await.map(Err);
         };
+        let label = route.provider.label;
         Ok(held.map(|()| reply).map_err(|short| {
+            let short = match short {
+                Short::Pool(short) => short,
+                Short::Key(key) => {
+                    return format!(
+                        "Waiting for money: the next call could cost up to ${worst}, and the \
+                         team's {label} key has about ${} left. {}",
+                        key.left,
+                        topped_up(provider)
+                    );
+                }
+            };
             if let Some(hourly) = short.hourly {
                 return format!(
                     "Waiting for the next hour: the team's calls have cost ${hourly} this hour, \
@@ -438,6 +483,32 @@ impl Turn<'_> {
                 short.added, short.left
             )
         }))
+    }
+
+    /// A paid provider said the team's key is out of credit (`ChatError::PaymentRequired`): its
+    /// balance is 0 as of now (`pool::keys`), and the session pauses for money (`Paused::Budget`,
+    /// `pool::wait`), to go on, its call made again, once the key has money (`pool::ready`). The
+    /// notice for it.
+    pub(super) async fn out_of_credit(
+        &self,
+        route: &Route,
+        message: &str,
+    ) -> rusqlite::Result<String> {
+        let (session, team, provider) = (self.session, route.team.id, route.provider.id);
+        self.db
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                key_balances::read(&tx, team, provider, UsdNanos::ZERO)?;
+                sessions::pause(&tx, session, Paused::Budget)?;
+                crate::pool::wait(&tx, session)?;
+                tx.commit()
+            })
+            .await?;
+        Ok(format!(
+            "Waiting for money: {} says the team's key is out of credit ({message}). {}",
+            route.provider.label,
+            topped_up(provider)
+        ))
     }
 
     /// Pauses the session (`Paused::Budget`): what a call to `model` could cost isn't known, as
