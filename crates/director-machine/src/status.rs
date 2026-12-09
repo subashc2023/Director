@@ -51,6 +51,11 @@ pub(crate) fn status() -> Result<(), String> {
         }
         None => println!("Lock:    off (director-machine lock on turns it on)"),
     }
+    if config.free.is_always() {
+        println!("Free:    always (director-machine free sets when)");
+    } else {
+        println!("Free:    when {}", config.free.describe());
+    }
     let runtime = runtime()?;
     let hardware = runtime.block_on(crate::hardware::read());
     println!("Has:     {}", crate::hardware::describe(&hardware));

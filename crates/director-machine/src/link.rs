@@ -935,6 +935,7 @@ mod tests {
             lock: None,
             mcp: BTreeMap::new(),
             harnesses: BTreeMap::new(),
+            free: crate::free::FreeRules::default(),
         };
         save(&path, &config).unwrap();
         let shared = Shared::new(dir.path().join("data"), Roots::Under(config.roots.clone()));
@@ -1046,6 +1047,7 @@ mod tests {
             }),
             mcp: BTreeMap::new(),
             harnesses: BTreeMap::new(),
+            free: crate::free::FreeRules::default(),
         };
         save(&path, &config).unwrap();
         let back = load(&path).unwrap();
@@ -1159,6 +1161,7 @@ mod tests {
             lock: None,
             mcp: BTreeMap::new(),
             harnesses: BTreeMap::new(),
+            free: crate::free::FreeRules::default(),
         };
         save(&path, &config).unwrap();
         let shared = Shared::new(dir.path().join("data"), Roots::Under(vec![a.clone()]));
@@ -1208,6 +1211,7 @@ mod tests {
             lock: None,
             mcp: BTreeMap::new(),
             harnesses: BTreeMap::new(),
+            free: crate::free::FreeRules::default(),
         };
         save(&path, &config).unwrap();
         let shared = Shared::new(dir.path().join("data"), Roots::Under(vec![a.clone()]));

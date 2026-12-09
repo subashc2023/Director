@@ -112,6 +112,7 @@ pub(crate) fn join(args: JoinArgs) -> Result<(), String> {
         lock: None,
         mcp: BTreeMap::new(),
         harnesses: BTreeMap::new(),
+        free: crate::free::FreeRules::default(),
     };
     // Saved before anything else can fail: the code is used up, and the token is the machine's.
     save(&path, &config)?;
