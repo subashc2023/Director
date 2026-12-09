@@ -40,6 +40,19 @@ pub struct KeyBalance {
     /// The day it expires (`YYYY-MM-DD`), when it does.
     pub expires_on: Option<String>,
     pub read_from: ReadFrom,
+    /// How fast it is spent, in a listing (`list`); `None` from `get`.
+    pub pace: Option<Pace>,
+}
+
+/// How fast a key's money is spent, and what that leaves unused when it expires.
+#[derive(Clone, Debug, PartialEq, Serialize, TS)]
+#[ts(export)]
+pub struct Pace {
+    /// What the team's calls on the provider cost in the last 7 days.
+    pub last_week: UsdNanos,
+    /// What would be left when it expires, if the last 7 days' pace kept up; `None` for a key
+    /// that doesn't expire, or would be spent by then.
+    pub unused: Option<UsdNanos>,
 }
 
 /// Whether `provider` is one whose calls a team's key pays for, so it can have a balance.
@@ -68,16 +81,51 @@ fn balance_from(row: &rusqlite::Row) -> rusqlite::Result<KeyBalance> {
         } else {
             ReadFrom::User
         },
+        pace: None,
     })
 }
 
-/// Team `team`'s keys' balances, by provider.
+/// `balance`'s pace: what team `team`'s calls on its provider cost in the last 7 days, and what
+/// that pace leaves unused by the end of the day it expires.
+fn pace(conn: &Connection, team: i64, balance: &KeyBalance) -> rusqlite::Result<Pace> {
+    let (week, days): (i64, Option<f64>) = conn.query_row(
+        "SELECT (SELECT COALESCE(SUM(cost_nanos), 0) FROM chat_entries
+                 WHERE team_id = ?1 AND provider = ?2 AND created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days'))
+              + (SELECT COALESCE(SUM(cost_nanos), 0) FROM tool_spend
+                 WHERE team_id = ?1 AND provider = ?2 AND created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days'))
+              + CASE WHEN ?2 = 'openrouter' THEN
+                    (SELECT COALESCE(SUM(cost_nanos), 0) FROM tool_reviews
+                     WHERE team_id = ?1 AND created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days'))
+                ELSE 0 END,
+                julianday(?3, '+1 day') - julianday('now')",
+        params![
+            team,
+            balance.provider,
+            balance.expires_on
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let last_week = money_from_nanos(week)?;
+    let unused = days.and_then(|days| {
+        let spent = (week as f64 / 7.0) * days.max(0.0);
+        let unused = balance.left.nanos() as f64 - spent;
+        (unused >= 1.0).then(|| UsdNanos::from_nanos(unused as i64).ok())?
+    });
+    Ok(Pace { last_week, unused })
+}
+
+/// Team `team`'s keys' balances, by provider, each with its pace.
 pub fn list(conn: &Connection, team: i64) -> rusqlite::Result<Vec<KeyBalance>> {
-    conn.prepare(&format!(
-        "SELECT {COLUMNS} FROM key_balances WHERE team_id = ?1 ORDER BY provider"
-    ))?
-    .query_map([team], balance_from)?
-    .collect()
+    let mut balances: Vec<KeyBalance> = conn
+        .prepare(&format!(
+            "SELECT {COLUMNS} FROM key_balances WHERE team_id = ?1 ORDER BY provider"
+        ))?
+        .query_map([team], balance_from)?
+        .collect::<rusqlite::Result<_>>()?;
+    for balance in &mut balances {
+        balance.pace = Some(pace(conn, team, balance)?);
+    }
+    Ok(balances)
 }
 
 /// Team `team`'s balance on `provider`'s key, when it has one.
@@ -188,7 +236,7 @@ mod tests {
                                                tool_calls, cost_nanos)
                          VALUES (1, 1, 'assistant', 'm', 'anthropic', '[]', 7);",
                 )?;
-                let entered = enter(conn, 1, "anthropic", usd(1000), Some("2027-01-31"))?;
+                let entered = enter(conn, 1, "anthropic", usd(1000), Some("2099-01-31"))?;
                 enter(conn, 1, "openrouter", usd(500), None)?;
                 enter(conn, 2, "anthropic", usd(50), None)?;
                 conn.execute_batch(
@@ -216,7 +264,7 @@ mod tests {
                 entered.expires_on.as_deref(),
                 entered.read_from
             ),
-            (usd(1000), Some("2027-01-31"), ReadFrom::User),
+            (usd(1000), Some("2099-01-31"), ReadFrom::User),
             "what was spent before it was set doesn't count"
         );
         let [anthropic, openrouter] = &after[..] else {
@@ -235,10 +283,56 @@ mod tests {
                 reread.expires_on.as_deref(),
                 reread.read_from
             ),
-            (usd(0), usd(900), Some("2027-01-31"), ReadFrom::Provider)
+            (usd(0), usd(900), Some("2099-01-31"), ReadFrom::Provider)
         );
         assert!(forgot);
         assert_eq!(none, None);
+        assert_eq!(
+            anthropic.pace,
+            Some(Pace {
+                last_week: usd(327),
+                unused: None
+            }),
+            "the week's calls, those before it was set too; and it'd be spent by its day"
+        );
+        assert_eq!(
+            reread.pace, None,
+            "a pace is in a listing only, not on the way to a call"
+        );
+    }
+
+    /// A key that expires says what the last week's pace would leave of it by its day.
+    #[tokio::test]
+    async fn a_keys_pace_says_what_would_go_unused_by_its_day() {
+        let db = Db::open_in_memory().unwrap();
+        let listed = db
+            .call(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO orgs (id, name) VALUES (1, 'o');
+                     INSERT INTO teams (id, org_id, name) VALUES (1, 1, 't');
+                     INSERT INTO chat_sessions (id, title, model, team_id) VALUES (1, 'a', 'm', 1);
+                     INSERT INTO chat_entries (session_id, team_id, kind, model, provider,
+                                               tool_calls, cost_nanos, created_at)
+                         VALUES (1, 1, 'assistant', 'm', 'anthropic', '[]', 7000000000,
+                                 strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 day')),
+                                (1, 1, 'assistant', 'm', 'anthropic', '[]', 99000000000,
+                                 '2000-01-01T00:00:00.000Z');",
+                )?;
+                // $1 a day, and 10 to 11 days to go: about $40 of $50 unused.
+                let day: String =
+                    conn.query_row("SELECT date('now', '+10 days')", [], |row| row.get(0))?;
+                enter(conn, 1, "anthropic", usd(50_000_000_000), Some(&day))?;
+                list(conn, 1)
+            })
+            .await
+            .unwrap();
+        let pace = listed[0].pace.clone().unwrap();
+        assert_eq!(pace.last_week, usd(7_000_000_000));
+        let unused = pace.unused.unwrap().nanos();
+        assert!(
+            (39_000_000_000..=40_000_000_000).contains(&unused),
+            "{unused}"
+        );
     }
 
     #[test]
