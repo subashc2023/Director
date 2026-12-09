@@ -1,6 +1,6 @@
 # Work queue: money poured into a pool, tickets pulled by free machines
 
-Status: deferred (proposed 2026-12-09, not approved). Nothing is built. It supersedes
+Status: active (approved 2026-12-09 with the picks below). It supersedes
 `runs-when-free` (branch `pull-work`, never merged), whose reading of the code it reuses; where
 that plan picked a schedule with a "when free" trigger, this one picks a ticket queue, as the user
 asked for on 2026-12-09.
@@ -241,7 +241,7 @@ Each step is one or two commits of about 200 lines, with tests.
   columns stay unused. Rolling back is reverting the commits and restoring `upgrade.sh`'s snapshot.
 - **Dependencies:** Windows' power and idle calls may need one (`windows-sys`); that step decides.
 
-## Open questions (my pick first)
+## Questions, as decided on 2026-12-09
 
 1. **Filling the pool:** *Pick:* you add to it by hand, with an optional weekly top-up to a level.
    *Else:* only by hand, or only the top-up.
@@ -251,8 +251,8 @@ Each step is one or two commits of about 200 lines, with tests.
    take them unasked (staging, say). *Else:* always ask.
 4. **Tickets agents add:** *Pick:* they wait like yours, and run. *Else:* they wait for your OK
    first.
-5. **TOWER's model:** the 4090 could serve a local model too (24 GB holds a quantized 30B). Should
-   it offer one, or only do GPU work?
+5. **TOWER's model:** GPU work only for now. Offering a model is set up at TOWER, as on BigMac,
+   and needs nothing from this plan.
 6. **The laptop's rule:** *Pick:* on power and 15 minutes idle. *Else:* your numbers.
 7. **The burn rate's default:** *Pick:* $5 an hour. *Else:* your number.
 
@@ -261,3 +261,4 @@ Each step is one or two commits of about 200 lines, with tests.
 - 2026-12-09: proposed, from your description of tickets pulled by idle machines and money poured
   in, and from `runs-when-free`'s reading of the code; checked on `main` at `247236c` for the
   allowance, hires' budgets, turn limits and what a machine reports.
+- 2026-12-09: approved with every pick; TOWER does GPU work only for now.

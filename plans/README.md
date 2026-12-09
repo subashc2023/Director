@@ -103,7 +103,7 @@ deploy is a tag and a GitHub release (docs/hosting.md), not a commit to the plan
 | [warm-cache-hold](warm-cache-hold.md) | done; deployed as director-0.1.0-8bc7d0b742 | architecture/spend.md (before each model call) |
 | [web-structure](web-structure.md) | done; deployed as director-0.1.0-b43cea652e | architecture/web-app.md (streams and shared state); README (Check); AGENTS.md (Tests) |
 | [wiki-search-and-links](wiki-search-and-links.md) | done; deployed as director-0.1.0-a54dd0a8f0 (schema 71) | architecture/wiki.md (the team wiki, search, links); architecture/database.md (the schema, read connections, triggers); hosting (Sizing the disk); the manual's wiki.md and tools.md |
-| [work-queue](work-queue.md) | deferred | (not built) |
+| [work-queue](work-queue.md) | active | To come: the manual (the pool, tickets); architecture/agents.md; architecture/machines.md |
 | [workspace](workspace.md) | done | architecture/accounts.md; architecture/chat.md; architecture/web-app.md |
 | [workspaces-and-tools](workspaces-and-tools.md) | done | architecture/sentinel.md; architecture/machines.md |
 | [write-then-run](write-then-run.md) | done; deployed as director-0.1.0-c4c5aed869 | architecture/sentinel.md (write, then run; what it doesn't see); machines (Reviewing) |
