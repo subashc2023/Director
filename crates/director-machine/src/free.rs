@@ -12,10 +12,12 @@
 //! - **Model idle:** the model server offered here: llama.cpp's `/slots`, else an MLX-style
 //!   `/health` (`model_busy`).
 
-use crate::config::{config_path, load, save};
+use crate::config::{Config, config_path, load, save};
 use crate::{USAGE, runtime};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::time::Duration;
+use tokio::sync::watch;
 
 mod read;
 
@@ -140,6 +142,35 @@ pub(crate) async fn check(rules: &FreeRules, model_root: Option<&str>) -> FreeNo
         });
     }
     verdict(checks)
+}
+
+/// How often a running program checks whether it is free.
+pub(crate) const CHECK_EVERY: Duration = Duration::from_secs(30);
+
+/// While `run` runs: checks the rules every `every`, as the config at `path` has them then (as
+/// `config` had them while it doesn't read), and puts the answer in `now` whenever it or its
+/// reason changes. The link tells its server (`FromMachine::Free`).
+pub(crate) async fn keep_checking(
+    path: PathBuf,
+    mut config: Config,
+    every: Duration,
+    now: watch::Sender<Option<FreeNow>>,
+) {
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        if let Ok(read) = load(&path) {
+            config = read;
+        }
+        let root = config.models.as_ref().map(|models| models.url.as_str());
+        let checked = check(&config.free, root).await;
+        now.send_if_modified(|current| {
+            let changed = current.as_ref() != Some(&checked);
+            *current = Some(checked);
+            changed
+        });
+    }
 }
 
 /// The longest `--idle`: a day.
@@ -327,6 +358,41 @@ mod tests {
         let unread = verdict(vec![Check::Met, unknown("idle time unknown")]);
         assert!(!unread.free);
         assert_eq!(unread.why.as_deref(), Some("idle time unknown"));
+    }
+
+    /// What `keep_checking` says next, within a time limit.
+    async fn next(now: &mut watch::Receiver<Option<FreeNow>>) -> FreeNow {
+        tokio::time::timeout(Duration::from_secs(10), now.changed())
+            .await
+            .expect("an answer within 10 s")
+            .unwrap();
+        now.borrow_and_update().clone().unwrap()
+    }
+
+    /// With rules that read nothing here: no command is run.
+    #[tokio::test]
+    async fn a_running_program_tells_of_a_change_to_the_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("machine.json");
+        let mut config: Config = serde_json::from_str(
+            r#"{"server":"http://127.0.0.1:7777","machine_id":3,"token":"t","roots":[]}"#,
+        )
+        .unwrap();
+        save(&path, &config).unwrap();
+        let (sender, mut now) = watch::channel(None);
+        let every = Duration::from_millis(20);
+        let checking = tokio::spawn(keep_checking(path.clone(), config.clone(), every, sender));
+        let first = next(&mut now).await;
+        assert!(first.free && first.why.is_none());
+        config.free.model_idle = true;
+        save(&path, &config).unwrap();
+        let second = next(&mut now).await;
+        assert!(!second.free);
+        assert_eq!(second.why.as_deref(), Some("model server's load unknown"));
+        // Unchanged, it isn't told again.
+        tokio::time::sleep(every * 5).await;
+        assert!(!now.has_changed().unwrap());
+        checking.abort();
     }
 
     #[tokio::test]

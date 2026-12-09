@@ -103,6 +103,13 @@ pub enum FromMachine {
     Harnesses {
         harnesses: Vec<HarnessReport>,
     },
+    /// Whether the machine is free to take queued work, by the rules set at it (`director-machine
+    /// free`; none: always free), and why not ("on battery", "idle time unknown"): sent after
+    /// `Hello` once first checked, and again whenever either changes.
+    Free {
+        free: bool,
+        why: Option<String>,
+    },
     Reply(Reply),
     /// Model call `id`'s response began: its HTTP status, whether it is an event stream, and its
     /// `Retry-After` in seconds.
@@ -1715,6 +1722,14 @@ pub(crate) mod tests {
                     }],
                     problems: vec!["x: skipped".to_owned()],
                 }],
+            },
+            FromMachine::Free {
+                free: false,
+                why: Some("on battery".to_owned()),
+            },
+            FromMachine::Free {
+                free: true,
+                why: None,
             },
             FromMachine::Head {
                 id: 4,

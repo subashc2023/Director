@@ -177,6 +177,8 @@ async fn read_link(machines: &Arc<Machines>, machine: i64, mut stream: SplitStre
                     store_harnesses(db, machine, harnesses).await;
                     continue;
                 }
+                // The server reads it in a later step (plans/work-queue.md, step 12).
+                Ok(FromMachine::Free { .. }) => continue,
                 Ok(FromMachine::Jobs { jobs }) => {
                     let first = std::mem::replace(&mut first_jobs, false);
                     machines.take_jobs(Some(machine), jobs, first).await;

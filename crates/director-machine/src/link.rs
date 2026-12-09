@@ -1,6 +1,7 @@
 //! `run`: the link to the server, and what answers each request that comes over it.
 
 use crate::config::{Config, ModelsConfig, config_path, load, server_origin};
+use crate::free::{self, FreeNow};
 use crate::service;
 use crate::share::{listed, listed_shares};
 use crate::{CALL_TIMEOUT, MAX_BODY_BYTES, client, error_message, own_path, runtime};
@@ -22,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::net::TcpStream;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode, header};
@@ -88,7 +89,7 @@ pub(crate) fn run() -> Result<(), String> {
         Roots::Under(config.roots.clone()),
         config.limits()?,
     ));
-    let watch = ConfigWatch::new(path, stamp, &config);
+    let watch = ConfigWatch::new(path.clone(), stamp, &config);
     let exe = own_path()?;
     let build = match director_machine::update::this_build(&exe) {
         Ok(build) => Some(build),
@@ -103,11 +104,13 @@ pub(crate) fn run() -> Result<(), String> {
     };
     let runtime = runtime()?;
     let hardware = runtime.block_on(crate::hardware::read());
+    let (free_now, free) = watch::channel(None);
     let started = Started {
         link,
         offer,
         build,
         hardware,
+        free,
         exe,
         download: format!(
             "{origin}/api/machine/download/{}",
@@ -120,6 +123,12 @@ pub(crate) fn run() -> Result<(), String> {
     };
     let after = runtime.block_on(async {
         watch_for_shutdown(&started.shutdown);
+        tokio::spawn(free::keep_checking(
+            path,
+            config.clone(),
+            free::CHECK_EVERY,
+            free_now,
+        ));
         let servers = Servers::new(mcp::PROBE_WAIT, mcp_servers::RESTART_EVERY);
         servers.apply(&config.mcp);
         let harnesses = Harnesses::new();
@@ -157,6 +166,8 @@ struct Started {
     build: Option<Build>,
     /// What the computer has, read once here, which each link's hello says.
     hardware: Hardware,
+    /// Whether the machine is free now (`free::keep_checking`); `None` until first checked.
+    free: watch::Receiver<Option<FreeNow>>,
     /// This program's own file, as found at startup: once an update has replaced it, the OS may
     /// name the running program's file differently (Linux adds " (deleted)").
     exe: PathBuf,
@@ -495,6 +506,10 @@ async fn serve_link(
     };
     // The writer has room: nothing else is queued yet.
     let _ = out.send(Sent::Message(hello)).await;
+    let mut free = started.free.clone();
+    if let Some(now) = free.borrow_and_update().clone() {
+        let _ = out.send(Sent::Message(free_message(now))).await;
+    }
     let mut catalog = servers.catalog();
     if let Some(listed) = catalog.borrow_and_update().clone() {
         let _ = out
@@ -556,6 +571,13 @@ async fn serve_link(
                         // An error means the link dropped: the next one sends it.
                         let message = FromMachine::Harnesses { harnesses: reports };
                         let _ = out.send(Sent::Message(message)).await;
+                    }
+                    continue;
+                }
+                Ok(()) = free.changed() => {
+                    if let Some(now) = free.borrow_and_update().clone() {
+                        // An error means the link dropped: the next one sends it.
+                        let _ = out.send(Sent::Message(free_message(now))).await;
                     }
                     continue;
                 }
@@ -831,6 +853,13 @@ async fn answer(request: Request, shared: Arc<Shared>) -> Option<Reply> {
             eprintln!("director-machine: {what} failed: {err}");
             None
         }
+    }
+}
+
+fn free_message(now: FreeNow) -> FromMachine {
+    FromMachine::Free {
+        free: now.free,
+        why: now.why,
     }
 }
 

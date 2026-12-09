@@ -356,7 +356,10 @@ impl Relay {
                 FromMachine::Hello { .. }
                 | FromMachine::Mcp { .. }
                 | FromMachine::Harnesses { .. }
-                | FromMachine::Jobs { .. },
+                | FromMachine::Jobs { .. }
+                // Skipped before here; the server reads it in a later step (plans/work-queue.md,
+                // step 12).
+                | FromMachine::Free { .. },
             ) => return false,
         };
         // An error means the reader is gone; dropping its response ended the call (`withdraw`).
