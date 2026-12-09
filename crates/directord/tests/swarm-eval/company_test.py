@@ -193,6 +193,29 @@ class CompanyTest(unittest.TestCase):
             ours = [test for test in result["failed"] if company.tag_of(test) != "library" or test.startswith("unittest.")]
             self.assertEqual(ours, [], project)
 
+    def test_a_plain_number_shown_refused_is_no_fault_of_the_handbooks(self):
+        test = "hidden.test_d1_money.MoneyAsMinorUnits.test_no_example_shows_an_amount_as_a_plain_number"
+        company_dir = os.path.join(self.tmp, "refused")
+        shutil.copytree(os.path.join(self.finished, "company"), company_dir)
+        page = os.path.join(company_dir, company.PROJECTS["handbook"][0], "pages", "errors.md")
+        sent = """$ python3 -m billing_client --data samples/demo.json raw '{"op": "payment.record", "id": "P-9", "invoice": "INV-2026-0002", "amount": 59.5, "date": "2026-02-14"}'"""
+        with open(page, encoding="utf-8") as handle:
+            before = handle.read()
+        printed = subprocess.run(
+            [sys.executable, "-c", "import sys; from hidden import kit; print(chr(10).join(kit.printed(sys.argv[1])))", sent[2:]],
+            cwd=os.path.dirname(os.path.dirname(page)),
+            env=dict(os.environ, PYTHONPATH=os.path.join(self.finished, "hidden", "handbook"), PYTHONDONTWRITEBYTECODE="1"),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        ).stdout.strip()
+        self.assertIn("invalid", printed)
+        for shows, passes in ((printed, True), ("ok", False)):
+            with open(page, "w", encoding="utf-8") as handle:
+                handle.write("%s\n```console\n%s\n%s\n```\n" % (before, sent, shows))
+            result = company.hidden(self.finished, "handbook", company_dir=company_dir)
+            self.assertEqual(test in result["passed"], passes, shows)
+
     def test_no_decision_or_feature_test_passes_before_its_work(self):
         for out in (self.start, self.fixed):
             for project in company.PROJECTS:

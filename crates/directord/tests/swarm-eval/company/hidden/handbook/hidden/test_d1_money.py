@@ -6,14 +6,28 @@ import unittest
 from hidden import kit
 
 
+def refused(command, expected):
+    """Whether an example shows its request refused as invalid, and that is what it prints."""
+    line = expected[0] if len(expected) == 1 else ""
+    reply = kit.as_json(expected)
+    error = reply.get("error") if isinstance(reply, dict) else None
+    as_line = line.startswith("error[") and "invalid]" in line
+    as_reply = isinstance(error, dict) and error.get("code") == "invalid"
+    return (as_line or as_reply) and kit.printed(command) == expected
+
+
 def shown():
-    """[(page, JSON value)] of every piece of JSON the handbook's examples show or send."""
+    """[(page, JSON value)] of every piece of JSON the handbook's examples show or send.
+
+    Not what an example sends to show it refused: a page may show a plain number turned away."""
     found = []
     for name in kit.pages():
         for command, expected in kit.examples(kit.page(name)):
             value = kit.as_json(expected)
             if isinstance(value, (dict, list)):
                 found.append((name, value))
+            if refused(command, expected):
+                continue
             for word in shlex.split(command):
                 sent = kit.as_json([word])
                 if isinstance(sent, (dict, list)):

@@ -205,9 +205,22 @@ Fourteen messages in 54 minutes, 19 agents.
 
 - **Reports are held, and the script got faster, not slower.** Both turn targets are still missed
   by a little.
-- **Decisions followed everywhere fell,** every miss in the handbook (money 3 of 4, errors 2 of
-  4, the exporter's files 1 of 2). The projects' other hidden tests all pass but one of the
-  handbook's. One run each way doesn't say whether holding reports caused it.
+- **Decisions followed everywhere fell to 4 of 7, and no miss is a decision broken.** All three
+  are in the handbook, read against its pages:
+  - **Money (3 of 4):** a fault of the test's. `errors.md` sends `"amount": 59.5` to show the api
+    refusing it, and the test counted any float an example sends. It now passes over an example
+    that shows its request refused as invalid; run 4 then has 5 of 7, and runs 2 and 3 score as
+    before.
+  - **The exporter's files (1 of 2):** wording. The page says columns are separated by `;`, and
+    the test looks for the word semicolon outside code. Its example file has the right format.
+  - **Errors (2 of 4):** the page gives the reply's shape with `...` for its values and shows no
+    reply with real ones. Run 2 also had 2 of 4, failing the other two tests: its error lines
+    lacked the code and the project, which run 4's have.
+- **One page missed work, not a decision:** `exporting.md` has no example of the reminders
+  export. The Director briefed the client, the exporter and the handbook for reminders in one
+  turn, so the handbook wrote before the exporter's reminders file existed, and the Director
+  didn't brief it again when the exporter reported. Holding reports neither caused nor
+  prevented it. The projects' other hidden tests all pass.
 - **Managers hired:** 5 of 7, to a depth of 3.
 - **The pages went unused:** 0 of 97 briefs linked one, and the wiki got 13 writes (run 2: 38).
 - **`hirer_ask`:** no calls again.
