@@ -43,12 +43,14 @@ What others found (sources in the pull request):
 - **Nothing is lost or slower to read:** a held report is in the hirer's queue, on the board and in
   the hire's chat from the moment it is written.
 
-What the next company-eval run on Haiku 5.5 should show (run 2's figure in brackets):
+What the next company-eval run on Haiku 5.5 should show (run 2's figure in brackets, as the
+scorecard now counts it: a timer's wake is a turn an agent starts, and an idle turn is one that
+didn't end the work, which is one more of each than the counts above):
 
 | Measure | Target |
 | --- | --- |
-| The Director's turns that agents start, per message of the user's | at most 2.3 (3.4) |
-| Of those, turns that brief no one and tell the user nothing, while a hire works | at most 2 (16) |
+| The Director's turns that agents start, per message of the user's | at most 2.3 (3.5) |
+| Of those, turns that brief no one, tell the user nothing and don't end the work | at most 2 (17) |
 | Minutes for the script | no more than run 2's (62) |
 | Decisions followed everywhere, and the hidden tests | no worse than run 2 |
 
@@ -177,6 +179,6 @@ Each step is one commit of about 200 lines.
 
 - [x] Holding the report
 - [x] `report` on `agents_delegate`
-- [ ] `hirer_ask`
+- [x] `hirer_ask`
 - [ ] The docs
-- [ ] The eval's lines
+- [x] The eval's lines

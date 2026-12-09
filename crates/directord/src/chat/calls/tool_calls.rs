@@ -477,6 +477,11 @@ async fn gate<'a>(
         skip(db, session, call, &why).await?;
         return Ok(Gate::Done(CallStep::Answered));
     }
+    if tools::hired_only(toolset) && settings.parent.is_none() {
+        let why = format!("{} is for an agent another agent hired", call.name);
+        skip(db, session, call, &why).await?;
+        return Ok(Gate::Done(CallStep::Answered));
+    }
     if policy == Policy::Deny && !approved {
         let why = format!("{} is denied in this session's tool settings", call.name);
         skip(db, session, call, &why).await?;
@@ -688,6 +693,21 @@ async fn daemon_tool(
             })
             .await?;
             chat.tell_user(session, text).await?;
+            Ok(CallStep::Answered)
+        }
+        // A question for the agent that hired it: kept until its report, which begins with it
+        // and wakes the hirer at once (`agents::take_report`, `Chat::report`).
+        Tool::HirerAsk(question) => {
+            store_run(db, session, call, move |tx| {
+                sessions::ask_hirer(tx, session, &question)?;
+                Ok(Outcome::ok(
+                    "Noted: your report when this turn ends begins with the question and wakes \
+                     the agent that hired you at once. End the turn when you can't go on without \
+                     its answer, which comes as a brief."
+                        .to_owned(),
+                ))
+            })
+            .await?;
             Ok(CallStep::Answered)
         }
         // A URL the conversation doesn't hold may carry what the model put in it: only the user
@@ -3923,7 +3943,7 @@ mod tests {
         read_prices_from_the_fake(&mut h);
         make_foreman(&h, SESSION, 100_000_000).await;
         let manager = hire(&h, SESSION, "manager", 50_000_000).await;
-        let worker = hire(&h, manager, "worker", 10_000_000).await;
+        let worker = hire(&h, manager, "worker", 20_000_000).await;
         store_message(&h, worker, "Start with the index.", None).await;
         store_message(&h, SESSION, "Deploy the docs site.", None).await;
         store_message(&h, manager, "Run whatever the docs need.", Some(SESSION)).await;

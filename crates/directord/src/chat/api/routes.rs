@@ -767,7 +767,8 @@ mod tests {
                 ("terminal", "Terminal"),
                 ("tasks", "Tasks"),
                 ("rules", "Rules"),
-                ("user", "User")
+                ("user", "User"),
+                ("hirer", "Hirer")
             ]
         );
         let needs: Vec<(bool, bool, bool)> = body
@@ -802,7 +803,9 @@ mod tests {
                 // rules
                 (false, false, true),
                 // user
-                (false, false, true)
+                (false, false, true),
+                // hirer, for hires alone (`hired_only`)
+                (false, false, false)
             ]
         );
         let tools: Vec<&Value> = body
@@ -851,7 +854,8 @@ mod tests {
                 ("terminal_send", true),
                 ("tasks_update", true),
                 ("rules_set", true),
-                ("user_tell", true)
+                ("user_tell", true),
+                ("hirer_ask", true)
             ]
         );
         assert_eq!(body[3]["tools"].as_array().unwrap().len(), 5);

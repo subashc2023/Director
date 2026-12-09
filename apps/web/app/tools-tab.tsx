@@ -27,6 +27,7 @@ export function useToolsets(view: ChatView): Loadable<ToolsetInfo[]> {
       needs_folder: false,
       hirers_only: false,
       directors_only: false,
+      hired_only: false,
       // An MCP tool may do anything; the model's description of it isn't UI copy.
       tools: server.tools.map((name) => ({ name, summary: "", writes: true })),
     }));

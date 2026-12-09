@@ -958,7 +958,7 @@ pub fn repair_interrupted(conn: &Connection) -> rusqlite::Result<usize> {
         let Some((agent, Some(parent))) = agent(conn, id)? else {
             continue;
         };
-        if let Some(text) = report(conn, &agent)? {
+        if let Some(text) = take_report(conn, &agent)? {
             chat_store::queue_from(conn, parent, id, &text)?;
         }
     }
@@ -1024,14 +1024,44 @@ pub fn report(conn: &Connection, agent: &AgentRef) -> rusqlite::Result<Option<St
 /// How a report with a final answer starts: one that doesn't start so says how its turn stopped.
 pub(crate) const REPORT: &str = "Report from ";
 
+/// What follows the agent's name in a report that begins with its question (`hirer_ask`).
+const ASKS: &str = ", with a question for you:";
+
+/// `agent`'s report as its hirer gets it (`report`), beginning with the question it asked with
+/// `hirer_ask` since its last one, if any: "Report from worker #12 (title), with a question for
+/// you:", the question, then the report. The question is taken: the next report has none.
+pub fn take_report(conn: &Connection, agent: &AgentRef) -> rusqlite::Result<Option<String>> {
+    let Some(report) = report(conn, agent)? else {
+        return Ok(None);
+    };
+    let question: Option<String> = conn.query_row(
+        "SELECT asks_hirer FROM chat_sessions WHERE id = ?1",
+        [agent.id],
+        |row| row.get(0),
+    )?;
+    let Some(question) = question else {
+        return Ok(Some(report));
+    };
+    conn.execute(
+        "UPDATE chat_sessions SET asks_hirer = NULL WHERE id = ?1",
+        [agent.id],
+    )?;
+    // Its own heading says who reports already.
+    let heading = format!("{REPORT}{agent}:\n\n");
+    let rest = report.strip_prefix(&heading).unwrap_or(&report);
+    let text = format!("{REPORT}{agent}{ASKS}\n\n{question}\n\n{rest}");
+    Ok(Some(cut(&text, MAX_REPORT_CHARS)))
+}
+
 /// What follows the agent's name in a report whose reply hit its token limit.
 const CUT_OFF: &str = ", whose reply hit the token limit and may be cut off:";
 
 /// Whether `report` is a final answer in full, which can wait for the hirer's other hires
-/// (`Chat::pass_on`): not one cut off at the token limit, and not how a turn stopped without one.
+/// (`Chat::pass_on`): not one cut off at the token limit, not one with a question
+/// (`take_report`), and not how a turn stopped without one.
 pub fn plain_report(report: &str) -> bool {
     let first = report.lines().next().unwrap_or_default();
-    first.starts_with(REPORT) && !first.ends_with(CUT_OFF)
+    first.starts_with(REPORT) && !first.ends_with(CUT_OFF) && !first.ends_with(ASKS)
 }
 
 /// Whether a report waits in `hirer`'s queue from a hire of its the user hasn't stopped: a

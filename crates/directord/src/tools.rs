@@ -132,6 +132,10 @@ pub enum Tool {
     /// in the chat as the Director's, and pushed to their devices while they're away, as
     /// finished work is. At most `MAX_TELL_CHARS`. Only Director's own database, as `Tasks` is.
     UserTell(String),
+    /// A hire's question for the agent that hired it (`plans/reports-together.md`, 2): kept on
+    /// the hire (`sessions::ask_hirer`) until its next report, which begins with it and wakes
+    /// the hirer at once. At most `MAX_TELL_CHARS`. Only Director's own database, as `Tasks` is.
+    HirerAsk(String),
 }
 
 /// Longest a message to the user (`user_tell`) can be, in characters.
@@ -154,6 +158,27 @@ impl RulesArguments {
             ));
         }
         Ok(Tool::Rules((!rules.is_empty()).then(|| rules.to_owned())))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AskArguments {
+    question: String,
+}
+
+impl AskArguments {
+    fn check(self) -> Result<Tool, String> {
+        let question = self.question.trim();
+        if question.is_empty() {
+            return Err("question is empty: say what you need answered".to_owned());
+        }
+        if question.chars().count() > MAX_TELL_CHARS {
+            return Err(format!(
+                "question must be at most {MAX_TELL_CHARS} characters"
+            ));
+        }
+        Ok(Tool::HirerAsk(question.to_owned()))
     }
 }
 
@@ -894,6 +919,8 @@ struct Toolset {
     hirers_only: bool,
     /// Offered only to a chat with the Director, not to its hires.
     directors_only: bool,
+    /// Offered only to an agent another agent hired.
+    hired_only: bool,
 }
 
 /// In offer order: `TOOLS` and `specs` list the tools in the same order.
@@ -904,6 +931,7 @@ const TOOLSETS: &[Toolset] = &[
         needs_folder: false,
         hirers_only: false,
         directors_only: false,
+        hired_only: false,
     },
     Toolset {
         id: "wiki",
@@ -911,6 +939,7 @@ const TOOLSETS: &[Toolset] = &[
         needs_folder: false,
         hirers_only: false,
         directors_only: false,
+        hired_only: false,
     },
     Toolset {
         id: "notes",
@@ -918,6 +947,7 @@ const TOOLSETS: &[Toolset] = &[
         needs_folder: false,
         hirers_only: false,
         directors_only: true,
+        hired_only: false,
     },
     Toolset {
         id: "files",
@@ -925,6 +955,7 @@ const TOOLSETS: &[Toolset] = &[
         needs_folder: true,
         hirers_only: false,
         directors_only: false,
+        hired_only: false,
     },
     Toolset {
         id: "shell",
@@ -932,6 +963,7 @@ const TOOLSETS: &[Toolset] = &[
         needs_folder: true,
         hirers_only: false,
         directors_only: false,
+        hired_only: false,
     },
     Toolset {
         id: "agents",
@@ -939,6 +971,7 @@ const TOOLSETS: &[Toolset] = &[
         needs_folder: false,
         hirers_only: true,
         directors_only: false,
+        hired_only: false,
     },
     Toolset {
         id: "wake",
@@ -946,6 +979,7 @@ const TOOLSETS: &[Toolset] = &[
         needs_folder: false,
         hirers_only: false,
         directors_only: false,
+        hired_only: false,
     },
     // Not in `MEMORY_TOOLSETS`: compacting the chat's own context reaches past nothing.
     Toolset {
@@ -954,6 +988,7 @@ const TOOLSETS: &[Toolset] = &[
         needs_folder: false,
         hirers_only: false,
         directors_only: false,
+        hired_only: false,
     },
     Toolset {
         id: "web",
@@ -961,6 +996,7 @@ const TOOLSETS: &[Toolset] = &[
         needs_folder: false,
         hirers_only: false,
         directors_only: false,
+        hired_only: false,
     },
     Toolset {
         id: "llm",
@@ -968,6 +1004,7 @@ const TOOLSETS: &[Toolset] = &[
         needs_folder: false,
         hirers_only: false,
         directors_only: false,
+        hired_only: false,
     },
     Toolset {
         id: "python",
@@ -975,6 +1012,7 @@ const TOOLSETS: &[Toolset] = &[
         needs_folder: true,
         hirers_only: false,
         directors_only: false,
+        hired_only: false,
     },
     Toolset {
         id: "terminal",
@@ -982,6 +1020,7 @@ const TOOLSETS: &[Toolset] = &[
         needs_folder: true,
         hirers_only: false,
         directors_only: false,
+        hired_only: false,
     },
     // Not in `MEMORY_TOOLSETS`: the list is the chat's own, which No memory leaves alone.
     Toolset {
@@ -990,6 +1029,7 @@ const TOOLSETS: &[Toolset] = &[
         needs_folder: false,
         hirers_only: false,
         directors_only: false,
+        hired_only: false,
     },
     // The chat's own tree, as `tasks` is.
     Toolset {
@@ -998,6 +1038,7 @@ const TOOLSETS: &[Toolset] = &[
         needs_folder: false,
         hirers_only: false,
         directors_only: true,
+        hired_only: false,
     },
     // The user, as `rules` is: an agent's messages are for the agent that hired it.
     Toolset {
@@ -1006,6 +1047,16 @@ const TOOLSETS: &[Toolset] = &[
         needs_folder: false,
         hirers_only: false,
         directors_only: true,
+        hired_only: false,
+    },
+    // The agent that hired it, as `user` is the Director's: Director's own record.
+    Toolset {
+        id: "hirer",
+        label: "Hirer",
+        needs_folder: false,
+        hirers_only: false,
+        directors_only: false,
+        hired_only: true,
     },
 ];
 
@@ -1093,6 +1144,7 @@ const TOOLS: &[ToolFacts] = &[
     tool("tasks_update", "tasks", "Update the task list", WRITES, None),
     tool("rules_set", "rules", "Set rules for every agent", WRITES, None),
     tool("user_tell", "user", "Tell the user now", WRITES, None),
+    tool("hirer_ask", "hirer", "Ask your hirer", WRITES, None),
 ];
 
 /// Built-in tool `name`'s row, if there is such a tool.
@@ -1237,6 +1289,7 @@ pub fn specs() -> Vec<ToolSpec> {
         tasks_specs,
         rules_specs,
         user_specs,
+        hirer_specs,
     ]
     .into_iter()
     .flat_map(|toolset_specs| toolset_specs())
@@ -2011,6 +2064,26 @@ fn rules_specs() -> Vec<ToolSpec> {
     }]
 }
 
+/// The `hirer` toolset's tools, in the order `TOOLSETS` lists them.
+fn hirer_specs() -> Vec<ToolSpec> {
+    vec![ToolSpec {
+        name: "hirer_ask".into(),
+        description: "Ask the agent that hired you: a question only it can answer, or a decision you need before you can go on. Your report at the end of this turn then wakes it at once, and begins with the question.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "question": {
+                    "type": "string",
+                    "maxLength": MAX_TELL_CHARS,
+                    "description": "The question, with what it needs to answer it."
+                }
+            },
+            "required": ["question"],
+            "additionalProperties": false,
+        }),
+    }]
+}
+
 /// The `user` toolset's tools, in the order `TOOLSETS` lists them.
 fn user_specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
@@ -2097,6 +2170,8 @@ pub struct ToolsetInfo {
     pub hirers_only: bool,
     /// Offered only to a chat with the Director, not to its hires.
     pub directors_only: bool,
+    /// Offered only to an agent another agent hired.
+    pub hired_only: bool,
 }
 
 /// Every toolset with its tools, in offer order.
@@ -2109,6 +2184,7 @@ pub fn toolsets() -> Vec<ToolsetInfo> {
             needs_folder: set.needs_folder,
             hirers_only: set.hirers_only,
             directors_only: set.directors_only,
+            hired_only: set.hired_only,
             tools: TOOLS
                 .iter()
                 .filter(|facts| facts.toolset == set.id)
@@ -2143,14 +2219,19 @@ pub fn directors_only(id: &str) -> bool {
         .any(|set| set.id == id && set.directors_only)
 }
 
+/// Whether toolset `id` is offered only to an agent another agent hired.
+pub fn hired_only(id: &str) -> bool {
+    TOOLSETS.iter().any(|set| set.id == id && set.hired_only)
+}
+
 /// The tools offered to a session that has hidden the toolsets `hidden`, does or doesn't hold a
 /// folder (`has_folders`), is or isn't an agent that hires (`hires`), is or isn't a chat with
-/// the Director (`directs`), and whose team does or doesn't have a key to search with
-/// (`searches`: `web_search` needs one).
+/// the Director (`directs`), was or wasn't hired by an agent (`hired`), and whose team does or
+/// doesn't have a key to search with (`searches`: `web_search` needs one).
 pub fn offered_specs(
     hidden: &[String],
     has_folders: bool,
-    (hires, directs): (bool, bool),
+    (hires, directs, hired): (bool, bool, bool),
     searches: bool,
 ) -> Vec<ToolSpec> {
     specs()
@@ -2161,6 +2242,7 @@ pub fn offered_specs(
                     && (has_folders || !needs_folder(id))
                     && (hires || !hirers_only(id))
                     && (directs || !directors_only(id))
+                    && (hired || !hired_only(id))
             }) && (searches || spec.name != "web_search")
         })
         .collect()
@@ -2334,6 +2416,10 @@ impl Tool {
             }
             "user_tell" => {
                 let args: TellArguments = serde_json::from_str(arguments).map_err(invalid)?;
+                args.check()
+            }
+            "hirer_ask" => {
+                let args: AskArguments = serde_json::from_str(arguments).map_err(invalid)?;
                 args.check()
             }
             _ if mcp_toolset(name).is_some() => {
@@ -2802,7 +2888,8 @@ mod tests {
                 "terminal_send",
                 "tasks_update",
                 "rules_set",
-                "user_tell"
+                "user_tell",
+                "hirer_ask"
             ]
         );
         assert!(specs().iter().all(|s| !s.description.is_empty()));
@@ -2822,7 +2909,7 @@ mod tests {
     #[test]
     fn hidden_toolsets_are_left_out_of_the_offer() {
         let offered = |hidden: &[&str]| -> Vec<String> {
-            offered_specs(&names(hidden), false, (false, false), false)
+            offered_specs(&names(hidden), false, (false, false, false), false)
                 .into_iter()
                 .map(|s| s.name)
                 .collect()
@@ -2863,7 +2950,7 @@ mod tests {
     #[test]
     fn the_agents_tools_are_offered_only_to_an_agent_that_hires() {
         let offered = |hidden: &[&str], hires: bool| -> Vec<String> {
-            offered_specs(&names(hidden), false, (hires, false), false)
+            offered_specs(&names(hidden), false, (hires, false, false), false)
                 .into_iter()
                 .map(|s| s.name)
                 .collect()
@@ -2877,6 +2964,30 @@ mod tests {
         assert!(offered(&others, false).is_empty());
         assert!(offered(&[&others[..], &["agents"]].concat(), true).is_empty());
         assert!(hirers_only("agents") && !hirers_only("files"));
+    }
+
+    #[test]
+    fn hirer_ask_is_for_hired_agents_and_needs_a_question() {
+        let offers = |hired: bool| {
+            offered_specs(&[], true, (true, false, hired), true)
+                .iter()
+                .any(|spec| spec.name == "hirer_ask")
+        };
+        assert!(offers(true) && !offers(false));
+        assert!(hired_only("hirer") && !hired_only("user"));
+        assert_eq!(
+            Tool::parse("hirer_ask", r#"{"question":" Which branch?\n"}"#),
+            Ok(Tool::HirerAsk("Which branch?".into()))
+        );
+        let long = json!({ "question": "x".repeat(MAX_TELL_CHARS + 1) }).to_string();
+        for (arguments, expected) in [
+            (r#"{"question":"  "}"#, "question is empty"),
+            (long.as_str(), "question must be at most 4000 characters"),
+            (r#"{"text":"x"}"#, "unknown field"),
+        ] {
+            let err = Tool::parse("hirer_ask", arguments).unwrap_err();
+            assert!(err.contains(expected), "{arguments}: {err}");
+        }
     }
 
     #[test]
@@ -3084,7 +3195,7 @@ mod tests {
     #[test]
     fn the_file_tools_are_offered_only_with_a_folder() {
         let offered = |hidden: &[&str], has_folders: bool| -> Vec<String> {
-            offered_specs(&names(hidden), has_folders, (false, false), false)
+            offered_specs(&names(hidden), has_folders, (false, false, false), false)
                 .into_iter()
                 .map(|s| s.name)
                 .collect()
@@ -3262,6 +3373,7 @@ mod tests {
                 ("tasks_update".to_owned(), Policy::Allow),
                 ("rules_set".to_owned(), Policy::Allow),
                 ("user_tell".to_owned(), Policy::Allow),
+                ("hirer_ask".to_owned(), Policy::Allow),
             ])
         );
     }
@@ -3409,6 +3521,7 @@ mod tests {
             "tasks_update" => r#"{"tasks":[]}"#,
             "rules_set" => r#"{"rules":"x"}"#,
             "user_tell" => r#"{"text":"x"}"#,
+            "hirer_ask" => r#"{"question":"x"}"#,
             _ => "{}",
         }
     }

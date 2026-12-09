@@ -143,12 +143,13 @@ fn hired_lines(role: Role, as_kind: &str, wiki: bool) -> String {
              ask you to decide on a tool call: answer with agents_decide, allowing only what their \
              brief needs and you would do yourself, and passing up to the agent that hired you \
              what is irreversible, outward-facing, spends money, touches secrets or is outside \
-             your brief.{page} End each turn with a short report for the agent that hired you: \
+             your brief. Ask that agent with hirer_ask what only it can settle.{page} End each turn with a short report for the agent that hired you: \
              {report}."
         ),
         Role::Worker | Role::Foreman => format!(
             "You were hired{as_kind} for one job: the brief. You can't ask the user \
-             anything; if you're blocked or need a decision, stop and say so in your report. \
+             anything; if you're blocked or need a decision, ask with hirer_ask (without it, say so in your \
+             report) and end your turn. \
              End with a short report: {report}."
         ),
     }

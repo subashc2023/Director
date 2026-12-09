@@ -2914,7 +2914,11 @@ mod tests {
         assert_eq!(git(&["log", "-1", "--format=%s"]), "Add notes\n");
         // Its type's tools alone: the rest of their toolsets are denied, so not offered.
         let offered = h.request_tools(2).unwrap();
-        assert_eq!(offered, ["files_read", "files_search", "shell_run"]);
+        // Its question for its hirer is no type's to take (`agent_types::narrowed`).
+        assert_eq!(
+            offered,
+            ["files_read", "files_search", "shell_run", "hirer_ask"]
+        );
         let (_, listed) = call(
             &app(&h),
             Method::GET,
@@ -3898,7 +3902,7 @@ mod tests {
             resolved(remote.join("ws/tests")),
         );
         let unshared = resolved(h.files.path().join("unshared"));
-        let worker = hire(&h, SESSION, "worker", 10_000_000).await;
+        let worker = hire(&h, SESSION, "worker", 20_000_000).await;
         let first = serde_json::to_string(&[&pkg]).unwrap();
         h.db.call(move |conn| {
             conn.execute(

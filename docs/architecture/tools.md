@@ -24,6 +24,7 @@ servers' tools, `mcp__<server>__<tool>`.
 | `agents` | `agents_delegate`, `agents_overview`, `agents_decide` | Only the Director or a manager ([agents](agents.md#hiring)) |
 | `wake` | `wake_after` | A timer that wakes the chat, at its time or when a wiki page is written ([agents](agents.md#waking-later)) |
 | `user` | `user_tell` | Only the Director: a message to the user while agents work ([chat](chat.md#what-the-user-sees)) |
+| `hirer` | `hirer_ask` | Only an agent another hired: a question for its hirer, which its next report begins with and which wakes the hirer at once ([agents](agents.md#hiring)) |
 | `context` | `context_compact` | Compacts once the step's tool results are in ([context](context.md#compaction)) |
 | `web` | `web_fetch`, `web_search` | Below |
 | `llm` | `llm_map` | Below |

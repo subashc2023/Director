@@ -186,7 +186,7 @@ impl Chat {
     }
 
     /// When session `id` is a hired agent whose own agents have all stopped working: queues the
-    /// report of its turn that just ended for the agent that hired it (`agents::report`), and
+    /// report of its turn that just ended for the agent that hired it (`agents::take_report`), and
     /// returns that agent, to pass the report on to (`pass_on`). While one of its agents works,
     /// it doesn't report: that agent's report wakes it, and it reports when that turn ends. An
     /// agent that waits to be woken (`sessions::waiting`) counts as working, so it doesn't report
@@ -198,7 +198,8 @@ impl Chat {
     /// queued in when the wait began (`agents::wait`).
     ///
     /// The report can't wait (`Reported::at_once`) when it is an ask, a budget's stop, or
-    /// anything but a final answer in full (`agents::plain_report`), or its hirer asked to hear
+    /// anything but a final answer in full (`agents::plain_report`: one that begins with the
+    /// hire's question, `hirer_ask`, isn't), or its hirer asked to hear
     /// from this hire at once (`sessions::reports_at_once`). One the user stopped
     /// (`Paused::Stopped`) never wakes its hirer by itself.
     pub(in crate::chat) async fn report(&self, id: i64) -> rusqlite::Result<Option<Reported>> {
@@ -245,7 +246,7 @@ impl Chat {
         let at_once = self
             .db
             .call(move |conn| {
-                let Some(mut text) = agents::report(conn, &agent)? else {
+                let Some(mut text) = agents::take_report(conn, &agent)? else {
                     return Ok(None);
                 };
                 let plain = agents::plain_report(&text);
@@ -1300,6 +1301,53 @@ mod tests {
         until(&h, SESSION, &["user", "assistant"]).await;
         g.gates[1].notify_one();
         until(&h, SESSION, &["user", "assistant", "user", "assistant"]).await;
+        h.chat.wait_idle().await;
+    }
+
+    /// A hire that asks its hirer with `hirer_ask` wakes it by its next report, which begins
+    /// with the question, while the other worker is still at work. Its report after that is
+    /// plain again, and waits.
+    #[tokio::test]
+    async fn a_hires_question_wakes_its_hirer_at_once_and_its_next_report_waits_again() {
+        let mut h = harness(vec![]).await;
+        let ask = json!({ "question": "Which branch?" }).to_string();
+        let held = vec![
+            calls_reply(&[("q", "hirer_ask", &ask)]),
+            text_reply("Second done."),
+        ];
+        let then = vec![
+            text_reply("Stuck."),
+            text_reply("Answering."),
+            text_reply("Now done."),
+            text_reply("Thanks."),
+        ];
+        let ([first, _], g) = two_at_work(&mut h, held, then).await;
+
+        g.gates[0].notify_one();
+        until(&h, SESSION, &["user", "assistant"]).await;
+        let ChatEntry::User { text, from, .. } = &h.transcript().await[0] else {
+            panic!()
+        };
+        let asked = format!(
+            "Report from worker #{first} (hired), with a question for you:\n\nWhich \
+             branch?\n\nStuck."
+        );
+        assert_eq!((text.as_str(), *from), (asked.as_str(), Some(first)));
+        assert!(
+            results(&h.transcript_of(first).await)[0]
+                .1
+                .starts_with("Noted")
+        );
+        h.chat.wait_for_turn(SESSION).await;
+
+        brief_by_hand(&h, first, SESSION).await;
+        h.ended(first).await;
+        let plain = format!("Report from worker #{first} (hired):\n\nNow done.");
+        assert_eq!(queued_of(&h, SESSION).await, [(plain, Some(first))]);
+
+        g.gates[1].notify_one();
+        let all = ["user", "assistant", "user", "user", "assistant"];
+        until(&h, SESSION, &all).await;
         h.chat.wait_idle().await;
     }
 

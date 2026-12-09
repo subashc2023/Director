@@ -192,6 +192,11 @@ const MIGRATIONS: &[&str] = &[
     // (`plans/reports-together.md`, 2): `agents_delegate`'s `report`.
     "ALTER TABLE chat_sessions ADD COLUMN report_at_once INTEGER
          CHECK (report_at_once IS NULL OR (report_at_once = 1 AND parent_id IS NOT NULL));",
+    // 84: a hire's question for its hirer (`hirer_ask`, `plans/reports-together.md`, 2), kept
+    // until its next report, which begins with it and wakes the hirer at once.
+    "ALTER TABLE chat_sessions ADD COLUMN asks_hirer TEXT
+         CHECK (asks_hirer IS NULL
+                OR (parent_id IS NOT NULL AND length(asks_hirer) BETWEEN 1 AND 4000));",
 ];
 
 /// A migration's step that SQL can't do, run right after that migration's SQL, in its
