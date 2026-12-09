@@ -1,6 +1,6 @@
 # Reports arrive together
 
-Status: approved 2026-12-08, for every hirer; building. Written after reading the company eval's
+Status: built 2026-12-08, approved that day for every hirer; not yet measured by an eval run. Written after reading the company eval's
 run 2 (`plans/company-eval.md`) and how other agent products wake a lead agent.
 
 ## The problem
@@ -180,5 +180,5 @@ Each step is one commit of about 200 lines.
 - [x] Holding the report
 - [x] `report` on `agents_delegate`
 - [x] `hirer_ask`
-- [ ] The docs
+- [x] The docs
 - [x] The eval's lines

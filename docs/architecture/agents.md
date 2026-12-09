@@ -159,9 +159,28 @@ older ones or Claude Code's).
   its final answer, or how it stopped (20,000 characters at most), is queued for the agent that
   hired it. A hire waiting for a decision on a tool call doesn't report: it does when the turn
   the answer starts ends.
-- **Waking.** A message from an agent is always queued, and wakes its chat: a running turn takes
-  it at its next step, an idle chat starts a turn on it, and one waiting for a decision on a tool
-  call waits.
+- **Waking.** A message from an agent is always queued. A brief, an ask and a timer's message wake
+  the chat: a running turn takes it at its next step, an idle chat starts a turn on it, and one
+  waiting for a decision on a tool call waits.
+- **Reports arrive together** (`plans/reports-together.md`). A report wakes its hirer only when no
+  agent below the hirer is still at work (`Chat::pass_on`, `Chat::release`, `agents::below`): none
+  has a turn starting or running, and none will go on by itself (a message queued for it, a timer
+  set, a command in the background) unless it is paused or waits for a decision. Until then the
+  report is held in the hirer's queue, where the board shows it, and the last hire in wakes the
+  hirer, whose one turn reads them all. Anything else that starts or continues the hirer's turn,
+  such as the user's message, takes the held reports with it. In the company eval's second run 23
+  of the 48 turns reports started in the Director's chat came while another hire worked, and 16
+  of those did nothing.
+- **What wakes the hirer at once:** a report that isn't a final answer in full (cut off at the
+  token limit, or how a turn stopped: `agents::plain_report`), a budget's stop, an ask, a hire
+  briefed with `agents_delegate`'s `report: "at once"` (`chat_sessions.report_at_once`, migration
+  83), and a hire that called `hirer_ask` since its last report (`chat_sessions.asks_hirer`,
+  migration 84), whose report begins with the question (`agents::take_report`). `hirer_ask` is
+  offered to hired agents only (the `hirer` toolset).
+- **No held report is stranded.** A turn's end passes its report on before the turn is taken out
+  and checks again after, for two hires that end at once and each see the other's turn. Stop and
+  Archive on a hire, which report nothing that wakes, release what its hirer holds from the
+  others. The work isn't finished while a report is held (`idle_tree`).
 - **Races.** A wake that finds a turn starting or ending marks it, under the turns lock, to wake
   the chat again when it ends. A wake that finds nothing left queued makes no model call.
 - **The user's rules and decisions for every agent** (`plans/tree-rules.md`,
