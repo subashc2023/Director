@@ -1121,20 +1121,58 @@ pub fn reports_at_once(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
 /// Most wiki pages a hire follows: a brief's first links (`follow`).
 pub const MAX_FOLLOWED: usize = 8;
 
+/// Where a project's page is kept in the team wiki: `projects/<name>`, by its manager.
+const PROJECT_PAGES: &str = "projects/";
+
 /// Has session `id` follow the team wiki's pages that `brief` links (`wiki::links::targets`), in
-/// the order it first links them, up to `MAX_FOLLOWED`: its system prompt tells them
-/// (`context::ChatContext::set_pages`). A brief that links none leaves the ones it follows; the
-/// wiki's index, which a chat offered the wiki is told anyway, isn't followed.
+/// the order it first links them, then its hirer's: the pages the hirer follows and the project
+/// pages it wrote, so a hire is told its project's page whether or not the brief links it. At
+/// most `MAX_FOLLOWED`; its system prompt tells them (`context::ChatContext::set_pages`). A brief
+/// that links none leaves the ones it follows; the wiki's index, which a chat offered the wiki is
+/// told anyway, isn't followed.
 pub fn follow(conn: &Connection, id: i64, brief: &str) -> rusqlite::Result<()> {
     let mut pages: Vec<String> = crate::wiki::links::targets(brief)
         .into_iter()
         .filter(|path| path != crate::wiki::INDEX)
         .collect();
+    // A link's first place in the brief; one written with spaces in its brackets goes last.
+    pages.sort_by_key(|path| brief.find(&format!("[[{path}")).unwrap_or(usize::MAX));
+    let followed = |id: i64| -> rusqlite::Result<Vec<String>> {
+        let json: String = conn.query_row(
+            "SELECT pages FROM chat_sessions WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        Ok(serde_json::from_str(&json).unwrap_or_default())
+    };
+    if pages.is_empty() {
+        pages = followed(id)?;
+    }
+    let hirer: Option<i64> = conn.query_row(
+        "SELECT parent_id FROM chat_sessions WHERE id = ?1",
+        [id],
+        |row| row.get(0),
+    )?;
+    if let Some(hirer) = hirer {
+        let wrote = conn
+            .prepare_cached(
+                "SELECT p.path FROM wiki_pages p
+                 WHERE p.text IS NOT NULL AND substr(p.path, 1, length(?2)) = ?2
+                   AND EXISTS (SELECT 1 FROM wiki_revisions r
+                               WHERE r.page_id = p.id AND r.session_id = ?1)
+                 ORDER BY p.path",
+            )?
+            .query_map(params![hirer, PROJECT_PAGES], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        for path in followed(hirer)?.into_iter().chain(wrote) {
+            if !pages.contains(&path) {
+                pages.push(path);
+            }
+        }
+    }
     if pages.is_empty() {
         return Ok(());
     }
-    // A link's first place in the brief; one written with spaces in its brackets goes last.
-    pages.sort_by_key(|path| brief.find(&format!("[[{path}")).unwrap_or(usize::MAX));
     pages.truncate(MAX_FOLLOWED);
     let json = serde_json::to_string(&pages).expect("paths always serialize");
     conn.execute(
@@ -1877,6 +1915,71 @@ pub mod tests {
             follow(conn, chat.id, &many)?;
             let first: Vec<String> = (0..MAX_FOLLOWED).map(|n| format!("p/{n}")).collect();
             assert_eq!(followed(conn)?, first);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A hire follows its hirer's pages after its own brief's: the ones the hirer follows and
+    /// the project pages the hirer wrote, each once, and not a page the hirer deleted or one
+    /// outside `projects/`.
+    #[test]
+    fn a_hire_follows_its_hirers_pages_and_the_project_pages_it_wrote() {
+        let db = Db::open_in_memory().unwrap();
+        db.call_now(|conn| {
+            let user = insert_user(conn, "ann");
+            let make = |title: &str| {
+                let options = CallOptions::default();
+                let tools = ToolSettings::default();
+                create(
+                    conn,
+                    owner(conn, user),
+                    title,
+                    "a/b",
+                    &tools,
+                    "openrouter",
+                    options,
+                )
+                .map(|chat| chat.id)
+            };
+            let (manager, worker) = (make("Manager")?, make("Worker")?);
+            conn.execute(
+                "UPDATE chat_sessions SET role = 'foreman', budget_nanos = 2 WHERE id = ?1",
+                [manager],
+            )?;
+            conn.execute(
+                "UPDATE chat_sessions SET role = 'worker', budget_nanos = 1, parent_id = ?2
+                 WHERE id = ?1",
+                [worker, manager],
+            )?;
+            let team = owner(conn, user).team.id;
+            let write = |path: &str, text: Option<&str>| {
+                let by = crate::wiki::Author::Agent(manager);
+                let limits = crate::storage::Limits::DEFAULT;
+                crate::wiki::write(conn, limits, team, path, text, by, None).map(|done| {
+                    done.unwrap();
+                })
+            };
+            for path in ["projects/api", "projects/old", "how/release"] {
+                write(path, Some("# Page"))?;
+            }
+            write("projects/old", None)?;
+            follow(conn, manager, "Use [[projects/ledger]].")?;
+            let followed = |conn: &Connection| settings(conn, worker).map(|s| s.pages);
+
+            follow(conn, worker, "No links.")?;
+            assert_eq!(followed(conn)?, ["projects/ledger", "projects/api"]);
+            follow(conn, worker, "See [[specs/43]] and [[projects/api]].")?;
+            assert_eq!(
+                followed(conn)?,
+                ["specs/43", "projects/api", "projects/ledger"],
+                "the brief's first, each once"
+            );
+            follow(conn, worker, "Go on.")?;
+            assert_eq!(
+                followed(conn)?,
+                ["specs/43", "projects/api", "projects/ledger"]
+            );
             Ok(())
         })
         .unwrap();

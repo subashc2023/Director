@@ -55,7 +55,8 @@ machine they use.
 
 ## Pages a brief links
 
-A hire follows the pages its brief linked (`sessions::Settings::pages`,
+A hire follows the pages its brief linked, then the ones its hirer follows and the `projects/`
+pages its hirer wrote (`sessions::Settings::pages`,
 [agents](agents.md#briefs-and-reports)): its system prompt's chat part tells them after the index
 (`context::pages_block`), whole while they're at most 4 pages and 16,000 characters together
 (`MAX_TOLD_PAGES`, `MAX_PAGES_CHARS`), then by name, and one not written yet as such. Each page's

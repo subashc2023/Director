@@ -119,6 +119,9 @@ This is a push, not a pull: the wiki went unused because nothing brought a page 
 - **The links:** a brief's `[[path]]` links (`wiki::links::targets`) become the pages the hire
   follows (`chat_sessions.pages`). A later brief with links replaces the list, and a brief with
   none keeps it.
+- **The hirer's too** (added 2026-12-08, after run 2, where 6 of 75 briefs linked a page): after
+  the brief's links a hire follows the pages its hirer follows and the `projects/` pages its
+  hirer wrote, 8 in all, so a project's page reaches the manager's hires without a link.
 - **Told whole:** each page is told in the chat's part of the system prompt, after the index, at
   most 4 pages and 16,000 characters together. A page past that is named, not told.
 - **Kept current:** the pages' revisions are in the context snapshot, as the index's is. A new

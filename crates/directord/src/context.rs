@@ -939,7 +939,7 @@ fn index_block(revision: i64, text: &str) -> String {
 /// The wiki pages the chat follows: those told whole, then those only named, and those not
 /// written yet; `None` for a chat that follows none.
 fn pages_block(pages: &[PageRef], texts: &[Option<String>]) -> Option<String> {
-    let mut block = "Wiki pages your brief linked, as they are now. A page's next revision is \
+    let mut block = "Wiki pages your brief linked or your hirer follows, as they are now. A page's next revision is \
                      told here at your next message."
         .to_owned();
     let (mut named, mut missing) = (Vec::new(), Vec::new());
@@ -1391,7 +1391,7 @@ mod tests {
             format!("<wiki_page path=\"{path}\" revision=\"{revision}\">\n{text}\n</wiki_page>")
         };
         let block = format!(
-            "Wiki pages your brief linked, as they are now. A page's next revision is told here \
+            "Wiki pages your brief linked or your hirer follows, as they are now. A page's next revision is told here \
              at your next message.\n{}\n{}\n{}\n{}\nPast {MAX_TOLD_PAGES} pages or \
              {MAX_PAGES_CHARS} characters, so not told: big, e. wiki_read reads them.\nNot \
              written yet: gone.",
