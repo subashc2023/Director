@@ -4,10 +4,12 @@ import { expect, test } from "vitest";
 import type { Machine } from "../app/bindings/Machine";
 import type { Ticket } from "../app/bindings/Ticket";
 import { TicketsSection } from "../app/tickets-section";
+import type { UsableTeam } from "../app/teams";
 import { ok, stubFetch } from "./support/fetch";
 import { InShell, shellState } from "./support/shell";
 
 const AT = "2026-12-09T10:00:00Z";
+const OWN: UsableTeam = { id: 1, label: "Personal", name: "Personal", manages: true, personal: true };
 
 const GPU: Machine = {
   id: 4,
@@ -93,4 +95,48 @@ test("Drop deletes a waiting ticket and reads the list again", async () => {
   fireEvent.click(await screen.findByRole("button", { name: "Drop" }));
   await waitFor(() => expect(paths()).toEqual(["/tickets", "/tickets/1", "/tickets"]));
   expect(sent).toEqual([{ path: "/tickets/1", method: "DELETE" }]);
+});
+
+test("Add ticket sends the title, priority, team and brief, and reads the list again", async () => {
+  const sent: { path: string; method: string; body: unknown }[] = [];
+  const { paths } = stubFetch((path, init) => {
+    if (init?.method) sent.push({ path, method: init.method, body: JSON.parse(String(init.body)) });
+    return init?.method === "POST" ? ok(TICKETS[0]) : ok([]);
+  });
+  render(
+    <InShell value={shellState({ teams: { status: "ready", data: [OWN] } })}>
+      <TicketsSection tick={0} />
+    </InShell>,
+  );
+
+  fireEvent.click(await screen.findByRole("button", { name: "Add ticket" }));
+  fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Re-run the benchmark" } });
+  fireEvent.change(screen.getByLabelText("Brief"), { target: { value: "Run it again." } });
+  fireEvent.click(screen.getByRole("radio", { name: "Now" }));
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
+
+  // Added, the form closes and the list reads again.
+  await screen.findByRole("button", { name: "Add ticket" });
+  await waitFor(() => expect(paths()).toEqual(["/tickets", "/tickets", "/tickets"]));
+  expect(sent).toEqual([
+    {
+      path: "/tickets",
+      method: "POST",
+      body: {
+        title: "Re-run the benchmark",
+        priority: "now",
+        team_id: 1,
+        spec: {
+          text: "Run it again.",
+          provider: null,
+          model: null,
+          model_machine_id: null,
+          effort: null,
+          max_output_tokens: null,
+          folders: [],
+          machine_id: null,
+        },
+      },
+    },
+  ]);
 });

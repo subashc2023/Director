@@ -1,13 +1,13 @@
-import { useEffect } from "react";
-import { Link } from "react-router";
+import { useEffect, useState } from "react";
+import { Link, useLocation, useNavigate } from "react-router";
 import { api } from "./api";
 import type { Ticket } from "./bindings/Ticket";
-import type { TicketPriority } from "./bindings/TicketPriority";
 import type { TicketState } from "./bindings/TicketState";
 import { timeAgo } from "./format";
 import { Loaded, useAction, useLoad } from "./load";
 import { Markdown } from "./markdown-view";
 import { useCatalogs } from "./shell-state";
+import { PRIORITIES, TicketEditor } from "./ticket-editor";
 
 /** How often the list reads again while it is open: tickets start and end on their own. */
 const REFRESH_MS = 30_000;
@@ -16,7 +16,6 @@ const SHORT_RESULT = 160;
 /** How many ended tickets show before the rest fold. */
 const ENDED_SHOWN = 5;
 
-export const PRIORITIES: Record<TicketPriority, string> = { now: "Now", soon: "Soon", whenever: "Whenever" };
 const STATES: Record<TicketState, string> = {
   waiting: "Waiting",
   running: "Running",
@@ -25,6 +24,19 @@ const STATES: Record<TicketState, string> = {
   dropped: "Dropped",
 };
 
+/**
+ * What "Save as ticket" sends the Agents page with, as the location's state: the add form opens
+ * with `text` as the brief.
+ */
+export function ticketDraft(text: string): { ticketBrief: string } {
+  return { ticketBrief: text };
+}
+
+function briefOf(state: unknown): string | null {
+  if (typeof state !== "object" || state === null || !("ticketBrief" in state)) return null;
+  return typeof state.ticketBrief === "string" ? state.ticketBrief : null;
+}
+
 /** Whether a ticket is still to run or running: those come first, the daemon's order. */
 const open = (ticket: Ticket) => ticket.state === "waiting" || ticket.state === "running";
 
@@ -32,14 +44,26 @@ const open = (ticket: Ticket) => ticket.state === "waiting" || ticket.state === 
  * The account's tickets (`GET /api/tickets`): those waiting and running first, with Drop on a
  * waiting one, then those that ended, newest first, with their result; past `ENDED_SHOWN` they
  * fold. `tick` makes it read again, as the Agents page does when its chats change; it also reads
- * every `REFRESH_MS` while it is up.
+ * every `REFRESH_MS` while it is up. Add ticket opens the form (`ticket-editor.tsx`), as does
+ * arriving with a `ticketDraft`.
  */
 export function TicketsSection({ tick }: { tick: number }) {
   const [tickets, reload] = useLoad<Ticket[]>("/tickets", String(tick));
+  /** The open form's brief, and a count that makes each opening a new form; null while closed. */
+  const [adding, setAdding] = useState<{ brief: string; n: number } | null>(null);
+  const location = useLocation();
+  const navigate = useNavigate();
   useEffect(() => {
     const timer = window.setInterval(reload, REFRESH_MS);
     return () => window.clearInterval(timer);
   }, [reload]);
+  // A draft opens the form once: the state is taken off the history entry, so Back doesn't again.
+  useEffect(() => {
+    const brief = briefOf(location.state);
+    if (brief === null) return;
+    setAdding((open) => ({ brief, n: (open?.n ?? 0) + 1 }));
+    void navigate(location.pathname, { replace: true, state: null });
+  }, [location.state, location.pathname, navigate]);
   const all = tickets.status === "ready" ? tickets.data : [];
   const current = all.filter(open);
   const ended = all.filter((ticket) => !open(ticket));
@@ -53,6 +77,13 @@ export function TicketsSection({ tick }: { tick: number }) {
   return (
     <section>
       <h2>Tickets</h2>
+      {adding === null ? (
+        <button type="button" onClick={() => setAdding({ brief: "", n: 0 })}>
+          Add ticket
+        </button>
+      ) : (
+        <TicketEditor key={adding.n} brief={adding.brief} done={() => setAdding(null)} saved={reload} />
+      )}
       <Loaded what="the tickets" state={tickets} retry={reload} />
       {tickets.status === "ready" && all.length === 0 && <p className="muted">No tickets yet.</p>}
       {current.length > 0 && list(current)}
