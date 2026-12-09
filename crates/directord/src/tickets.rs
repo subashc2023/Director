@@ -325,6 +325,22 @@ pub fn drop_waiting(conn: &Connection, user: UserId, id: i64) -> rusqlite::Resul
     )? == 1)
 }
 
+/// Whether session `session` works for a running ticket: its tree's top is a ticket's chat.
+pub fn in_ticket(conn: &Connection, session: i64) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "WITH RECURSIVE up(id, parent_id) AS (
+             SELECT id, parent_id FROM chat_sessions WHERE id = ?1
+             UNION ALL
+             SELECT s.id, s.parent_id FROM chat_sessions s JOIN up ON s.id = up.parent_id
+         )
+         SELECT EXISTS (SELECT 1 FROM tickets
+                        WHERE state = 'running'
+                          AND session_id IN (SELECT id FROM up WHERE parent_id IS NULL))",
+        [session],
+        |row| row.get(0),
+    )
+}
+
 /// What chat `session`'s ticket ended with: its newest reply shown to the user as the end of the
 /// work (`chat_store::mark_to_user`), else `None`.
 pub fn answer(conn: &Connection, session: i64) -> rusqlite::Result<Option<String>> {
@@ -464,6 +480,40 @@ mod tests {
             (ended.state, ended.result.as_deref(), ended.session_id),
             (State::Done, Some("Done it."), Some(9))
         );
+    }
+
+    /// A chat works for a ticket when its tree's top is a running ticket's chat: hires below it
+    /// too, and no longer once the ticket ended; another chat never.
+    #[tokio::test]
+    async fn a_chat_works_for_a_ticket_while_its_tree_runs_one() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let seen = db
+            .call(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO users (id, name, email, password_hash) VALUES (1, 'a', 'a@x', 'h');
+                     INSERT INTO orgs (id, name) VALUES (1, 'o');
+                     INSERT INTO teams (id, org_id, name) VALUES (1, 1, 't');
+                     INSERT INTO chat_sessions (id, user_id, team_id, title, model, role,
+                                                budget_nanos)
+                         VALUES (1, 1, 1, 'ticket', 'm', 'foreman', 1),
+                                (3, 1, 1, 'other', 'm', 'foreman', 1);
+                     INSERT INTO chat_sessions (id, user_id, team_id, title, model, role,
+                                                budget_nanos, parent_id)
+                         VALUES (2, 1, 1, 'hire', 'm', 'worker', 1, 1);
+                     INSERT INTO tickets (id, user_id, team_id, title, spec, priority, state,
+                                          session_id)
+                         VALUES (1, 1, 1, 't', '{\"text\":\"x\"}', 'soon', 'running', 1);",
+                )?;
+                let all = |conn: &Connection| -> rusqlite::Result<Vec<bool>> {
+                    [1, 2, 3].iter().map(|&id| in_ticket(conn, id)).collect()
+                };
+                let running = all(conn)?;
+                end(conn, 1, State::Done, "ok")?;
+                Ok((running, all(conn)?))
+            })
+            .await
+            .unwrap();
+        assert_eq!(seen, (vec![true, true, false], vec![false, false, false]));
     }
 
     #[test]

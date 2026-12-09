@@ -34,7 +34,7 @@
 //! imports what it uses by name, and an area offers the others only what it marks
 //! `pub(in crate::chat)`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -88,6 +88,9 @@ const TURN_LIMITS: TurnLimits = TurnLimits {
     harness_time: Duration::from_secs(2 * 60 * 60),
     first_retry_wait: Duration::from_secs(2),
 };
+/// The calls a ticket's agents may have in flight at once to one machine's model server: its
+/// other lanes are the user's own chats', which never wait for them.
+const TICKET_LANES: usize = 1;
 /// Attempts at one model call: the first and up to three retries, for errors that pass (a
 /// network failure, a rate limit, a 5xx, an overloaded provider). A failed call is never retried
 /// inside the wire modules, where a retry could be billed twice unseen; here each retry writes a
@@ -195,6 +198,9 @@ pub struct Chat {
     /// Told when a ticket is added, dropped or ends, so the tickets' task (`run_tickets`) looks
     /// again.
     tickets_changed: Notify,
+    /// Per machine, the lanes of its model server a ticket's calls may take
+    /// (`TICKET_LANES`): the rest are kept for the user's own chats (`plans/work-queue.md`, 5).
+    ticket_lanes: Mutex<HashMap<i64, Arc<tokio::sync::Semaphore>>>,
     /// The schedules whose run is starting now, by the loop or Run now: one at a time.
     starting: Mutex<HashSet<i64>>,
     /// Told when a user message is stored, so the summarizer (`run_summaries`) looks again.
@@ -251,6 +257,7 @@ impl Chat {
             timer_set: Arc::new(Notify::new()),
             schedules_changed: Notify::new(),
             tickets_changed: Notify::new(),
+            ticket_lanes: Mutex::default(),
             starting: Mutex::default(),
             summaries_wake: Notify::new(),
             memory_wake: Notify::new(),
