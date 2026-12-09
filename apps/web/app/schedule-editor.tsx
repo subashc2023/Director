@@ -1,38 +1,24 @@
-import { useEffect, useId, useMemo, useState, type FormEvent } from "react";
+import { useId, useMemo, useState, type FormEvent } from "react";
 import { api, json } from "./api";
-import type { Effort } from "./bindings/Effort";
 import type { NewSchedule } from "./bindings/NewSchedule";
 import type { Schedule } from "./bindings/Schedule";
 import type { ScheduleSpec } from "./bindings/ScheduleSpec";
 import type { ScheduleUpdate } from "./bindings/ScheduleUpdate";
+import { setupOf, specOf, useDraftView } from "./draft-setup";
 import { FolderMenu } from "./folder-menu";
 import { useAction } from "./load";
 import { ModelMenu } from "./model-menu";
 import { MAX_NAME, MAX_TEXT } from "./schedule-form";
 import { clock, localToUtc, parseClock, utcToLocal } from "./schedule-time";
-import { useOpenChat, useCatalogs, type ChatView, type ConfigPatch } from "./shell-state";
 
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const WEEKDAYS = 0b0011111;
-const NONE: string[] = [];
-
-/** What the model, folder and team pickers set: the fields of a chat's setup that a schedule keeps. */
-interface Setup {
-  provider: string | null;
-  model: string | null;
-  modelMachineId: number | null;
-  effort: Effort | null;
-  maxOutputTokens: number | null;
-  folders: string[];
-  machineId: number | null;
-  teamId: number | null;
-}
 
 /**
  * A schedule's form, for a new one (`schedule` null) or a change. The model, folder and team
  * pickers are the chat's own (`ModelMenu`, `FolderMenu`), driven by a view that is only this
- * form's choices; days and time are shown in this device's time and saved in UTC
- * (`schedule-time.ts`). `done` closes it; `saved` runs once the daemon has taken the schedule.
+ * form's choices (`draft-setup.ts`); days and time are shown in this device's time and saved in
+ * UTC (`schedule-time.ts`). `done` closes it; `saved` runs once the daemon has taken the schedule.
  */
 export function ScheduleEditor({
   schedule,
@@ -43,8 +29,6 @@ export function ScheduleEditor({
   done: () => void;
   saved: () => void;
 }) {
-  const { setView } = useOpenChat();
-  const { defaults, teams } = useCatalogs();
   const id = useId();
   const start = useMemo(() => {
     if (schedule === null) return { days: WEEKDAYS, minute: 9 * 60 };
@@ -55,67 +39,9 @@ export function ScheduleEditor({
   const [days, setDays] = useState(start.days);
   const [time, setTime] = useState(clock(start.minute));
   const [autopilot, setAutopilot] = useState(schedule?.spec.autopilot ?? false);
-  const [setup, setSetup] = useState<Setup>({
-    provider: schedule?.spec.provider ?? null,
-    model: schedule?.spec.model ?? null,
-    modelMachineId: schedule?.spec.model_machine_id ?? null,
-    effort: schedule?.spec.effort ?? null,
-    maxOutputTokens: schedule?.spec.max_output_tokens ?? null,
-    folders: schedule?.spec.folders ?? NONE,
-    machineId: schedule?.spec.machine_id ?? null,
-    teamId: schedule?.team_id ?? null,
-  });
+  const { setup, view, teamId } = useDraftView(setupOf(schedule?.spec ?? null, schedule?.team_id ?? null), autopilot);
   const [problem, setProblem] = useState<string | null>(null);
   const action = useAction(saved);
-
-  const usable = teams.status === "ready" ? teams.data : [];
-  const teamId = setup.teamId ?? usable[0]?.id ?? null;
-  const shown = defaults.status === "ready" ? defaults.data : null;
-
-  const view = useMemo<ChatView>(
-    () => ({
-      session: null,
-      provider: setup.provider ?? shown?.provider ?? null,
-      model: setup.model ?? shown?.model ?? null,
-      modelMachineId: setup.modelMachineId,
-      effort: setup.effort,
-      hiddenToolsets: NONE,
-      toolPolicies: {},
-      sharedTools: false,
-      memory: true,
-      setMemory: null,
-      autopilot,
-      setAutopilot: null,
-      lockedToolsets: NONE,
-      folders: setup.folders,
-      machineId: setup.machineId,
-      teamId,
-      running: false,
-      lastEntryId: 0,
-      configError: null,
-      setConfig: (patch: ConfigPatch) =>
-        setSetup((current) => ({
-          ...current,
-          // Another machine's folders mean nothing here, as on the daemon.
-          ...(patch.machineId !== undefined && patch.machineId !== current.machineId ? { folders: [] } : {}),
-          ...(patch.provider !== undefined ? { provider: patch.provider } : {}),
-          ...(patch.model !== undefined ? { model: patch.model } : {}),
-          ...(patch.modelMachineId !== undefined ? { modelMachineId: patch.modelMachineId } : {}),
-          ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
-          ...(patch.maxOutputTokens !== undefined ? { maxOutputTokens: patch.maxOutputTokens } : {}),
-          ...(patch.folders !== undefined ? { folders: patch.folders } : {}),
-          ...(patch.machineId !== undefined ? { machineId: patch.machineId } : {}),
-          ...(patch.teamId !== undefined ? { teamId: patch.teamId } : {}),
-        })),
-      compact: () => {},
-    }),
-    [setup, shown, autopilot, teamId],
-  );
-  // The pickers read their lists from the shell's open chat, so the form is the open one while it is up.
-  useEffect(() => {
-    setView(view);
-    return () => setView(null);
-  }, [view, setView]);
 
   const minute = parseClock(time);
   const utc = minute === null ? null : localToUtc({ days, minute });
@@ -134,13 +60,7 @@ export function ScheduleEditor({
     const spec: ScheduleSpec = {
       ...schedule?.spec,
       text,
-      provider: setup.provider,
-      model: setup.model,
-      model_machine_id: setup.modelMachineId,
-      effort: setup.effort,
-      max_output_tokens: setup.maxOutputTokens,
-      folders: setup.folders,
-      machine_id: setup.machineId,
+      ...specOf(setup),
       autopilot,
     };
     const ok = await action.run(() => {
