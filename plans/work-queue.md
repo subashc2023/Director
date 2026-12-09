@@ -265,3 +265,8 @@ Each step is one or two commits of about 200 lines, with tests.
 - 2026-12-09: Phase 1 built (steps 1 to 5): the pool and its ledger, no per-agent budgets or
   allowance, waiting for money and the most an hour with Go on, a loop check in place of the
   turn limits, and the pool in Settings → Usage with a weekly top-up. Not deployed.
+- 2026-12-09: Phases 1 to 3 built on branch `tickets` (steps 1 to 9 and 11 to 13), not deployed:
+  tickets and `tickets_add`, the queue taking them for free machines, one lane of a machine's
+  model for a ticket's calls, the Tickets section and Save as ticket, a machine's hardware and
+  free rules, and a ticket giving way. Step 10: the architecture pages, the README and the manual
+  describe them.
