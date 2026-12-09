@@ -432,7 +432,6 @@ mod tests {
                 team: crate::sessions::tests::owner(conn, ada).team.id,
                 days: schedules::EVERY_DAY,
                 minute: 120,
-                budget: crate::money::UsdNanos::from_nanos(1000).unwrap(),
                 enabled: true,
                 spec: schedules::Spec {
                     text: "go".into(),

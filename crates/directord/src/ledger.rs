@@ -423,8 +423,8 @@ mod tests {
     }
 
     /// A tool's paid work (`tool_spend`): a search, a service's own supply, and a fan-out's calls
-    /// to a provider. Both count in the ledger, the chat's spend and its budget, and stay in the
-    /// ledger once the chat is deleted.
+    /// to a provider. Both count in the ledger, the chat's spend and its team's pool, and stay in
+    /// the ledger once the chat is deleted.
     #[tokio::test]
     async fn a_tools_paid_work_counts_wherever_spend_is_added_up_and_outlives_its_chat() {
         let db = Db::open_in_memory().unwrap();
@@ -439,6 +439,7 @@ mod tests {
                                  'openrouter'),
                                 (2, {ada}, {mine}, 'Finder', 'x/y', 'worker', 17000000, 1,
                                  'openrouter');
+                     UPDATE pool_entries SET amount_nanos = 17000000 WHERE team_id = {mine};
                      INSERT INTO tool_spend (session_id, call_id, team_id, provider, model, calls,
                                              unpriced_calls, cost_nanos, prompt_tokens,
                                              completion_tokens)
@@ -476,7 +477,7 @@ mod tests {
                 (16_000_300, 5, 1)
             );
             assert_eq!((spend.prompt_tokens, spend.completion_tokens), (30, 6));
-            // 16,000,300 of the worker's 17,000,000, and of the foreman's 20,000,000 above it.
+            // 16,000,300 of the team's pool of 17,000,000.
             let worst = UsdNanos::from_nanos(1_000_000).unwrap();
             assert!(crate::budget::reserve(conn, 2, worst)?.is_err());
             crate::sessions::delete(conn, ada, 1).map(drop)

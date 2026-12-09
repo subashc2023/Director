@@ -58,15 +58,11 @@ test("a machine is online or offline, and a key set, not set or unreadable", () 
 });
 
 test("the pause note says the account's limit on turns, the usual one while it loads", () => {
-  assert.match(pausedNote("unattended", null, 25), /^Paused after 25 turns on its own/);
-  assert.match(pausedNote("unattended", null, null), /^Paused after 100 turns on its own/);
+  assert.match(pausedNote("unattended", 25), /^Paused after 25 turns on its own/);
+  assert.match(pausedNote("unattended", null), /^Paused after 100 turns on its own/);
 });
 
-test("a chat with the Director paused on budget names its allowance; an agent says to raise it", () => {
-  assert.match(
-    pausedNote("budget", { parent_id: null, budget: 2_000_000_000 }, null),
-    /^Paused at its \$2\.00 allowance/,
-  );
-  assert.match(pausedNote("budget", { parent_id: 4, budget: 2_000_000_000 }, null), /^Paused: its budget ran short/);
-  assert.match(pausedNote("stopped", null, null), /^Paused: you stopped it/);
+test("a chat paused for money says to add to the team's pool", () => {
+  assert.match(pausedNote("budget", null), /^Paused: the team's pool ran short/);
+  assert.match(pausedNote("stopped", null), /^Paused: you stopped it/);
 });

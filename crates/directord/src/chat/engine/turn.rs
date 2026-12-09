@@ -579,21 +579,12 @@ pub(super) async fn drive_turn(
                 |(text, level)| chat_store::StepNote {
                     text,
                     level: Some(level),
-                    budget: None,
                 },
             )
         } else {
             None
         };
-        // A hire that has spent most of its budget is told so, once per budget.
-        let spent = match settings.parent {
-            Some(_) => db.call(move |conn| budget::note(conn, session)).await?,
-            None => None,
-        };
-        let note = match context {
-            Some(context) => Some(context.and(spent)),
-            None => spent,
-        };
+        let note = context;
         let denials = &mut stats.denials_in_a_row;
         let replied = (None, note, Some(reply_limit));
         if !answer_pending(chat, session, stop, replied, denials).await? {
@@ -660,7 +651,6 @@ async fn begin_turn(
             let told = allowed.hired.then(|| chat_store::StepNote {
                 text: allowed.told(),
                 level: None,
-                budget: None,
             });
             let approved = (Some(allowed.call_id.as_str()), told, None);
             if !answer_pending(chat, session, stop, approved, denials).await? {

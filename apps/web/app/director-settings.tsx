@@ -137,20 +137,6 @@ export function DirectorSettings() {
         </p>
       )}
       <section>
-        <h3>Chats</h3>
-        <NumberRow
-          label="Allowance"
-          hint="Dollars a new chat may spend per message"
-          shown={String(settings.data.allowance / 1e9)}
-          field={{ min: 0.01, step: 0.01, inputMode: "decimal" }}
-          parse={(typed) => {
-            const nanos = Math.round(Number(typed) * 1e9);
-            return Number.isFinite(nanos) && nanos > 0 ? nanos : null;
-          }}
-          save={(allowance) => director.save({ allowance })}
-        />
-      </section>
-      <section>
         <h3>Agents</h3>
         <Row id={`${id}-asks`} label="Asks go to" hint="Protected asks always come to you">
           <select
@@ -373,11 +359,7 @@ function ImportRow({ machine, started }: { machine: MachineSessions; started: ()
   const id = useId();
   const navigate = useNavigate();
   const { setSettings } = usePage();
-  /** The budget being typed, in dollars. */
-  const [budget, setBudget] = useState("1");
   const [error, setError] = useState<string | null>(null);
-  const nanos = Math.round(Number(budget) * 1e9);
-  const valid = Number.isFinite(nanos) && nanos > 0;
   const open = (session: number) => {
     setSettings(null);
     void navigate(`/chat/${session}`);
@@ -414,9 +396,8 @@ function ImportRow({ machine, started }: { machine: MachineSessions; started: ()
         className="budget-form"
         onSubmit={(event) => {
           event.preventDefault();
-          if (!valid) return;
           setError(null);
-          api<{ session: number }>("/memory/imports", json("POST", { machine: machine.machine, budget: nanos })).then(
+          api<{ session: number }>("/memory/imports", json("POST", { machine: machine.machine })).then(
             (made) => {
               started();
               open(made.session);
@@ -425,18 +406,7 @@ function ImportRow({ machine, started }: { machine: MachineSessions; started: ()
           );
         }}
       >
-        <span className="muted">$</span>
-        <input
-          id={id}
-          type="number"
-          min={0.01}
-          step={0.01}
-          inputMode="decimal"
-          aria-label="Budget"
-          value={budget}
-          onChange={(event) => setBudget(event.target.value)}
-        />
-        <button type="submit" disabled={!valid}>
+        <button id={id} type="submit">
           Import
         </button>
       </form>

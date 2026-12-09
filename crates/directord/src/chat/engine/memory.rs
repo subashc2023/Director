@@ -209,7 +209,7 @@ impl Chat {
             self.store_run(session, Outcome::Waits { why }).await?;
             return Ok(Step::Stored);
         };
-        if settings.budget.is_some() {
+        if settings.role.is_some() && settings.team.is_some() {
             match self.hold_run(session, (&route, &model), &read).await? {
                 Held::Yes => {}
                 Held::Busy => return Ok(Step::Skipped),
@@ -496,8 +496,8 @@ impl Chat {
                 Ok(match held {
                     Ok(()) => Held::Yes,
                     Err(short) => Held::No(format!(
-                        "remembering it could cost up to ${worst}, and {} has ${} left",
-                        short.whose, short.left
+                        "remembering it could cost up to ${worst}, and the team's pool has ${} left",
+                        short.left
                     )),
                 })
             })

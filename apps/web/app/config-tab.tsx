@@ -1,4 +1,3 @@
-import { useState } from "react";
 import { Link } from "react-router";
 import type { ProviderModel } from "./bindings/ProviderModel";
 import { EstimateInfo } from "./estimate-info";
@@ -61,15 +60,12 @@ function AgentSection({ view }: { view: ChatView }) {
   const { context } = useOpenChat();
   const { sessions } = useChatList();
   const session = view.session;
-  const [budget, setBudget] = useState<string | null>(null);
   if (session === null || session.role === null) return null;
   const director = session.parent_id === null;
   const all = sessions.status === "ready" ? sessions.data : [];
   const hirer = all.find((s) => s.id === session.parent_id);
   const hired = all.filter((s) => s.parent_id === session.id).sort((a, b) => a.id - b.id);
   const money = context.status === "ready" ? context.data.agent : null;
-  const typed = budget === null ? null : Number(budget);
-  const nanos = typed === null || !Number.isFinite(typed) ? null : Math.round(typed * 1e9);
   return (
     <>
       <h2>{director ? "Director" : "Agent"}</h2>
@@ -93,42 +89,10 @@ function AgentSection({ view }: { view: ChatView }) {
             <dd>{session.agent_type}</dd>
           </div>
         )}
-        <div>
-          <dt>{director ? "Per message, for it and its agents" : "Budget, for it and its agents"}</dt>
-          <dd>
-            <form
-              className="budget-form"
-              onSubmit={(event) => {
-                event.preventDefault();
-                if (nanos === null || nanos <= 0) return;
-                view.setConfig({ budget: nanos });
-                setBudget(null);
-              }}
-            >
-              <input
-                type="number"
-                min="0.01"
-                step="0.01"
-                inputMode="decimal"
-                aria-label={director ? "Allowance per message in dollars" : "Budget in dollars"}
-                value={budget ?? (session.budget === null ? "" : String(session.budget / 1e9))}
-                onChange={(event) => setBudget(event.target.value)}
-              />
-              {budget !== null && (
-                <button type="submit" disabled={nanos === null || nanos <= 0}>
-                  Save
-                </button>
-              )}
-            </form>
-          </dd>
-        </div>
         {money !== null && (
           <div>
-            <dt>{director ? "Spent since your message / left" : "Spent / left"}</dt>
-            <dd>
-              {formatUsd(money.spent)} / {formatUsd(money.left)}
-              {money.capped_by !== null && <span className="muted small"> (capped by {money.capped_by.title})</span>}
-            </dd>
+            <dt>Spent, with its agents</dt>
+            <dd>{formatUsd(money.spent)}</dd>
           </div>
         )}
       </dl>

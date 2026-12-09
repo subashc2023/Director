@@ -2,17 +2,12 @@
 import type { AsksGoTo } from "./AsksGoTo";
 import type { Compactor } from "./Compactor";
 import type { Policy } from "./Policy";
-import type { UsdNanos } from "./UsdNanos";
 
 /**
  * Fields left out stay as they are. Each change applies to every chat with the Director from its
  * next model call.
  */
 export type DirectorUpdate = { 
-/**
- * More than 0. Applies to chats started from now on.
- */
-allowance?: UsdNanos, 
 /**
  * Replaces the list; known toolset ids and MCP servers' only.
  */

@@ -5,7 +5,6 @@ import type { Job } from "./Job";
 import type { Paused } from "./Paused";
 import type { Policy } from "./Policy";
 import type { Timer } from "./Timer";
-import type { UsdNanos } from "./UsdNanos";
 
 export type Session = { id: number, 
 /**
@@ -19,12 +18,6 @@ title: string,
  * of them hired. (`null`, a plain chat, is no longer made.)
  */
 role: AgentRole | null, 
-/**
- * What an agent and every agent below it may spend, in nanodollars: a chat with the
- * Director's between the user's messages (its allowance), a hire's in all. A model call that
- * could take it, or any budget above it, past this isn't made (`budget`).
- */
-budget: UsdNanos | null, 
 /**
  * The agent that hired a manager or a worker; `null` for a chat the user started.
  */

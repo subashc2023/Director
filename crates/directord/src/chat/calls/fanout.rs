@@ -122,7 +122,8 @@ impl Chat {
             skip(db, session, call, &why).await?;
             return Ok(CallStep::Answered);
         }
-        if settings.budget.is_some()
+        if settings.role.is_some()
+            && settings.team.is_some()
             && let Err(why) = self
                 .hold_map(
                     session,
@@ -324,8 +325,8 @@ impl Chat {
             .await?;
         Ok(held.map_err(|short| {
             format!(
-                "the map could cost up to ${worst}, and {} has ${} left",
-                short.whose, short.left
+                "the map could cost up to ${worst}, and the team's pool has ${} left",
+                short.left
             )
         }))
     }

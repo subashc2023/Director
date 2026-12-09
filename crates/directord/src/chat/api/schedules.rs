@@ -1,7 +1,7 @@
 //! Scheduled agents' runs and routes (`plans/scheduled-agents.md`; the store is `schedules`).
 //!
 //! A run is a new chat with the Director from the schedule's account, as if it had sent the
-//! saved message then, with the schedule's budget as that chat's allowance (`Chat::create_as`).
+//! saved message then (`Chat::create_as`).
 //! Its first message starts with a line saying it's a scheduled run (`schedules::run_line`). The
 //! schedules' task (`Chat::run_schedules`) starts each run as it comes due, and Run now starts
 //! one at once. One run of a schedule goes at a time: while its newest run still works or waits
@@ -19,10 +19,8 @@ use axum::{Extension, Json, Router};
 use crate::auth::{Caller, UserId};
 use crate::chat::error::{SessionError, told};
 use crate::chat::{Chat, TIMER_CHECK};
-use crate::director;
 use crate::http::ApiError;
 use crate::inference::Route;
-use crate::money::UsdNanos;
 use crate::poison::exit_on_poison;
 use crate::schedules::{self, Due, Fields, NewSchedule, Outcome, Schedule, ScheduleUpdate, Spec};
 use crate::sessions::{self, NewSessionReply};
@@ -35,7 +33,6 @@ const STARTING: &str = "another run was starting";
 /// What a run's chat starts with besides its request (`Chat::create_as`).
 pub(super) struct Scheduled {
     pub(super) schedule: i64,
-    pub(super) budget: UsdNanos,
     /// The schedule's name and the date (`schedules::run_title`).
     pub(super) title: String,
 }
@@ -195,7 +192,6 @@ impl Chat {
         );
         let scheduled = Scheduled {
             schedule: run.id,
-            budget: run.budget,
             title: schedules::run_title(&run.name, run.due),
         };
         let input = spec.into_new_session(run.team, text);
@@ -299,20 +295,11 @@ async fn create(
     Json(input): Json<NewSchedule>,
 ) -> Result<(StatusCode, Json<Schedule>), ApiError> {
     caller.require_full()?;
-    let budget = match input.budget {
-        Some(budget) => budget,
-        None => {
-            chat.db
-                .call(move |conn| Ok(director::load(conn, user)?.allowance))
-                .await?
-        }
-    };
     let fields = Fields {
         name: input.name,
         team: 0,
         days: input.days,
         minute: input.minute,
-        budget,
         enabled: input.enabled,
         spec: input.spec,
     };
@@ -367,7 +354,6 @@ async fn update(
                 team: old.team_id,
                 days: input.days.unwrap_or(old.days),
                 minute: input.minute.unwrap_or(old.minute),
-                budget: input.budget.unwrap_or(old.budget),
                 enabled: input.enabled.unwrap_or(old.enabled),
                 spec: input.spec.unwrap_or(old.spec),
             };
@@ -453,7 +439,7 @@ mod tests {
 
     fn wiki_lint() -> Value {
         json!({
-            "name": " Wiki lint ", "days": 127, "minute": 120, "budget": 1_000_000_000,
+            "name": " Wiki lint ", "days": 127, "minute": 120,
             "spec": {"text": "Lint the team wiki."}
         })
     }
@@ -499,7 +485,7 @@ mod tests {
         let (status, schedule) = call(&full, Method::POST, "/schedules", Some(wiki_lint())).await;
         assert_eq!(status, StatusCode::CREATED, "{schedule}");
         assert_eq!(schedule["name"], "Wiki lint");
-        assert_eq!(schedule["budget"], 1_000_000_000);
+        assert_eq!(schedule.get("budget"), None);
         assert!(
             schedule["next_run_at"]
                 .as_str()
@@ -532,11 +518,11 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{change}: {error}");
             assert!(error["error"].as_str().unwrap().contains(says), "{error}");
         }
-        // Without a budget it takes the account's allowance.
+        // A run's calls draw on its team's pool: a schedule has no budget of its own.
         let mut body = wiki_lint();
-        body.as_object_mut().unwrap().remove("budget");
-        let (_, other) = call(&full, Method::POST, "/schedules", Some(body)).await;
-        assert_eq!(other["budget"], 5_000_000_000_i64);
+        body["budget"] = json!(1_000_000_000);
+        let (status, _) = call(&full, Method::POST, "/schedules", Some(body)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 
         let uri = format!("/schedules/{id}");
         let (status, _) = call(&limited, Method::PATCH, &uri, Some(json!({"minute": 60}))).await;
@@ -561,7 +547,7 @@ mod tests {
         let (status, listed) = call(&full, Method::GET, "/schedules", None).await;
         assert_eq!(
             (status, listed.as_array().unwrap().len()),
-            (StatusCode::OK, 2)
+            (StatusCode::OK, 1)
         );
         let (status, _) = call(&limited, Method::DELETE, &uri, None).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
@@ -572,7 +558,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_now_starts_a_chat_with_the_schedules_message_budget_and_title_once_at_a_time() {
+    async fn run_now_starts_a_chat_with_the_schedules_message_and_title_once_at_a_time() {
         let mut h = harness(vec![
             vendor_model_prices(),
             text_reply("Linted."),
@@ -589,7 +575,6 @@ mod tests {
         let session = &reply["session"];
         let chat = session["id"].as_i64().unwrap();
         assert_eq!(session["schedule_id"], id);
-        assert_eq!(session["budget"], 1_000_000_000);
         assert!(
             session["title"]
                 .as_str()

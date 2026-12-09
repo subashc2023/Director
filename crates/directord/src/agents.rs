@@ -506,9 +506,7 @@ pub struct BoardAgent {
     pub archived: bool,
     /// Its task list (`tasks_update`), as it last set it; empty before it has one.
     pub tasks: Vec<crate::tasks::Task>,
-    /// Its budget, or for a chat the user started, its allowance per message; `null` without one.
-    pub budget: Option<UsdNanos>,
-    /// What it and every agent below it spent against `budget`.
+    /// What it and every agent below it have spent since it began; `null` for a plain chat.
     pub spent: Option<UsdNanos>,
     /// When its newest entry was stored, else when it was made. UTC, RFC 3339.
     pub last_active: String,
@@ -638,7 +636,6 @@ pub fn board(conn: &Connection, scope: Scope, busy: &HashSet<i64>) -> rusqlite::
                     state,
                     archived: row.get("archived")?,
                     tasks: crate::tasks::parse_stored(row.get("tasks")?)?,
-                    budget: None,
                     spent: None,
                     last_active: newest.unwrap_or(created),
                     last_report: None,
@@ -660,10 +657,7 @@ pub fn board(conn: &Connection, scope: Scope, busy: &HashSet<i64>) -> rusqlite::
     }
     let mut board = lay_out(found, top, top_level);
     for agent in &mut board.agents {
-        if let Some((budget, spent)) = crate::budget::own(conn, agent.id)? {
-            agent.budget = Some(budget);
-            agent.spent = Some(spent);
-        }
+        agent.spent = crate::budget::of(conn, agent.id)?.map(|spend| spend.spent);
         if let Some(hirer) = agent.hired_by {
             agent.last_report = newest_report(conn, agent.id, hirer)?;
         }
@@ -1297,9 +1291,9 @@ mod tests {
             (
                 worker.hired_by,
                 worker.role,
-                worker.budget.map(UsdNanos::nanos)
+                worker.spent.map(UsdNanos::nanos)
             ),
-            (Some(2), Role::Worker, Some(1000))
+            (Some(2), Role::Worker, Some(0))
         );
         assert_eq!((account.idle_left_out, account.past_the_cap), (0, 0));
     }

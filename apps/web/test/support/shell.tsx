@@ -94,7 +94,6 @@ export function session(overrides: Partial<Session> = {}): Session {
     id: 7,
     title: "A chat",
     role: "foreman",
-    budget: null,
     parent_id: null,
     agent_type: null,
     paused: null,

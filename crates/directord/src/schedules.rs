@@ -1,13 +1,13 @@
 //! Scheduled agents (`plans/scheduled-agents.md`): an account's saved message that starts a chat
-//! with its Director on chosen days at a time, with a budget per run. This is the store: the
+//! with its Director on chosen days at a time; its calls draw on its team's pool. This is the store: the
 //! table (migration 67), when a schedule runs next (`next_run`), the first line a run's message
 //! starts with, and the checks a save makes that need no machine or key. The loop that starts
 //! runs, Run now and the routes are `chat::api::schedules`.
 //!
 //! Times are UTC: `days` has bit 0 for Monday to bit 6 for Sunday, and `minute` is the minute of
 //! the UTC day. The web app shows them in the user's time. A run's chat is a new chat from its
-//! account, so its first message is the user's word: it renews the allowance (the schedule's
-//! budget) and the sentinel reads it as the user's instruction. That's why a limited login can't
+//! account, so its first message is the user's word: the sentinel reads it as the user's
+//! instruction. That's why a limited login can't
 //! save one (`auth::Caller::require_full`).
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -16,7 +16,6 @@ use ts_rs::TS;
 
 use crate::auth::UserId;
 use crate::chat_completions::Effort;
-use crate::money::{UsdNanos, money_from_nanos};
 use crate::sessions::NewSession;
 
 /// Schedules one account may have.
@@ -167,8 +166,6 @@ pub struct Schedule {
     pub days: u8,
     /// The minute of the UTC day it runs at: 0 to 1,439.
     pub minute: u16,
-    /// Each run's allowance, in nanodollars.
-    pub budget: UsdNanos,
     /// Off: it doesn't run on its own (Run now still does).
     pub enabled: bool,
     pub spec: Spec,
@@ -198,9 +195,6 @@ pub struct NewSchedule {
     pub days: u8,
     /// As `Schedule::minute`.
     pub minute: u16,
-    /// More than 0; `null` or left out: the account's allowance (`GET /api/director`).
-    #[ts(optional = nullable)]
-    pub budget: Option<UsdNanos>,
     /// Left out: true.
     #[serde(default = "with_memory")]
     #[ts(optional, as = "Option<bool>")]
@@ -223,8 +217,6 @@ pub struct ScheduleUpdate {
     #[ts(optional)]
     pub minute: Option<u16>,
     #[ts(optional)]
-    pub budget: Option<UsdNanos>,
-    #[ts(optional)]
     pub enabled: Option<bool>,
     #[ts(optional)]
     pub spec: Option<Spec>,
@@ -238,7 +230,6 @@ impl ScheduleUpdate {
             team_id,
             days,
             minute,
-            budget,
             enabled,
             spec,
         } = self;
@@ -247,7 +238,6 @@ impl ScheduleUpdate {
             && team_id.is_none()
             && days.is_none()
             && minute.is_none()
-            && budget.is_none()
             && spec.is_none()
     }
 }
@@ -259,7 +249,6 @@ pub struct Fields {
     pub team: i64,
     pub days: u8,
     pub minute: u16,
-    pub budget: UsdNanos,
     pub enabled: bool,
     pub spec: Spec,
 }
@@ -275,16 +264,13 @@ pub fn check_name(name: &str) -> Result<String, String> {
 }
 
 /// The checks on what a schedule saves that need no machine, key or team: the days, the minute,
-/// the budget and the message. The error is a message for the client.
+/// and the message. The error is a message for the client.
 pub fn check(fields: &Fields) -> Result<(), String> {
     if !(1..=EVERY_DAY).contains(&fields.days) {
         return Err("days must set at least one day, and only bits 0 to 6".into());
     }
     if fields.minute >= 24 * 60 {
         return Err("minute must be 0 to 1439".into());
-    }
-    if fields.budget <= UsdNanos::ZERO {
-        return Err("budget must be more than 0".into());
     }
     if fields.spec.text.trim().is_empty() {
         return Err("the message must not be blank".into());
@@ -383,7 +369,6 @@ fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Schedule> {
         team_id: row.get("team_id")?,
         days: row.get("days")?,
         minute: row.get("minute")?,
-        budget: money_from_nanos(row.get("budget_nanos")?)?,
         enabled: row.get("enabled")?,
         spec: serde_json::from_str(&spec)
             .map_err(|err| crate::db::column_error(7, rusqlite::types::Type::Text, err))?,
@@ -463,7 +448,7 @@ pub fn insert(
             spec_json(&fields.spec)?,
             fields.days,
             fields.minute,
-            fields.budget.nanos(),
+            crate::sessions::AGENT_BUDGET_NANOS,
             fields.enabled,
             next
         ],
@@ -497,7 +482,7 @@ pub fn update(
             spec_json(&fields.spec)?,
             fields.days,
             fields.minute,
-            fields.budget.nanos(),
+            crate::sessions::AGENT_BUDGET_NANOS,
             fields.enabled,
             next
         ],
@@ -532,7 +517,6 @@ pub struct Due {
     pub user: UserId,
     pub team: i64,
     pub name: String,
-    pub budget: UsdNanos,
     /// The saved request, or why it no longer reads (a later build changed a field's values):
     /// that run fails, and no other.
     pub spec: Result<Spec, String>,
@@ -552,7 +536,6 @@ fn due_from_row(row: &rusqlite::Row) -> rusqlite::Result<Due> {
         user: UserId(row.get("user_id")?),
         team: row.get("team_id")?,
         name: row.get("name")?,
-        budget: money_from_nanos(row.get("budget_nanos")?)?,
         spec: serde_json::from_str(&spec)
             .map_err(|err| format!("its saved request no longer reads: {err}")),
         due_at: row.get("next_run_at")?,
@@ -716,7 +699,6 @@ mod tests {
             team,
             days: EVERY_DAY,
             minute: 2 * 60,
-            budget: UsdNanos::from_nanos(1_000_000_000).unwrap(),
             enabled: true,
             spec: Spec {
                 text: "Lint the team wiki.".into(),
@@ -776,7 +758,7 @@ mod tests {
     }
 
     #[test]
-    fn a_save_checks_the_days_the_minute_the_budget_and_the_message() {
+    fn a_save_checks_the_days_the_minute_and_the_message() {
         let good = fields(1);
         assert_eq!(check(&good), Ok(()));
         let bad = |change: fn(&mut Fields)| {
@@ -787,7 +769,6 @@ mod tests {
         assert!(bad(|f| f.days = 0).contains("days"));
         assert!(bad(|f| f.days = 128).contains("days"));
         assert!(bad(|f| f.minute = 1440).contains("minute"));
-        assert!(bad(|f| f.budget = UsdNanos::ZERO).contains("budget"));
         assert!(bad(|f| f.spec.text = " \n".into()).contains("blank"));
         assert!(bad(|f| f.spec.text = "x".repeat(MAX_MESSAGE_CHARS + 1)).contains("19500"));
         assert_eq!(check_name("  Wiki lint "), Ok("Wiki lint".into()));

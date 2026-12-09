@@ -13,7 +13,7 @@ Once, on that machine, the user picks a folder outside their own clone, such as 
 
 `pnpm install` then `pnpm check` in `fix` should pass before the first fix. On a recent desktop the first check builds everything in about 5 minutes; later ones take about 2.
 
-For workers on Claude Code, which spend no budget, the user offers it on that machine once: `director-machine harness add claude` ([[director/roles-and-hiring]]). Without it, the fixer makes the change itself, or hires a worker on a model.
+For workers on Claude Code, which cost the pool nothing, the user offers it on that machine once: `director-machine harness add claude` ([[director/roles-and-hiring]]). Without it, the fixer makes the change itself, or hires a worker on a model.
 
 Then install the reviewer type as the wiki page agents/reviewer ([[director/agent-types]], Types to install), and the type below as the wiki page agents/papercut-fixer, with the machine's name for `<machine>`, the folder's full path for `<folder>`, and a size in GB for `<cap>`: the build folder may grow to it before a fix cleans it, and 20 is about four fresh builds. A model's write to agents/ asks the user ([[director/agent-types]]), and so will any later change to the type.
 
@@ -22,7 +22,7 @@ Then install the reviewer type as the wiki page agents/reviewer ([[director/agen
 When the user asks you to fix the open papercuts, or one by name:
 
 - Their message must say that fix branches may be pushed and draft pull requests opened: the sentinel takes that from the user's own words, never from a brief. If it doesn't, ask.
-- Hire one papercut-fixer per papercut, one after another, on `<machine>` with the one folder `<folder>`, at a budget of $2 each, and tell the user what each reports.
+- Hire one papercut-fixer per papercut, one after another, on `<machine>` with the one folder `<folder>`, and tell the user what each reports.
 - If the user says who should make the change (a worker on Claude Code, a worker on a model, or the fixer itself), say so in each brief.
 - A papercut's last line says where its fix stands ([[director/papercuts]]). A fixer stops at a "Fixing" line; when agents_overview shows no papercut-fixer working any more, say so in the next fixer's brief, and it takes the fix over.
 

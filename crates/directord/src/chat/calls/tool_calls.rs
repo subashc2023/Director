@@ -1054,8 +1054,8 @@ pub(super) async fn search(
         .await?;
     if let Err(short) = held {
         let why = format!(
-            "not run: a search costs ${price}, and {} has ${} left",
-            short.whose, short.left
+            "not run: a search costs ${price}, and the team's pool has ${} left",
+            short.left
         );
         return skip(db, session, call, &why).await;
     }
@@ -3849,7 +3849,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn web_search_runs_on_the_teams_key_spends_its_price_and_stops_at_the_allowance() {
+    async fn web_search_runs_on_the_teams_key_spends_its_price_and_stops_at_the_pool() {
         let mut h = harness(vec![
             vendor_model_prices(),
             calls_reply(&[("c1", "web_search", r#"{"query":"vt100"}"#)]),
@@ -3895,7 +3895,7 @@ mod tests {
             .unwrap();
         assert_eq!(spent, ("tavily".to_owned(), 1, web::SEARCH_COST_NANOS));
 
-        // A message's allowance of $0.005 holds the model's calls but not a search.
+        // A pool of $0.005 holds the model's calls but not a search.
         make_foreman(&h, SESSION, 5_000_000).await;
         h.db.call(|conn| {
             conn.execute(
@@ -3909,7 +3909,7 @@ mod tests {
         assert!(
             got[1]
                 .1
-                .starts_with("not run: a search costs $0.008, and the budget of "),
+                .starts_with("not run: a search costs $0.008, and the team's pool has $0.00"),
             "{got:?}"
         );
         assert_eq!(h.fake.seen().len(), 5, "the turn went on after the refusal");

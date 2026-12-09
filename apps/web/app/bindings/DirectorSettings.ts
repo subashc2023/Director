@@ -2,15 +2,8 @@
 import type { AsksGoTo } from "./AsksGoTo";
 import type { Compactor } from "./Compactor";
 import type { Policy } from "./Policy";
-import type { UsdNanos } from "./UsdNanos";
 
 export type DirectorSettings = { 
-/**
- * What a new chat and the agents it hires may spend between the user's messages, in
- * nanodollars: each message the user sends in its tree starts a fresh allowance
- * (`budget`). Copied into each new chat as its budget, which its Config can change.
- */
-allowance: UsdNanos, 
 /**
  * Ids of the toolsets no chat with the Director is offered: known toolsets and MCP servers'
  * (`mcp__<server>`), sorted, unique. A No memory chat hides `history` and `wiki` too

@@ -238,12 +238,12 @@ def activity(entries):
 def score(run):
     directory, sessions, entries, answers, state, tests, diff, timeline = load(run)
     top = state.get("session")
-    card = {"run": run, "state": {k: state.get(k) for k in ("director", "tiers", "allowance", "commit")}}
+    card = {"run": run, "state": {k: state.get(k) for k in ("director", "tiers", "pool", "allowance", "commit")}}
     lines = [f"# Scorecard: {run}", ""]
     company = state.get("script") == "company"
     lines.append(
-        f"Director {state.get('director')}; tiers {state.get('tiers')}; allowance "
-        f"${state.get('allowance')} a message; build {str(state.get('commit'))[:10]}; "
+        f"Director {state.get('director')}; tiers {state.get('tiers')}; pool "
+        f"${state.get('pool', state.get('allowance'))}; build {str(state.get('commit'))[:10]}; "
         f"{state.get('sent')} of {len(answers['messages']) if company else 6} messages sent."
     )
     if company:

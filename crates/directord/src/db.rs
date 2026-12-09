@@ -439,12 +439,12 @@ impl Db {
         conn.busy_timeout(Duration::from_secs(5))?;
         migrate(&mut conn, MIGRATIONS, BACKFILLS)?;
         conn.pragma_update(None, "foreign_keys", true)?;
-        // The note each running step's first tool result ends with, a context note's level and a
-        // budget note's budget (`chat_store::set_step_note`). A temporary table is this connection's own and never on
+        // The note each running step's first tool result ends with, and a context note's level
+        // (`chat_store::set_step_note`). A temporary table is this connection's own and never on
         // disk, so a crash leaves no note behind, and no migration is needed.
         conn.execute_batch(
             "CREATE TEMP TABLE step_notes (session_id INTEGER PRIMARY KEY, note TEXT NOT NULL,
-                                           tokens INTEGER, budget_nanos INTEGER)
+                                           tokens INTEGER)
              STRICT;",
         )?;
         Ok(Self {
@@ -1528,10 +1528,7 @@ mod tests {
                 "SELECT user_id || '|' || allowance_nanos || '|' || hidden_toolsets || '|'
                         || tool_policies FROM director_settings"
             ),
-            [format!(
-                "1|{}|[]|{{}}",
-                crate::director::DEFAULT_ALLOWANCE_NANOS
-            )]
+            ["1|5000000000|[]|{}"]
         );
         let insert = |sql: &str| conn.execute(sql, []);
         // An account may start as many as it likes.

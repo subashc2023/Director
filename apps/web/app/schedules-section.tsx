@@ -7,7 +7,6 @@ import type { ScheduleUpdate } from "./bindings/ScheduleUpdate";
 import { confirmDialog } from "./dialogs";
 import { timeAgo } from "./format";
 import { Loaded, useAction, useLoad } from "./load";
-import { formatUsd } from "./money";
 import { clock, daysLabel, timeUntil, utcToLocal } from "./schedule-time";
 import { useChatList } from "./shell-state";
 import { ScheduleEditor } from "./schedule-editor";
@@ -126,7 +125,7 @@ function ScheduleRow({ schedule, changed, edit }: { schedule: Schedule; changed:
         )}
       </div>
       <div className="small">
-        <LastRun schedule={schedule} /> · <span className="muted">{formatUsd(schedule.budget)} a run</span>
+        <LastRun schedule={schedule} />
       </div>
       {action.error && (
         <p role="alert" className="error small">

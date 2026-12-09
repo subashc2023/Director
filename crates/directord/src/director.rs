@@ -1,7 +1,7 @@
 //! The Director's settings, one set per account (`plans/director-chats.md`). Every chat an account
 //! starts is a chat with its Director; what makes it the same Director in each is what they share,
-//! which is kept here: the allowance a new chat starts with, and the tool settings every chat
-//! uses (`sessions::settings`). A hire takes a copy of its hirer's at the hire, as before.
+//! which is kept here: the tool settings every chat uses (`sessions::settings`), and how its
+//! agents ask, run and compact. What they spend draws on their team's pool (`pool`). A hire takes a copy of its hirer's at the hire, as before.
 
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
@@ -19,13 +19,9 @@ use crate::compaction::{self, Compactor, ContextLimits};
 use crate::db::Db;
 use crate::http::ApiError;
 use crate::memory;
-use crate::money::{UsdNanos, money_from_nanos};
 use crate::sessions;
 use crate::tools::{self, Policy, ToolSettings};
 
-/// The allowance of an account that hasn't set one: $5, in nanodollars. Migration 41 gave every
-/// chat it made a Director's the same.
-pub const DEFAULT_ALLOWANCE_NANOS: i64 = 5_000_000_000;
 /// The turns agents' messages may start in a tree since the user last wrote in it, for an
 /// account that hasn't set them; the next pauses the chat (`sessions::count_unattended`).
 pub const DEFAULT_UNATTENDED_TURNS: u32 = 100;
@@ -138,10 +134,6 @@ pub fn compactor(conn: &Connection, user: UserId) -> rusqlite::Result<Compactor>
 #[derive(Debug, PartialEq, Serialize, TS)]
 #[ts(export)]
 pub struct DirectorSettings {
-    /// What a new chat and the agents it hires may spend between the user's messages, in
-    /// nanodollars: each message the user sends in its tree starts a fresh allowance
-    /// (`budget`). Copied into each new chat as its budget, which its Config can change.
-    pub allowance: UsdNanos,
     /// Ids of the toolsets no chat with the Director is offered: known toolsets and MCP servers'
     /// (`mcp__<server>`), sorted, unique. A No memory chat hides `history` and `wiki` too
     /// (`Session::memory`).
@@ -178,9 +170,6 @@ pub struct DirectorSettings {
 #[ts(export)]
 #[serde(deny_unknown_fields)]
 pub struct DirectorUpdate {
-    /// More than 0. Applies to chats started from now on.
-    #[ts(optional)]
-    pub allowance: Option<UsdNanos>,
     /// Replaces the list; known toolset ids and MCP servers' only.
     #[ts(optional)]
     pub hidden_toolsets: Option<Vec<String>>,
@@ -247,18 +236,13 @@ async fn show(
     Ok(Json(db.call(move |conn| load(conn, user)).await?))
 }
 
-/// Changes the settings it names and answers with all of them. 400 for an allowance of $0 or
-/// less, turns or a context limit outside its range, or a toolset or tool that doesn't exist;
+/// Changes the settings it names and answers with all of them. 400 for turns or a context limit outside its range, or a toolset or tool that doesn't exist;
 /// nothing is changed then.
 async fn update(
     State(db): State<Db>,
     Extension(user): Extension<UserId>,
     Json(input): Json<DirectorUpdate>,
 ) -> Result<Json<DirectorSettings>, ApiError> {
-    if let Some(allowance) = input.allowance {
-        sessions::check_budget(allowance)
-            .map_err(|_| ApiError::bad_request("allowance must be more than 0"))?;
-    }
     check_range(
         "unattended_turns",
         input.unattended_turns,
@@ -299,7 +283,6 @@ async fn update(
         tools::check_policies(policies).map_err(ApiError::bad_request)?;
     }
     let policies = input.tool_policies;
-    let allowance = input.allowance;
     let asks_go_to = input.asks_go_to.map(AsksGoTo::as_str);
     let turns = input.unattended_turns;
     let compaction = input.compaction.map(Compactor::as_str);
@@ -316,23 +299,21 @@ async fn update(
             }
             tx.execute(
                 "UPDATE director_settings
-                 SET allowance_nanos = COALESCE(?2, allowance_nanos),
-                     hidden_toolsets = COALESCE(?3, hidden_toolsets),
-                     tool_policies = CASE WHEN ?4 IS NULL THEN tool_policies
-                                          ELSE json_patch(tool_policies, ?4) END,
-                     asks_go_to = COALESCE(?5, asks_go_to),
-                     unattended_turns = COALESCE(?6, unattended_turns),
-                     context_warn_tokens = COALESCE(?7, context_warn_tokens),
-                     context_warn_percent = COALESCE(?8, context_warn_percent),
-                     context_warn_every_percent = COALESCE(?9, context_warn_every_percent),
-                     context_compact_percent = COALESCE(?10, context_compact_percent),
-                     compaction = COALESCE(?11, compaction),
-                     memory = COALESCE(?12, memory),
-                     context_compact_tokens = COALESCE(?13, context_compact_tokens)
+                 SET hidden_toolsets = COALESCE(?2, hidden_toolsets),
+                     tool_policies = CASE WHEN ?3 IS NULL THEN tool_policies
+                                          ELSE json_patch(tool_policies, ?3) END,
+                     asks_go_to = COALESCE(?4, asks_go_to),
+                     unattended_turns = COALESCE(?5, unattended_turns),
+                     context_warn_tokens = COALESCE(?6, context_warn_tokens),
+                     context_warn_percent = COALESCE(?7, context_warn_percent),
+                     context_warn_every_percent = COALESCE(?8, context_warn_every_percent),
+                     context_compact_percent = COALESCE(?9, context_compact_percent),
+                     compaction = COALESCE(?10, compaction),
+                     memory = COALESCE(?11, memory),
+                     context_compact_tokens = COALESCE(?12, context_compact_tokens)
                  WHERE user_id = ?1",
                 params![
                     user.0,
-                    allowance.map(UsdNanos::nanos),
                     hidden.as_deref().map(sessions::list_json),
                     policies.as_ref().map(sessions::policies_patch),
                     asks_go_to,
@@ -356,10 +337,9 @@ async fn update(
 
 /// `user`'s Director settings; the defaults until they change them.
 pub fn load(conn: &Connection, user: UserId) -> rusqlite::Result<DirectorSettings> {
-    let (allowance, tools) = stored(conn, user)?;
+    let tools = stored(conn, user)?;
     let context = context_limits(conn, user)?;
     Ok(DirectorSettings {
-        allowance: money_from_nanos(allowance)?,
         tool_policies: tools.all_policies(),
         hidden_toolsets: tools.hidden_toolsets,
         asks_go_to: asks_go_to(conn, user)?,
@@ -389,29 +369,25 @@ pub fn memory_on(conn: &Connection, user: UserId) -> rusqlite::Result<bool> {
 /// The tool settings of `user`'s chats with the Director, as stored: hidden toolsets, and only the
 /// policies that aren't their tool's default.
 pub fn tools(conn: &Connection, user: UserId) -> rusqlite::Result<ToolSettings> {
-    Ok(stored(conn, user)?.1)
+    stored(conn, user)
 }
 
-/// The allowance in nanodollars and the tool settings, as stored or by default.
-fn stored(conn: &Connection, user: UserId) -> rusqlite::Result<(i64, ToolSettings)> {
-    let row: Option<(i64, String, String)> = conn
+/// The tool settings, as stored or by default.
+fn stored(conn: &Connection, user: UserId) -> rusqlite::Result<ToolSettings> {
+    let row: Option<(String, String)> = conn
         .query_row(
-            "SELECT allowance_nanos, hidden_toolsets, tool_policies FROM director_settings
-             WHERE user_id = ?1",
+            "SELECT hidden_toolsets, tool_policies FROM director_settings WHERE user_id = ?1",
             [user.0],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some((allowance, hidden, policies)) = row else {
-        return Ok((DEFAULT_ALLOWANCE_NANOS, ToolSettings::default()));
+    let Some((hidden, policies)) = row else {
+        return Ok(ToolSettings::default());
     };
-    Ok((
-        allowance,
-        ToolSettings {
-            hidden_toolsets: parse("hidden_toolsets", &hidden)?,
-            tool_policies: parse("tool_policies", &policies)?,
-        },
-    ))
+    Ok(ToolSettings {
+        hidden_toolsets: parse("hidden_toolsets", &hidden)?,
+        tool_policies: parse("tool_policies", &policies)?,
+    })
 }
 
 /// A stored value that can't be what this build wrote: a bug or a hand-edited database.
@@ -457,57 +433,21 @@ mod tests {
         )
     }
 
+    /// What chats spend comes from their team's pool (`pool`): the Director has no allowance to
+    /// show or set any more.
     #[tokio::test]
-    async fn an_account_sets_its_allowance_and_sees_only_its_own() {
+    async fn the_director_has_no_allowance() {
         let db = Db::open_in_memory().unwrap();
-        let (ada, bob) = db
-            .call(|conn| {
-                Ok((
-                    insert_user(conn, "ada@example.com"),
-                    insert_user(conn, "bob@example.com"),
-                ))
-            })
+        let ada = db
+            .call(|conn| Ok(insert_user(conn, "ada@example.com")))
             .await
             .unwrap();
-        let as_ada = routes().layer(Extension(ada)).with_state(db.clone());
-        let as_bob = routes().layer(Extension(bob)).with_state(db.clone());
-        let allowance = |app: &Router| {
-            let app = app.clone();
-            async move { send(&app, Method::GET, None).await.1["allowance"].clone() }
-        };
-        assert_eq!(allowance(&as_ada).await, json!(5_000_000_000_i64));
-
-        let two = json!({ "allowance": 2_000_000_000_i64 });
-        let (status, body) = send(&as_ada, Method::PATCH, Some(two)).await;
-        assert_eq!(
-            (status, &body["allowance"]),
-            (StatusCode::OK, &json!(2_000_000_000_i64))
-        );
-        assert_eq!(allowance(&as_ada).await, json!(2_000_000_000_i64));
-        assert_eq!(allowance(&as_bob).await, json!(5_000_000_000_i64));
-        // An update that names nothing changes nothing.
-        assert_eq!(
-            send(&as_ada, Method::PATCH, Some(json!({}))).await.1["allowance"],
-            json!(2_000_000_000_i64)
-        );
-
-        for zero in [json!({ "allowance": 0 }), json!({ "allowance": -1 })] {
-            let (status, reply) = send(&as_ada, Method::PATCH, Some(zero)).await;
-            assert_eq!(
-                (status, reply["error"].as_str()),
-                (
-                    StatusCode::BAD_REQUEST,
-                    Some("allowance must be more than 0")
-                )
-            );
+        let app = routes().layer(Extension(ada)).with_state(db.clone());
+        assert_eq!(send(&app, Method::GET, None).await.1.get("allowance"), None);
+        for field in ["allowance", "budget"] {
+            let (status, _) = send(&app, Method::PATCH, Some(json!({ field: 1 }))).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field}");
         }
-        assert_eq!(
-            send(&as_ada, Method::PATCH, Some(json!({ "budget": 1 })))
-                .await
-                .0,
-            StatusCode::UNPROCESSABLE_ENTITY
-        );
-        assert_eq!(allowance(&as_ada).await, json!(2_000_000_000_i64));
     }
 
     /// Hidden toolsets are replaced and policies merged, as a chat's are; a tool's default removes
@@ -537,7 +477,7 @@ mod tests {
         assert_eq!(body["hidden_toolsets"], json!(["mcp__github", "wake"]));
         assert_eq!(body["tool_policies"]["shell_run"], "ask");
         assert_eq!(body["tool_policies"]["mcp__github__search"], "allow");
-        assert_eq!(body["allowance"], json!(DEFAULT_ALLOWANCE_NANOS));
+        assert_eq!(body.get("allowance"), None);
 
         let (_, body) = send(
             &app,
@@ -565,7 +505,7 @@ mod tests {
         for bad in [
             json!({ "hidden_toolsets": ["frobnicate"] }),
             json!({ "tool_policies": { "frobnicate": "deny" } }),
-            json!({ "allowance": 1, "hidden_toolsets": ["shell", "frobnicate"] }),
+            json!({ "asks_go_to": "user", "hidden_toolsets": ["shell", "frobnicate"] }),
         ] {
             let (status, _) = send(&app, Method::PATCH, Some(bad.clone())).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
@@ -722,7 +662,7 @@ mod tests {
             let (status, reply) = send(
                 &app,
                 Method::PATCH,
-                Some(json!({ "allowance": 1, field: outside })),
+                Some(json!({ "asks_go_to": "user", field: outside })),
             )
             .await;
             assert_eq!(
@@ -735,7 +675,7 @@ mod tests {
             );
         }
         let (_, after) = send(&app, Method::GET, None).await;
-        assert_eq!(after, body, "nothing changed, the allowance included");
+        assert_eq!(after, body, "nothing changed, who answers asks included");
         let bobs = db
             .call(move |conn| context_limits(conn, bob))
             .await
@@ -765,7 +705,7 @@ mod tests {
             (status, &body["compaction"]),
             (StatusCode::OK, &json!("fast"))
         );
-        let (_, body) = send(&app, Method::PATCH, Some(json!({ "allowance": 1 }))).await;
+        let (_, body) = send(&app, Method::PATCH, Some(json!({ "asks_go_to": "hirer" }))).await;
         assert_eq!(body["compaction"], "fast", "left out, it stays");
         let (status, _) = send(&app, Method::PATCH, Some(json!({ "compaction": "cheap" }))).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -794,7 +734,7 @@ mod tests {
 
         let (status, body) = send(&app, Method::PATCH, Some(json!({ "memory": false }))).await;
         assert_eq!((status, &body["memory"]), (StatusCode::OK, &json!(false)));
-        let (_, body) = send(&app, Method::PATCH, Some(json!({ "allowance": 1 }))).await;
+        let (_, body) = send(&app, Method::PATCH, Some(json!({ "asks_go_to": "hirer" }))).await;
         assert_eq!(body["memory"], false, "left out, it stays");
         let stored = db
             .call(move |conn| Ok((memory_on(conn, ada)?, memory_on(conn, bob)?)))

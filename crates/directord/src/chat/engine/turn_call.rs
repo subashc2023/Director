@@ -298,8 +298,8 @@ impl Turn<'_> {
         }
     }
 
-    /// Holds the most the next model call can cost against the session's budget, when it has
-    /// one (`budget::reserve`): a call to `model` on `route` with a prompt of about
+    /// Holds the most the next model call can cost against the pool of the session's team, when
+    /// it is in one (`budget::reserve`): a call to `model` on `route` with a prompt of about
     /// `prompt_tokens` and a reply of up to `most` tokens, or as many as what is left can pay
     /// for (`budget::room`), but not under `least`. With `extends`, the call sends the branch's
     /// conversation as its previous call did, and more: while that call's prompt is in the
@@ -328,7 +328,7 @@ impl Turn<'_> {
         if let Some(why) = storage::chats_stopped(used) {
             return Ok(Err(why));
         }
-        if settings.budget.is_none() {
+        if settings.role.is_none() || settings.team.is_none() {
             return Ok(Ok(most));
         }
         let least = least.min(most);
@@ -374,42 +374,20 @@ impl Turn<'_> {
             return self.unpriced(model, why).await.map(Err);
         };
         Ok(held.map(|()| reply).map_err(|short| {
-            // A chat the user started has an allowance per message (`budget`), which their next
-            // message renews, unless one call can cost more than all of it.
-            let (allowance, kind, per, whose) = match &short.whose {
-                budget::Whose::Pool => (false, "pool", "", "the team's pool".to_owned()),
-                budget::Whose::Agent { agent, allowance } => {
-                    let (kind, per) = match allowance {
-                        true => ("allowance", " per message"),
-                        false => ("budget", ""),
-                    };
-                    let whose = match agent.id == session {
-                        true => format!("this chat's {kind}"),
-                        false => format!("the {kind} of {agent}"),
-                    };
-                    (*allowance, kind, per, whose)
-                }
-            };
             let what_next = match short.held_up {
                 true => "while other calls in flight hold the rest. The next report from an \
                          agent goes on once they land, as does your next message."
                     .to_owned(),
-                false if allowance && worst <= short.budget => {
-                    "left. Send a message to go on.".to_owned()
-                }
-                false if kind == "pool" => {
-                    "left. Add to it in Settings, then send a message to go on.".to_owned()
-                }
-                false => format!("left. Raise the {kind}, then send a message to go on."),
+                false => "left. Add to it in Settings, then send a message to go on.".to_owned(),
             };
             let shortened = match reply < most {
                 true => format!(" with its reply cut to {reply} tokens"),
                 false => String::new(),
             };
             format!(
-                "Stopped: the next call could cost up to ${worst}{shortened}, and {whose} of \
-                 ${}{per} has ${} {what_next}",
-                short.budget, short.left
+                "Stopped: the next call could cost up to ${worst}{shortened}, and the team's pool \
+                 of ${} has ${} {what_next}",
+                short.added, short.left
             )
         }))
     }
@@ -422,7 +400,7 @@ impl Turn<'_> {
             .call(move |conn| sessions::pause(conn, session, Paused::Budget))
             .await?;
         Ok(format!(
-            "Stopped: what a call to {model} could cost isn't known, so this chat's budget can't \
+            "Stopped: what a call to {model} could cost isn't known, so the team's pool can't \
              hold it: {why}."
         ))
     }
@@ -1224,10 +1202,10 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
-    use crate::budget::AgentBudget;
+    use crate::budget::AgentSpend;
     use crate::chat::TurnSlots;
     use crate::chat::test_support::{
-        Harness, SEARCH, SESSION, STOPPED_UNPRICED, agent_budget, app, assert_valid, brief_by_hand,
+        Harness, SEARCH, SESSION, STOPPED_UNPRICED, agent_spend, app, assert_valid, brief_by_hand,
         call, calls_reply, delta, flagged, gated, harness, harness_limited, harness_with_storage,
         hire, kinds, make_foreman, notice_text, paused_of, prices_with_windows,
         read_prices_from_the_fake, results, retrying_after, review_reply, streams_then_holds,
@@ -2914,70 +2892,9 @@ mod tests {
         assert_eq!(h.fake.seen().len(), 3, "the price list and two calls");
     }
 
-    #[tokio::test]
-    async fn a_chat_stops_before_a_call_its_allowance_cant_hold_and_your_next_message_renews_it() {
-        let mut h = harness(vec![
-            vendor_model_prices(),
-            search_costing(0.008),
-            text_reply("Done."),
-        ])
-        .await;
-        read_prices_from_the_fake(&mut h);
-        make_foreman(&h, SESSION, 12_000_000).await;
-
-        // A call can cost about $0.01: the first fits $0.012; the second, after $0.008 spent, can't.
-        let entries = h.say("go").await;
-        assert_eq!(
-            kinds(&entries),
-            ["user", "assistant", "tool_result", "notice"]
-        );
-        let notice = notice_text(&entries[3]);
-        assert!(
-            notice.starts_with("Stopped: the next call could cost up to $0.00"),
-            "{notice}"
-        );
-        assert!(
-            notice.ends_with(
-                "and this chat's allowance of $0.012 per message has $0.004 left. Send a message \
-                 to go on."
-            ),
-            "{notice}"
-        );
-        assert_eq!(h.fake.seen().len(), 2, "the price list and one call");
-        assert_eq!(paused_of(&h, SESSION).await, Some(Paused::Budget));
-        assert_eq!(
-            agent_budget(&h, SESSION).await,
-            Some(AgentBudget {
-                budget: usd(12_000_000),
-                spent: usd(8_000_000),
-                reserved: UsdNanos::ZERO,
-                left: usd(4_000_000),
-                capped_by: None,
-            })
-        );
-
-        // No raise: the message starts a fresh allowance, of which the reply spent $0.0000125.
-        let entries = h.say("go on").await;
-        assert_eq!(kinds(&entries)[4..], ["user", "assistant"]);
-        assert_eq!(h.fake.seen().len(), 3);
-        assert_eq!(paused_of(&h, SESSION).await, None);
-        assert_eq!(
-            agent_budget(&h, SESSION).await.map(|b| (b.spent, b.left)),
-            Some((usd(12_500), usd(12_000_000 - 12_500)))
-        );
-
-        // Config changes this chat's allowance.
-        let uri = format!("/sessions/{SESSION}");
-        let raise = Some(json!({ "budget": 20_000_000 }));
-        let (status, body) = call(&app(&h), Method::PATCH, &uri, raise).await;
-        assert_eq!(
-            (status, &body["budget"]),
-            (StatusCode::OK, &json!(20_000_000))
-        );
-    }
-
-    /// The team's pool caps a call as an allowance does: a chat with room in its allowance stops
-    /// before a call its pool can't hold, and goes on once money is added (`plans/work-queue.md`).
+    /// A chat stops before a call its team's pool can't hold, and goes on once money is added
+    /// (`plans/work-queue.md`). A call can cost about $0.01: the first fits $0.012; the second,
+    /// after $0.008 spent, can't.
     #[tokio::test]
     async fn a_chat_stops_before_a_call_its_teams_pool_cant_hold_and_goes_on_once_it_is_added_to() {
         let mut h = harness(vec![
@@ -2987,18 +2904,11 @@ mod tests {
         ])
         .await;
         read_prices_from_the_fake(&mut h);
-        make_foreman(&h, SESSION, 1_000_000_000).await;
+        make_foreman(&h, SESSION, 12_000_000).await;
         let team =
-            h.db.call(|conn| {
-                let team = crate::pool::team_of(conn, SESSION)?.expect("the chat's team");
-                conn.execute(
-                    "UPDATE pool_entries SET amount_nanos = 12000000 WHERE team_id = ?1",
-                    [team],
-                )?;
-                Ok(team)
-            })
-            .await
-            .unwrap();
+            h.db.call(|conn| Ok(crate::pool::team_of(conn, SESSION)?.expect("the chat's team")))
+                .await
+                .unwrap();
 
         let entries = h.say("go").await;
         assert_eq!(
@@ -3013,7 +2923,15 @@ mod tests {
             ),
             "{notice}"
         );
+        assert_eq!(h.fake.seen().len(), 2, "the price list and one call");
         assert_eq!(paused_of(&h, SESSION).await, Some(Paused::Budget));
+        assert_eq!(
+            agent_spend(&h, SESSION).await,
+            Some(AgentSpend {
+                spent: usd(8_000_000),
+                held: UsdNanos::ZERO,
+            })
+        );
 
         let added = UsdNanos::from_nanos(1_000_000_000).unwrap();
         h.db.call(move |conn| crate::pool::add(conn, team, added, None))
@@ -3035,8 +2953,8 @@ mod tests {
         let notice = notice_text(&entries[1]);
         assert!(
             notice.starts_with(
-                "Stopped: what a call to vendor/model could cost isn't known, so this chat's \
-                 budget can't hold it: OpenRouter's price list "
+                "Stopped: what a call to vendor/model could cost isn't known, so the team's \
+                 pool can't hold it: OpenRouter's price list "
             ),
             "{notice}"
         );
@@ -3044,7 +2962,7 @@ mod tests {
 
         let entries = h.say_in(plain, "go").await;
         assert_eq!(kinds(&entries), ["user", "assistant"]);
-        assert_eq!(agent_budget(&h, plain).await, None);
+        assert_eq!(agent_spend(&h, plain).await, None);
     }
 
     #[tokio::test]
@@ -3061,28 +2979,22 @@ mod tests {
             .await
             .unwrap();
         g.arrived.wait(0).await;
-        let held = agent_budget(&h, SESSION).await.unwrap();
-        // The prompt's price, with its tools, and the reply limit's: most of the budget.
+        let held = agent_spend(&h, SESSION).await.unwrap();
+        // The prompt's price, with its tools, and the reply limit's: most of the pool.
         assert!(
-            (usd(5_000_000)..usd(12_000_000)).contains(&held.reserved),
+            (usd(5_000_000)..usd(12_000_000)).contains(&held.held),
             "{held:?}"
         );
-        assert_eq!(
-            (held.spent, held.left),
-            (UsdNanos::ZERO, usd(12_000_000 - held.reserved.nanos()))
-        );
+        assert_eq!(held.spent, UsdNanos::ZERO);
 
         g.gates[0].notify_one();
         h.chat.wait_for_turn(SESSION).await;
         // The reply reported $0.0000125.
         assert_eq!(
-            agent_budget(&h, SESSION).await,
-            Some(AgentBudget {
-                budget: usd(12_000_000),
+            agent_spend(&h, SESSION).await,
+            Some(AgentSpend {
                 spent: usd(12_500),
-                reserved: UsdNanos::ZERO,
-                left: usd(12_000_000 - 12_500),
-                capped_by: None,
+                held: UsdNanos::ZERO,
             })
         );
     }
@@ -3119,11 +3031,8 @@ mod tests {
             .unwrap();
         screen.arrived.wait(0).await;
         // The reply that asked for the call is stored with its cost, and holds nothing.
-        let between = agent_budget(&h, SESSION).await.unwrap();
-        assert_eq!(
-            (between.spent, between.reserved),
-            (usd(12_500), UsdNanos::ZERO)
-        );
+        let between = agent_spend(&h, SESSION).await.unwrap();
+        assert_eq!((between.spent, between.held), (usd(12_500), UsdNanos::ZERO));
 
         screen.gates[0].notify_one();
         h.chat.wait_for_turn(SESSION).await;
@@ -3134,7 +3043,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_compaction_whose_call_the_budget_cant_hold_isnt_made() {
+    async fn a_compaction_whose_call_the_pool_cant_hold_isnt_made() {
         let long = "a".repeat(100_000);
         let mut h = harness(vec![
             vendor_model_prices(),
@@ -3160,12 +3069,11 @@ mod tests {
             notice.starts_with("Stopped: the next call could cost up to $0.0"),
             "{notice}"
         );
-        // Each reply cost $0.0000125, and only the one since the user's last message counts. A
-        // message alone can't make room for a call that costs more than the whole allowance.
+        // The pool was set after the replies, so nothing of it is spent.
         assert!(
             notice.ends_with(
-                "this chat's allowance of $0.004 per message has $0.0039875 left. Raise the \
-                 allowance, then send a message to go on."
+                "the team's pool of $0.004 has $0.004 left. Add to it in Settings, then send a \
+                 message to go on."
             ),
             "{notice}"
         );
@@ -3173,7 +3081,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_hire_whose_budget_cant_pay_its_reply_limit_runs_with_the_reply_it_can_pay_for() {
+    async fn a_hire_whose_pool_cant_pay_its_reply_limit_runs_with_the_reply_it_can_pay_for() {
         // Priced as Claude Sonnet 5.5 is: $2 and $10 per million tokens.
         let prices = Reply::json(
             200,
@@ -3188,7 +3096,7 @@ mod tests {
         );
         let mut h = harness(vec![prices, text_reply("Done.")]).await;
         read_prices_from_the_fake(&mut h);
-        make_foreman(&h, SESSION, 10_000_000_000).await;
+        make_foreman(&h, SESSION, 1_000_000_000).await;
         // Its hirer's reply limit of 128,000 tokens, which alone could cost $1.28.
         let (paid, short) = (
             hire(&h, SESSION, "worker", 1_000_000_000).await,
@@ -3206,9 +3114,10 @@ mod tests {
             .as_u64()
             .unwrap();
         assert!((90_000..100_000).contains(&limit), "{limit}");
-        assert_eq!(agent_budget(&h, paid).await.unwrap().spent, usd(12_500));
+        assert_eq!(agent_spend(&h, paid).await.unwrap().spent, usd(12_500));
 
-        // $0.04 can't pay for the shortest reply a budget cuts to: it stops before its call.
+        // $0.04 can't pay for the shortest reply a pool cuts to: it stops before its call.
+        make_foreman(&h, SESSION, 40_000_000).await;
         brief_by_hand(&h, short, SESSION).await;
         h.chat.wait_for_turn(short).await;
         let entries = h.transcript_of(short).await;
@@ -3216,32 +3125,32 @@ mod tests {
         let notice = notice_text(&entries[1]);
         assert!(
             notice.contains(&format!(
-                " with its reply cut to {SMALLEST_REPLY_TOKENS} tokens, and this chat's budget \
-                 of $0.04 has $0.04 left. Raise the budget"
+                " with its reply cut to {SMALLEST_REPLY_TOKENS} tokens, and the team's pool of \
+                 $0.04 has $0.04 left. Add to it"
             )),
             "{notice}"
         );
     }
 
     #[tokio::test]
-    async fn a_worker_stops_at_its_foremans_allowance_when_that_has_less_left_than_its_budget() {
+    async fn a_worker_stops_when_its_hirers_calls_spent_the_pool() {
         let mut h = harness(vec![vendor_model_prices()]).await;
         read_prices_from_the_fake(&mut h);
         make_foreman(&h, SESSION, 10_000_000).await;
         let worker = hire(&h, SESSION, "worker", 50_000_000).await;
-        // Since the user's message, the foreman's own calls have spent $0.006 of its $0.01.
+        // The foreman's own calls have spent $0.006 of the pool's $0.01.
         h.db.call(|conn| {
             conn.execute_batch(
                 "INSERT INTO chat_entries (session_id, kind, text) VALUES (1, 'user', 'hire one');
                  INSERT INTO chat_entries
-                     (session_id, kind, model, provider, tool_calls, cost_nanos)
-                 VALUES (1, 'assistant', 'm', 'openrouter', '[]', 6000000);",
+                     (session_id, team_id, kind, model, provider, tool_calls, cost_nanos)
+                 SELECT 1, team_id, 'assistant', 'm', 'openrouter', '[]', 6000000
+                 FROM chat_sessions WHERE id = 1;",
             )
         })
         .await
         .unwrap();
 
-        // A brief, not the user's word: a message from the user would renew the allowance.
         brief_by_hand(&h, worker, SESSION).await;
         h.chat.wait_for_turn(worker).await;
         let entries = h.transcript_of(worker).await;
@@ -3249,17 +3158,12 @@ mod tests {
         let notice = notice_text(&entries[1]);
         assert!(
             notice.ends_with(
-                "and the allowance of director #1 (test) of $0.01 per message has $0.004 left. \
-                 Send a message to go on."
+                "and the team's pool of $0.01 has $0.004 left. Add to it in Settings, then send \
+                 a message to go on."
             ),
             "{notice}"
         );
         assert_eq!(h.fake.seen().len(), 1, "only the price list");
-        let budget = agent_budget(&h, worker).await.unwrap();
-        assert_eq!(
-            (budget.left, budget.capped_by.map(|agent| agent.id)),
-            (usd(4_000_000), Some(SESSION))
-        );
     }
 
     #[tokio::test]
@@ -3270,7 +3174,7 @@ mod tests {
         script.push(text_reply("Noted."));
         let mut h = harness(script).await;
         read_prices_from_the_fake(&mut h);
-        // A worker's call can cost about $0.008: one fits the foreman's $0.012, two don't.
+        // A worker's call can cost about $0.008: one fits the pool's $0.012, two don't.
         make_foreman(&h, SESSION, 12_000_000).await;
         let first = hire(&h, SESSION, "worker", 12_000_000).await;
         let second = hire(&h, SESSION, "worker", 12_000_000).await;
@@ -3281,9 +3185,7 @@ mod tests {
         assert_eq!(kinds(&entries), ["user", "notice"]);
         let notice = notice_text(&entries[1]);
         assert!(
-            notice.contains(
-                "and the allowance of director #1 (test) of $0.012 per message has $0.00"
-            ),
+            notice.contains("and the team's pool of $0.012 has $0.00"),
             "{notice}"
         );
         // Its report wakes the foreman, whose call doesn't fit either while the first holds.
@@ -3295,11 +3197,8 @@ mod tests {
         // The first's report wakes the foreman again, and now its call fits.
         until(&h, SESSION, &["user", "notice", "user", "assistant"]).await;
         h.chat.wait_idle().await;
-        let foreman = agent_budget(&h, SESSION).await.unwrap();
-        assert_eq!(
-            (foreman.spent, foreman.reserved),
-            (usd(25_000), UsdNanos::ZERO)
-        );
+        let foreman = agent_spend(&h, SESSION).await.unwrap();
+        assert_eq!((foreman.spent, foreman.held), (usd(25_000), UsdNanos::ZERO));
     }
 
     /// Fails unless `entry` is the notice a turn stops with at a 10 MB limit.

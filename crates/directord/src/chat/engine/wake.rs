@@ -192,12 +192,12 @@ impl Chat {
     /// agent that waits to be woken (`sessions::waiting`) counts as working, so it doesn't report
     /// either: it does when the turn its wake starts ends with nothing to wait for. So does one
     /// whose ask is held above this agent (`agents::waits_above`): it reports once that is
-    /// decided. An agent paused for its budget (`Paused::Budget`) reports at once, waiting or
+    /// decided. An agent paused for money (`Paused::Budget`) reports at once, waiting or
     /// not: no wake or report starts its next turn, so only its hirer can let it go on. A session
     /// that waits on an ask an agent holds returns that agent instead, whose chat its ask was
     /// queued in when the wait began (`agents::wait`).
     ///
-    /// The report can't wait (`Reported::at_once`) when it is an ask, a budget's stop, or
+    /// The report can't wait (`Reported::at_once`) when it is an ask, a stop for money, or
     /// anything but a final answer in full (`agents::plain_report`: one that begins with the
     /// hire's question, `hirer_ask`, isn't). One the user stopped
     /// (`Paused::Stopped`) never wakes its hirer by itself.
@@ -576,10 +576,10 @@ mod tests {
         h.chat.wait_idle().await;
     }
 
-    /// A call past what the budget can ever hold pauses the chat; one short only for what
-    /// another call in flight holds doesn't (`of_two_workers_that_each_fit_alone…`).
+    /// A call past what the team's pool holds pauses the chat; one short only for what another
+    /// call in flight holds doesn't (`of_two_workers_that_each_fit_alone…`).
     #[tokio::test]
-    async fn a_foreman_whose_budget_runs_short_pauses_and_a_report_doesnt_wake_it() {
+    async fn a_foreman_whose_pool_runs_short_pauses_and_a_report_doesnt_wake_it() {
         let mut h = harness(vec![vendor_model_prices(), text_reply("Done.")]).await;
         read_prices_from_the_fake(&mut h);
         // Less than one call's worst case ($0.005 for its 1,000 reply tokens).
@@ -589,7 +589,7 @@ mod tests {
         let entries = h.say("go").await;
         assert!(
             notice_text(entries.last().unwrap())
-                .ends_with("left. Raise the allowance, then send a message to go on."),
+                .ends_with("left. Add to it in Settings, then send a message to go on."),
             "{entries:?}"
         );
         assert_eq!(paused_of(&h, SESSION).await, Some(Paused::Budget));
@@ -601,11 +601,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_manager_out_of_budget_reports_at_once_though_it_and_its_worker_wait_on_timers() {
-        let mut h = harness(vec![vendor_model_prices(), text_reply("Noted.")]).await;
+    async fn a_manager_out_of_money_reports_at_once_though_it_and_its_worker_wait_on_timers() {
+        let mut h = harness(vec![vendor_model_prices()]).await;
         read_prices_from_the_fake(&mut h);
-        make_foreman(&h, SESSION, 100_000_000).await;
         // Less than one call's worst case.
+        make_foreman(&h, SESSION, 1_000_000).await;
         let manager = hire(&h, SESSION, "manager", 1_000_000).await;
         let worker = hire(&h, manager, "worker", 1_000_000).await;
         h.db.call(move |conn| {
@@ -627,7 +627,8 @@ mod tests {
             "{report}"
         );
         assert_eq!(from, Some(manager));
-        assert_eq!(kinds(&h.transcript().await), ["user", "assistant"]);
+        // The report woke the Director at once, whose own call doesn't fit the pool either.
+        assert_eq!(kinds(&h.transcript().await), ["user", "notice"]);
     }
 
     #[tokio::test]
@@ -963,7 +964,7 @@ mod tests {
             h.db.call(|conn| budget::of(conn, SESSION))
                 .await
                 .unwrap()
-                .expect("a chat with the Director has an allowance")
+                .expect("a chat with the Director is an agent")
                 .spent;
         // Three calls at $0.0000125 each: the wake's too.
         assert_eq!(spent, UsdNanos::from_nanos(37_500).unwrap());

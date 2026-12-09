@@ -61,15 +61,13 @@ async fn machine_sessions(
 }
 
 /// Starts an import from the account's machine: a chat of its own, on the account's fast tier,
-/// with `budget` to spend. 201 with its chat. 400: a budget of $0 or less, or a fast tier that
-/// can't run it; 404: no such machine; 409: an import from it is going.
+/// whose calls draw on the personal team's pool. 201 with its chat. 400: a fast tier that can't
+/// run it; 404: no such machine; 409: an import from it is going.
 async fn start_import(
     State(chat): State<Arc<Chat>>,
     Extension(user): Extension<UserId>,
     Json(input): Json<NewImport>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    sessions::check_budget(input.budget)
-        .map_err(|_| ApiError::bad_request("budget must be more than 0"))?;
     let Some(machine) = chat.env.machines.find(user, input.machine).await? else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "no such machine"));
     };
@@ -79,7 +77,6 @@ async fn start_import(
         .await?
         .map_err(|why| ApiError::bad_request(format!("memory runs on your fast tier: {why}")))?;
     let (machine, name) = (machine.id, machine.name.clone());
-    let budget = input.budget;
     let made = chat
         .db
         .call(move |conn| {
@@ -101,10 +98,6 @@ async fn start_import(
                 options,
             )?;
             sessions::make_director(&tx, user, made.id)?;
-            tx.execute(
-                "UPDATE chat_sessions SET budget_nanos = ?2 WHERE id = ?1",
-                rusqlite::params![made.id, budget.nanos()],
-            )?;
             import::start(&tx, made.id, machine)?;
             let notice = format!(
                 "Reading the Claude Code and Codex sessions on {name} into memory, on your fast \

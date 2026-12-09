@@ -275,7 +275,6 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
       if (patch.folders !== undefined) update.folders = patch.folders;
       if (patch.machineId !== undefined) update.machine_id = patch.machineId;
       if (patch.teamId !== undefined) update.team_id = patch.teamId;
-      if (patch.budget !== undefined) update.budget = patch.budget;
       if (Object.values(update).every((value) => value === null || value === undefined)) return;
       try {
         setSession(await api<Session>(`/sessions/${sessionId}`, json("PATCH", update)));
@@ -736,7 +735,7 @@ export function Conversation({ initial, inTeam }: { initial: SessionState | null
         error={error}
         stopLabel={agents.length > 0 ? "Stop all" : "Stop"}
         agentsWorking={agentsWorking}
-        note={paused === null ? null : pausedNote(paused, listedSession ?? session, unattendedTurns)}
+        note={paused === null ? null : pausedNote(paused, unattendedTurns)}
         timer={timer}
         onCancelTimer={() => void cancelTimer()}
         jobs={jobs}
