@@ -288,7 +288,8 @@ is an account's work for later, run when the machines it needs are free.
   (`schedules::Spec`), whose text is the brief (at most 19,500); a priority (now, soon or whenever,
   soon unless said); the team whose keys and pool pay; and a GPU it needs, of at least `gpu_gb` GB.
 - **What it needs** (`Ticket::needs`): its folders' machine and its model's machine, each free
-  ([machines](machines.md#free)). One that needs neither runs on the server.
+  ([machines](machines.md#what-it-has-and-when-its-free)). One that needs neither runs on the
+  server.
 - **Who adds them.** The user, on the Agents page or with Save as ticket on a message
   (`POST /api/tickets`, a full login only). An agent that hires, with `tickets_add` (the `tickets`
   toolset, hirers only): a title, the brief, a priority, a machine by name, folders there and

@@ -77,9 +77,9 @@ tests in `apps/web/test`.
     (`attachments.ts` mirrors the daemon's checks).
   - A sent message's images show as thumbnails that open full size, its other files as chips that
     download (`file-chips.tsx`). Retry sends them again, and Edit can drop some.
-- **The Config tab** shows a chat's allowance per message (editable) and what's spent since your
-  message, or a hire's role, hirer and budget, and the agents it hired. Its Tools are the
-  Director's in a chat with it, for every chat (`right-sidebar.tsx`).
+- **The Config tab** shows a hire's role and hirer, an agent's type, what it and its agents have
+  spent, and the agents it hired. Its Tools are the Director's in a chat with it, for every chat
+  (`right-sidebar.tsx`).
 - **The Tasks tab** shows the chat's task list, each task handed to a hire opening into the hire's
   own, from its tree's team stream (`tasks-tab.tsx`).
 - **Following.** An open chat starts following its events when the list says a turn started
@@ -98,9 +98,15 @@ A dialog over the page (`settings-dialog.tsx`), its pages grouped by whose setti
 
 - Its header names the open page and what it applies to. Under 720px it shows the list or one
   page, with a Back button.
-- **Settings → Director** sets the allowance, who answers asks, the turns without you, the context
-  limits and what compacts, each on a row, and links to the Prompt tab for its notes and the Tools
-  tab for its tools.
+- **Settings → Director** sets who answers asks, the context limits and what compacts, each on a
+  row, and links to the Prompt tab for its notes and the Tools tab for its tools.
+- **Settings → Machines** shows each online machine's hardware (its GPUs with their memory, else
+  its CPU, and its RAM) and Free, or Busy with why ("Busy · on battery"), from `GET /api/machines`
+  (`machine-settings.tsx`, [machines](machines.md#what-it-has-and-when-its-free)).
+- **Settings → Usage** shows the account's storage, then for each team it manages its pool
+  (`pool-settings.tsx`, [spend](spend.md#the-pool)): what is left of what was put in, this hour's
+  spend against its most with Go on once it's spent, and forms to add money, set the most an hour
+  and set a weekly top-up (Mondays; empty for none). Then the teams' spend and the ledger.
 - **Settings → Appearance** is per device (`prefs.ts`, in `localStorage`): the mode, the palettes,
   the accent, tinted backgrounds, Corners (Square, or Round from `styles/corners.css`, the one
   file that sets a radius), and how tool calls, your messages and the chat's width show.
@@ -116,13 +122,13 @@ it, as the installed app's badge (`navigator.setAppBadge`).
 ## The Agents page
 
 `routes/agents.tsx`, `projects.ts`. What needs you, then the board as cards in a grid the page's
-width (one column on a phone), those that need you first. Schedules are set up here too.
+width (one column on a phone), those that need you first; then the tickets and the schedules.
 
 - **A card** is a manager, yours or hired, or a chat with the Director once it has hired anyone,
   with the agents it hired as rows (a worker whose hirer isn't listed gets its own card). Until
   then a chat with the Director is only in the chat list. It shows its project and machine,
-  state, title (two lines at most), kind, model and who started it; spend against its budget or
-  allowance; context against its model's window, and the cache share; the asks it holds; its last
+  state, title (two lines at most), kind, model and who started it; what it and its agents
+  spent; context against its model's window, and the cache share; the asks it holds; its last
   report (three lines, as markdown); and when it was last active.
 - **Its left edge** is its project's colour: one of the theme's four `hue-*` tokens, by a hash of
   the folder's path (`themes.ts` picks the four so none looks like the accent or like a state).
@@ -131,6 +137,16 @@ width (one column on a phone), those that need you first. Schedules are set up h
   (`/team/:id`).
 - **Its menu** archives or unarchives any agent, and stars or deletes a chat you started. Archived
   cards fold under "Archived (n)" at the end.
+- **Tickets** (`tickets-section.tsx`, from `GET /api/tickets`, [agents](agents.md#tickets)):
+  waiting and running ones first, in the daemon's order, each with its state (Waiting, Running,
+  Needs you, Done, Failed or Dropped), priority, machine, "by an agent" and when it last moved;
+  its result, folded past a short line; Open chat; and Drop on a waiting one. Ended ones follow,
+  five shown and the rest folded. The list reads again with the board, and every 30 s.
+- **Add ticket** opens its form (`ticket-editor.tsx`): a title, the brief, a priority (Now, Soon
+  or Whenever), and the chat's own folder and model menus, as the schedule form has them
+  (`draft-setup.ts`).
+- **Save as ticket,** on a message of yours (`message-actions.tsx`), opens that form on the
+  Agents page with the message as its brief.
 
 ## The team view
 
@@ -181,4 +197,5 @@ showing the tree agent `:id` is in from its root, with `:id` chosen.
 Plans: `plans/ui-polish.md`, `plans/markdown-rendering.md`, `plans/message-actions.md`,
 `plans/model-picker.md`, `plans/settings-overhaul.md`, `plans/corners.md`,
 `plans/unified-director.md`, `plans/team-view.md`, `plans/web-structure.md`,
-`plans/chat-attachments.md`, `plans/workspace.md`, `plans/ui-overhaul.md`, `plans/ui-system.md`.
+`plans/chat-attachments.md`, `plans/workspace.md`, `plans/ui-overhaul.md`, `plans/ui-system.md`,
+`plans/work-queue.md`.
