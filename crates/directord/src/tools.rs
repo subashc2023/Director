@@ -154,6 +154,12 @@ pub struct TicketArgs {
     pub folders: Vec<String>,
     #[serde(default)]
     pub gpu_gb: Option<u32>,
+    /// The model its chat runs on, as `agents_overview` lists models; with `tier`, the user's
+    /// model for that tier. Neither: the Director's model.
+    #[serde(default)]
+    pub model: Option<ModelChoice>,
+    #[serde(default)]
+    pub tier: Option<Tier>,
 }
 
 /// Longest a message to the user (`user_tell`) can be, in characters.
@@ -2095,6 +2101,22 @@ fn tickets_specs() -> Vec<ToolSpec> {
                     "type": "integer",
                     "minimum": 1,
                     "description": "GB of GPU it needs; without machine, any machine with that."
+                },
+                "model": {
+                    "type": "object",
+                    "properties": {
+                        "provider": { "type": "string" },
+                        "model": { "type": "string" },
+                        "on": { "type": ["string", "null"] }
+                    },
+                    "required": ["provider", "model"],
+                    "additionalProperties": false,
+                    "description": "The model its chat runs on, from agents_overview, copied as it lists it. Default: the Director's."
+                },
+                "tier": {
+                    "type": "string",
+                    "enum": ["fast", "standard", "strong"],
+                    "description": "Instead of model: one of the user's tiers, as agents_overview lists them."
                 }
             },
             "required": ["title", "brief"],
@@ -2471,6 +2493,9 @@ impl Tool {
                 }
                 if !args.folders.is_empty() && args.machine.is_none() {
                     return Err("folders need the machine they're on".to_owned());
+                }
+                if args.model.is_some() && args.tier.is_some() {
+                    return Err("give model or tier, not both".to_owned());
                 }
                 Ok(Tool::TicketsAdd(args))
             }

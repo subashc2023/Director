@@ -345,6 +345,53 @@ mod tests {
         h.chat.shutdown().await;
     }
 
+    /// `tickets_add` names its chat's model as a hire's is named: a model from agents_overview,
+    /// or a tier; a harness runs only as a hired worker, so it's refused.
+    #[tokio::test]
+    async fn an_agents_ticket_names_its_model() {
+        let named = json!({
+            "title": "Bench", "brief": "Run it.",
+            "model": { "provider": "openrouter", "model": "vendor/other" }
+        });
+        let on_a_harness = json!({
+            "title": "Port", "brief": "Port it.",
+            "model": { "provider": "claude-code", "model": "opus" }
+        });
+        let both = json!({
+            "title": "Both", "brief": "x.", "tier": "fast",
+            "model": { "provider": "openrouter", "model": "vendor/other" }
+        });
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[
+                ("a", "tickets_add", &named.to_string()),
+                ("b", "tickets_add", &on_a_harness.to_string()),
+                ("c", "tickets_add", &both.to_string()),
+            ]),
+            text_reply("Queued."),
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 1_000_000_000).await;
+        let got = results(&h.say("queue them").await);
+        assert!(got[0].1.starts_with("Added ticket #1"), "{got:?}");
+        assert_eq!(
+            (got[1].1.as_str(), got[1].2),
+            (
+                "Claude Code runs only as a hired worker; pick another model or a tier",
+                true
+            )
+        );
+        assert!(got[2].1.contains("give model or tier, not both"), "{got:?}");
+        let tickets = listed(&h).await;
+        assert_eq!(tickets.len(), 1);
+        let spec = &tickets[0]["spec"];
+        assert_eq!(
+            (&spec["provider"], &spec["model"]),
+            (&json!("openrouter"), &json!("vendor/other"))
+        );
+    }
+
     /// The Director adds a ticket with `tickets_add`: one naming a machine the account hasn't is
     /// refused; the other waits, and its chat, once it runs, is told an agent added it.
     #[tokio::test]

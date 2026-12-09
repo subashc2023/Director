@@ -729,6 +729,36 @@ async fn daemon_tool(
                 }
                 None => None,
             };
+            // Its model: one named, or the user's for a tier (none set: the Director's).
+            let choice = match (args.model, args.tier) {
+                (Some(choice), _) => Some(choice),
+                (None, Some(tier)) => db
+                    .call(move |conn| crate::tiers::load(conn, user))
+                    .await?
+                    .get(tier)
+                    .cloned(),
+                (None, None) => None,
+            };
+            let model = match choice {
+                Some(choice) => match chat.resolve_choice(user, team.id, choice).await? {
+                    Ok(model) if !matches!(model.provider.base, providers::Base::Harness(_)) => {
+                        Some(model)
+                    }
+                    Ok(model) => {
+                        let why = format!(
+                            "{} runs only as a hired worker; pick another model or a tier",
+                            model.provider.label
+                        );
+                        store_result(db, session, call, Outcome::error(why), None).await?;
+                        return Ok(CallStep::Answered);
+                    }
+                    Err(why) => {
+                        store_result(db, session, call, Outcome::error(why), None).await?;
+                        return Ok(CallStep::Answered);
+                    }
+                },
+                None => None,
+            };
             let new = crate::tickets::NewTicket {
                 title: args.title,
                 priority: args.priority,
@@ -738,6 +768,11 @@ async fn daemon_tool(
                     text: args.brief,
                     machine_id: machine.as_ref().map(|machine| machine.id),
                     folders: args.folders,
+                    provider: model.as_ref().map(|model| model.provider.id.to_owned()),
+                    model_machine_id: model
+                        .as_ref()
+                        .and_then(|model| model.machine.as_ref().map(|machine| machine.id)),
+                    model: model.map(|model| model.model),
                     ..crate::schedules::Spec::default()
                 },
             };

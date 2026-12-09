@@ -292,8 +292,9 @@ is an account's work for later, run when the machines it needs are free.
   server.
 - **Who adds them.** The user, on the Agents page or with Save as ticket on a message
   (`POST /api/tickets`, a full login only). An agent that hires, with `tickets_add` (the `tickets`
-  toolset, hirers only): a title, the brief, a priority, a machine by name, folders there and
-  `gpu_gb`. Its ticket names it (`added_by`). An account has at most 200 waiting.
+  toolset, hirers only): a title, the brief, a priority, a machine by name, folders there,
+  `gpu_gb`, and a model or a tier as `agents_delegate` takes them (not a harness: a ticket's chat
+  is the Director's). Its ticket names it (`added_by`). An account has at most 200 waiting.
 - **The queue** (`Chat::run_tickets`) looks once a minute, and at once when a ticket is added,
   dropped or ends (any turn's end or a Stop), or a machine links, unlinks or says whether it is free
   (`Machines::free_changed`). First it ends each running ticket whose chat no longer works or
