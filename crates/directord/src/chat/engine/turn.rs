@@ -252,6 +252,9 @@ pub(super) async fn drive_turn(
             );
             return notice(db, session, why).await;
         }
+        if let Some(reason) = give_way(chat, session, stop).await? {
+            return notice(db, session, format!("{}.", reason.stopped())).await;
+        }
         // A compaction the model asked for (`context_compact`), now that the step's results are
         // in, and before messages sent meanwhile are delivered: they would make the ask stale.
         if !compacted
@@ -593,6 +596,59 @@ pub(super) async fn drive_turn(
     }
 }
 
+/// How often a ticket's turn looks again whether its machines are free (`give_way`).
+const FREE_CHECK: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// For a chat working for a running ticket: waits before its next step while a machine it works
+/// or calls its model on isn't free (`Machines::is_free`), telling it once why (`plans/
+/// work-queue.md`, 5). What already runs on the machine has finished: this step starts nothing
+/// new there until it is free again. `Some` when Stop came meanwhile.
+async fn give_way(
+    chat: &Arc<Chat>,
+    session: i64,
+    stop: &watch::Receiver<Option<StopReason>>,
+) -> rusqlite::Result<Option<StopReason>> {
+    let mut told = false;
+    loop {
+        let (ticket, machines) = chat
+            .db
+            .call(move |conn| {
+                let machines: Vec<(i64, String)> = conn
+                    .prepare(
+                        "SELECT m.id, m.name FROM chat_sessions s
+                         JOIN machines m ON m.id IN (s.machine_id, s.model_machine_id)
+                         WHERE s.id = ?1 ORDER BY m.id",
+                    )?
+                    .query_map([session], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok((crate::tickets::in_ticket(conn, session)?, machines))
+            })
+            .await?;
+        if !ticket {
+            return Ok(None);
+        }
+        let busy = machines.into_iter().find_map(|(machine, name)| {
+            match chat.env.machines.free_why(machine) {
+                (true, _) => None,
+                (false, why) => Some((name, why)),
+            }
+        });
+        let Some((machine, why)) = busy else {
+            return Ok(None);
+        };
+        if !std::mem::replace(&mut told, true) {
+            let why = why.unwrap_or_else(|| "not free".to_owned());
+            let said =
+                format!("Waiting: {machine} isn't free ({why}). This ticket goes on when it is.");
+            notice(&chat.db, session, said).await?;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(FREE_CHECK) => {}
+            reason = super::turns::stopped(stop) => return Ok(Some(reason)),
+        }
+    }
+}
+
 /// What a chat whose reply reached its `limit` while thinking is told, to go on.
 fn thought_too_long_note(limit: u32) -> String {
     format!(
@@ -721,8 +777,8 @@ mod tests {
 
     use super::*;
     use crate::chat::test_support::{
-        SEARCH, assert_valid, calls_reply, harness, kinds, notice_text, reply, results, team_of,
-        text_reply,
+        SEARCH, SESSION, assert_valid, calls_reply, harness, kinds, notice_text, reply, results,
+        team_of, text_reply, until,
     };
 
     use crate::chat_store::ChatEntry;
@@ -789,6 +845,51 @@ mod tests {
                 "tasks_update"
             ]
         );
+    }
+
+    /// A ticket's turn whose machine isn't free starts no step until it is, saying once why;
+    /// Stop ends the wait (`plans/work-queue.md`, 5). Its machine here never links, so it is
+    /// offline.
+    #[tokio::test]
+    async fn a_tickets_turn_waits_while_its_machine_isnt_free_and_stop_ends_it() {
+        let h = harness(vec![text_reply("never sent")]).await;
+        let user = h.user;
+        h.db.call(move |conn| {
+            let machine: i64 = conn.query_row(
+                "INSERT INTO machines (user_id, name, os, token_hash)
+                     VALUES (?1, 'TOWER', 'windows', 'h') RETURNING id",
+                [user.0],
+                |row| row.get(0),
+            )?;
+            conn.execute(
+                "UPDATE chat_sessions SET machine_id = ?2 WHERE id = ?1",
+                rusqlite::params![SESSION, machine],
+            )?;
+            conn.execute(
+                "INSERT INTO tickets (user_id, team_id, title, spec, priority, state, session_id)
+                 SELECT user_id, team_id, 't', '{\"text\":\"x\"}', 'soon', 'running', id
+                 FROM chat_sessions WHERE id = ?1",
+                [SESSION],
+            )
+        })
+        .await
+        .unwrap();
+
+        h.chat
+            .send(h.user, SESSION, "go".into(), None)
+            .await
+            .unwrap();
+        until(&h, SESSION, &["user", "notice"]).await;
+        let entries = h.transcript().await;
+        let said = notice_text(&entries[1]);
+        assert_eq!(
+            said,
+            "Waiting: TOWER isn't free (offline). This ticket goes on when it is."
+        );
+        assert!(h.fake.seen().is_empty(), "no call while it waits");
+        h.chat.stop(h.mine(SESSION).await).await.unwrap();
+        h.chat.wait_for_turn(SESSION).await;
+        assert!(h.fake.seen().is_empty());
     }
 
     /// A turn has no limit on its calls or its time, but stops when its last three steps made

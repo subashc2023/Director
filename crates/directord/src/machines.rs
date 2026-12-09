@@ -456,6 +456,11 @@ impl Machines {
         self.relay.free(id).0
     }
 
+    /// Whether machine `id` is free for tickets now, and why not (`Relay::free`).
+    pub fn free_why(&self, id: i64) -> (bool, Option<String>) {
+        self.relay.free(id)
+    }
+
     /// What machine `id` has, while its link is open.
     pub fn hardware(&self, id: i64) -> Option<director_machine::protocol::Hardware> {
         self.relay.hardware(id)
