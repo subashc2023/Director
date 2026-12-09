@@ -18,6 +18,7 @@ use director_machine::mcp_servers;
 use director_machine::protocol;
 use director_machine::protocol::Build;
 use director_machine::protocol::FromMachine;
+use director_machine::protocol::Hardware;
 use director_machine::protocol::McpServer;
 use director_machine::protocol::Offered;
 use director_machine::protocol::Sent;
@@ -115,6 +116,7 @@ struct Hello {
     shares: Vec<SharedFolder>,
     lock: LockState,
     build: Option<Build>,
+    hardware: Option<Hardware>,
 }
 
 /// What machine `machine` offers and shares, how its lock stands and which program it runs, from
@@ -133,18 +135,18 @@ async fn read_hello(
         return None;
     };
     match serde_json::from_str(text.as_str()) {
-        // The server reads the hardware in a later step (plans/work-queue.md, step 11).
         Ok(FromMachine::Hello {
             models,
             shares,
             lock,
             build,
-            hardware: _,
+            hardware,
         }) => Some(Hello {
             offered: models,
             shares,
             lock,
             build,
+            hardware,
         }),
         _ => {
             tracing::warn!(
@@ -177,8 +179,12 @@ async fn read_link(machines: &Arc<Machines>, machine: i64, mut stream: SplitStre
                     store_harnesses(db, machine, harnesses).await;
                     continue;
                 }
-                // The server reads it in a later step (plans/work-queue.md, step 12).
-                Ok(FromMachine::Free { .. }) => continue,
+                // Whether it is free for tickets, by its own rules (`plans/work-queue.md`, 4).
+                Ok(FromMachine::Free { free, why }) => {
+                    relay.set_free(machine, free, why);
+                    machines.free_changed.notify_one();
+                    continue;
+                }
                 Ok(FromMachine::Jobs { jobs }) => {
                     let first = std::mem::replace(&mut first_jobs, false);
                     machines.take_jobs(Some(machine), jobs, first).await;
@@ -398,11 +404,14 @@ impl Machines {
         self.relay.set_shares(machine, hello.shares);
         self.relay.set_lock(machine, hello.lock);
         self.relay.set_build(machine, hello.build);
+        self.relay.set_hardware(machine, hello.hardware);
+        self.free_changed.notify_one();
         tokio::select! {
             () = write_link(&link, sink, self.ping_every) => {}
             () = read_link(self, machine, stream) => {}
         }
         drop(link);
+        self.free_changed.notify_one();
         let seen = self
             .db
             .call(move |conn| {
@@ -684,6 +693,104 @@ mod tests {
         let _ = sink.send(tungstenite::Message::text(big)).await;
         until(false).await;
         reading.abort();
+    }
+
+    /// What a machine has, and whether it is free for tickets by its own rules, show on its
+    /// owner's list while it is linked (`plans/work-queue.md`, 4): free while it hasn't said, as
+    /// an older program never does, and offline once unlinked.
+    #[tokio::test]
+    async fn a_machines_hardware_and_whether_it_is_free_show_while_it_is_linked() {
+        use director_machine::protocol::{Gpu, Hardware};
+        use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
+
+        let db = Db::open_in_memory().unwrap();
+        let token = "cd".repeat(32);
+        let token_hash = auth::hash_token(&token);
+        let (user, id) = db
+            .call(move |conn| {
+                let user = insert_user(conn, "ann@example.com");
+                let id = conn.query_row(
+                    "INSERT INTO machines (user_id, name, os, token_hash)
+                     VALUES (?1, 'TOWER', 'windows', ?2) RETURNING id",
+                    params![user.0, token_hash],
+                    |row| row.get::<_, i64>(0),
+                )?;
+                Ok((user, id))
+            })
+            .await
+            .unwrap();
+        let machines = Arc::new(Machines::new(db, None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = routes().with_state(Arc::clone(&machines));
+        tokio::spawn(axum::serve(listener, app).into_future());
+        let shown = || async {
+            let Json(list) = list(State(Arc::clone(&machines)), Extension(user))
+                .await
+                .unwrap();
+            let machine = list.machines.into_iter().next().unwrap();
+            (machine.free, machine.not_free, machine.hardware)
+        };
+        assert_eq!(shown().await, (false, Some("offline".into()), None));
+
+        let mut request = format!("ws://{addr}/machine/link")
+            .into_client_request()
+            .unwrap();
+        let bearer = format!("Bearer {token}").parse().unwrap();
+        request.headers_mut().insert(header::AUTHORIZATION, bearer);
+        let mut socket = tokio_tungstenite::connect_async(request).await.unwrap().0;
+        let send = |message: FromMachine| {
+            tungstenite::Message::text(serde_json::to_string(&message).unwrap())
+        };
+        let hardware = Hardware {
+            os: "windows".into(),
+            cpu: "Ryzen 9".into(),
+            cores: 32,
+            memory_bytes: 64 << 30,
+            gpus: vec![Gpu {
+                name: "RTX 4090".into(),
+                memory_bytes: 24 << 30,
+            }],
+        };
+        let hello = FromMachine::Hello {
+            models: None,
+            shares: vec![],
+            lock: LockState::Off,
+            build: None,
+            hardware: Some(hardware),
+        };
+        socket.send(send(hello)).await.unwrap();
+        let watched = Arc::clone(&machines);
+        let until = |want: bool| {
+            let watched = Arc::clone(&watched);
+            async move {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while watched.is_free(id) != want || watched.hardware(id).is_none() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the link's news arrives");
+            }
+        };
+        // Linked and silent on its rules, as an older program is: free.
+        until(true).await;
+        let (free, not_free, hardware) = shown().await;
+        assert_eq!((free, not_free), (true, None));
+        assert_eq!(
+            hardware.map(|h| (h.cores, h.gpus[0].name.clone(), h.gpus[0].memory_bytes)),
+            Some((32, "RTX 4090".to_owned(), 24 << 30))
+        );
+        let busy = FromMachine::Free {
+            free: false,
+            why: Some("GPU at 85%".into()),
+        };
+        socket.send(send(busy)).await.unwrap();
+        until(false).await;
+        assert_eq!(
+            (shown().await.0, shown().await.1),
+            (false, Some("GPU at 85%".into()))
+        );
     }
 
     /// What a machine's MCP servers and harnesses offer is stored as it reports it, held to the

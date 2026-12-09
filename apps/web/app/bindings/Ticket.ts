@@ -12,6 +12,11 @@ export type Ticket = { id: number, team_id: number, title: string,
  */
 spec: ScheduleSpec, priority: TicketPriority, 
 /**
+ * A GPU of at least this many GB it needs: on its machine, or on whichever free machine
+ * has one when it names none.
+ */
+gpu_gb: number | null, 
+/**
  * The agent that added it; `null` when the user did, or that chat is gone.
  */
 added_by: number | null, state: TicketState, 

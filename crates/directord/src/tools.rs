@@ -152,6 +152,8 @@ pub struct TicketArgs {
     pub machine: Option<String>,
     #[serde(default)]
     pub folders: Vec<String>,
+    #[serde(default)]
+    pub gpu_gb: Option<u32>,
 }
 
 /// Longest a message to the user (`user_tell`) can be, in characters.
@@ -2088,6 +2090,11 @@ fn tickets_specs() -> Vec<ToolSpec> {
                     "type": "array",
                     "items": { "type": "string" },
                     "description": "Its folders there."
+                },
+                "gpu_gb": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "GB of GPU it needs; without machine, any machine with that."
                 }
             },
             "required": ["title", "brief"],

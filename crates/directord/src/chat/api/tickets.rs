@@ -3,7 +3,8 @@
 //! The tickets' task (`Chat::run_tickets`) looks once a minute, and at once when a ticket is
 //! added, dropped or ends: it ends each running ticket whose chat no longer works or waits, done
 //! with its answer or failed, then starts each waiting ticket whose machines are free, in order
-//! (`tickets::takeable`). Free means online, for now; a machine runs one ticket at a time. A
+//! (`tickets::takeable`): online and free by its own rules (`director-machine free`); a machine
+//! runs one ticket at a time, and one that needs a GPU takes a free machine with one. A
 //! ticket runs as a new chat with the Director from its account, its brief the first message.
 
 use std::sync::Arc;
@@ -18,7 +19,7 @@ use crate::auth::{Caller, UserId};
 use crate::chat::error::SessionError;
 use crate::chat::{Chat, TIMER_CHECK};
 use crate::http::ApiError;
-use crate::tickets::{self, NewTicket, State as TicketState, Ticket};
+use crate::tickets::{self, NewTicket, Place, State as TicketState, Ticket};
 
 /// What a ticket's chat is told above its brief: an agent's ticket says so, as its brief isn't
 /// the user's word.
@@ -45,6 +46,7 @@ impl Chat {
             tokio::select! {
                 () = tokio::time::sleep(TIMER_CHECK) => {}
                 () = self.tickets_changed.notified() => {}
+                () = self.env.machines.free_changed.notified() => {}
                 _ = closed.wait_for(|closed| *closed) => return,
             }
         }
@@ -90,26 +92,50 @@ impl Chat {
                 .await?;
             self.list_changed();
         }
-        let waiting = self.db.call(|conn| tickets::waiting(conn)).await?;
+        let (waiting, all) = self
+            .db
+            .call(|conn| Ok((tickets::waiting(conn)?, tickets::machines(conn)?)))
+            .await?;
         let machines = &self.env.machines;
-        for (user, ticket) in tickets::takeable(&waiting, &busy, |id| machines.is_online(id)) {
-            if let Err(err) = self.start_ticket(*user, ticket).await {
+        let places: Vec<Place> = all
+            .into_iter()
+            .map(|(id, user)| Place {
+                id,
+                user,
+                free: machines.is_free(id),
+                gpu_bytes: machines
+                    .hardware(id)
+                    .and_then(|hardware| hardware.gpus.iter().map(|gpu| gpu.memory_bytes).max())
+                    .unwrap_or(0),
+            })
+            .collect();
+        for ((user, ticket), chosen) in tickets::takeable(&waiting, &busy, &places) {
+            if let Err(err) = self.start_ticket(*user, ticket, chosen).await {
                 tracing::error!(ticket = ticket.id, error = %err, "couldn't start a ticket");
             }
         }
         Ok(())
     }
 
-    /// Starts `ticket`'s chat for `user`, and marks it running; one that can't start fails,
-    /// saying why.
-    async fn start_ticket(self: &Arc<Self>, user: UserId, ticket: &Ticket) -> rusqlite::Result<()> {
+    /// Starts `ticket`'s chat for `user`, on `chosen` when the queue chose a machine for its GPU,
+    /// and marks it running; one that can't start fails, saying why.
+    async fn start_ticket(
+        self: &Arc<Self>,
+        user: UserId,
+        ticket: &Ticket,
+        chosen: Option<i64>,
+    ) -> rusqlite::Result<()> {
         let id = ticket.id;
         let text = format!(
             "{}\n\n{}",
             first_line(id, &ticket.title, ticket.added_by),
             ticket.spec.text
         );
-        let input = ticket.spec.clone().into_new_session(ticket.team_id, text);
+        let mut spec = ticket.spec.clone();
+        if chosen.is_some() {
+            spec.machine_id = chosen;
+        }
+        let input = spec.into_new_session(ticket.team_id, text);
         let run = Scheduled {
             schedule: None,
             title: ticket.title.clone(),
@@ -118,7 +144,7 @@ impl Chat {
             Ok(reply) => {
                 let session = reply.session.id;
                 self.db
-                    .call(move |conn| tickets::start(conn, id, session))
+                    .call(move |conn| tickets::start(conn, id, session, chosen))
                     .await?;
                 tracing::info!(ticket = id, session, "ticket started");
             }

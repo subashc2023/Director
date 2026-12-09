@@ -102,6 +102,9 @@ pub struct Ticket {
     /// Its chat's request: the brief is `spec.text`.
     pub spec: Spec,
     pub priority: Priority,
+    /// A GPU of at least this many GB it needs: on its machine, or on whichever free machine
+    /// has one when it names none.
+    pub gpu_gb: Option<u32>,
     /// The agent that added it; `null` when the user did, or that chat is gone.
     pub added_by: Option<i64>,
     pub state: State,
@@ -145,6 +148,10 @@ pub struct NewTicket {
     #[serde(default)]
     #[ts(optional)]
     pub team_id: Option<i64>,
+    /// A GPU of at least this many GB, 1 to 1,024.
+    #[serde(default)]
+    #[ts(optional)]
+    pub gpu_gb: Option<u32>,
     /// Its chat's request, the brief as `text`.
     pub spec: Spec,
 }
@@ -161,6 +168,9 @@ pub fn check(new: &NewTicket) -> Result<String, String> {
         }
         _ => {}
     }
+    if new.gpu_gb.is_some_and(|gb| !(1..=1024).contains(&gb)) {
+        return Err("gpu_gb must be 1 to 1024".into());
+    }
     if new.spec.text.trim().is_empty() {
         return Err("the brief must not be blank".into());
     }
@@ -172,7 +182,7 @@ pub fn check(new: &NewTicket) -> Result<String, String> {
     Ok(title.to_owned())
 }
 
-const COLUMNS: &str = "t.id, t.team_id, t.title, t.spec, t.priority, t.added_by, t.state, \
+const COLUMNS: &str = "t.id, t.team_id, t.title, t.spec, t.priority, t.gpu_gb, t.added_by, t.state, \
                        t.session_id, t.result, t.created_at, t.started_at, t.ended_at, \
                        (s.awaiting_call_id IS NOT NULL OR s.paused IS NOT NULL) AS needs_you";
 
@@ -191,6 +201,7 @@ fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Ticket> {
         spec: serde_json::from_str(&spec).map_err(|err| bad(3, err.to_string()))?,
         priority: Priority::parse(&priority)
             .ok_or_else(|| bad(4, format!("priority {priority:?}")))?,
+        gpu_gb: row.get("gpu_gb")?,
         added_by: row.get("added_by")?,
         state,
         needs_you: state == State::Running
@@ -222,9 +233,17 @@ pub fn insert(
     let spec = serde_json::to_string(&new.spec)
         .map_err(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))?;
     conn.execute(
-        "INSERT INTO tickets (user_id, team_id, title, spec, priority, added_by)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![user.0, team, title, spec, new.priority.as_str(), by],
+        "INSERT INTO tickets (user_id, team_id, title, spec, priority, added_by, gpu_gb)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            user.0,
+            team,
+            title,
+            spec,
+            new.priority.as_str(),
+            by,
+            new.gpu_gb
+        ],
     )?;
     get(conn, user, conn.last_insert_rowid())
 }
@@ -294,15 +313,29 @@ pub fn running(conn: &Connection) -> rusqlite::Result<Vec<(UserId, Ticket)>> {
     .collect()
 }
 
-/// Ticket `id` runs in chat `session`, from now. False when it no longer waits (dropped
-/// meanwhile).
-pub fn start(conn: &Connection, id: i64, session: i64) -> rusqlite::Result<bool> {
+/// Ticket `id` runs in chat `session`, from now, on `machine` when the queue chose it one for
+/// its GPU, which its request then names. False when it no longer waits (dropped meanwhile).
+pub fn start(
+    conn: &Connection,
+    id: i64,
+    session: i64,
+    machine: Option<i64>,
+) -> rusqlite::Result<bool> {
     Ok(conn.execute(
         "UPDATE tickets SET state = 'running', session_id = ?2,
+                            spec = CASE WHEN ?3 IS NULL THEN spec
+                                        ELSE json_set(spec, '$.machine_id', ?3) END,
                             started_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
          WHERE id = ?1 AND state = 'waiting'",
-        params![id, session],
+        params![id, session, machine],
     )? == 1)
+}
+
+/// Every machine, with its account, for the queue to see (`Place`).
+pub fn machines(conn: &Connection) -> rusqlite::Result<Vec<(i64, UserId)>> {
+    conn.prepare("SELECT id, user_id FROM machines ORDER BY id")?
+        .query_map([], |row| Ok((row.get(0)?, UserId(row.get(1)?))))?
+        .collect()
 }
 
 /// Ticket `id` ended `state` (done or failed), with `result`: its answer, or why.
@@ -355,27 +388,71 @@ pub fn answer(conn: &Connection, session: i64) -> rusqlite::Result<Option<String
     .map(Option::flatten)
 }
 
-/// The tickets free machines may take now, in order: of `waiting` (in the order taken), each
-/// whose machines are all free (`free`) and none taken already, by a running ticket (`busy`) or
-/// one before it here. A ticket that needs no machine takes the server's one place, `None`.
+/// A machine as the queue sees it now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    pub id: i64,
+    /// Its owner: a ticket that names no machine but needs a GPU takes one of its account's.
+    pub user: UserId,
+    /// Free for tickets (`Machines::is_free`).
+    pub free: bool,
+    /// Its largest GPU's memory; 0 without one.
+    pub gpu_bytes: u64,
+}
+
+/// Bytes in a GB, as a ticket's `gpu_gb` counts them.
+const GB: u64 = 1 << 30;
+
+/// The tickets free machines may take now, in order, each with the machine it takes for its GPU
+/// when it names none: of `waiting` (in the order taken), each whose machines are all free in
+/// `machines` and none taken already, by a running ticket (`busy`) or one before it here. A
+/// ticket that needs a GPU takes its machine only when that GPU is big enough, or with no machine
+/// named, the first free one of its account's that is. A ticket that needs no machine takes the
+/// server's one place, `None`.
 pub fn takeable<'a>(
     waiting: &'a [(UserId, Ticket)],
     busy: &[Option<i64>],
-    free: impl Fn(i64) -> bool,
-) -> Vec<&'a (UserId, Ticket)> {
+    machines: &[Place],
+) -> Vec<(&'a (UserId, Ticket), Option<i64>)> {
+    let place = |id: i64| machines.iter().find(|place| place.id == id);
+    let gpu_fits = |id: i64, gb: Option<u32>| {
+        gb.is_none_or(|gb| place(id).is_some_and(|p| p.gpu_bytes >= u64::from(gb) * GB))
+    };
     let mut taken: Vec<Option<i64>> = busy.to_vec();
     let mut takes = Vec::new();
     for entry in waiting {
-        let needs = entry.1.needs();
+        let (user, ticket) = entry;
+        let mut needs = ticket.needs();
+        let chosen = match (ticket.gpu_gb, ticket.spec.machine_id) {
+            (Some(gb), None) => {
+                let found = machines.iter().find(|p| {
+                    p.user == *user
+                        && p.free
+                        && !taken.contains(&Some(p.id))
+                        && gpu_fits(p.id, Some(gb))
+                });
+                match found {
+                    Some(found) => Some(found.id),
+                    None => continue,
+                }
+            }
+            (gb, Some(machine)) if !gpu_fits(machine, gb) => continue,
+            _ => None,
+        };
+        needs.extend(chosen);
+        needs.sort_unstable();
+        needs.dedup();
         let places: Vec<Option<i64>> = match needs.is_empty() {
             true => vec![None],
             false => needs.iter().copied().map(Some).collect(),
         };
-        let fits = needs.iter().all(|&machine| free(machine))
+        let fits = needs
+            .iter()
+            .all(|&machine| place(machine).is_some_and(|p| p.free))
             && places.iter().all(|place| !taken.contains(place));
         if fits {
             taken.extend(places);
-            takes.push(entry);
+            takes.push((entry, chosen));
         }
     }
     takes
@@ -397,6 +474,7 @@ mod tests {
                 ..Spec::default()
             },
             priority,
+            gpu_gb: None,
             added_by: None,
             state: State::Waiting,
             needs_you: false,
@@ -410,10 +488,15 @@ mod tests {
 
     /// A free machine takes the first ticket it fits in the order given; a ticket waits while any
     /// machine it needs is offline or taken, by a running ticket or one taken before it; tickets
-    /// that need no machine take the server's one place.
+    /// that need no machine take the server's one place. A ticket that needs a GPU takes the
+    /// first free machine of its account's with one big enough, or waits.
     #[test]
     fn each_free_machine_takes_the_first_ticket_it_fits_and_one_at_a_time() {
         let user = UserId(1);
+        let gpu = |mut t: Ticket, gb: u32| {
+            t.gpu_gb = Some(gb);
+            t
+        };
         let waiting = vec![
             (user, ticket(1, Priority::Now, Some(5), None)),
             (user, ticket(2, Priority::Now, Some(5), None)),
@@ -422,15 +505,35 @@ mod tests {
             (user, ticket(5, Priority::Soon, None, None)),
             (user, ticket(6, Priority::Whenever, None, None)),
             (user, ticket(7, Priority::Whenever, Some(2), None)),
+            (user, gpu(ticket(8, Priority::Whenever, None, None), 16)),
+            (user, gpu(ticket(9, Priority::Whenever, None, None), 16)),
+            (user, gpu(ticket(10, Priority::Whenever, Some(2), None), 16)),
         ];
-        // Machine 4 is offline; 9 runs a ticket.
-        let free = |machine: i64| machine != 4;
-        let ids = |taken: Vec<&(UserId, Ticket)>| -> Vec<i64> {
-            taken.into_iter().map(|(_, t)| t.id).collect()
+        // Machine 4 is offline; 9 runs a ticket; 6 has a 24 GB GPU, 2 none.
+        let place = |id: i64, free: bool, gb: u64| Place {
+            id,
+            user,
+            free,
+            gpu_bytes: gb * GB,
         };
-        assert_eq!(ids(takeable(&waiting, &[Some(9)], free)), [1, 5, 7]);
-        // Machine 5 and the server run tickets already.
-        assert_eq!(ids(takeable(&waiting, &[Some(5), None], free)), [7]);
+        let machines = [
+            place(2, true, 0),
+            place(4, false, 0),
+            place(5, true, 0),
+            place(6, true, 24),
+        ];
+        let ids = |taken: Vec<(&(UserId, Ticket), Option<i64>)>| -> Vec<(i64, Option<i64>)> {
+            taken.into_iter().map(|((_, t), on)| (t.id, on)).collect()
+        };
+        assert_eq!(
+            ids(takeable(&waiting, &[Some(9)], &machines)),
+            [(1, None), (5, None), (7, None), (8, Some(6))]
+        );
+        // Machine 5 and the server run tickets already, and 6 another GPU job.
+        assert_eq!(
+            ids(takeable(&waiting, &[Some(5), None, Some(6)], &machines)),
+            [(7, None)]
+        );
     }
 
     /// A ticket is added within its account's limit, listed open first and soonest first, taken
@@ -452,6 +555,7 @@ mod tests {
                     title: title.into(),
                     priority,
                     team_id: None,
+                    gpu_gb: None,
                     spec: Spec {
                         text: "Do it.".into(),
                         ..Spec::default()
@@ -464,8 +568,8 @@ mod tests {
                 let listed: Vec<String> = list(conn, user)?.into_iter().map(|t| t.title).collect();
                 let dropped = drop_waiting(conn, user, gone.id)?;
                 let again = drop_waiting(conn, user, gone.id)?;
-                assert!(start(conn, first.id, 9)?);
-                assert!(!start(conn, first.id, 9)?, "once");
+                assert!(start(conn, first.id, 9, None)?);
+                assert!(!start(conn, first.id, 9, None)?, "once");
                 end(conn, first.id, State::Done, "Done it.")?;
                 end(conn, first.id, State::Failed, "later")?;
                 let ended = get(conn, user, first.id)?.unwrap();
@@ -522,6 +626,7 @@ mod tests {
             title: title.into(),
             priority: Priority::Soon,
             team_id: None,
+            gpu_gb: None,
             spec: Spec {
                 text: text.into(),
                 ..Spec::default()

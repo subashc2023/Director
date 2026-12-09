@@ -940,6 +940,7 @@ CREATE TABLE tickets (
          title      TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 80),
          spec       TEXT NOT NULL CHECK (json_valid(spec)),
          priority   TEXT NOT NULL CHECK (priority IN ('now', 'soon', 'whenever')),
+         gpu_gb     INTEGER CHECK (gpu_gb IS NULL OR gpu_gb BETWEEN 1 AND 1024),
          added_by   INTEGER REFERENCES chat_sessions(id) ON DELETE SET NULL,
          state      TEXT NOT NULL DEFAULT 'waiting'
              CHECK (state IN ('waiting', 'running', 'done', 'failed', 'dropped')),

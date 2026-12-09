@@ -287,8 +287,9 @@ const MIGRATIONS: &[&str] = &[
     // 87: tickets (`plans/work-queue.md`, 2): packets of work a team's account adds, by hand or
     // through its agents, that wait until the machines they need are free, then run as a new
     // chat with the Director (`session_id`). `spec` is the chat's request, as a schedule saves
-    // one (`schedules::Spec`); `state` is where it is, a running ticket's needing the user read
-    // from its chat.
+    // one (`schedules::Spec`); `gpu_gb`, a GPU of at least that much memory it needs, on
+    // whichever machine has one when it names none; `state` is where it is, a running ticket's
+    // needing the user read from its chat.
     "CREATE TABLE tickets (
          id         INTEGER PRIMARY KEY,
          user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -296,6 +297,7 @@ const MIGRATIONS: &[&str] = &[
          title      TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 80),
          spec       TEXT NOT NULL CHECK (json_valid(spec)),
          priority   TEXT NOT NULL CHECK (priority IN ('now', 'soon', 'whenever')),
+         gpu_gb     INTEGER CHECK (gpu_gb IS NULL OR gpu_gb BETWEEN 1 AND 1024),
          added_by   INTEGER REFERENCES chat_sessions(id) ON DELETE SET NULL,
          state      TEXT NOT NULL DEFAULT 'waiting'
              CHECK (state IN ('waiting', 'running', 'done', 'failed', 'dropped')),

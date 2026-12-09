@@ -19,6 +19,10 @@ priority?: TicketPriority,
  */
 team_id?: number, 
 /**
+ * A GPU of at least this many GB, 1 to 1,024.
+ */
+gpu_gb?: number, 
+/**
  * Its chat's request, the brief as `text`.
  */
 spec: ScheduleSpec, };

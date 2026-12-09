@@ -733,6 +733,7 @@ async fn daemon_tool(
                 title: args.title,
                 priority: args.priority,
                 team_id: Some(team.id),
+                gpu_gb: args.gpu_gb,
                 spec: crate::schedules::Spec {
                     text: args.brief,
                     machine_id: machine.as_ref().map(|machine| machine.id),
@@ -742,10 +743,15 @@ async fn daemon_tool(
             };
             let outcome = match chat.add_ticket(user, new, Some(session)).await {
                 Ok(ticket) => {
-                    let place = machine.map_or_else(
-                        || "as soon as no other ticket without a machine runs".to_owned(),
-                        |machine| format!("when {} is free", machine.name),
-                    );
+                    let place = match (machine, ticket.gpu_gb) {
+                        (Some(machine), _) => format!("when {} is free", machine.name),
+                        (None, Some(gb)) => {
+                            format!("when a free machine has a GPU of {gb} GB or more")
+                        }
+                        (None, None) => {
+                            "as soon as no other ticket without a machine runs".to_owned()
+                        }
+                    };
                     Outcome::ok(format!(
                         "Added ticket #{}: it runs {place}, as a new chat with the Director. Its \
                          result is on the user's Tickets page.",

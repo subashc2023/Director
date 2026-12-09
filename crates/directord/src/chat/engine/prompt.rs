@@ -1629,9 +1629,9 @@ mod tests {
     /// 2026-12-03 to 29,500 for rules_set, the user's rules for every agent in a chat's tree,
     /// which briefs retold instead (`plans/tree-rules.md`). Raised 2026-12-04 to 30,100 for
     /// user_tell, the Director's message to the user while agents work, since the user no longer
-    /// reads its replies to agents (`plans/shared-pages.md`). Raised 2026-12-09 to 30,600 for
+    /// reads its replies to agents (`plans/shared-pages.md`). Raised 2026-12-09 to 30,700 for
     /// tickets_add, work for later that runs when its machine is free (`plans/work-queue.md`).
-    const MOST_DIRECTOR_TOOL_CHARS: usize = 30_600;
+    const MOST_DIRECTOR_TOOL_CHARS: usize = 30_700;
 
     #[test]
     fn the_directors_tools_stay_within_their_size_limit() {
