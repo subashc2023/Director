@@ -178,10 +178,10 @@ goes quiet: `notes/memory/<topic>` in the account's personal team's wiki, one to
 - **Checks in code** (`memory::distil::check_page`): a `# ` title, the size, at most half the
   bullets lost, and lines that look like secrets dropped. A page changed meanwhile is merged once
   more from its new text.
-- **Paid as the chat's work.** A run holds its worst case against the chat's budget
+- **Paid as the chat's work.** A run holds its worst case against the chat's team's pool
   (`budget::reserve`) and records what it spent in `tool_spend` (call `memory-<head>`). A failed
-  run is tried again in 10 minutes, three times; a run without budget waits for the chat's next
-  entry.
+  run is tried again in 10 minutes, three times; a run the pool can't hold waits for the chat's
+  next entry.
 - **Provenance** is the revision: its `session_id` is the chat it came from.
 - **What chats are told.** After the notes, a chat with the `notes` tools is told the pages'
   list, each one's path and first line, the most recently changed first, at most 4,000
@@ -194,10 +194,11 @@ goes quiet: `notes/memory/<topic>` in the account's personal team's wiki, one to
   sessions that ran in a folder it shares (`Op::Transcripts`) and reads one already cut down to
   what was said (`Op::ReadTranscript`, at most 1 MB an answer). Settings lists each machine's
   sessions with an upper bound of what reading the new ones costs (`GET /api/memory/machines`).
-  `POST /api/memory/imports` starts one: a chat of its own ("Memory from" the machine) with the
-  budget the user set, whose Stop, spend and notices are a chat's. When no chat is due, the worker
-  reads the next part of the oldest import's next transcript with something new and remembers it
-  as a chat (`Chat::import_next`); `memory_transcripts` holds how far each was read.
+  `POST /api/memory/imports` starts one: a chat of its own ("Memory from" the machine), whose
+  calls draw on the personal team's pool and whose Stop, spend and notices are a chat's. When no
+  chat is due, the worker reads the next part of the oldest import's next transcript with
+  something new and remembers it as a chat (`Chat::import_next`); `memory_transcripts` holds how
+  far each was read.
 
 ## The manual
 
