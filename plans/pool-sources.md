@@ -178,3 +178,6 @@ About 200 lines a step, step 5 the most.
   88) and their routes; OpenRouter's read once a minute for the teams due; an empty key, a 402 or
   Anthropic's low-balance 400 makes calls wait for money; kept full (migration 89); each key's
   pace; Settings → Usage; the docs. Item 5, free capacity first, waits for a plan of its own.
+- 2026-12-09: merged in #78 and deployed as director-0.1.0-b443f5f3a4 (schema 89). The server
+  read team 1's OpenRouter balance within a second of starting. Anthropic's low-balance wording
+  is still matched from its docs, not from a real refusal.

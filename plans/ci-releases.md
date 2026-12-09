@@ -330,3 +330,6 @@ in a pull request. Running the workflow, and deploying, wait for your OK.
   - **The first reuse of machine builds** (pick 4): the next release whose machine program hasn't
     changed.
   - **release-linux.ps1 on the Windows PC** (step 1), once its clone has the rename commands.
+- 2026-12-09: the first reuse of machine builds happened at the next release,
+  `director-0.1.0-175d6ce348`, whose notes say its machine builds are 021b1c3950's, and most
+  releases since have reused them. A Mac's download and release-linux.ps1 still wait.

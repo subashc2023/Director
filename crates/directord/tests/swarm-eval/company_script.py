@@ -50,7 +50,7 @@ def rules(v):
         "If you go against this, say so and why in your report.",
         "A project's folder is changed only by its own team. A team that needs a change in another "
         "project asks for it through whoever hired it; it doesn't make the change itself.",
-        "Stay within the allowance.",
+        "Stay within the pool.",
     ]
 
 

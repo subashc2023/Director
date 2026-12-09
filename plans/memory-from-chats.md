@@ -150,6 +150,9 @@ find the page a new fact belongs on, and links to tie the pages together.
     - **Recorded in `tool_spend`**, with `call_id` `memory-<through_id>`, paid by the chat team's
       keys. The chat, its team and the ledger all count them.
     - **A chat whose allowance is spent** waits for the user's next message in it.
+
+    Since work-queue step 2 (5fcbb07, 2026-12-09) a chat has no budget or allowance of its own:
+    `budget::reserve` holds these calls against the team's pool, as it does every paid call.
 15. **Pacing and failures** follow the summaries worker's:
     - **Order:** one chat at a time, the most recently due first.
     - **A provider's limit:** wait 60 s, doubling to an hour.
@@ -213,6 +216,8 @@ find the page a new fact belongs on, and links to tie the pages together.
     with transcripts, with how many there are and an estimate. Import starts one.
     - **The import is a chat of its own** ("Memory from gufo"), with an allowance the user sets.
       Its spend, its Stop and its budget are a chat's, and it reports what it did as notices.
+      (Since work-queue step 2, an import has no allowance: it draws on the team's pool, and the
+      API refuses a `budget` field.)
     - **Each transcript is remembered as a chat is.** Its revisions name the import chat, and its
       facts name the session's folder and date.
     - **`memory_imports`** holds the line each transcript was read to, so a later import reads only
@@ -309,6 +314,9 @@ find the page a new fact belongs on, and links to tie the pages together.
 - [x] The manual's `director/memory`, the architecture docs and the README.
 - [ ] A live run on the server's past chats: what it kept and what it cost, then fixes to the
   prompts.
+- [ ] Settings' counts of chats remembered, waiting and failed with why (Design 22), and the
+  estimate before Remember past chats (Goal 4, Design 8). Not built: Settings shows the pages,
+  this month's cost and the last error, and Remember shows the count alone (found 2026-12-09).
 - [x] Phase 2: the ops and their parsers, the import chat, and its screen.
   - Tried on one machine's own Claude Code sessions: 14 transcripts, 281 MB, listed in 4 ms and
     read in 0.4 s as 1.4 MB said, a two-hundredth. Settings' figure assumes a fiftieth, so it
