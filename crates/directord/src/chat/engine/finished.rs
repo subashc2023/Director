@@ -383,7 +383,7 @@ mod tests {
         );
         assert_eq!(told(&mut finished).await, expected("Asked."));
 
-        let managers = crate::tools::offered_specs(&[], true, (true, false), true);
+        let managers = crate::tools::offered_specs(&[], true, (true, false, true), true);
         assert!(managers.iter().all(|tool| tool.name != "user_tell"));
     }
 

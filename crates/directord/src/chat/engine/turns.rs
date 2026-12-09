@@ -158,6 +158,15 @@ impl Chat {
         for session in stopped.timers {
             self.settle(session).await?;
         }
+        // A hire stopped with no turn running reports nothing: what its hirer holds from the
+        // others no longer waits for it.
+        let hirer = self
+            .db
+            .call(move |conn| Ok(crate::agents::agent(conn, id)?.and_then(|(_, hirer)| hirer)))
+            .await?;
+        if let Some(hirer) = hirer {
+            self.release(hirer, None).await?;
+        }
         self.list_changed();
         Ok(())
     }
@@ -167,13 +176,20 @@ impl Chat {
     /// without it (`report`), and wakes the agent that hired it unless it is paused. Nothing while
     /// a turn starts or runs there: its end reports.
     pub(super) async fn settle(self: &Arc<Self>, id: i64) -> rusqlite::Result<()> {
-        let Ok(_claim) = self.reserve(id) else {
-            return Ok(());
+        let reported = {
+            let Ok(_claim) = self.reserve(id) else {
+                return Ok(());
+            };
+            let reported = self.report(id).await?;
+            if let Some(reported) = reported {
+                self.pass_on(reported, id).await?;
+            }
+            reported
         };
-        if let Some(hirer) = self.report(id).await? {
-            self.wake(hirer).await?;
+        match reported {
+            Some(reported) => self.release(reported.hirer, None).await,
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Deletes chat `mine`, one nobody hired, with the agents it hired (`sessions::delete`,

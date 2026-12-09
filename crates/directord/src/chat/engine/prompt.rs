@@ -98,7 +98,11 @@ fn fallback_prompt(
 pub(super) fn offered_tools(settings: &sessions::Settings, keys: &Keys) -> Vec<ToolSpec> {
     offered(
         &settings.tools,
-        (!settings.folders.is_empty(), settings.role),
+        (
+            !settings.folders.is_empty(),
+            settings.role,
+            settings.parent.is_some(),
+        ),
         settings.machine.as_ref(),
         &settings.mcp,
         searches(keys, settings.team),
@@ -111,14 +115,14 @@ pub(in crate::chat) fn searches(keys: &Keys, team: Option<Team>) -> bool {
 }
 
 /// The tools offered to a session with the tool settings `settings`, which does or doesn't hold
-/// a folder, and has `role`, which says whether it hires and is a chat with the Director
-/// (`tools::offered_specs`), on `machine` (`None`: this computer), whose MCP servers are `mcp`,
+/// a folder, has `role`, which says whether it hires and is a chat with the Director, and was or
+/// wasn't hired by an agent (`tools::offered_specs`), on `machine` (`None`: this computer), whose MCP servers are `mcp`,
 /// and whose team can or can't search (`searches`): the built-in tools, then the MCP servers'
 /// (`tools::mcp_specs`), less those its toolsets hide or its policies deny. A denied call is
 /// refused (`tool_calls::gate`), so a model offered the tool would believe it has one it hasn't.
 pub(in crate::chat) fn offered(
     settings: &ToolSettings,
-    (has_folders, role): (bool, Option<Role>),
+    (has_folders, role, hired): (bool, Option<Role>, bool),
     machine: Option<&OnMachine>,
     mcp: &[McpServer],
     searches: bool,
@@ -126,7 +130,7 @@ pub(in crate::chat) fn offered(
     let directs = role == Some(Role::Foreman);
     let hires = agents::hires(role);
     let hidden = &settings.hidden_toolsets;
-    let mut offered = tools::offered_specs(hidden, has_folders, (hires, directs), searches);
+    let mut offered = tools::offered_specs(hidden, has_folders, (hires, directs, hired), searches);
     if let Some(machine) = machine {
         offered.extend(tools::mcp_specs(&machine.name, mcp, hidden));
     }
@@ -1573,7 +1577,7 @@ mod tests {
                 .await
                 .unwrap();
         assert!(refused.is_err());
-        let managers = crate::tools::offered_specs(&[], true, (true, false), true);
+        let managers = crate::tools::offered_specs(&[], true, (true, false, true), true);
         assert!(managers.iter().all(|tool| tool.name != "rules_set"));
 
         let got = results(&h.say("No rules now.").await);
@@ -1632,7 +1636,7 @@ mod tests {
     fn the_directors_tools_stay_within_their_size_limit() {
         let offered = offered(
             &ToolSettings::default(),
-            (true, Some(Role::Foreman)),
+            (true, Some(Role::Foreman), false),
             None,
             &[],
             true,

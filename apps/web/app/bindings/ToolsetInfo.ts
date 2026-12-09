@@ -16,4 +16,8 @@ hirers_only: boolean,
 /**
  * Offered only to a chat with the Director, not to its hires.
  */
-directors_only: boolean, };
+directors_only: boolean, 
+/**
+ * Offered only to an agent another agent hired.
+ */
+hired_only: boolean, };

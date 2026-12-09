@@ -69,6 +69,7 @@ deploy is a tag and a GitHub release (docs/hosting.md), not a commit to the plan
 | [read-connections](read-connections.md) | done; merged in #48 and deployed from director-0.1.0-400b6c7047 | architecture/database.md (read connections, indexes for spend); architecture/spend.md (the ledger); hosting (the load line) |
 | [reply-length](reply-length.md) | done | architecture/providers.md (reply length) |
 | [repo-cleanup](repo-cleanup.md) | done; open question 9 answered 2026-11-28 (yes), and collapse-migrations used it | AGENTS.md (Landing); README (prerequisites); hosting (releases and tags, rollback); machines (The lock, Running it as its own user, Python and the terminal); `.github/workflows/` |
+| [reports-together](reports-together.md) | built; run 4 measured it | architecture/agents.md (briefs and reports); architecture/tools.md (the `hirer` toolset); the manual's roles-and-hiring and tools |
 | [restart-gap](restart-gap.md) | done | architecture/turns.md (stopping the daemon); docs/hosting.md (upgrades) |
 | [robust-tools](robust-tools.md) | done, except the real Tavily search, which waits for the owner's OK | architecture/tools.md; architecture/sentinel.md; architecture/machines.md (kernels and terminals); docs/machines.md |
 | [scheduled-agents](scheduled-agents.md) | done; deployed as director-0.1.0-7ef1364a16 (schema 67) | the map (principle 8); architecture/agents.md (scheduled runs); architecture/notifications.md; README; the manual's limits.md |
@@ -76,7 +77,7 @@ deploy is a tag and a GitHub release (docs/hosting.md), not a commit to the plan
 | [self-fix-loop](self-fix-loop.md) | done through step 5; step 7, the paid run, waits for the owner's OK | architecture/wiki.md (the manual: self-fix) |
 | [settings-overhaul](settings-overhaul.md) | done | architecture/web-app.md (Settings) |
 | [shared-machine-models](shared-machine-models.md) | done; deployed in the super-agent build (its own Status line, not edited, says not deployed) | architecture/machines.md (shared models); docs/machines.md |
-| [shared-pages](shared-pages.md) | active | architecture/chat.md (what the user sees); architecture/agents.md (briefs and reports, waking later); architecture/wiki.md (pages a brief links); architecture/context.md (checkpoints); architecture/tools.md; the manual's roles-and-hiring, wiki and tools |
+| [shared-pages](shared-pages.md) | done; deployed as director-0.1.0-432f8a289e | architecture/chat.md (what the user sees); architecture/agents.md (briefs and reports, waking later); architecture/wiki.md (pages a brief links); architecture/context.md (checkpoints); architecture/tools.md; the manual's roles-and-hiring, wiki and tools |
 | [sign-in-anywhere](sign-in-anywhere.md) | done; deployed as director-0.1.0-fd67d371c3 | README (Passkeys); architecture/security.md (signing in anywhere); hosting (Mail); machines (The lock) |
 | [simpler-harness](simpler-harness.md) | active: Phases 1 and 2 deployed as director-0.1.0-8bc7d0b742; the rest waits on use | To come: architecture/context.md (compaction); architecture/tools.md (toolsets); architecture/agents.md (types, slots); the manual's roles-and-hiring.md |
 | [stop-cancels-the-call](stop-cancels-the-call.md) | done | architecture/turns.md (Stop) |

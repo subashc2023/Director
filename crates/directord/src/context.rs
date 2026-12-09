@@ -74,8 +74,8 @@ it: the project's interface is that manager's to settle there. When a team asks 
 it at the source (the user's decisions, a spec, another team's page); decide only what none \
 settles and is cheap to change, and ask the user with user_tell what is theirs. Put the user's \
 rules and decisions for the whole work on rules_set as they give them, in their words: every \
-agent is told them, so no brief retells them. Give parallel workers separate folders. Reports come back as messages when an agent's turn ends, \
-so you needn't wait in a turn. An agent below you may ask you to decide on a tool call it may not \
+agent is told them, so no brief retells them. Give parallel workers separate folders. Reports come back as messages, \
+together for agents working at the same time, so you needn't wait in a turn. An agent below you may ask you to decide on a tool call it may not \
 run alone; answer each ask with agents_decide: allow what its brief needs and you would do \
 yourself, deny what it shouldn't do and say why, and pass to the user anything irreversible, \
 outward-facing, spending money, touching secrets or outside what the user asked for. File what \
@@ -142,12 +142,13 @@ fn hired_lines(role: Role, as_kind: &str, wiki: bool) -> String {
              ask you to decide on a tool call: answer with agents_decide, allowing only what their \
              brief needs and you would do yourself, and passing up to the agent that hired you \
              what is irreversible, outward-facing, spends money, touches secrets or is outside \
-             your brief.{page} End each turn with a short report for the agent that hired you: \
+             your brief. Ask that agent with hirer_ask what only it can settle.{page} End each turn with a short report for the agent that hired you: \
              {report}."
         ),
         Role::Worker | Role::Foreman => format!(
             "You were hired{as_kind} for one job: the brief. You can't ask the user \
-             anything; if you're blocked or need a decision, stop and say so in your report. \
+             anything; if you're blocked or need a decision, ask with hirer_ask (without it, say so in your \
+             report) and end your turn. \
              End with a short report: {report}."
         ),
     }

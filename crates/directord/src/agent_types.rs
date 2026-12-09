@@ -348,6 +348,10 @@ pub fn narrowed(
         (format!("{}{}", tools::MCP_PREFIX, server.name), names)
     });
     for (toolset, names) in built_in.chain(servers) {
+        // Its question for its hirer is Director's own, as its report is: no type takes it.
+        if tools::hired_only(&toolset) {
+            continue;
+        }
         let (kept, left): (Vec<String>, Vec<String>) =
             names.into_iter().partition(|name| allowed.contains(name));
         if kept.is_empty() {

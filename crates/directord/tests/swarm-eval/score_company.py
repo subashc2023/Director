@@ -918,22 +918,52 @@ def director_turns(entries, top):
     return turns
 
 
+def as_run(turns):
+    """The turns as the model ran them: messages delivered together begin one turn (reports held
+    for the last hire in, plans/reports-together.md), so a message nothing followed joins the next."""
+    run, waiting = [], []
+    for turn in turns:
+        waiting += turn
+        if len(turn) > 1:
+            run.append(waiting)
+            waiting = []
+    return run + ([waiting] if waiting else [])
+
+
+def heads(turn):
+    """The messages a turn began with."""
+    found = []
+    for e in turn:
+        if e["kind"] != "user":
+            break
+        found.append(e)
+    return found
+
+
 def quiet(lines, card, sessions, entries, top):
     """What the user saw of the Director, the reports that reached it, and the shared pages
     (plans/shared-pages.md). A run from before the fold (no `to_user` column) showed every reply."""
     lines += ["", "## What the user saw, and the shared pages", ""]
-    turns = director_turns(entries, top)
+    turns = as_run(director_turns(entries, top))
     texts = lambda turn: [e for e in turn if e["kind"] == "assistant" and e["text"]]
     folded = any("to_user" in e for es in entries.values() for e in es)
-    theirs = [t for t in turns if t[0]["from_session_id"] is None]
-    agents = [t for t in turns if t[0]["from_session_id"] is not None]
+    from_user = lambda turn: any(e["from_session_id"] is None for e in heads(turn))
+    theirs = [t for t in turns if from_user(t)]
+    agents = [t for t in turns if not from_user(t)]
     answered = sum(len(texts(t)) for t in theirs)
     ended = sum(1 for t in agents for e in texts(t) if not folded or e.get("to_user"))
     tells = [args for _, name, args, _ in base.calls_of(entries.get(top, [])) if name == "user_tell"]
     seen = answered + ended + len(tells)
-    asked = len(theirs) or 1
-    reports = sum(1 for t in agents if (t[0]["text"] or "").startswith("Report from") and t[0]["from_session_id"] != top)
+    asked = sum(1 for t in theirs for e in heads(t) if e["from_session_id"] is None) or 1
+    reports = sum(
+        1 for t in turns for e in heads(t)
+        if (e["text"] or "").startswith("Report from") and e["from_session_id"] not in (None, top)
+    )
     narrated = sum(1 for t in agents if texts(t))
+    together = sum(1 for t in agents if len(heads(t)) > 1)
+    acts = lambda turn: any(name in ("agents_delegate", "user_tell") for _, name, _, _ in base.calls_of(turn))
+    shown = lambda turn: any(not folded or e.get("to_user") for e in texts(turn))
+    idle = sum(1 for t in agents if not acts(t) and not shown(t))
     hidden = [
         e for t in agents for e in texts(t) if folded and not e.get("to_user") and "?" in e["text"]
     ]
@@ -942,15 +972,25 @@ def quiet(lines, card, sessions, entries, top):
         "%d answering theirs, %d %s, %d user_tell"
         % (seen, seen / asked, answered, ended, "ending the work" if folded else "after agents' messages, before the fold", len(tells))
     )
+    lines.append("- Reports into the Director: %d, %.1f per message of the user's (run 2: 3.8)" % (reports, reports / asked))
     lines.append(
-        "- Reports into the Director: %d, %.1f per message of the user's (at most 2.3, half of run 1's 4.6)"
-        % (reports, reports / asked)
+        "- Turns agents' messages started in the Director's chat: %d, %.1f per message of the user's (at most 2.3; "
+        "run 2: 3.5); with text: %d; questions in text the user didn't see: %d"
+        % (len(agents), len(agents) / asked, narrated, len(hidden))
     )
     lines.append(
-        "- Turns agents' messages started in the Director's chat: %d; with text: %d; questions in text the user "
-        "didn't see: %d" % (len(agents), narrated, len(hidden))
+        "- Of those turns: %d began with more than one message; %d briefed no one, told the user nothing and "
+        "didn't end the work (at most 2; run 2: 17)" % (together, idle)
     )
     calls = [(sid, name, args, result) for sid, es in entries.items() for _, name, args, result in base.calls_of(es)]
+    at_once = sum(1 for _, name, args, _ in calls if name == "agents_delegate" and args.get("report") == "at once")
+    asks = sum(1 for _, name, _, _ in calls if name == "hirer_ask")
+    managers = [sid for sid, session in sessions.items() if session.get("role") == "manager"]
+    hiring = sum(1 for sid in managers if any(session["parent_id"] == sid for session in sessions.values()))
+    lines.append(
+        "- Briefs asking for the report at once: %d; hirer_ask calls: %d; managers that hired: %d of %d"
+        % (at_once, asks, hiring, len(managers))
+    )
     ok = lambda result: result is not None and not result["is_error"]
     reads = sum(1 for _, name, _, result in calls if name == "wiki_read" and ok(result))
     written = [args.get("path") for _, name, args, result in calls if name in ("wiki_write", "wiki_edit") and ok(result)]
@@ -975,7 +1015,8 @@ def quiet(lines, card, sessions, entries, top):
     card["quiet"] = {
         "seen": seen, "per_message": round(seen / asked, 2), "answering": answered, "ending": ended,
         "user_tell": len(tells), "reports": reports, "agents_turns": len(agents), "narrated": narrated,
-        "hidden_questions": len(hidden), "wiki_reads": reads, "wiki_writes": len(written),
+        "hidden_questions": len(hidden), "turns_together": together, "idle_turns": idle, "at_once": at_once,
+        "hirer_asks": asks, "managers": len(managers), "managers_hiring": hiring, "wiki_reads": reads, "wiki_writes": len(written),
         "briefs_linking": linked, "briefs": len(briefs), "following": following, "page_waits": waits,
         "woken_by_page": by_page, "woken_unchanged": unchanged,
     }

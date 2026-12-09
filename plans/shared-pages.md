@@ -1,7 +1,8 @@
 # Quiet agents and shared pages
 
 Status: approved 2026-12-04, after reading the company eval's run 1 (`plans/company-eval.md` on
-the `company-eval` branch). Being built on the `shared-pages` branch.
+the `company-eval` branch). Done, and deployed 2026-12-09 as director-0.1.0-432f8a289e; the
+company eval's run 2 read it (`plans/company-eval.md`, Findings).
 
 ## The problem
 

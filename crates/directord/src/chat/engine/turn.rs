@@ -135,13 +135,20 @@ pub(super) async fn run_turn(
             tracing::error!(session, error = %err, "couldn't record the database error either");
         }
     }
-    let hirer = match reports {
+    let reported = match reports {
         true => chat.report(session).await.unwrap_or_else(|err| {
             tracing::error!(session, error = %err, "couldn't report the agent's turn");
             None
         }),
         false => None,
     };
+    // Before the turn takes itself out, so the tree is never idle between a report and the turn
+    // it starts.
+    if let Some(reported) = reported
+        && let Err(err) = chat.pass_on(reported, session).await
+    {
+        tracing::error!(session, error = %err, "couldn't wake the agent's hirer");
+    }
     // The turn takes itself out, so another may start. While the server shuts down, `wake`
     // starts nothing.
     let again = match chat.lock().sessions.remove(&session) {
@@ -155,13 +162,16 @@ pub(super) async fn run_turn(
     {
         tracing::error!(session, error = %err, "couldn't tell that the chat finished");
     }
-    if let Some(again) = again {
-        let woken = hirer.into_iter().chain(again.then_some(session));
-        for id in woken {
-            if let Err(err) = chat.wake(id).await {
-                tracing::error!(session = id, error = %err, "couldn't wake a chat");
-            }
-        }
+    if again == Some(true)
+        && let Err(err) = chat.wake(session).await
+    {
+        tracing::error!(session, error = %err, "couldn't wake a chat");
+    }
+    // Another hire's turn that ended with this one saw it still running, and held its report.
+    if let Some(reported) = reported
+        && let Err(err) = chat.release(reported.hirer, None).await
+    {
+        tracing::error!(session, error = %err, "couldn't wake the agent's hirer");
     }
     tracing::info!(
         session,

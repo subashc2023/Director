@@ -1089,6 +1089,16 @@ pub fn set_rules(
     })
 }
 
+/// Keeps hire `id`'s question for the agent that hired it (`hirer_ask`) until its next report
+/// (`agents::take_report`); a later one replaces it.
+pub fn ask_hirer(conn: &Connection, id: i64, question: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE chat_sessions SET asks_hirer = ?2 WHERE id = ?1",
+        params![id, question],
+    )?;
+    Ok(())
+}
+
 /// Most wiki pages a hire follows: a brief's first links (`follow`).
 pub const MAX_FOLLOWED: usize = 8;
 
@@ -2059,6 +2069,7 @@ pub mod tests {
                     ("tasks_update", Policy::Allow),
                     ("rules_set", Policy::Allow),
                     ("user_tell", Policy::Allow),
+                    ("hirer_ask", Policy::Allow),
                 ])
             );
 
