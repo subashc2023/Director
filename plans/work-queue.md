@@ -262,3 +262,6 @@ Each step is one or two commits of about 200 lines, with tests.
   in, and from `runs-when-free`'s reading of the code; checked on `main` at `247236c` for the
   allowance, hires' budgets, turn limits and what a machine reports.
 - 2026-12-09: approved with every pick; TOWER does GPU work only for now.
+- 2026-12-09: Phase 1 built (steps 1 to 5): the pool and its ledger, no per-agent budgets or
+  allowance, waiting for money and the most an hour with Go on, a loop check in place of the
+  turn limits, and the pool in Settings → Usage with a weekly top-up. Not deployed.
