@@ -122,8 +122,8 @@ at its own `num_ctx`, unseen.
 called nothing doesn't count as that call: a summary call that wrote nothing is stored as one,
 with the summarizer's prompt as its tokens (`chat_store::reported_since`).
 
-**Spend.** Every call a compaction makes counts in the spend, and is held against the budget first
-([spend](spend.md#budgets-and-the-hold)): the summary call on the `compaction` entry, the calls
+**Spend.** Every call a compaction makes counts in the spend, and is held against the team's pool
+first ([spend](spend.md#before-each-call)): the summary call on the `compaction` entry, the calls
 before it as a tool's paid work (`tool_spend`, `compaction-<first kept>`). A summary call that
 writes no summary is stored as an empty reply, which no request sends, so it counts too.
 
@@ -163,8 +163,7 @@ it summarized (`compaction::recall_note`).
 `GET /api/sessions/:id/context` returns:
 
 - the session's spend;
-- an agent's budget: what its tree spent and holds, and what is left of it or of a budget above it
-  that leaves less;
+- an agent's spend: what its tree spent and what its calls in flight hold;
 - the context window: the model's window (and whether it is assumed), where it is warned and where
   it compacts, and what the next call sends, split into system prompt, tool definitions and
   messages (the estimate above, split at characters ÷ 4);
