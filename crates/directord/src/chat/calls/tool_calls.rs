@@ -753,8 +753,8 @@ async fn daemon_tool(
                         }
                     };
                     Outcome::ok(format!(
-                        "Added ticket #{}: it runs {place}, as a new chat with the Director. Its \
-                         result is on the user's Tickets page.",
+                        "Added ticket #{}: it runs {place}, as a new chat. Its result is under \
+                         Tickets on the user's Agents page.",
                         ticket.id
                     ))
                 }

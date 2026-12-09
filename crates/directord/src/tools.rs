@@ -1815,7 +1815,7 @@ fn wake_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "wake_after".into(),
-            description: "Be woken in this chat after `minutes`, with `note` as a message from yourself, or sooner when someone else writes `page` in the team's wiki. End your turn after setting it: you'll be woken even if nobody writes. One timer per chat: a new one replaces it. A report from an agent you hired wakes you by itself. While it is set you count as working: a hire's report waits for it, so cancel it when you finish first. A wake is an unattended turn, spending from the same allowance.".into(),
+            description: "Be woken in this chat after `minutes`, with `note` as a message from yourself, or sooner when someone else writes `page` in the team's wiki. End your turn after setting it: you'll be woken even if nobody writes. One timer per chat: a new one replaces it. A report from an agent you hired wakes you by itself. While it is set you count as working: a hire's report waits for it, so cancel it when you finish first. A wake's calls draw on the team's pool like any other.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

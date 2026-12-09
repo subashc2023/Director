@@ -4,7 +4,7 @@ import type { TicketPriority } from "./TicketPriority";
 import type { TicketState } from "./TicketState";
 
 /**
- * A ticket, as the Tickets page shows it.
+ * A ticket, as the Agents page's Tickets show it.
  */
 export type Ticket = { id: number, team_id: number, title: string, 
 /**

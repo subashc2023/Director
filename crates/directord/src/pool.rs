@@ -118,7 +118,8 @@ pub fn set_refill(
 }
 
 /// Tops up each pool with a weekly top-up that hasn't had this week's: money is put in to bring
-/// what it has, less what is held, back to its `refill_to`, if it has less. The teams topped up.
+/// what it has (put in, less spent; a hold is short-lived and doesn't count) back to its
+/// `refill_to`, if it has less. The teams topped up.
 pub fn refill_due(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
     let due: Vec<(i64, i64)> = conn
         .prepare(

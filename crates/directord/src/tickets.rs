@@ -92,7 +92,7 @@ impl State {
     }
 }
 
-/// A ticket, as the Tickets page shows it.
+/// A ticket, as the Agents page's Tickets show it.
 #[derive(Clone, Debug, PartialEq, Serialize, TS)]
 #[ts(export)]
 pub struct Ticket {
