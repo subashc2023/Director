@@ -174,4 +174,7 @@ About 200 lines a step, step 5 the most.
 
 ## Progress
 
-Not started.
+- 2026-12-09: steps 1 to 6 built on branch `pool-sources`, not deployed: key balances (migration
+  88) and their routes; OpenRouter's read once a minute for the teams due; an empty key, a 402 or
+  Anthropic's low-balance 400 makes calls wait for money; kept full (migration 89); each key's
+  pace; Settings → Usage; the docs. Item 5, free capacity first, waits for a plan of its own.
