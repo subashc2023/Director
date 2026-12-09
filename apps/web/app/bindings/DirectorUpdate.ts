@@ -2,17 +2,12 @@
 import type { AsksGoTo } from "./AsksGoTo";
 import type { Compactor } from "./Compactor";
 import type { Policy } from "./Policy";
-import type { UsdNanos } from "./UsdNanos";
 
 /**
  * Fields left out stay as they are. Each change applies to every chat with the Director from its
  * next model call.
  */
 export type DirectorUpdate = { 
-/**
- * More than 0. Applies to chats started from now on.
- */
-allowance?: UsdNanos, 
 /**
  * Replaces the list; known toolset ids and MCP servers' only.
  */
@@ -26,11 +21,6 @@ tool_policies?: { [key in string]: Policy },
  * Applies to asks made from now on; one already waiting stays with whoever holds it.
  */
 asks_go_to?: AsksGoTo, 
-/**
- * 10 to 10,000. Applies from the next turn an agent's message would start, against the
- * turns each tree has run already.
- */
-unattended_turns?: number, 
 /**
  * 10,000 to 10,000,000. This and the four below apply from each chat's next model call.
  */

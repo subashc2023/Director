@@ -181,7 +181,7 @@ function AgentCard({ card, all, titles }: { card: Card; all: BoardAgent[]; title
       <div className="card-meta muted small" title={agent.model}>
         {[kind, modelAlias(agent.model), who].join(" · ")}
       </div>
-      <BudgetLine agent={agent} />
+      <SpendLine agent={agent} />
       <ContextLine agent={agent} />
       {held.length > 0 && <div className="small">Holds asks from {held.map((other) => other.title).join(", ")}</div>}
       {hires.length > 0 && (
@@ -210,20 +210,12 @@ function AgentCard({ card, all, titles }: { card: Card; all: BoardAgent[]; title
 /** A meter's fill: the accent, and red from `WARN_FROM` percent of its limit, as the storage bars are. */
 const fillClass = (used: number) => (used * 100 >= WARN_FROM ? "fill near" : "fill");
 
-/** An agent's spend, against its budget (a chat you started: its allowance per message) when it has one. */
-function BudgetLine({ agent }: { agent: BoardAgent }) {
+/** What an agent and the agents below it have spent; every paid call draws on the team's pool. */
+function SpendLine({ agent }: { agent: BoardAgent }) {
   if (agent.spent === null) return null;
-  const used = share(agent.spent, agent.budget);
-  const label =
-    agent.budget === null ? formatUsd(agent.spent) : `${formatUsd(agent.spent)} of ${formatUsd(agent.budget)}`;
   return (
-    <div className="card-meter small" title={agent.hired_by === null ? "Allowance per message" : "Budget"}>
-      <span>{label}</span>
-      {used !== null && (
-        <span className="bar" aria-hidden="true">
-          <span className={fillClass(used)} style={{ width: `${used * 100}%` }} />
-        </span>
-      )}
+    <div className="card-meter small" title="Spent">
+      <span>{formatUsd(agent.spent)}</span>
     </div>
   );
 }

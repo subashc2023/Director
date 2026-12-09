@@ -16,7 +16,7 @@ use ts_rs::TS;
 
 use crate::agent_types::HiredAs;
 use crate::auth::UserId;
-use crate::budget::{self, AgentBudget};
+use crate::budget::{self, AgentSpend};
 use crate::chat_completions::{CallOptions, Effort};
 use crate::chat_store::{self, ChatEntry};
 use crate::compaction::{self, Compactor, ContextLimits};
@@ -94,8 +94,8 @@ pub fn top_role(folders: &[String]) -> Role {
 pub enum Paused {
     /// The user stopped it, or an agent above it.
     Stopped,
-    /// Its tree ran the turns its account allows since the user's last word in it
-    /// (`director::unattended_turns`).
+    /// Its tree ran the turns its account allowed since the user's last word in it, which no
+    /// longer pauses a chat: only one paused before that still is.
     Unattended,
     /// Its next call didn't fit its budget, or one above it, or had no known price.
     Budget,
@@ -161,10 +161,6 @@ pub struct Session {
     /// `manager` (its project's) with them (`top_role`); a manager or a worker for an agent one
     /// of them hired. (`null`, a plain chat, is no longer made.)
     pub role: Option<Role>,
-    /// What an agent and every agent below it may spend, in nanodollars: a chat with the
-    /// Director's between the user's messages (its allowance), a hire's in all. A model call that
-    /// could take it, or any budget above it, past this isn't made (`budget`).
-    pub budget: Option<UsdNanos>,
     /// The agent that hired a manager or a worker; `null` for a chat the user started.
     pub parent_id: Option<i64>,
     /// The name of the type an agent was hired as (`agent_types`); `null` for a plain chat and
@@ -403,10 +399,6 @@ pub struct SessionUpdate {
     /// agents move with it; a manager or a worker can't move on its own.
     #[ts(optional)]
     pub team_id: Option<i64>,
-    /// Left out: unchanged. A chat's new allowance per message, or a hire's new budget: more than
-    /// 0, in nanodollars.
-    #[ts(optional)]
-    pub budget: Option<UsdNanos>,
     /// Left out: unchanged. Stars or unstars a chat nobody hired; 400 for a hire, which goes with
     /// the chat that hired it.
     #[ts(optional)]
@@ -478,7 +470,7 @@ pub struct SessionContext {
     /// counts them all.
     pub calls: Vec<ModelCall>,
     /// An agent's budget and what is left of it; `null` for a plain chat.
-    pub agent: Option<AgentBudget>,
+    pub agent: Option<AgentSpend>,
 }
 
 /// Most calls `SessionContext::calls` lists.
@@ -558,9 +550,6 @@ pub struct Settings {
     pub this_computer: bool,
     /// `None`: a plain chat.
     pub role: Option<Role>,
-    /// An agent's budget, which each model call is checked against (`budget`); `None` for a
-    /// plain chat.
-    pub budget: Option<UsdNanos>,
     /// The account it belongs to; `None` for a session no account owns.
     pub user: Option<UserId>,
     /// The agent that hired it, for a manager or a worker.
@@ -632,7 +621,6 @@ fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<Session> {
         id: row.get("id")?,
         title: row.get("title")?,
         role,
-        budget: money_from_row(row, "budget_nanos")?,
         parent_id,
         agent_type: row
             .get::<_, Option<String>>("agent_type")?
@@ -707,12 +695,6 @@ pub(crate) fn paused_from_row(row: &rusqlite::Row) -> rusqlite::Result<Option<Pa
         })
     })
     .transpose()
-}
-
-/// An amount of money stored as nanodollars in `column`, which this build only writes in range.
-fn money_from_row(row: &rusqlite::Row, column: &str) -> rusqlite::Result<Option<UsdNanos>> {
-    let nanos: Option<i64> = row.get(column)?;
-    nanos.map(money_from_nanos).transpose()
 }
 
 /// The column's CHECK keeps it to `Effort`'s names.
@@ -870,49 +852,44 @@ pub fn create(
     )
 }
 
-/// Makes `user`'s session `id`, just created, a chat with their Director, with their allowance
-/// (`director::DirectorSettings`) as its budget. Call it in the transaction that creates it.
+/// Makes `user`'s session `id`, just created, a chat with their Director. Call it in the
+/// transaction that creates it.
 pub fn make_director(conn: &Connection, user: UserId, id: i64) -> rusqlite::Result<Session> {
-    let allowance = director::load(conn, user)?.allowance;
     conn.query_row(
         &format!(
             "UPDATE chat_sessions SET role = 'foreman', budget_nanos = ?3
              WHERE id = ?1 AND user_id = ?2 RETURNING {COLUMNS}"
         ),
-        params![id, user.0, allowance.nanos()],
+        params![id, user.0, AGENT_BUDGET_NANOS],
         session_from_row,
     )
 }
 
 /// Makes session `id`, a chat with the Director just made (`make_director`), schedule
-/// `schedule`'s run, with `budget` as its allowance instead of the account's. `None` when that
-/// schedule is gone.
+/// `schedule`'s run. `None` when that schedule is gone.
 pub fn mark_scheduled(
     conn: &Connection,
     id: i64,
     schedule: i64,
-    budget: UsdNanos,
 ) -> rusqlite::Result<Option<Session>> {
     conn.query_row(
         &format!(
-            "UPDATE chat_sessions SET schedule_id = ?2, budget_nanos = ?3
+            "UPDATE chat_sessions SET schedule_id = ?2
              WHERE id = ?1 AND EXISTS (SELECT 1 FROM schedules WHERE id = ?2)
              RETURNING {COLUMNS}"
         ),
-        params![id, schedule, budget.nanos()],
+        params![id, schedule],
         session_from_row,
     )
     .optional()
 }
 
 /// Makes session `id`, just created in the account and team of agent `parent`, an agent of
-/// `role` and type `kind` that `parent` hired, with `budget` (more than 0, as `check_budget`
-/// asks).
+/// `role` and type `kind` that `parent` hired.
 pub fn make_hired(
     conn: &Connection,
     id: i64,
     (role, kind): (Role, &HiredAs),
-    budget: UsdNanos,
     parent: i64,
 ) -> rusqlite::Result<Session> {
     let kind = serde_json::to_string(kind)
@@ -922,10 +899,14 @@ pub fn make_hired(
             "UPDATE chat_sessions SET role = ?2, budget_nanos = ?3, parent_id = ?4, agent_type = ?5
              WHERE id = ?1 RETURNING {COLUMNS}"
         ),
-        params![id, role.as_str(), budget.nanos(), parent, kind],
+        params![id, role.as_str(), AGENT_BUDGET_NANOS, parent, kind],
         session_from_row,
     )
 }
+
+/// What `chat_sessions.budget_nanos` holds for an agent: its CHECK wants one, and nothing reads
+/// it since the pool took the place of agents' budgets (`budget`).
+pub const AGENT_BUDGET_NANOS: i64 = 1;
 
 /// The root of session ?1's tree, as a subquery: the chat nobody hired at its top, which is the
 /// session itself for that chat.
@@ -1186,14 +1167,10 @@ pub fn unarchive(conn: &Connection, id: i64) -> rusqlite::Result<()> {
 }
 
 /// The user acted in session `id` (a message, a decision, run anyway): it is no longer paused,
-/// its tree has run no turn unattended (`count_unattended`), and neither it nor any chat above it
-/// is archived, so the agent they reached comes back with the hirers that lead to it.
+/// and neither it nor any chat above it is archived, so the agent they reached comes back with
+/// the hirers that lead to it.
 pub fn attended(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     unpause(conn, id)?;
-    conn.execute(
-        &format!("UPDATE chat_sessions SET unattended_turns = 0 WHERE id = {ROOT}"),
-        [id],
-    )?;
     conn.execute(
         &format!(
             "WITH RECURSIVE {UP}
@@ -1219,38 +1196,10 @@ pub fn archived_in_chain(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
     )
 }
 
-/// Counts a turn an agent's message starts in session `id` against its tree, on the root.
-/// `Err(turns)`, counting nothing, once the tree has run the `turns` its account allows
-/// (`director::unattended_turns`) since the user's last word in it (`attended`).
-pub fn count_unattended(conn: &Connection, id: i64) -> rusqlite::Result<Result<(), u32>> {
-    let user = conn.query_row(
-        "SELECT user_id FROM chat_sessions WHERE id = ?1",
-        [id],
-        |row| row.get(0),
-    )?;
-    let turns = crate::director::unattended_turns(conn, UserId(user))?;
-    let counted = conn.execute(
-        &format!(
-            "UPDATE chat_sessions SET unattended_turns = unattended_turns + 1
-             WHERE id = {ROOT} AND unattended_turns < ?2"
-        ),
-        params![id, turns],
-    )?;
-    Ok(if counted == 1 { Ok(()) } else { Err(turns) })
-}
-
 /// Whether `tokens` can be a session's reply limit.
 pub fn check_max_output_tokens(tokens: u32) -> Result<(), String> {
     if tokens == 0 {
         return Err("max_output_tokens must be at least 1".into());
-    }
-    Ok(())
-}
-
-/// Whether `budget` can be an agent's.
-pub fn check_budget(budget: UsdNanos) -> Result<(), String> {
-    if budget <= UsdNanos::ZERO {
-        return Err("budget must be more than 0".into());
     }
     Ok(())
 }
@@ -1427,9 +1376,6 @@ pub struct Changes<'a> {
     pub folders: Option<Folders<'a>>,
     /// A team the session's account may use (`teams::usable`).
     pub team_id: Option<i64>,
-    /// An agent's new budget, which passed `check_budget`. The table's CHECK refuses one on a
-    /// plain chat.
-    pub budget: Option<UsdNanos>,
 }
 
 /// A session's folders and the machine they are on, stored together: the machine checked them
@@ -1467,9 +1413,8 @@ pub fn update(
                                          WHEN COALESCE(?6, provider) = 'machine'
                                              THEN model_machine_id
                                          ELSE NULL END,
-                 budget_nanos = COALESCE(?16, budget_nanos),
-                 role = CASE WHEN ?17 IS NOT NULL AND parent_id IS NULL AND role IS NOT NULL
-                             THEN ?17 ELSE role END,
+                 role = CASE WHEN ?16 IS NOT NULL AND parent_id IS NULL AND role IS NOT NULL
+                             THEN ?16 ELSE role END,
                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              WHERE id = ?1 AND user_id = ?2 RETURNING {COLUMNS}"
         ),
@@ -1489,7 +1434,6 @@ pub fn update(
             changes.team_id,
             changes.model_machine_id.is_some(),
             changes.model_machine_id.flatten(),
-            changes.budget.map(UsdNanos::nanos),
             changes
                 .folders
                 .map(|folders| top_role(folders.paths).as_str())
@@ -1622,7 +1566,6 @@ pub fn settings(conn: &Connection, id: i64) -> rusqlite::Result<Settings> {
                 team: None,
                 this_computer: false,
                 role: role_from_row(row)?,
-                budget: money_from_row(row, "budget_nanos")?,
                 user: None,
                 parent: row.get("parent_id")?,
                 agent_type: row

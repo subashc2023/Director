@@ -18,6 +18,7 @@ import { confirmDialog } from "./dialogs";
 import { formatUsd } from "./money";
 import { useChatList, useCatalogs, usePage } from "./shell-state";
 import { Loaded, useAction, useLoad } from "./load";
+import { PoolSection } from "./pool-settings";
 import { Segmented } from "./segmented";
 import { formatBytes, percentFull, useText, WARN_FROM } from "./storage";
 import type { UsableTeam } from "./teams";
@@ -26,7 +27,8 @@ import { SpendCells } from "./usage";
 /**
  * Settings → Usage. First what the account's chats and its orgs' wikis hold against this server's
  * limits (`GET /api/me/storage`), with its biggest chats to delete and, to an org's managers, its
- * deleted pages to delete with their history. Then what each team the
+ * deleted pages to delete with their history. Then each managed team's pool (`PoolSection`).
+ * Then what each team the
  * account manages paid for in chats, by period (`GET /api/teams/:id/spend`), its members' chats
  * included. Then the ledger (`GET /api/ledger`): the account's own chats' model calls over the
  * last 30 days, by the team that paid and where each call went (supply), then by model or by the
@@ -40,6 +42,7 @@ export function UsageSettings() {
   return (
     <>
       <StorageSection />
+      {managed.length > 0 && <PoolSection teams={managed} />}
       <section>
         <h3>Team spend</h3>
         <Loaded what="your teams" state={teams} retry={reloadOrgs} />

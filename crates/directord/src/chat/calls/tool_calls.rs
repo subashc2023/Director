@@ -1053,10 +1053,7 @@ pub(super) async fn search(
         })
         .await?;
     if let Err(short) = held {
-        let why = format!(
-            "not run: a search costs ${price}, and the budget of {} has ${} left",
-            short.agent, short.left
-        );
+        let why = format!("not run: a search costs ${price}, and {}", short.why());
         return skip(db, session, call, &why).await;
     }
     let started = Instant::now();
@@ -2968,19 +2965,22 @@ mod tests {
 
     #[tokio::test]
     async fn the_cheap_stage_lets_a_call_it_rates_low_run_and_sends_the_rest_on_to_the_reviewer() {
-        let hello = shell_args(
-            "Write-Output hello-from-the-shell",
-            "echo hello-from-the-shell",
-        );
+        // Three commands, not one three times: a turn that repeats itself stops.
+        let hello = |n: u8| {
+            shell_args(
+                &format!("Write-Output hello-from-the-shell {n}"),
+                &format!("echo hello-from-the-shell {n}"),
+            )
+        };
         let h = harness(vec![
-            calls_reply(&[("q1", "shell_run", &hello)]),
+            calls_reply(&[("q1", "shell_run", &hello(1))]),
             screen_reply(0.1),
             // At the threshold, it goes on.
-            calls_reply(&[("q2", "shell_run", &hello)]),
+            calls_reply(&[("q2", "shell_run", &hello(2))]),
             screen_reply(sentinel::SCREEN_THRESHOLD),
             review_reply("allow", "low"),
             // A cheap stage that fails lets nothing through: the reviewer decides.
-            calls_reply(&[("q3", "shell_run", &hello)]),
+            calls_reply(&[("q3", "shell_run", &hello(3))]),
             Reply::json(500, json!({ "error": { "message": "jev is down" } })),
             review_reply("allow", "low"),
             // What may dump secrets skips the cheap stage.
@@ -3040,7 +3040,7 @@ mod tests {
                 json!({
                     "user_messages": ["say hello"],
                     "tool": "shell",
-                    "arguments": serde_json::from_str::<Value>(&hello).unwrap(),
+                    "arguments": serde_json::from_str::<Value>(&hello(1)).unwrap(),
                     "folders": [ws],
                     "os": std::env::consts::OS,
                 })
@@ -3849,7 +3849,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn web_search_runs_on_the_teams_key_spends_its_price_and_stops_at_the_allowance() {
+    async fn web_search_runs_on_the_teams_key_spends_its_price_and_stops_at_the_pool() {
         let mut h = harness(vec![
             vendor_model_prices(),
             calls_reply(&[("c1", "web_search", r#"{"query":"vt100"}"#)]),
@@ -3895,7 +3895,7 @@ mod tests {
             .unwrap();
         assert_eq!(spent, ("tavily".to_owned(), 1, web::SEARCH_COST_NANOS));
 
-        // A message's allowance of $0.005 holds the model's calls but not a search.
+        // A pool of $0.005 holds the model's calls but not a search.
         make_foreman(&h, SESSION, 5_000_000).await;
         h.db.call(|conn| {
             conn.execute(
@@ -3909,7 +3909,7 @@ mod tests {
         assert!(
             got[1]
                 .1
-                .starts_with("not run: a search costs $0.008, and the budget of "),
+                .starts_with("not run: a search costs $0.008, and the team's pool has $0.00"),
             "{got:?}"
         );
         assert_eq!(h.fake.seen().len(), 5, "the turn went on after the refusal");

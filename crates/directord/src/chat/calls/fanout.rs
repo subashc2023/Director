@@ -122,7 +122,8 @@ impl Chat {
             skip(db, session, call, &why).await?;
             return Ok(CallStep::Answered);
         }
-        if settings.budget.is_some()
+        if settings.role.is_some()
+            && settings.team.is_some()
             && let Err(why) = self
                 .hold_map(
                     session,
@@ -322,12 +323,7 @@ impl Chat {
                 Ok(held)
             })
             .await?;
-        Ok(held.map_err(|short| {
-            format!(
-                "the map could cost up to ${worst}, and the budget of {} has ${} left",
-                short.agent, short.left
-            )
-        }))
+        Ok(held.map_err(|short| format!("the map could cost up to ${worst}, and {}", short.why())))
     }
 
     /// Writes the results to `path` in the chat's folders as JSON Lines, through the machine's

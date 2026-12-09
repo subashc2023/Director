@@ -192,7 +192,7 @@ impl Chat {
     }
 
     /// `create`, and with `run`, a schedule's run (`super::schedules`): titled as `run` says, with
-    /// its schedule and its budget as the allowance. A run the server's shutdown refuses leaves no
+    /// its schedule. A run the server's shutdown refuses leaves no
     /// chat, so it can start at the next start.
     pub(super) async fn create_as(
         self: &Arc<Self>,
@@ -288,7 +288,7 @@ impl Chat {
             (None, Some(name)) if input.text.trim().is_empty() => sessions::title_from(name),
             _ => sessions::title_from(&input.text),
         };
-        let scheduled = run.as_ref().map(|run| (run.schedule, run.budget));
+        let scheduled = run.as_ref().map(|run| run.schedule);
         let text = input.text;
         let autopilot = input.autopilot;
         let options = CallOptions {
@@ -351,8 +351,8 @@ impl Chat {
                     session = sessions::update(&tx, user, session.id, &changes)?
                         .expect("the session was created in this transaction");
                 }
-                if let Some((schedule, budget)) = scheduled {
-                    match sessions::mark_scheduled(&tx, session.id, schedule, budget)? {
+                if let Some(schedule) = scheduled {
+                    match sessions::mark_scheduled(&tx, session.id, schedule)? {
                         Some(marked) => session = marked,
                         None => {
                             return Ok(Err(SessionError::Invalid(
@@ -416,7 +416,6 @@ impl Chat {
         let effort = update.effort;
         let max_output_tokens = update.max_output_tokens;
         let team_id = update.team_id;
-        let budget = update.budget;
         let marks = sessions::Marks {
             starred: update.starred,
             archived: update.archived,
@@ -430,9 +429,6 @@ impl Chat {
             .map_err(SessionError::Invalid)?;
         let renamed = title.is_some();
         let shared = update.shared;
-        if let Some(budget) = budget {
-            sessions::check_budget(budget).map_err(SessionError::Invalid)?;
-        }
         if let Some(provider) = &provider {
             providers::check_provider(provider).map_err(SessionError::Invalid)?;
         }
@@ -489,11 +485,6 @@ impl Chat {
                 let Some(current) = sessions::get(&tx, user, id)? else {
                     return Ok(Ok(None));
                 };
-                if budget.is_some() && current.role.is_none() {
-                    return Ok(Err(
-                        "only an agent has a budget, and this is a plain chat".into()
-                    ));
-                }
                 // A chat with the Director has the Director's tool settings (`director`).
                 if (hidden_toolsets.is_some() || tool_policies.is_some())
                     && current.role.is_some()
@@ -629,7 +620,6 @@ impl Chat {
                             paths,
                         }),
                     team_id,
-                    budget,
                 };
                 if marks.starred.is_some() || marks.archived.is_some() || marks.autopilot.is_some()
                 {
@@ -1067,7 +1057,7 @@ mod tests {
         }
         assert!(!offered.contains(&"notes_read"), "{offered:?}");
         assert!(
-            crate::chat::test_support::agent_budget(&h, id)
+            crate::chat::test_support::agent_spend(&h, id)
                 .await
                 .is_some()
         );
@@ -2428,7 +2418,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_chat_you_start_is_a_chat_with_your_director_with_your_allowance() {
+    async fn every_chat_you_start_is_a_chat_with_your_director() {
         // Its first turn stops before any call: the harness's prices can't be read.
         let h = harness(vec![]).await;
         let app = app(&h);
@@ -2445,25 +2435,12 @@ mod tests {
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{fields}");
         }
 
-        // The first with the default allowance, the second with the one the account set since.
         let mut chats = Vec::new();
-        for allowance in [crate::director::DEFAULT_ALLOWANCE_NANOS, 2_000_000_000] {
-            let user = h.user;
-            h.db.call(move |conn| {
-                conn.execute(
-                    "INSERT INTO director_settings (user_id, allowance_nanos) VALUES (?1, ?2)
-                     ON CONFLICT (user_id) DO UPDATE SET allowance_nanos = excluded.allowance_nanos",
-                    rusqlite::params![user.0, allowance],
-                )
-            })
-            .await
-            .unwrap();
+        for _ in 0..2 {
             let (status, body) = call(&app, Method::POST, "/sessions", new(json!({}))).await;
             assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-            assert_eq!(
-                (&body["session"]["role"], &body["session"]["budget"]),
-                (&json!("foreman"), &json!(allowance)),
-            );
+            assert_eq!(body["session"]["role"], json!("foreman"));
+            assert_eq!(body["session"].get("budget"), None);
             chats.push(body["session"]["id"].as_i64().unwrap());
         }
         let (_, listed) = call(&app, Method::GET, "/sessions", None).await;
@@ -2519,32 +2496,13 @@ mod tests {
         }
         let id = chats[0];
 
-        // One chat's allowance changes in its Config.
-        let patch = |session: i64, fields: Value| {
-            let app = app.clone();
-            async move {
-                call(
-                    &app,
-                    Method::PATCH,
-                    &format!("/sessions/{session}"),
-                    Some(fields),
-                )
-                .await
-            }
-        };
-        let (status, body) = patch(id, json!({ "budget": 3_000_000_000_i64 })).await;
-        assert_eq!(
-            (status, &body["budget"]),
-            (StatusCode::OK, &json!(3_000_000_000_i64))
-        );
-        let (status, _) = patch(id, json!({ "budget": 0 })).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // A chat has no budget of its own to change: its calls draw on its team's pool, and its
+        // Config shows what it spent.
+        let uri = format!("/sessions/{id}");
+        let (status, _) = call(&app, Method::PATCH, &uri, Some(json!({ "budget": 1 }))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         let (_, context) = call(&app, Method::GET, &format!("/sessions/{id}/context"), None).await;
-        assert_eq!(
-            context["agent"],
-            json!({ "budget": 3_000_000_000_i64, "spent": 0, "reserved": 0,
-                    "left": 3_000_000_000_i64, "capped_by": null })
-        );
+        assert_eq!(context["agent"], json!({ "spent": 0, "held": 0 }));
     }
 
     /// The Director's tool settings are every chat's with it, set through `/api/director`: a No

@@ -116,7 +116,7 @@ test("a chat's dot is the strongest thing in its tree", () => {
   const stopped = deep({ paused: "budget" });
   assert.equal(dotOf(boss, mid, stopped, hire(boss, { running: true })), "Needs you");
   // A chat that hired no one and is paused is just a paused chat.
-  assert.equal(dotOf(session({ paused: "budget" })), "Out of budget");
+  assert.equal(dotOf(session({ paused: "budget" })), "Waiting for money");
   // An archived agent was stopped, and so is everything below it: nothing there lights the dot.
   assert.equal(dotOf(boss, { ...mid, archived: true }, yours), null);
 });

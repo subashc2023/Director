@@ -13,7 +13,7 @@ use tokio::time::Instant;
 use tower::ServiceExt;
 
 use crate::auth::UserId;
-use crate::budget::AgentBudget;
+use crate::budget::AgentSpend;
 use crate::chat::api::messages::{Decision, SendReply};
 use crate::chat::api::routes::routes;
 use crate::chat::engine::turns::TurnState;
@@ -1025,16 +1025,31 @@ pub(super) fn read_prices_from_the_fake_limited(h: &mut Harness, limits: TurnLim
     );
 }
 
-/// Makes `session` a chat with its account's Director, as every chat the user starts is, with
-/// an allowance of `budget` nanodollars per message (`budget`), and a reply limit of 800
-/// tokens: a call to `vendor/model` with a prompt of 1,000 to 5,000 tokens can then cost
-/// between $0.005 and $0.009. A first call with every tool offered has about 5,000.
-pub(super) async fn make_foreman(h: &Harness, session: i64, budget: i64) {
+/// Makes `session` a chat with its account's Director, as every chat the user starts is, with a
+/// reply limit of 800 tokens, and gives its team's pool `pool` nanodollars from now, nothing
+/// spent: a call to `vendor/model` with a prompt of 1,000 to 5,000 tokens can cost between
+/// $0.005 and $0.009. A first call with every tool offered has about 5,000.
+pub(super) async fn make_foreman(h: &Harness, session: i64, pool: i64) {
     h.db.call(move |conn| {
         conn.execute(
             "UPDATE chat_sessions
-                 SET role = 'foreman', budget_nanos = ?2, max_output_tokens = 800 WHERE id = ?1",
-            rusqlite::params![session, budget],
+                 SET role = 'foreman', budget_nanos = 1, max_output_tokens = 800 WHERE id = ?1",
+            [session],
+        )?;
+        conn.execute(
+            "DELETE FROM pool_entries
+             WHERE team_id = (SELECT team_id FROM chat_sessions WHERE id = ?1)",
+            [session],
+        )?;
+        conn.execute(
+            "INSERT INTO pool_entries (team_id, amount_nanos, kind)
+             SELECT team_id, ?2, 'start' FROM chat_sessions WHERE id = ?1",
+            rusqlite::params![session, pool],
+        )?;
+        conn.execute(
+            "UPDATE pools SET spent_nanos = 0
+             WHERE team_id = (SELECT team_id FROM chat_sessions WHERE id = ?1)",
+            [session],
         )
     })
     .await
@@ -1074,12 +1089,12 @@ pub(super) async fn set_director_tools(h: &Harness, hidden: &'static str, polici
     .unwrap();
 }
 
-pub(super) async fn agent_budget(h: &Harness, session: i64) -> Option<AgentBudget> {
+pub(super) async fn agent_spend(h: &Harness, session: i64) -> Option<AgentSpend> {
     h.chat.context(h.mine(session).await).await.unwrap().agent
 }
 
-/// Hires an agent of `role` below `parent`, with a budget of `budget` nanodollars and a reply
-/// limit of 800 tokens, as `make_foreman` makes a foreman.
+/// Hires an agent of `role` below `parent`, with a reply limit of 800 tokens, as `make_foreman`
+/// makes a foreman; `budget` is stored, as the table's CHECK wants, and read by nothing.
 pub(super) async fn hire(h: &Harness, parent: i64, role: &'static str, budget: i64) -> i64 {
     let user = h.user;
     h.db.call(move |conn| {
@@ -1189,18 +1204,6 @@ pub(super) async fn paused_of(h: &Harness, session: i64) -> Option<Paused> {
     h.db.call(move |conn| sessions::paused(conn, session))
         .await
         .unwrap()
-}
-
-pub(super) async fn unattended_of(h: &Harness, session: i64) -> i64 {
-    h.db.call(move |conn| {
-        conn.query_row(
-            "SELECT unattended_turns FROM chat_sessions WHERE id = ?1",
-            [session],
-            |row| row.get(0),
-        )
-    })
-    .await
-    .unwrap()
 }
 
 /// The text and author of the user message at `index` in `session`'s transcript.

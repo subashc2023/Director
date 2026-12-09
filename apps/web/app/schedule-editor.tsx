@@ -8,8 +8,7 @@ import type { ScheduleUpdate } from "./bindings/ScheduleUpdate";
 import { FolderMenu } from "./folder-menu";
 import { useAction } from "./load";
 import { ModelMenu } from "./model-menu";
-import { formatUsd } from "./money";
-import { dollarsText, MAX_NAME, MAX_TEXT, monthlyMost, parseDollars } from "./schedule-form";
+import { MAX_NAME, MAX_TEXT } from "./schedule-form";
 import { clock, localToUtc, parseClock, utcToLocal } from "./schedule-time";
 import { useOpenChat, useCatalogs, type ChatView, type ConfigPatch } from "./shell-state";
 
@@ -45,7 +44,7 @@ export function ScheduleEditor({
   saved: () => void;
 }) {
   const { setView } = useOpenChat();
-  const { defaults, teams, director } = useCatalogs();
+  const { defaults, teams } = useCatalogs();
   const id = useId();
   const start = useMemo(() => {
     if (schedule === null) return { days: WEEKDAYS, minute: 9 * 60 };
@@ -56,7 +55,6 @@ export function ScheduleEditor({
   const [days, setDays] = useState(start.days);
   const [time, setTime] = useState(clock(start.minute));
   const [autopilot, setAutopilot] = useState(schedule?.spec.autopilot ?? false);
-  const [budgetText, setBudgetText] = useState<string | null>(schedule === null ? null : dollarsText(schedule.budget));
   const [setup, setSetup] = useState<Setup>({
     provider: schedule?.spec.provider ?? null,
     model: schedule?.spec.model ?? null,
@@ -73,7 +71,6 @@ export function ScheduleEditor({
   const usable = teams.status === "ready" ? teams.data : [];
   const teamId = setup.teamId ?? usable[0]?.id ?? null;
   const shown = defaults.status === "ready" ? defaults.data : null;
-  const allowance = director.settings.status === "ready" ? director.settings.data.allowance : null;
 
   const view = useMemo<ChatView>(
     () => ({
@@ -121,7 +118,6 @@ export function ScheduleEditor({
   }, [view, setView]);
 
   const minute = parseClock(time);
-  const budget = budgetText === null ? (allowance ?? schedule?.budget ?? null) : parseDollars(budgetText);
   const utc = minute === null ? null : localToUtc({ days, minute });
 
   async function submit(event: FormEvent) {
@@ -133,7 +129,6 @@ export function ScheduleEditor({
       return setProblem(`The message is over ${MAX_TEXT.toLocaleString("en-US")} characters.`);
     if (days === 0) return setProblem("Pick a day.");
     if (utc === null) return setProblem("Pick a time.");
-    if (budgetText !== null && budget === null) return setProblem("Budget: an amount above $0.");
     if (teamId === null) return setProblem("No team to run in.");
     setProblem(null);
     const spec: ScheduleSpec = {
@@ -155,13 +150,11 @@ export function ScheduleEditor({
           team_id: teamId,
           days: utc.days,
           minute: utc.minute,
-          budget: budgetText === null ? null : budget,
           spec,
         };
         return api<Schedule>("/schedules", json("POST", body));
       }
       const body: ScheduleUpdate = { name: trimmed, team_id: teamId, days: utc.days, minute: utc.minute, spec };
-      if (budget !== null) body.budget = budget;
       return api<Schedule>(`/schedules/${schedule.id}`, json("PATCH", body));
     });
     if (ok) done();
@@ -212,18 +205,6 @@ export function ScheduleEditor({
       <div className="config-chips" role="group" aria-label="Model, folders and team">
         <FolderMenu view={view} />
         <ModelMenu view={view} />
-      </div>
-      <div>
-        <label htmlFor={`${id}-budget`}>Budget per run, in dollars</label>
-        <input
-          id={`${id}-budget`}
-          inputMode="decimal"
-          value={budgetText ?? (allowance === null ? "" : dollarsText(allowance))}
-          onChange={(event) => setBudgetText(event.target.value)}
-        />
-        {budget !== null && days !== 0 && (
-          <p className="muted small">Up to {formatUsd(monthlyMost(budget, days))} a month</p>
-        )}
       </div>
       <label className="check">
         <input type="checkbox" checked={autopilot} onChange={(event) => setAutopilot(event.target.checked)} />

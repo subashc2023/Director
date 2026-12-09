@@ -26,9 +26,6 @@ const COMPACTORS: { by: Compactor; label: string }[] = [
   { by: "fast", label: "Fast tier" },
 ];
 
-/** The turns without you an account may set (director.rs `UNATTENDED_TURNS`). */
-const TURNS = { min: 10, max: 10000 };
-
 /** The context limits an account may set (compaction.rs `WARN_TOKENS` and the rest). */
 const WARN_TOKENS_K = { min: 10, max: 10000 };
 const WARN_PERCENT = { min: 10, max: 90 };
@@ -137,20 +134,6 @@ export function DirectorSettings() {
         </p>
       )}
       <section>
-        <h3>Chats</h3>
-        <NumberRow
-          label="Allowance"
-          hint="Dollars a new chat may spend per message"
-          shown={String(settings.data.allowance / 1e9)}
-          field={{ min: 0.01, step: 0.01, inputMode: "decimal" }}
-          parse={(typed) => {
-            const nanos = Math.round(Number(typed) * 1e9);
-            return Number.isFinite(nanos) && nanos > 0 ? nanos : null;
-          }}
-          save={(allowance) => director.save({ allowance })}
-        />
-      </section>
-      <section>
         <h3>Agents</h3>
         <Row id={`${id}-asks`} label="Asks go to" hint="Protected asks always come to you">
           <select
@@ -168,14 +151,6 @@ export function DirectorSettings() {
             ))}
           </select>
         </Row>
-        <NumberRow
-          label="Turns without you"
-          hint="Agent turns since your last message, then it pauses"
-          shown={String(settings.data.unattended_turns)}
-          field={{ ...integer, ...TURNS }}
-          parse={whole(TURNS)}
-          save={(turns) => director.save({ unattended_turns: turns })}
-        />
       </section>
       <section>
         <h3>Context</h3>
@@ -373,11 +348,7 @@ function ImportRow({ machine, started }: { machine: MachineSessions; started: ()
   const id = useId();
   const navigate = useNavigate();
   const { setSettings } = usePage();
-  /** The budget being typed, in dollars. */
-  const [budget, setBudget] = useState("1");
   const [error, setError] = useState<string | null>(null);
-  const nanos = Math.round(Number(budget) * 1e9);
-  const valid = Number.isFinite(nanos) && nanos > 0;
   const open = (session: number) => {
     setSettings(null);
     void navigate(`/chat/${session}`);
@@ -414,9 +385,8 @@ function ImportRow({ machine, started }: { machine: MachineSessions; started: ()
         className="budget-form"
         onSubmit={(event) => {
           event.preventDefault();
-          if (!valid) return;
           setError(null);
-          api<{ session: number }>("/memory/imports", json("POST", { machine: machine.machine, budget: nanos })).then(
+          api<{ session: number }>("/memory/imports", json("POST", { machine: machine.machine })).then(
             (made) => {
               started();
               open(made.session);
@@ -425,18 +395,7 @@ function ImportRow({ machine, started }: { machine: MachineSessions; started: ()
           );
         }}
       >
-        <span className="muted">$</span>
-        <input
-          id={id}
-          type="number"
-          min={0.01}
-          step={0.01}
-          inputMode="decimal"
-          aria-label="Budget"
-          value={budget}
-          onChange={(event) => setBudget(event.target.value)}
-        />
-        <button type="submit" disabled={!valid}>
+        <button id={id} type="submit">
           Import
         </button>
       </form>

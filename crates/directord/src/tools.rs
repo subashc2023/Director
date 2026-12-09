@@ -36,7 +36,6 @@ use crate::compaction;
 use crate::db::Db;
 use crate::fanout;
 use crate::machines::NewFolder;
-use crate::money::UsdNanos;
 use crate::notes::{self, NotesCall};
 use crate::sessions::{self, Role};
 use crate::tasks::{self, Task};
@@ -65,7 +64,7 @@ pub enum Tool {
     /// Hires an agent, or briefs one the caller hired (`chat::Chat::delegate`). Its arguments are
     /// checked here; what they name, there.
     Delegate(Delegation),
-    /// Shows the caller's machines, models, budget and agents (`chat::Chat::overview`).
+    /// Shows the caller's machines, models, spend and agents (`chat::Chat::overview`).
     Overview,
     /// Answers the ask of an agent below that the caller holds (`chat::Chat::decide_for`).
     Decide(AskDecision),
@@ -110,7 +109,7 @@ pub enum Tool {
     /// Reads a web page on the server (`web`), once its URL passes the rule that it must already
     /// be in the conversation (`chat_store::url_seen`), or the user allows it.
     WebFetch(Fetch),
-    /// Searches the web with Tavily, with the team's key, once its price fits the budget.
+    /// Searches the web with Tavily, with the team's key, once its price fits the team's pool.
     WebSearch(web::Query),
     /// One model call per item (`fanout`, run by `chat::fanout`).
     LlmMap(fanout::MapCall),
@@ -452,12 +451,10 @@ pub struct Delegation {
 #[derive(Debug, PartialEq)]
 pub enum Hire {
     New(Box<NewAgent>),
-    /// One of the caller's agents, with a new budget when one is given, other folders on its
-    /// machine when `folders` is (never none), and another model when `model` or `tier` is (never
-    /// both): its next call is on it.
+    /// One of the caller's agents, with other folders on its machine when `folders` is (never
+    /// none), and another model when `model` or `tier` is (never both): its next call is on it.
     Agent {
         id: i64,
-        budget: Option<UsdNanos>,
         folders: Option<Vec<String>>,
         model: Option<ModelChoice>,
         tier: Option<Tier>,
@@ -484,7 +481,6 @@ pub struct NewAgent {
     pub model: Option<ModelChoice>,
     /// One of the account's tiers instead of `model` (`tiers`); never both.
     pub tier: Option<Tier>,
-    pub budget: UsdNanos,
 }
 
 /// A model as `agents_overview` lists it: its provider, its id, and for a machine's model the
@@ -513,7 +509,10 @@ struct DelegateArguments {
     new_folder: Option<NewFolder>,
     model: Option<ModelChoice>,
     tier: Option<Tier>,
-    budget_usd: Option<f64>,
+    /// Taken and ignored: a chat whose tools were frozen before the pool (`plans/work-queue.md`)
+    /// still offers it, as needed to hire.
+    #[serde(rename = "budget_usd")]
+    _budget_usd: Option<serde_json::Value>,
 }
 
 /// Longest `agents_delegate` title, in characters.
@@ -557,7 +556,7 @@ pub fn fallback_title(brief: &str) -> String {
 }
 
 /// What `agents_delegate` with `agent` refuses past what a brief may give.
-const BRIEF_ONLY: &str = "with agent, give only brief, budget_usd, folders and model or tier";
+const BRIEF_ONLY: &str = "with agent, give only brief, folders and model or tier";
 
 impl DelegateArguments {
     fn check(self) -> Result<Delegation, String> {
@@ -578,13 +577,6 @@ impl DelegateArguments {
                 "brief must be at most {MAX_BRIEF_CHARS} characters"
             ));
         }
-        let budget = self
-            .budget_usd
-            .map(|usd| match UsdNanos::from_usd(usd) {
-                Ok(budget) if budget > UsdNanos::ZERO => Ok(budget),
-                _ => Err("budget_usd must be more than 0".to_owned()),
-            })
-            .transpose()?;
         if self.model.is_some() && self.tier.is_some() {
             return Err("give model or tier, not both".into());
         }
@@ -606,7 +598,6 @@ impl DelegateArguments {
                 }
                 Hire::Agent {
                     id,
-                    budget,
                     folders: self.folders,
                     model: self.model,
                     tier: self.tier,
@@ -629,7 +620,6 @@ impl DelegateArguments {
                 new_folder: self.new_folder,
                 model: self.model,
                 tier: self.tier,
-                budget: budget.ok_or("budget_usd is needed to hire an agent")?,
             })),
         };
         Ok(Delegation {
@@ -1700,7 +1690,7 @@ fn agents_specs() -> Vec<ToolSpec> {
                     },
                     "agent": {
                         "type": "integer",
-                        "description": "An agent you hired yourself (agents_overview gives you as its hired_by), to brief instead of hiring a new one; for one further down, brief the agent you hired above it, to pass the work on. Then give only brief and budget_usd, folders to move it to others on its machine, and a model or tier to move it to another model (a harness worker stays on its harness): an agent is a role, its model is rented, so switch the model rather than hire another agent for the same job."
+                        "description": "An agent you hired yourself (agents_overview gives you as its hired_by), to brief instead of hiring a new one; for one further down, brief the agent you hired above it, to pass the work on. Then give only brief, folders to move it to others on its machine, and a model or tier to move it to another model (a harness worker stays on its harness): an agent is a role, its model is rented, so switch the model rather than hire another agent for the same job."
                     },
                     "type": {
                         "type": "string",
@@ -1749,11 +1739,6 @@ fn agents_specs() -> Vec<ToolSpec> {
                         "type": "string",
                         "enum": ["fast", "standard", "strong"],
                         "description": "Instead of model: a caliber, one of the user's tiers as agents_overview lists them. A tier they haven't set is your model."
-                    },
-                    "budget_usd": {
-                        "type": "number",
-                        "exclusiveMinimum": 0,
-                        "description": "What it and the agents it hires may spend in all, in dollars, at most your own budget past what it has spent. A cap, not a charge: what it doesn't spend stays yours, and one that runs out stops mid-job until you raise it, so give room, about twice what you expect. Needed to hire; with agent, its new budget in all."
                     }
                 },
                 "required": ["brief"],
@@ -1762,7 +1747,7 @@ fn agents_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "agents_overview".into(),
-            description: "See what you can hire with and who works below you: the user's machines, each with the folders it shares while online, and those their team shares for models only, your model and the user's tiers and pinned models with their prices and windows, your budget, and every agent below you, each after the one that hired it, with what it is doing, what it spent (its hires' included, and its own calls apart when they differ), how far its task list is and the gist of its last report. In a chat with the Director, that is every agent of the user's, in all their chats.".into(),
+            description: "See what you can hire with and who works below you: the user's machines, each with the folders it shares while online, and those their team shares for models only, your model and the user's tiers and pinned models with their prices and windows, what you spent and what your team's pool has left, and every agent below you, each after the one that hired it, with what it is doing, what it spent (its hires' included, and its own calls apart when they differ), how far its task list is and the gist of its last report. In a chat with the Director, that is every agent of the user's, in all their chats.".into(),
             parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         },
         ToolSpec {
@@ -1851,7 +1836,7 @@ fn web_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "web_search".into(),
-            description: "Search the web. Returns each result's title, URL, date when known, and a snippet; read one in full with web_fetch. Each search costs about a cent, from your budget.".into(),
+            description: "Search the web. Returns each result's title, URL, date when known, and a snippet; read one in full with web_fetch. Each search costs about a cent, from your team's pool.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1914,7 +1899,7 @@ fn llm_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "llm_map".into(),
-            description: "Run one prompt on many items: a model call per item, 8 at a time, to classify, extract, summarize or translate each. Items come inline, up to 100, or from a .jsonl file in the chat's folders, up to 1,000, one item a line (a quoted string is its text; anything else is passed as written). Results come back here, or with output, go to a .jsonl file, a line per item in order, with i, ok, and result or error; Python can then read them, so neither the items nor the results pass through your context. The default model is the user's fast tier. Its worst case is checked against your budget before any call.".into(),
+            description: "Run one prompt on many items: a model call per item, 8 at a time, to classify, extract, summarize or translate each. Items come inline, up to 100, or from a .jsonl file in the chat's folders, up to 1,000, one item a line (a quoted string is its text; anything else is passed as written). Results come back here, or with output, go to a .jsonl file, a line per item in order, with i, ok, and result or error; Python can then read them, so neither the items nor the results pass through your context. The default model is the user's fast tier. Its worst case is checked against your team's pool before any call.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -2970,10 +2955,16 @@ mod tests {
         }
     }
 
+    /// A hire needs no money of its own: a budget an older chat's frozen spec still asks for is
+    /// taken and ignored (`plans/work-queue.md`).
     #[test]
     fn a_delegate_call_hires_with_defaults_or_briefs_an_agent_and_bad_ones_say_why() {
         assert_eq!(
+            Tool::parse("agents_delegate", r#"{"brief":"Fix it."}"#),
             Tool::parse("agents_delegate", r#"{"brief":"Fix it.","budget_usd":0.5}"#),
+        );
+        assert_eq!(
+            Tool::parse("agents_delegate", r#"{"brief":"Fix it."}"#),
             Ok(Tool::Delegate(Delegation {
                 brief: "Fix it.".into(),
                 to: Hire::New(Box::new(NewAgent {
@@ -2985,7 +2976,6 @@ mod tests {
                     new_folder: None,
                     model: None,
                     tier: None,
-                    budget: UsdNanos::from_usd(0.5).unwrap(),
                 })),
             }))
         );
@@ -3025,7 +3015,6 @@ mod tests {
                         on: Some("TOWER".into()),
                     }),
                     tier: None,
-                    budget: UsdNanos::from_usd(2.0).unwrap(),
                 })),
             }))
         );
@@ -3035,7 +3024,6 @@ mod tests {
                 brief: "More.".into(),
                 to: Hire::Agent {
                     id: 7,
-                    budget: None,
                     folders: None,
                     model: None,
                     tier: None,
@@ -3073,15 +3061,6 @@ mod tests {
                 "brief must not be blank",
             ),
             (long.as_str(), "brief must be at most 20000 characters"),
-            (
-                r#"{"brief":"x","budget_usd":0}"#,
-                "budget_usd must be more than 0",
-            ),
-            (
-                r#"{"brief":"x","budget_usd":-1}"#,
-                "budget_usd must be more than 0",
-            ),
-            (r#"{"brief":"x"}"#, "budget_usd is needed to hire an agent"),
             (
                 r#"{"brief":"x","role":"foreman","budget_usd":1}"#,
                 "role must be worker or manager",

@@ -38,6 +38,7 @@ mod orgs;
 mod passkeys;
 mod pins;
 mod poison;
+mod pool;
 mod pricing;
 mod providers;
 mod public_limit;

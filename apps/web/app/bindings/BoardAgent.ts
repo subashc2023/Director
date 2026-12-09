@@ -41,11 +41,7 @@ archived: boolean,
  */
 tasks: Array<Task>, 
 /**
- * Its budget, or for a chat the user started, its allowance per message; `null` without one.
- */
-budget: UsdNanos | null, 
-/**
- * What it and every agent below it spent against `budget`.
+ * What it and every agent below it have spent since it began; `null` for a plain chat.
  */
 spent: UsdNanos | null, 
 /**

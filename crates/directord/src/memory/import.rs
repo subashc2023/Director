@@ -33,8 +33,6 @@ pub struct MachineSessions {
 #[serde(deny_unknown_fields)]
 pub struct NewImport {
     pub machine: i64,
-    /// The import chat's budget: what it may spend in all.
-    pub budget: UsdNanos,
 }
 
 /// The title of an import's chat.

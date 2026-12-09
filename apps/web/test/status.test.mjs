@@ -27,7 +27,7 @@ test("a chat's dot: working, then an ask, then paused, then waiting; none when i
   assert.deepEqual(sessionDot(session({ paused: "budget", jobs: [{ id: 1 }] }), titles), {
     tone: "muted",
     shape: "solid",
-    label: "Out of budget",
+    label: "Waiting for money",
   });
   assert.deepEqual(sessionDot(session({ awaiting_approval: "call-1", paused: "stopped" }), titles), NEEDS_YOU);
   assert.deepEqual(sessionDot(session({ awaiting_approval: "call-1", awaiting_with: 7 }), titles), ASKS);
@@ -57,16 +57,8 @@ test("a machine is online or offline, and a key set, not set or unreadable", () 
   assert.deepEqual(keyDot({ source: "unreadable" }), { tone: "danger", shape: "solid", label: "Unreadable" });
 });
 
-test("the pause note says the account's limit on turns, the usual one while it loads", () => {
-  assert.match(pausedNote("unattended", null, 25), /^Paused after 25 turns on its own/);
-  assert.match(pausedNote("unattended", null, null), /^Paused after 100 turns on its own/);
-});
-
-test("a chat with the Director paused on budget names its allowance; an agent says to raise it", () => {
-  assert.match(
-    pausedNote("budget", { parent_id: null, budget: 2_000_000_000 }, null),
-    /^Paused at its \$2\.00 allowance/,
-  );
-  assert.match(pausedNote("budget", { parent_id: 4, budget: 2_000_000_000 }, null), /^Paused: its budget ran short/);
-  assert.match(pausedNote("stopped", null, null), /^Paused: you stopped it/);
+test("the pause note says why and what lets it go on", () => {
+  assert.match(pausedNote("unattended"), /^Paused after its turns on its own/);
+  assert.match(pausedNote("budget"), /^Waiting for money/);
+  assert.match(pausedNote("stopped"), /^Paused: you stopped it/);
 });

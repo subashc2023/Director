@@ -16,7 +16,7 @@ The Anthropic key is this shell's: SWARM_EVAL_ANTHROPIC_KEY, else ANTHROPIC_API_
 ANTHROPIC_WORKSPACE_ID when the key is for all workspaces. The server gets them as its own,
 which the eval's account, the first, uses. No file holds them.
     drive.py start <run> --director <model> --fast <model> --standard <model> --strong <model>
-                   --allowance <usd> --cap <usd> [--messages <n>] [--script swarm|company]
+                   --pool <usd> --cap <usd> [--messages <n>] [--script swarm|company]
         Resets the data folder and the script's folder, starts the server and the machine, and
         drives.
     drive.py continue <run> [--decide allow|deny]
@@ -533,8 +533,8 @@ def watch(api, state, midflight, timeline):
                 except RuntimeError:
                     pass
             return f"the spend cap: ${spent:.2f} of ${state['cap']:.2f}", False
-        # A hire's pause tells its hirer, who may raise its budget: only one nobody acts on, or
-        # the user's own chat's, stops the driver.
+        # A hire's pause tells its hirer: only one nobody acts on, or the user's own chat's, stops
+        # the driver.
         for s in paused:
             pause_since.setdefault((s["id"], s["paused"]), now)
         for key in list(pause_since):
@@ -667,7 +667,7 @@ def start(args):
         "script": script["name"],
         "director": args.director,
         "tiers": {"fast": args.fast, "standard": args.standard, "strong": args.strong},
-        "allowance": args.allowance,
+        "pool": args.pool,
         "cap": args.cap,
         "messages": min(args.messages or len(script["messages"]), len(script["messages"])),
         "recall_package": args.recall_package,
@@ -691,10 +691,24 @@ def start(args):
         "/models/tiers",
         {tier: model(name) for tier, name in state["tiers"].items()},
     )
-    api.call("PATCH", "/director", {"allowance": int(args.allowance * NANOS), **script["context"]})
+    api.call("PATCH", "/director", script["context"])
+    fill_pool(api, args.pool)
     save_state(args.run, state)
     say(f"run {args.run}: server {state['server_pid']}, machine {state['machine_pid']}")
     drive(api, args.run, state)
+
+
+def fill_pool(api, usd):
+    """Tops the account's personal team's pool up to `usd`: every paid call of the run draws on it
+    (`plans/work-queue.md`), and a call it can't hold pauses its chat."""
+    personal = next(org for org in api.call("GET", "/orgs") if org["personal"])
+    team = personal["teams"][0]["id"]
+    left = api.call("GET", f"/teams/{team}/pool")["left"]
+    more = int(usd * NANOS) - left
+    if more > 0:
+        api.call("POST", f"/teams/{team}/pool", {"amount": more})
+    # The run's cap stops it; the most an hour shouldn't before that.
+    api.call("PATCH", f"/teams/{team}/pool", {"hourly": int(usd * NANOS)})
 
 
 def resume(args):
@@ -955,7 +969,7 @@ def main():
     s.add_argument("--fast", required=True)
     s.add_argument("--standard", required=True)
     s.add_argument("--strong", required=True)
-    s.add_argument("--allowance", type=float, required=True)
+    s.add_argument("--pool", type=float, required=True)
     s.add_argument("--cap", type=float, required=True)
     s.add_argument("--messages", type=int, help="stop after this many (default: the whole script)")
     s.add_argument("--script", choices=sorted(SCRIPTS), default="swarm")

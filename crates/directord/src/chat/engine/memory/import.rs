@@ -524,8 +524,8 @@ mod tests {
 
     /// An import the user starts reads each transcript with something new, remembers it with
     /// the import's chat as the revision's and the spend's, says so in notices, and ends; Settings
-    /// then lists nothing new. Its start is refused without a budget, for a machine that isn't
-    /// the account's, and while one is going.
+    /// then lists nothing new. Its start is refused with a budget, which it no longer has, for a
+    /// machine that isn't the account's, and while one is going.
     #[tokio::test]
     async fn an_import_remembers_each_new_transcript_as_its_chat_and_ends() {
         let h = fast(vec![text_reply(FACTS), text_reply(PAGE)]).await;
@@ -543,18 +543,15 @@ mod tests {
         assert!(listed[0]["estimate"].as_i64().unwrap() > 0, "{listed}");
         for (body, status) in [
             (
-                json!({ "machine": laptop, "budget": 0 }),
-                StatusCode::BAD_REQUEST,
+                json!({ "machine": laptop, "budget": 1_000_000_000 }),
+                StatusCode::UNPROCESSABLE_ENTITY,
             ),
-            (
-                json!({ "machine": laptop + 1, "budget": 1_000_000_000 }),
-                StatusCode::NOT_FOUND,
-            ),
+            (json!({ "machine": laptop + 1 }), StatusCode::NOT_FOUND),
         ] {
             let (got, reply) = call(&app, Method::POST, "/memory/imports", Some(body)).await;
             assert_eq!(got, status, "{reply}");
         }
-        let body = json!({ "machine": laptop, "budget": 1_000_000_000 });
+        let body = json!({ "machine": laptop });
         let (status, made) = call(&app, Method::POST, "/memory/imports", Some(body.clone())).await;
         assert_eq!(status, StatusCode::CREATED, "{made}");
         let import = made["session"].as_i64().unwrap();
@@ -619,7 +616,7 @@ mod tests {
     async fn an_import_from_a_machine_offline_waits_and_says_so_once() {
         let h = fast(Vec::new()).await;
         let laptop = laptop(&h, false, one_transcript(100)).await;
-        let body = json!({ "machine": laptop, "budget": 1_000_000_000 });
+        let body = json!({ "machine": laptop });
         let (_, made) = call(&app(&h), Method::POST, "/memory/imports", Some(body)).await;
         let import = made["session"].as_i64().unwrap();
         let mut state = State::default();

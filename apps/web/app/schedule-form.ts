@@ -1,5 +1,4 @@
 import type { UsdNanos } from "./bindings/UsdNanos";
-import { runsPerMonth } from "./schedule-time.ts";
 
 /** The longest message a schedule saves (`ScheduleSpec::text`). */
 export const MAX_TEXT = 19_500;
@@ -19,9 +18,4 @@ export function parseDollars(text: string): UsdNanos | null {
 /** A budget in nanodollars as the dollars field shows it: "1.5", "0.25". */
 export function dollarsText(nanos: UsdNanos): string {
   return String(nanos / NANOS_PER_USD);
-}
-
-/** What a schedule may spend in a month at most: its budget times its runs a month. */
-export function monthlyMost(budget: UsdNanos, days: number): UsdNanos {
-  return Math.round(budget * runsPerMonth(days));
 }

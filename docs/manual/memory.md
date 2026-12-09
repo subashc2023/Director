@@ -6,7 +6,7 @@ A chat with the Director remembers what earlier chats taught, in memory pages: `
 
 Once a chat with the Director, a manager or a scheduled run has been quiet for 30 minutes, or at once when it is archived, a worker reads what was said in it since it last read: the user's messages, the reports of the agents it hired, and the replies. It never reads tool results or thinking. It keeps what a later chat would want: decisions, preferences, how things are set up, who is who, and what was learned the hard way. A hire's own chat, and a No memory chat, are never read.
 
-The worker runs on the account's fast tier; without one, memory waits. Its calls are the chat's paid work: they spend from the chat's budget, and wait when it is spent. The user turns memory off in Settings, under Director. Chats from before memory are read only when the user asks there.
+The worker runs on the account's fast tier; without one, memory waits. Its calls are the chat's paid work: they draw on the team's pool, and wait when it is spent. The user turns memory off in Settings, under Director. Chats from before memory are read only when the user asks there.
 
 ## A page
 
@@ -28,7 +28,7 @@ Before you ask the user something they may have said in an earlier chat, look. W
 
 ## Claude Code and Codex sessions
 
-The user can also have memory read their Claude Code and Codex sessions on a machine, in Settings under Director. Only sessions that ran in a folder the machine shares are listed. An import is a chat of its own, named "Memory from" the machine, with a budget the user sets: its spend and its notices are there, Stop stops it, and each session it reads is remembered as a chat is, its pages' revisions naming the import's chat. A later import reads only what is new. The sessions' text goes to the fast tier's provider.
+The user can also have memory read their Claude Code and Codex sessions on a machine, in Settings under Director. Only sessions that ran in a folder the machine shares are listed. An import is a chat of its own, named "Memory from" the machine: its spend and its notices are there, Stop stops it, and each session it reads is remembered as a chat is, its pages' revisions naming the import's chat. A later import reads only what is new. The sessions' text goes to the fast tier's provider.
 
 ## Correcting a memory
 

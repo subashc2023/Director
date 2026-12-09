@@ -193,6 +193,97 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE chat_sessions ADD COLUMN asks_hirer TEXT
          CHECK (asks_hirer IS NULL
                 OR (parent_id IS NOT NULL AND length(asks_hirer) BETWEEN 1 AND 4000));",
+    // 84: a team's pool (`plans/work-queue.md`, 1): what was put in it (`pool_entries`) less
+    // what the team's calls cost since, which the triggers add up as each cost is stored, so a
+    // check before a call reads one row. A team starts with the most its members had as an
+    // allowance, or $5; a new team with $5. Costs are never changed once stored.
+    "CREATE TABLE pools (
+         team_id     INTEGER PRIMARY KEY REFERENCES teams(id) ON DELETE CASCADE,
+         spent_nanos INTEGER NOT NULL DEFAULT 0 CHECK (spent_nanos >= 0)
+     ) STRICT;
+     CREATE TABLE pool_entries (
+         id           INTEGER PRIMARY KEY,
+         team_id      INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+         amount_nanos INTEGER NOT NULL CHECK (amount_nanos > 0),
+         kind         TEXT NOT NULL CHECK (kind IN ('start', 'added', 'refill')),
+         user_id      INTEGER REFERENCES users(id) ON DELETE SET NULL,
+         created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+     ) STRICT;
+     CREATE INDEX pool_entries_by_team ON pool_entries (team_id, id);
+     INSERT INTO pools (team_id) SELECT id FROM teams;
+     INSERT INTO pool_entries (team_id, amount_nanos, kind)
+         SELECT t.id,
+                COALESCE((SELECT MAX(d.allowance_nanos) FROM team_members m
+                          JOIN director_settings d ON d.user_id = m.user_id
+                          WHERE m.team_id = t.id), 5000000000),
+                'start'
+         FROM teams t;
+     CREATE TRIGGER teams_have_a_pool AFTER INSERT ON teams BEGIN
+         INSERT INTO pools (team_id) VALUES (NEW.id);
+         INSERT INTO pool_entries (team_id, amount_nanos, kind) VALUES (NEW.id, 5000000000, 'start');
+     END;
+     CREATE TRIGGER chat_entries_draw_on_the_pool AFTER INSERT ON chat_entries
+         WHEN NEW.cost_nanos > 0 AND NEW.team_id IS NOT NULL BEGIN
+         UPDATE pools SET spent_nanos = spent_nanos + NEW.cost_nanos WHERE team_id = NEW.team_id;
+     END;
+     CREATE TRIGGER tool_reviews_draw_on_the_pool AFTER INSERT ON tool_reviews
+         WHEN NEW.cost_nanos > 0 AND NEW.team_id IS NOT NULL BEGIN
+         UPDATE pools SET spent_nanos = spent_nanos + NEW.cost_nanos WHERE team_id = NEW.team_id;
+     END;
+     CREATE TRIGGER tool_spend_draws_on_the_pool AFTER INSERT ON tool_spend
+         WHEN NEW.cost_nanos > 0 AND NEW.team_id IS NOT NULL BEGIN
+         UPDATE pools SET spent_nanos = spent_nanos + NEW.cost_nanos WHERE team_id = NEW.team_id;
+     END;",
+    // 85: a pool's most an hour (`plans/work-queue.md`, 1): what a team's calls cost in each
+    // clock hour (UTC, `pool_hours`, kept a day), added up by the triggers as costs are stored;
+    // past `hourly_nanos` ($5 unless set), paid calls wait for the next hour, or until someone
+    // says go on for this one (`go_on_hour`). `pool_waits`: the chats paused for the pool, which
+    // go on by themselves once it has room again.
+    "CREATE TABLE pool_waits (
+         session_id INTEGER PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,
+         since      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+     ) STRICT;
+     ALTER TABLE pools ADD COLUMN hourly_nanos INTEGER NOT NULL DEFAULT 5000000000
+         CHECK (hourly_nanos > 0);
+     ALTER TABLE pools ADD COLUMN go_on_hour TEXT;
+     CREATE TABLE pool_hours (
+         team_id     INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+         hour        TEXT NOT NULL,
+         spent_nanos INTEGER NOT NULL CHECK (spent_nanos >= 0),
+         PRIMARY KEY (team_id, hour)
+     ) STRICT;
+     DROP TRIGGER chat_entries_draw_on_the_pool;
+     DROP TRIGGER tool_reviews_draw_on_the_pool;
+     DROP TRIGGER tool_spend_draws_on_the_pool;
+     CREATE TRIGGER chat_entries_draw_on_the_pool AFTER INSERT ON chat_entries
+         WHEN NEW.cost_nanos > 0 AND NEW.team_id IS NOT NULL BEGIN
+         UPDATE pools SET spent_nanos = spent_nanos + NEW.cost_nanos WHERE team_id = NEW.team_id;
+         INSERT INTO pool_hours (team_id, hour, spent_nanos)
+             VALUES (NEW.team_id, strftime('%Y-%m-%dT%H', 'now'), NEW.cost_nanos)
+             ON CONFLICT DO UPDATE SET spent_nanos = spent_nanos + excluded.spent_nanos;
+         DELETE FROM pool_hours
+             WHERE team_id = NEW.team_id AND hour < strftime('%Y-%m-%dT%H', 'now', '-1 day');
+     END;
+     CREATE TRIGGER tool_reviews_draw_on_the_pool AFTER INSERT ON tool_reviews
+         WHEN NEW.cost_nanos > 0 AND NEW.team_id IS NOT NULL BEGIN
+         UPDATE pools SET spent_nanos = spent_nanos + NEW.cost_nanos WHERE team_id = NEW.team_id;
+         INSERT INTO pool_hours (team_id, hour, spent_nanos)
+             VALUES (NEW.team_id, strftime('%Y-%m-%dT%H', 'now'), NEW.cost_nanos)
+             ON CONFLICT DO UPDATE SET spent_nanos = spent_nanos + excluded.spent_nanos;
+     END;
+     CREATE TRIGGER tool_spend_draws_on_the_pool AFTER INSERT ON tool_spend
+         WHEN NEW.cost_nanos > 0 AND NEW.team_id IS NOT NULL BEGIN
+         UPDATE pools SET spent_nanos = spent_nanos + NEW.cost_nanos WHERE team_id = NEW.team_id;
+         INSERT INTO pool_hours (team_id, hour, spent_nanos)
+             VALUES (NEW.team_id, strftime('%Y-%m-%dT%H', 'now'), NEW.cost_nanos)
+             ON CONFLICT DO UPDATE SET spent_nanos = spent_nanos + excluded.spent_nanos;
+     END;",
+    // 86: a pool's weekly top-up (`plans/work-queue.md`, 1): in the first minute the server runs
+    // each week (from Monday, UTC), money is put in to bring the pool back to `refill_to_nanos`;
+    // `refilled_week` is the week it last did, as `strftime('%Y-%W')` gives it.
+    "ALTER TABLE pools ADD COLUMN refill_to_nanos INTEGER
+         CHECK (refill_to_nanos IS NULL OR refill_to_nanos > 0);
+     ALTER TABLE pools ADD COLUMN refilled_week TEXT;",
 ];
 
 /// A migration's step that SQL can't do, run right after that migration's SQL, in its
@@ -398,12 +489,12 @@ impl Db {
         conn.busy_timeout(Duration::from_secs(5))?;
         migrate(&mut conn, MIGRATIONS, BACKFILLS)?;
         conn.pragma_update(None, "foreign_keys", true)?;
-        // The note each running step's first tool result ends with, a context note's level and a
-        // budget note's budget (`chat_store::set_step_note`). A temporary table is this connection's own and never on
+        // The note each running step's first tool result ends with, and a context note's level
+        // (`chat_store::set_step_note`). A temporary table is this connection's own and never on
         // disk, so a crash leaves no note behind, and no migration is needed.
         conn.execute_batch(
             "CREATE TEMP TABLE step_notes (session_id INTEGER PRIMARY KEY, note TEXT NOT NULL,
-                                           tokens INTEGER, budget_nanos INTEGER)
+                                           tokens INTEGER)
              STRICT;",
         )?;
         Ok(Self {
@@ -1399,6 +1490,7 @@ mod tests {
                 "chat_entries_by_sender",
                 "chat_entries_by_session",
                 "chat_entries_by_team",
+                "chat_entries_draw_on_the_pool",
                 "chat_entries_spend",
                 "chat_entries_stored_delete",
                 "chat_entries_stored_insert",
@@ -1486,10 +1578,7 @@ mod tests {
                 "SELECT user_id || '|' || allowance_nanos || '|' || hidden_toolsets || '|'
                         || tool_policies FROM director_settings"
             ),
-            [format!(
-                "1|{}|[]|{{}}",
-                crate::director::DEFAULT_ALLOWANCE_NANOS
-            )]
+            ["1|5000000000|[]|{}"]
         );
         let insert = |sql: &str| conn.execute(sql, []);
         // An account may start as many as it likes.
@@ -2190,6 +2279,38 @@ mod tests {
         }
         let conn = Connection::open(&path).unwrap();
         assert_eq!(rows::<i64>(&conn, "SELECT count(*) FROM later"), [1]);
+    }
+
+    /// Migration 84 starts each team's pool at the most its members had as an allowance, and a
+    /// team whose members set none at $5; a team made after it starts at $5.
+    #[test]
+    fn each_pool_starts_at_its_members_allowance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = database_at(dir.path(), BASELINE_VERSION);
+        let mut conn = Connection::open(&path).unwrap();
+        // Migration 84 is the seventeenth.
+        migrate(&mut conn, &MIGRATIONS[..16], BACKFILLS).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (id, name, email, password_hash)
+                 VALUES (1, 'a', 'a@x', 'h'), (2, 'b', 'b@x', 'h');
+             INSERT INTO orgs (id, name) VALUES (1, 'o');
+             INSERT INTO teams (id, org_id, name) VALUES (1, 1, 'both'), (2, 1, 'none');
+             INSERT INTO team_members (team_id, user_id) VALUES (1, 1), (1, 2);
+             INSERT INTO director_settings (user_id, allowance_nanos)
+                 VALUES (1, 2000000000), (2, 7000000000);",
+        )
+        .unwrap();
+        migrate(&mut conn, MIGRATIONS, BACKFILLS).unwrap();
+        conn.execute(
+            "INSERT INTO teams (id, org_id, name) VALUES (3, 1, 'new')",
+            [],
+        )
+        .unwrap();
+        let left = |team| crate::pool::of(&conn, team).unwrap().unwrap().left.nanos();
+        assert_eq!(
+            (left(1), left(2), left(3)),
+            (7_000_000_000, 5_000_000_000, 5_000_000_000)
+        );
     }
 
     /// Migration 80 keeps the rules a chat had, and lets them be 8,000 characters, on a chat

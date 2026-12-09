@@ -37,9 +37,8 @@ impl Chat {
     /// an agent slot (`Start::Woken`), or, while a turn starts or runs there, marks it to wake
     /// the session again when it ends. Starts nothing while the session is paused, or waits for
     /// the user's decision on a tool call (which resumes a turn that takes the queue), or when
-    /// nothing is queued: a wake the running turn already answered costs no model call. The turn
-    /// counts against its tree's unattended turns (`sessions::count_unattended`); past the most,
-    /// the session pauses (`Paused::Unattended`) with a notice instead. Whether a turn started,
+    /// nothing is queued: a wake the running turn already answered costs no model call. Whether a
+    /// turn started,
     /// or the running one will take what is queued.
     pub(crate) async fn wake(self: &Arc<Self>, id: i64) -> rusqlite::Result<bool> {
         // Busy: the turn takes it, or wakes the session again when it ends. Shutting down: what
@@ -71,16 +70,6 @@ impl Chat {
             .call(move |conn| {
                 let tx = conn.transaction()?;
                 chat_store::repair(&tx, id)?;
-                if let Err(turns) = sessions::count_unattended(&tx, id)? {
-                    sessions::pause(&tx, id, Paused::Unattended)?;
-                    let why = format!(
-                        "Paused: agents in this chat's tree have run {turns} turns on their own \
-                         since your last message there. Send a message to go on."
-                    );
-                    chat_store::insert_notice(&tx, id, &why)?;
-                    tx.commit()?;
-                    return Ok(false);
-                }
                 chat_store::deliver_queued(&tx, id)?;
                 chat_store::refresh_context(&tx, id, context, read)?;
                 chat_store::begin_turn(&tx, id, TurnKind::Messages)?;
@@ -138,19 +127,33 @@ impl Chat {
         }
     }
 
-    /// Fires the timers due now and wakes their chats; how long until the next one is due, at
+    /// Fires the timers due now and wakes their chats, tops up the pools due their weekly top-up
+    /// (`pool::refill_due`), and wakes the chats paused for their team's pool that may go on
+    /// (`pool::ready`): money was added, the hour turned, or someone said go on. Each is told so as a message from itself. How long until the next timer is due, at
     /// most `TIMER_CHECK`.
     async fn fire_timers(self: &Arc<Self>) -> rusqlite::Result<Duration> {
-        let (fired, next) = self
+        let (mut fired, next) = self
             .db
             .call(|conn| {
                 let tx = conn.transaction()?;
-                let fired = timers::fire_due(&tx)?;
+                let mut fired = timers::fire_due(&tx)?;
+                crate::pool::refill_due(&tx)?;
+                for (id, pool) in crate::pool::ready(&tx)? {
+                    sessions::unpause(&tx, id)?;
+                    let text = format!(
+                        "[The team's pool has room again, with ${} left. Go on where you \
+                         stopped.]",
+                        pool.left
+                    );
+                    chat_store::queue_from(&tx, id, id, &text)?;
+                    fired.push(id);
+                }
                 let next = timers::next_due_in(&tx)?;
                 tx.commit()?;
                 Ok((fired, next))
             })
             .await?;
+        fired.dedup();
         if !fired.is_empty() {
             tracing::info!(chats = fired.len(), "timers fired");
         }
@@ -192,12 +195,12 @@ impl Chat {
     /// agent that waits to be woken (`sessions::waiting`) counts as working, so it doesn't report
     /// either: it does when the turn its wake starts ends with nothing to wait for. So does one
     /// whose ask is held above this agent (`agents::waits_above`): it reports once that is
-    /// decided. An agent paused for its budget (`Paused::Budget`) reports at once, waiting or
+    /// decided. An agent paused for money (`Paused::Budget`) reports at once, waiting or
     /// not: no wake or report starts its next turn, so only its hirer can let it go on. A session
     /// that waits on an ask an agent holds returns that agent instead, whose chat its ask was
     /// queued in when the wait began (`agents::wait`).
     ///
-    /// The report can't wait (`Reported::at_once`) when it is an ask, a budget's stop, or
+    /// The report can't wait (`Reported::at_once`) when it is an ask, a stop for money, or
     /// anything but a final answer in full (`agents::plain_report`: one that begins with the
     /// hire's question, `hirer_ask`, isn't). One the user stopped
     /// (`Paused::Stopped`) never wakes its hirer by itself.
@@ -366,11 +369,11 @@ mod tests {
         Gated, Harness, SEARCH, SESSION, app, app_as, asks_go_to_the_user, brief_by_hand, call,
         calls_reply, delta, gated, harness, hire, kinds, make_foreman, message_at, notice_text,
         patch_tools, paused_of, queued_of, read_prices_from_the_fake, reply, results,
-        streams_then_holds, text_reply, unattended_of, until, vendor_model_prices,
+        streams_then_holds, text_reply, until, vendor_model_prices,
     };
     use crate::chat_completions::fake::{FakeEndpoint, Reply};
     use crate::chat_store::ChatEntry;
-    use crate::director;
+
     use crate::money::UsdNanos;
     use crate::sessions::tests::insert_user;
 
@@ -576,10 +579,10 @@ mod tests {
         h.chat.wait_idle().await;
     }
 
-    /// A call past what the budget can ever hold pauses the chat; one short only for what
-    /// another call in flight holds doesn't (`of_two_workers_that_each_fit_alone…`).
+    /// A call past what the team's pool holds pauses the chat; one short only for what another
+    /// call in flight holds doesn't (`of_two_workers_that_each_fit_alone…`).
     #[tokio::test]
-    async fn a_foreman_whose_budget_runs_short_pauses_and_a_report_doesnt_wake_it() {
+    async fn a_foreman_whose_pool_runs_short_pauses_and_a_report_doesnt_wake_it() {
         let mut h = harness(vec![vendor_model_prices(), text_reply("Done.")]).await;
         read_prices_from_the_fake(&mut h);
         // Less than one call's worst case ($0.005 for its 1,000 reply tokens).
@@ -589,7 +592,7 @@ mod tests {
         let entries = h.say("go").await;
         assert!(
             notice_text(entries.last().unwrap())
-                .ends_with("left. Raise the allowance, then send a message to go on."),
+                .ends_with("left. It goes on once money is added in Settings."),
             "{entries:?}"
         );
         assert_eq!(paused_of(&h, SESSION).await, Some(Paused::Budget));
@@ -600,12 +603,43 @@ mod tests {
         assert_eq!(kinds(&h.transcript().await), ["user", "notice"]);
     }
 
+    /// A chat paused for its team's pool goes on by itself once money is added, told so as a
+    /// message from itself, as a timer wakes it (`plans/work-queue.md`, 3).
     #[tokio::test]
-    async fn a_manager_out_of_budget_reports_at_once_though_it_and_its_worker_wait_on_timers() {
-        let mut h = harness(vec![vendor_model_prices(), text_reply("Noted.")]).await;
+    async fn a_chat_waiting_for_money_goes_on_by_itself_once_it_is_added() {
+        let mut h = harness(vec![vendor_model_prices(), text_reply("Done.")]).await;
         read_prices_from_the_fake(&mut h);
-        make_foreman(&h, SESSION, 100_000_000).await;
+        make_foreman(&h, SESSION, 1_000_000).await;
+        h.say("go").await;
+        assert_eq!(paused_of(&h, SESSION).await, Some(Paused::Budget));
+
+        let firing = tokio::spawn(Arc::clone(&h.chat).run_timers());
+        h.db.call(|conn| {
+            let team = crate::pool::team_of(conn, SESSION)?.unwrap();
+            let dollar = crate::money::UsdNanos::from_nanos(1_000_000_000).unwrap();
+            crate::pool::add(conn, team, dollar, None)
+        })
+        .await
+        .unwrap();
+        h.chat.timer_set.notify_one();
+        until(&h, SESSION, &["user", "notice", "user", "assistant"]).await;
+        h.chat.wait_idle().await;
+        let (text, from) = message_at(&h, SESSION, 2).await;
+        assert!(
+            text.starts_with("[The team's pool has room again"),
+            "{text}"
+        );
+        assert_eq!(from, Some(SESSION));
+        assert_eq!(paused_of(&h, SESSION).await, None);
+        firing.abort();
+    }
+
+    #[tokio::test]
+    async fn a_manager_out_of_money_reports_at_once_though_it_and_its_worker_wait_on_timers() {
+        let mut h = harness(vec![vendor_model_prices()]).await;
+        read_prices_from_the_fake(&mut h);
         // Less than one call's worst case.
+        make_foreman(&h, SESSION, 1_000_000).await;
         let manager = hire(&h, SESSION, "manager", 1_000_000).await;
         let worker = hire(&h, manager, "worker", 1_000_000).await;
         h.db.call(move |conn| {
@@ -621,13 +655,14 @@ mod tests {
         let (report, from) = message_at(&h, SESSION, 0).await;
         assert!(
             report.starts_with(&format!(
-                "Manager #{manager} (hired) stopped without a final answer: Stopped: the next \
-                 call could cost up to $"
+                "Manager #{manager} (hired) stopped without a final answer: Waiting for money: \
+                 the next call could cost up to $"
             )),
             "{report}"
         );
         assert_eq!(from, Some(manager));
-        assert_eq!(kinds(&h.transcript().await), ["user", "assistant"]);
+        // The report woke the Director at once, whose own call doesn't fit the pool either.
+        assert_eq!(kinds(&h.transcript().await), ["user", "notice"]);
     }
 
     #[tokio::test]
@@ -805,7 +840,7 @@ mod tests {
 
     /// `wake_after` sets the chat's timer and says when it fires. The firing task, told a timer
     /// changed, wakes the chat once it's due: a turn starts by itself on the note, a message from
-    /// the chat itself, and counts as unattended. The task ends once the chat has shut down.
+    /// the chat itself. The task ends once the chat has shut down.
     #[tokio::test]
     async fn a_timer_wakes_its_chat_with_its_note_as_a_message_from_itself() {
         let h = harness(vec![
@@ -854,7 +889,6 @@ mod tests {
         assert_eq!(from, Some(SESSION));
         assert_eq!(h.request_messages(2).last().unwrap()["content"], text);
         assert_eq!(timer_of(&h, SESSION).await, None);
-        assert_eq!(unattended_of(&h, SESSION).await, 1);
 
         h.chat.shutdown().await;
         tokio::time::timeout(Duration::from_secs(5), firing)
@@ -906,36 +940,10 @@ mod tests {
         assert_eq!(timer_of(&h, SESSION).await, None);
     }
 
-    /// A wake starts a turn nobody asked for, so it counts against the tree's unattended turns:
-    /// past the most, the chat pauses with a notice instead, and the wake's message waits.
-    #[tokio::test]
-    async fn a_wake_past_the_unattended_turns_pauses_the_chat_and_its_message_waits() {
-        let h = harness(vec![]).await;
-        make_foreman(&h, SESSION, 100_000_000).await;
-        h.db.call(|conn| {
-            conn.execute(
-                "UPDATE chat_sessions SET unattended_turns = ?2 WHERE id = ?1",
-                rusqlite::params![SESSION, director::DEFAULT_UNATTENDED_TURNS],
-            )?;
-            timers::set(conn, SESSION, 5, "Check CI.", None)
-        })
-        .await
-        .unwrap();
-        due_ago(&h, SESSION, 0).await;
-
-        h.chat.fire_timers().await.unwrap();
-        assert_eq!(paused_of(&h, SESSION).await, Some(Paused::Unattended));
-        assert_eq!(kinds(&h.transcript().await), ["notice"]);
-        let queued = queued_of(&h, SESSION).await;
-        assert_eq!(queued.len(), 1);
-        assert_eq!(queued[0].1, Some(SESSION));
-        assert_eq!(h.fake.seen().len(), 0);
-    }
-
     /// A wake isn't the user's word: the allowance still counts from the user's message before
     /// it, so the wake's turn spends from the same allowance.
     #[tokio::test]
-    async fn a_wake_spends_from_the_allowance_and_doesnt_renew_it() {
+    async fn a_wake_spends_from_the_pool() {
         let mut h = harness(vec![
             vendor_model_prices(),
             wake_call("w", 5, "Check CI."),
@@ -963,7 +971,7 @@ mod tests {
             h.db.call(|conn| budget::of(conn, SESSION))
                 .await
                 .unwrap()
-                .expect("a chat with the Director has an allowance")
+                .expect("a chat with the Director is an agent")
                 .spent;
         // Three calls at $0.0000125 each: the wake's too.
         assert_eq!(spent, UsdNanos::from_nanos(37_500).unwrap());

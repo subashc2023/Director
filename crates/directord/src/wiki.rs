@@ -1917,7 +1917,7 @@ mod tests {
         use director_machine::context as machine;
 
         use crate::tools::{self, Tool};
-        use crate::{agent_types, agents, chat, compaction, context, director};
+        use crate::{agent_types, agents, chat, compaction, context};
 
         // The words a snake_case word in the manual may be besides a tool's name, so a tool that
         // is gone fails below whatever its toolset was: each tool's parameter names and the
@@ -2013,10 +2013,6 @@ mod tests {
         };
         let usize_of = |n: u32| usize::try_from(n).unwrap();
         let depth = format!("at most {} levels below the Director", agents::MAX_DEPTH);
-        let unattended = format!(
-            "at most {} turns by default",
-            director::DEFAULT_UNATTENDED_TURNS
-        );
         let description = format!(
             "the first {} characters are kept",
             thousands(machine::MAX_DESCRIPTION_CHARS)
@@ -2027,9 +2023,7 @@ mod tests {
         assert_eq!(agents::MAX_REPORT_CHARS, chat::MAX_USER_CHARS);
         for (path, says) in [
             ("director/roles-and-hiring", depth.clone()),
-            ("director/roles-and-hiring", unattended.clone()),
             ("director/limits", depth),
-            ("director/limits", unattended),
             (
                 "director/limits",
                 format!(

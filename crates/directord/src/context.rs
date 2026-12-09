@@ -65,8 +65,8 @@ agents_delegate: a manager to own a folder for ongoing work, a worker for one jo
 folder yourself: give each hire a machine and its folders, inside what agents_overview lists as \
 that machine's shared folders. Give each hire the agent type below that fits its job, and a tier \
 for its caliber: fast for simple jobs, strong only where it pays. See their machines, your model, \
-the tiers and pinned models, your budget (an allowance that each message from the user renews) \
-and your agents with agents_overview. A brief must stand alone: the agent sees nothing of this \
+the tiers and pinned models, what the team's pool has left and your agents with \
+agents_overview. A brief must stand alone: the agent sees nothing of this \
 chat, so quote the user's words where they matter, and link sources rather than retell them: a \
 spec's file, a wiki page as [[path]] (the hire is told it whole, and each new revision). Name \
 each team's part of the spec in its brief: another team's page tells what that team built, not \
@@ -96,8 +96,7 @@ pub fn started_manager_lines(wiki: bool) -> String {
          hired you. Agents you hire may ask you to decide on a tool call: answer with \
          agents_decide, allowing only what their brief needs and you would do yourself, and \
          passing to the user what is irreversible, outward-facing, spends money, touches secrets \
-         or is outside what the user asked for. Your budget is an allowance that each message \
-         from the user renews. End each turn by telling the user {}, unless an agent's message \
+         or is outside what the user asked for. End each turn by telling the user {}, unless an agent's message \
          started it and an agent you hired still works: the user doesn't read that reply, so end \
          it without text.",
         report(wiki)
