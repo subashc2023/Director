@@ -199,8 +199,7 @@ impl Chat {
     ///
     /// The report can't wait (`Reported::at_once`) when it is an ask, a budget's stop, or
     /// anything but a final answer in full (`agents::plain_report`: one that begins with the
-    /// hire's question, `hirer_ask`, isn't), or its hirer asked to hear
-    /// from this hire at once (`sessions::reports_at_once`). One the user stopped
+    /// hire's question, `hirer_ask`, isn't). One the user stopped
     /// (`Paused::Stopped`) never wakes its hirer by itself.
     pub(in crate::chat) async fn report(&self, id: i64) -> rusqlite::Result<Option<Reported>> {
         let holder = self
@@ -257,7 +256,7 @@ impl Chat {
                 Ok(Some(match sessions::paused(conn, agent.id)? {
                     Some(Paused::Stopped) => false,
                     Some(Paused::Budget) => true,
-                    _ => !plain || sessions::reports_at_once(conn, agent.id)?,
+                    _ => !plain,
                 }))
             })
             .await?;
@@ -1280,25 +1279,6 @@ mod tests {
         assert!(text.contains("may be cut off"), "{text}");
         assert_eq!(*from, Some(first));
 
-        g.gates[1].notify_one();
-        until(&h, SESSION, &["user", "assistant", "user", "assistant"]).await;
-        h.chat.wait_idle().await;
-    }
-
-    /// A hire briefed with `report: "at once"` wakes the foreman by its report alone, while the
-    /// other worker is still at work.
-    #[tokio::test]
-    async fn a_hire_asked_to_report_at_once_wakes_the_hirer_while_another_works() {
-        let mut h = harness(vec![]).await;
-        let held = vec![text_reply("First done."), text_reply("Second done.")];
-        let then = vec![text_reply("On with it."), text_reply("Thanks.")];
-        let ([first, _], g) = two_at_work(&mut h, held, then).await;
-        h.db.call(move |conn| sessions::report_at_once(conn, first, true))
-            .await
-            .unwrap();
-
-        g.gates[0].notify_one();
-        until(&h, SESSION, &["user", "assistant"]).await;
         g.gates[1].notify_one();
         until(&h, SESSION, &["user", "assistant", "user", "assistant"]).await;
         h.chat.wait_idle().await;
