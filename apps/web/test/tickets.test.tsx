@@ -1,0 +1,96 @@
+// Tests for the Agents page's tickets (app/tickets-section.tsx).
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { expect, test } from "vitest";
+import type { Machine } from "../app/bindings/Machine";
+import type { Ticket } from "../app/bindings/Ticket";
+import { TicketsSection } from "../app/tickets-section";
+import { ok, stubFetch } from "./support/fetch";
+import { InShell, shellState } from "./support/shell";
+
+const AT = "2026-12-09T10:00:00Z";
+
+const GPU: Machine = {
+  id: 4,
+  name: "the 4090",
+  os: "linux",
+  online: true,
+  offers_models: false,
+  shares: [],
+  lock: { state: "off" },
+  model_teams: [],
+  mcp: [],
+  harnesses: [],
+  program: null,
+  about: "",
+  last_seen_at: AT,
+  created_at: AT,
+};
+
+function ticket(overrides: Partial<Ticket>): Ticket {
+  return {
+    id: 1,
+    team_id: 1,
+    title: "A ticket",
+    spec: { text: "Do it." },
+    priority: "soon",
+    added_by: null,
+    state: "waiting",
+    needs_you: false,
+    session_id: null,
+    result: null,
+    created_at: AT,
+    started_at: null,
+    ended_at: null,
+    ...overrides,
+  };
+}
+
+const TICKETS: Ticket[] = [
+  ticket({ id: 1, title: "Re-run the benchmark", priority: "now", spec: { text: "Run it.", machine_id: 4 } }),
+  ticket({ id: 2, title: "Fix the flaky test", state: "running", needs_you: true, session_id: 30, added_by: 12 }),
+  ticket({ id: 3, title: "Tidy the docs", state: "done", session_id: 31, result: "Tidied.", ended_at: AT }),
+];
+
+function shown() {
+  const shell = shellState({
+    machines: { status: "ready", data: { this_computer: false, machines: [GPU], downloads: [] } },
+  });
+  return render(
+    <InShell value={shell}>
+      <TicketsSection tick={0} />
+    </InShell>,
+  );
+}
+
+test("tickets list with their priority, state, machine, who added them and their chat", async () => {
+  const { paths } = stubFetch(() => ok(TICKETS));
+  shown();
+
+  const waiting = await screen.findByRole("listitem", { name: "Re-run the benchmark" });
+  expect(waiting.textContent).toContain("Waiting");
+  expect(waiting.textContent).toContain("Now · the 4090");
+  const running = screen.getByRole("listitem", { name: "Fix the flaky test" });
+  expect(running.textContent).toContain("Needs you");
+  expect(running.textContent).toContain("by an agent");
+  expect(screen.getAllByRole("link", { name: "Open chat" }).map((link) => link.getAttribute("href"))).toEqual([
+    "/chat/30",
+    "/chat/31",
+  ]);
+  expect(screen.getByRole("listitem", { name: "Tidy the docs" }).textContent).toContain("Tidied.");
+  // Only a waiting ticket can be dropped.
+  expect(screen.getAllByRole("button", { name: "Drop" })).toHaveLength(1);
+  expect(paths()).toEqual(["/tickets"]);
+});
+
+test("Drop deletes a waiting ticket and reads the list again", async () => {
+  const sent: { path: string; method: string }[] = [];
+  const { paths } = stubFetch((path, init) => {
+    if (init?.method) sent.push({ path, method: init.method });
+    return init?.method === "DELETE" ? ({ ok: true, status: 204, headers: new Headers() } as Response) : ok(TICKETS);
+  });
+  shown();
+
+  fireEvent.click(await screen.findByRole("button", { name: "Drop" }));
+  await waitFor(() => expect(paths()).toEqual(["/tickets", "/tickets/1", "/tickets"]));
+  expect(sent).toEqual([{ path: "/tickets/1", method: "DELETE" }]);
+});
