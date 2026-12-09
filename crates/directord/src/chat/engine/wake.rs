@@ -138,19 +138,32 @@ impl Chat {
         }
     }
 
-    /// Fires the timers due now and wakes their chats; how long until the next one is due, at
+    /// Fires the timers due now and wakes their chats, and the chats paused for their team's
+    /// pool that may go on (`pool::ready`): money was added, the hour turned, or someone said go
+    /// on. Each is told so as a message from itself. How long until the next timer is due, at
     /// most `TIMER_CHECK`.
     async fn fire_timers(self: &Arc<Self>) -> rusqlite::Result<Duration> {
-        let (fired, next) = self
+        let (mut fired, next) = self
             .db
             .call(|conn| {
                 let tx = conn.transaction()?;
-                let fired = timers::fire_due(&tx)?;
+                let mut fired = timers::fire_due(&tx)?;
+                for (id, pool) in crate::pool::ready(&tx)? {
+                    sessions::unpause(&tx, id)?;
+                    let text = format!(
+                        "[The team's pool has room again, with ${} left. Go on where you \
+                         stopped.]",
+                        pool.left
+                    );
+                    chat_store::queue_from(&tx, id, id, &text)?;
+                    fired.push(id);
+                }
                 let next = timers::next_due_in(&tx)?;
                 tx.commit()?;
                 Ok((fired, next))
             })
             .await?;
+        fired.dedup();
         if !fired.is_empty() {
             tracing::info!(chats = fired.len(), "timers fired");
         }
@@ -589,7 +602,7 @@ mod tests {
         let entries = h.say("go").await;
         assert!(
             notice_text(entries.last().unwrap())
-                .ends_with("left. Add to it in Settings, then send a message to go on."),
+                .ends_with("left. It goes on once money is added in Settings."),
             "{entries:?}"
         );
         assert_eq!(paused_of(&h, SESSION).await, Some(Paused::Budget));
@@ -598,6 +611,37 @@ mod tests {
             .unwrap();
         h.chat.wake(SESSION).await.unwrap();
         assert_eq!(kinds(&h.transcript().await), ["user", "notice"]);
+    }
+
+    /// A chat paused for its team's pool goes on by itself once money is added, told so as a
+    /// message from itself, as a timer wakes it (`plans/work-queue.md`, 3).
+    #[tokio::test]
+    async fn a_chat_waiting_for_money_goes_on_by_itself_once_it_is_added() {
+        let mut h = harness(vec![vendor_model_prices(), text_reply("Done.")]).await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 1_000_000).await;
+        h.say("go").await;
+        assert_eq!(paused_of(&h, SESSION).await, Some(Paused::Budget));
+
+        let firing = tokio::spawn(Arc::clone(&h.chat).run_timers());
+        h.db.call(|conn| {
+            let team = crate::pool::team_of(conn, SESSION)?.unwrap();
+            let dollar = crate::money::UsdNanos::from_nanos(1_000_000_000).unwrap();
+            crate::pool::add(conn, team, dollar, None)
+        })
+        .await
+        .unwrap();
+        h.chat.timer_set.notify_one();
+        until(&h, SESSION, &["user", "notice", "user", "assistant"]).await;
+        h.chat.wait_idle().await;
+        let (text, from) = message_at(&h, SESSION, 2).await;
+        assert!(
+            text.starts_with("[The team's pool has room again"),
+            "{text}"
+        );
+        assert_eq!(from, Some(SESSION));
+        assert_eq!(paused_of(&h, SESSION).await, None);
+        firing.abort();
     }
 
     #[tokio::test]
@@ -621,8 +665,8 @@ mod tests {
         let (report, from) = message_at(&h, SESSION, 0).await;
         assert!(
             report.starts_with(&format!(
-                "Manager #{manager} (hired) stopped without a final answer: Stopped: the next \
-                 call could cost up to $"
+                "Manager #{manager} (hired) stopped without a final answer: Waiting for money: \
+                 the next call could cost up to $"
             )),
             "{report}"
         );

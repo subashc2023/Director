@@ -1053,10 +1053,7 @@ pub(super) async fn search(
         })
         .await?;
     if let Err(short) = held {
-        let why = format!(
-            "not run: a search costs ${price}, and the team's pool has ${} left",
-            short.left
-        );
+        let why = format!("not run: a search costs ${price}, and {}", short.why());
         return skip(db, session, call, &why).await;
     }
     let started = Instant::now();

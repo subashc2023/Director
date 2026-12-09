@@ -19,12 +19,14 @@ use crate::pool;
 use crate::sessions::DOWN;
 
 /// A team's pool as a call is checked against it: what was put in, what is spent, and what the
-/// team's calls in flight hold, other than the one being checked.
+/// team's calls in flight hold, other than the one being checked; and its most an hour when the
+/// team's calls have cost that much in this one, and nobody said go on (`pool::Pool::hourly`).
 #[derive(Clone, Debug)]
 pub struct Cap {
     pub added: UsdNanos,
     pub spent: UsdNanos,
     pub held: UsdNanos,
+    pub hour_spent: Option<UsdNanos>,
 }
 
 impl Cap {
@@ -48,12 +50,33 @@ pub struct Short {
     /// Whether the call would fit once the calls in flight land: only what they hold is short,
     /// for now.
     pub held_up: bool,
+    /// The team's most an hour, when that is what's short: its calls have cost it in this one.
+    pub hourly: Option<UsdNanos>,
+}
+
+impl Short {
+    /// Why a call didn't fit, after "and": what the pool has left, or that the hour is spent.
+    pub fn why(&self) -> String {
+        match self.hourly {
+            Some(hourly) => format!("the team's calls have cost its most of ${hourly} this hour"),
+            None => format!("the team's pool has ${} left", self.left),
+        }
+    }
 }
 
 /// Whether a call that can cost up to `worst` fits `pool`: when what is spent, what is held and
 /// `worst` together are within what was put in. A call that costs nothing fits however little is
-/// left: a machine's own model never waits for money.
+/// left, or however much was spent in the hour: a machine's own model never waits for money. A
+/// paid call waits while the hour is spent.
 pub fn decide(pool: &Cap, worst: UsdNanos) -> Result<(), Short> {
+    if let (Some(hourly), true) = (pool.hour_spent, worst > UsdNanos::ZERO) {
+        return Err(Short {
+            added: pool.added,
+            left: pool.left(),
+            held_up: false,
+            hourly: Some(hourly),
+        });
+    }
     let fits = |held: UsdNanos| {
         worst == UsdNanos::ZERO
             || i128::from(pool.spent.nanos()) + i128::from(held.nanos()) + i128::from(worst.nanos())
@@ -66,6 +89,7 @@ pub fn decide(pool: &Cap, worst: UsdNanos) -> Result<(), Short> {
         added: pool.added,
         left: pool.left(),
         held_up: fits(UsdNanos::ZERO),
+        hourly: None,
     })
 }
 
@@ -115,6 +139,7 @@ fn pool_for_call(conn: &Connection, id: i64) -> rusqlite::Result<Option<Cap>> {
             .held
             .checked_sub(own)
             .expect("a team holds at least what one of its chats holds"),
+        hour_spent: (!pool.hour_has_room()).then_some(pool.hourly),
     }))
 }
 
@@ -236,6 +261,7 @@ mod tests {
             added: usd(added),
             spent: usd(spent),
             held: usd(held),
+            hour_spent: None,
         }
     }
 
@@ -254,6 +280,7 @@ mod tests {
                             added: usd(added),
                             left: usd((added - spent - held).max(0)),
                             held_up: spent + worst <= added,
+                            hourly: None,
                         });
                         assert_eq!(decide(&cap, usd(worst)).err(), expected, "{cap:?} {worst}");
                     }
@@ -273,6 +300,26 @@ mod tests {
                 added: usd(10),
                 left: usd(0),
                 held_up: false,
+                hourly: None,
+            })
+        );
+    }
+
+    /// Once the hour is spent, a paid call waits however much the pool has; a free one goes.
+    #[test]
+    fn a_spent_hour_holds_a_paid_call_and_not_a_free_one() {
+        let spent = Cap {
+            hour_spent: Some(usd(5)),
+            ..pool(100, 10, 0)
+        };
+        assert_eq!(decide(&spent, usd(0)), Ok(()));
+        assert_eq!(
+            decide(&spent, usd(1)),
+            Err(Short {
+                added: usd(100),
+                left: usd(90),
+                held_up: false,
+                hourly: Some(usd(5)),
             })
         );
     }
@@ -317,6 +364,7 @@ mod tests {
                 added: usd(10),
                 left: usd(3),
                 held_up: true,
+                hourly: None,
             })
         );
         let spent = Some(AgentSpend {

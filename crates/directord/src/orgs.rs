@@ -249,7 +249,11 @@ pub fn routes() -> Router<Arc<Orgs>> {
         .route("/orgs/{id}/invites/{invite}", delete(revoke_invite))
         .route("/teams/{id}", patch(rename_team).delete(delete_team))
         .route("/teams/{id}/spend", get(team_spend))
-        .route("/teams/{id}/pool", get(team_pool).post(add_to_pool))
+        .route(
+            "/teams/{id}/pool",
+            get(team_pool).post(add_to_pool).patch(set_pool),
+        )
+        .route("/teams/{id}/pool/go-on", post(go_on))
         .route(
             "/teams/{id}/members/{user}",
             put(add_team_member).delete(remove_team_member),
@@ -590,6 +594,55 @@ async fn add_to_pool(
     })
     .await?;
     tracing::info!(team_id = id, user_id = user.0, "added to the pool");
+    Ok(Json(pool))
+}
+
+/// What `PATCH /teams/{id}/pool` changes.
+#[derive(Deserialize, TS)]
+#[ts(export)]
+#[serde(deny_unknown_fields)]
+pub struct PoolUpdate {
+    /// The most the team's calls may cost in a clock hour: more than 0, in nanodollars.
+    pub hourly: UsdNanos,
+}
+
+/// Sets the team's most an hour, for its org's owners and admins (and a personal team's owner).
+async fn set_pool(
+    State(orgs): State<Arc<Orgs>>,
+    Extension(user): Extension<UserId>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<i64>,
+    Json(input): Json<PoolUpdate>,
+) -> Result<Json<Pool>, ApiError> {
+    caller.require_full()?;
+    if input.hourly <= UsdNanos::ZERO {
+        return Err(ApiError::bad_request("hourly must be more than 0"));
+    }
+    let pool = in_tx(&orgs.db, move |tx| {
+        let id = require_team(tx, user, id)?.admin()?.team();
+        pool::set_hourly(tx, id, input.hourly)?
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "the team has no pool"))
+    })
+    .await?;
+    Ok(Json(pool))
+}
+
+/// Lets the team's paid calls go on past its most an hour, for the rest of this hour; its chats
+/// waiting for it go on within a minute (`pool::ready`).
+async fn go_on(
+    State(orgs): State<Arc<Orgs>>,
+    Extension(user): Extension<UserId>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<i64>,
+) -> Result<Json<Pool>, ApiError> {
+    caller.require_full()?;
+    let pool = in_tx(&orgs.db, move |tx| {
+        let id = require_team(tx, user, id)?.admin()?.team();
+        pool::go_on(tx, id)?
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "the team has no pool"))
+    })
+    .await?;
+    tracing::info!(team_id = id, user_id = user.0, "pool goes on past its hour");
     Ok(Json(pool))
 }
 
@@ -1973,6 +2026,27 @@ mod tests {
                 "a member neither sees nor adds"
             );
         }
+
+        // Its most an hour: $5 unless set, and go on lifts it for the hour.
+        let (_, reply) = as_account(&app, &ada, Method::GET, &pool, None).await;
+        assert_eq!(
+            (&reply["hourly"], &reply["go_on"]),
+            (&json!(5_000_000_000_i64), &json!(false))
+        );
+        let hourly = Some(json!({ "hourly": 2_000_000_000 }));
+        let (status, reply) = as_account(&app, &ada, Method::PATCH, &pool, hourly).await;
+        assert_eq!(
+            (status, &reply["hourly"]),
+            (StatusCode::OK, &json!(2_000_000_000))
+        );
+        let zero = Some(json!({ "hourly": 0 }));
+        let (status, _) = as_account(&app, &ada, Method::PATCH, &pool, zero).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let go_on = format!("{pool}/go-on");
+        let (status, reply) = as_account(&app, &ada, Method::POST, &go_on, None).await;
+        assert_eq!((status, &reply["go_on"]), (StatusCode::OK, &json!(true)));
+        let (status, _) = as_account(&app, &bob, Method::POST, &go_on, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -2442,6 +2516,20 @@ mod tests {
                 Method::POST,
                 format!("/api/teams/{everyone}/pool"),
                 Some(json!({ "amount": 1_000_000_000 })),
+                true,
+            ),
+            (
+                "set_pool",
+                Method::PATCH,
+                format!("/api/teams/{everyone}/pool"),
+                Some(json!({ "hourly": 1_000_000_000 })),
+                true,
+            ),
+            (
+                "go_on",
+                Method::POST,
+                format!("/api/teams/{everyone}/pool/go-on"),
+                None,
                 true,
             ),
             (

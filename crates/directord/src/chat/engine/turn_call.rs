@@ -364,6 +364,7 @@ impl Turn<'_> {
                 let held = budget::reserve(&tx, session, worst)?;
                 if held.as_ref().is_err_and(|short| !short.held_up) {
                     sessions::pause(&tx, session, Paused::Budget)?;
+                    crate::pool::wait(&tx, session)?;
                 }
                 tx.commit()?;
                 Ok(Some((reply, worst, held)))
@@ -374,19 +375,25 @@ impl Turn<'_> {
             return self.unpriced(model, why).await.map(Err);
         };
         Ok(held.map(|()| reply).map_err(|short| {
+            if let Some(hourly) = short.hourly {
+                return format!(
+                    "Waiting for the next hour: the team's calls have cost ${hourly} this hour, \
+                     its most. It goes on at the hour, or now if you say go on in Settings."
+                );
+            }
             let what_next = match short.held_up {
                 true => "while other calls in flight hold the rest. The next report from an \
                          agent goes on once they land, as does your next message."
                     .to_owned(),
-                false => "left. Add to it in Settings, then send a message to go on.".to_owned(),
+                false => "left. It goes on once money is added in Settings.".to_owned(),
             };
             let shortened = match reply < most {
                 true => format!(" with its reply cut to {reply} tokens"),
                 false => String::new(),
             };
             format!(
-                "Stopped: the next call could cost up to ${worst}{shortened}, and the team's pool \
-                 of ${} has ${} {what_next}",
+                "Waiting for money: the next call could cost up to ${worst}{shortened}, and the \
+                 team's pool of ${} has ${} {what_next}",
                 short.added, short.left
             )
         }))
@@ -2881,7 +2888,7 @@ mod tests {
         assert_eq!(kinds(&entries)[2..], ["user", "notice"]);
         let notice = notice_text(&entries[3]);
         assert!(
-            notice.starts_with("Stopped: the next call could cost up to $0.10"),
+            notice.starts_with("Waiting for money: the next call could cost up to $0.10"),
             "{notice}"
         );
 
@@ -2918,8 +2925,8 @@ mod tests {
         let notice = notice_text(&entries[3]);
         assert!(
             notice.ends_with(
-                "and the team's pool of $0.012 has $0.004 left. Add to it in Settings, then send \
-                 a message to go on."
+                "and the team's pool of $0.012 has $0.004 left. It goes on once money is added in \
+                 Settings."
             ),
             "{notice}"
         );
@@ -3066,14 +3073,14 @@ mod tests {
         let entries = h.transcript().await;
         let notice = notice_text(entries.last().unwrap());
         assert!(
-            notice.starts_with("Stopped: the next call could cost up to $0.0"),
+            notice.starts_with("Waiting for money: the next call could cost up to $0.0"),
             "{notice}"
         );
         // The pool was set after the replies, so nothing of it is spent.
         assert!(
             notice.ends_with(
-                "the team's pool of $0.004 has $0.004 left. Add to it in Settings, then send a \
-                 message to go on."
+                "the team's pool of $0.004 has $0.004 left. It goes on once money is added in \
+                 Settings."
             ),
             "{notice}"
         );
@@ -3116,7 +3123,9 @@ mod tests {
         assert!((90_000..100_000).contains(&limit), "{limit}");
         assert_eq!(agent_spend(&h, paid).await.unwrap().spent, usd(12_500));
 
-        // $0.04 can't pay for the shortest reply a pool cuts to: it stops before its call.
+        // $0.04 can't pay for the shortest reply a pool cuts to: it stops before its call. The
+        // paid worker's report woke the Director, whose call would hold the pool too.
+        h.chat.wait_idle().await;
         make_foreman(&h, SESSION, 40_000_000).await;
         brief_by_hand(&h, short, SESSION).await;
         h.chat.wait_for_turn(short).await;
@@ -3126,7 +3135,7 @@ mod tests {
         assert!(
             notice.contains(&format!(
                 " with its reply cut to {SMALLEST_REPLY_TOKENS} tokens, and the team's pool of \
-                 $0.04 has $0.04 left. Add to it"
+                 $0.04 has $0.04 left. It goes on"
             )),
             "{notice}"
         );
@@ -3158,8 +3167,8 @@ mod tests {
         let notice = notice_text(&entries[1]);
         assert!(
             notice.ends_with(
-                "and the team's pool of $0.01 has $0.004 left. Add to it in Settings, then send \
-                 a message to go on."
+                "and the team's pool of $0.01 has $0.004 left. It goes on once money is added in \
+                 Settings."
             ),
             "{notice}"
         );

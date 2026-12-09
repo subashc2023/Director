@@ -496,8 +496,8 @@ impl Chat {
                 Ok(match held {
                     Ok(()) => Held::Yes,
                     Err(short) => Held::No(format!(
-                        "remembering it could cost up to ${worst}, and the team's pool has ${} left",
-                        short.left
+                        "remembering it could cost up to ${worst}, and {}",
+                        short.why()
                     )),
                 })
             })

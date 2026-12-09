@@ -1,6 +1,6 @@
 -- The schema a new database has. `cargo test` writes this file
 -- (db.rs, `schema_sql_is_what_a_new_database_has`); don't edit it.
--- user_version 84
+-- user_version 85
 
 CREATE TABLE projects (
         id         INTEGER PRIMARY KEY,
@@ -875,7 +875,8 @@ CREATE TABLE this_server (
 CREATE TABLE pools (
          team_id     INTEGER PRIMARY KEY REFERENCES teams(id) ON DELETE CASCADE,
          spent_nanos INTEGER NOT NULL DEFAULT 0 CHECK (spent_nanos >= 0)
-     ) STRICT;
+     , hourly_nanos INTEGER NOT NULL DEFAULT 5000000000
+         CHECK (hourly_nanos > 0), go_on_hour TEXT) STRICT;
 
 CREATE TABLE pool_entries (
          id           INTEGER PRIMARY KEY,
@@ -893,17 +894,40 @@ CREATE TRIGGER teams_have_a_pool AFTER INSERT ON teams BEGIN
          INSERT INTO pool_entries (team_id, amount_nanos, kind) VALUES (NEW.id, 5000000000, 'start');
      END;
 
+CREATE TABLE pool_waits (
+         session_id INTEGER PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,
+         since      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+     ) STRICT;
+
+CREATE TABLE pool_hours (
+         team_id     INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+         hour        TEXT NOT NULL,
+         spent_nanos INTEGER NOT NULL CHECK (spent_nanos >= 0),
+         PRIMARY KEY (team_id, hour)
+     ) STRICT;
+
 CREATE TRIGGER chat_entries_draw_on_the_pool AFTER INSERT ON chat_entries
          WHEN NEW.cost_nanos > 0 AND NEW.team_id IS NOT NULL BEGIN
          UPDATE pools SET spent_nanos = spent_nanos + NEW.cost_nanos WHERE team_id = NEW.team_id;
+         INSERT INTO pool_hours (team_id, hour, spent_nanos)
+             VALUES (NEW.team_id, strftime('%Y-%m-%dT%H', 'now'), NEW.cost_nanos)
+             ON CONFLICT DO UPDATE SET spent_nanos = spent_nanos + excluded.spent_nanos;
+         DELETE FROM pool_hours
+             WHERE team_id = NEW.team_id AND hour < strftime('%Y-%m-%dT%H', 'now', '-1 day');
      END;
 
 CREATE TRIGGER tool_reviews_draw_on_the_pool AFTER INSERT ON tool_reviews
          WHEN NEW.cost_nanos > 0 AND NEW.team_id IS NOT NULL BEGIN
          UPDATE pools SET spent_nanos = spent_nanos + NEW.cost_nanos WHERE team_id = NEW.team_id;
+         INSERT INTO pool_hours (team_id, hour, spent_nanos)
+             VALUES (NEW.team_id, strftime('%Y-%m-%dT%H', 'now'), NEW.cost_nanos)
+             ON CONFLICT DO UPDATE SET spent_nanos = spent_nanos + excluded.spent_nanos;
      END;
 
 CREATE TRIGGER tool_spend_draws_on_the_pool AFTER INSERT ON tool_spend
          WHEN NEW.cost_nanos > 0 AND NEW.team_id IS NOT NULL BEGIN
          UPDATE pools SET spent_nanos = spent_nanos + NEW.cost_nanos WHERE team_id = NEW.team_id;
+         INSERT INTO pool_hours (team_id, hour, spent_nanos)
+             VALUES (NEW.team_id, strftime('%Y-%m-%dT%H', 'now'), NEW.cost_nanos)
+             ON CONFLICT DO UPDATE SET spent_nanos = spent_nanos + excluded.spent_nanos;
      END;

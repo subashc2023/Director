@@ -20,4 +20,16 @@ held: UsdNanos,
 /**
  * What its next calls may spend: `added` less `spent` and `held`, never below 0.
  */
-left: UsdNanos, };
+left: UsdNanos, 
+/**
+ * The most its calls may cost in a clock hour (UTC); past it, paid calls wait.
+ */
+hourly: UsdNanos, 
+/**
+ * What its calls have cost in this clock hour.
+ */
+this_hour: UsdNanos, 
+/**
+ * Someone said go on past `hourly` for this hour.
+ */
+go_on: boolean, };

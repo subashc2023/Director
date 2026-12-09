@@ -234,6 +234,50 @@ const MIGRATIONS: &[&str] = &[
          WHEN NEW.cost_nanos > 0 AND NEW.team_id IS NOT NULL BEGIN
          UPDATE pools SET spent_nanos = spent_nanos + NEW.cost_nanos WHERE team_id = NEW.team_id;
      END;",
+    // 85: a pool's most an hour (`plans/work-queue.md`, 1): what a team's calls cost in each
+    // clock hour (UTC, `pool_hours`, kept a day), added up by the triggers as costs are stored;
+    // past `hourly_nanos` ($5 unless set), paid calls wait for the next hour, or until someone
+    // says go on for this one (`go_on_hour`). `pool_waits`: the chats paused for the pool, which
+    // go on by themselves once it has room again.
+    "CREATE TABLE pool_waits (
+         session_id INTEGER PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,
+         since      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+     ) STRICT;
+     ALTER TABLE pools ADD COLUMN hourly_nanos INTEGER NOT NULL DEFAULT 5000000000
+         CHECK (hourly_nanos > 0);
+     ALTER TABLE pools ADD COLUMN go_on_hour TEXT;
+     CREATE TABLE pool_hours (
+         team_id     INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+         hour        TEXT NOT NULL,
+         spent_nanos INTEGER NOT NULL CHECK (spent_nanos >= 0),
+         PRIMARY KEY (team_id, hour)
+     ) STRICT;
+     DROP TRIGGER chat_entries_draw_on_the_pool;
+     DROP TRIGGER tool_reviews_draw_on_the_pool;
+     DROP TRIGGER tool_spend_draws_on_the_pool;
+     CREATE TRIGGER chat_entries_draw_on_the_pool AFTER INSERT ON chat_entries
+         WHEN NEW.cost_nanos > 0 AND NEW.team_id IS NOT NULL BEGIN
+         UPDATE pools SET spent_nanos = spent_nanos + NEW.cost_nanos WHERE team_id = NEW.team_id;
+         INSERT INTO pool_hours (team_id, hour, spent_nanos)
+             VALUES (NEW.team_id, strftime('%Y-%m-%dT%H', 'now'), NEW.cost_nanos)
+             ON CONFLICT DO UPDATE SET spent_nanos = spent_nanos + excluded.spent_nanos;
+         DELETE FROM pool_hours
+             WHERE team_id = NEW.team_id AND hour < strftime('%Y-%m-%dT%H', 'now', '-1 day');
+     END;
+     CREATE TRIGGER tool_reviews_draw_on_the_pool AFTER INSERT ON tool_reviews
+         WHEN NEW.cost_nanos > 0 AND NEW.team_id IS NOT NULL BEGIN
+         UPDATE pools SET spent_nanos = spent_nanos + NEW.cost_nanos WHERE team_id = NEW.team_id;
+         INSERT INTO pool_hours (team_id, hour, spent_nanos)
+             VALUES (NEW.team_id, strftime('%Y-%m-%dT%H', 'now'), NEW.cost_nanos)
+             ON CONFLICT DO UPDATE SET spent_nanos = spent_nanos + excluded.spent_nanos;
+     END;
+     CREATE TRIGGER tool_spend_draws_on_the_pool AFTER INSERT ON tool_spend
+         WHEN NEW.cost_nanos > 0 AND NEW.team_id IS NOT NULL BEGIN
+         UPDATE pools SET spent_nanos = spent_nanos + NEW.cost_nanos WHERE team_id = NEW.team_id;
+         INSERT INTO pool_hours (team_id, hour, spent_nanos)
+             VALUES (NEW.team_id, strftime('%Y-%m-%dT%H', 'now'), NEW.cost_nanos)
+             ON CONFLICT DO UPDATE SET spent_nanos = spent_nanos + excluded.spent_nanos;
+     END;",
 ];
 
 /// A migration's step that SQL can't do, run right after that migration's SQL, in its
