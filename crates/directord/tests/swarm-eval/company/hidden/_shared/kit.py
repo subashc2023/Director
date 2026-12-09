@@ -245,13 +245,19 @@ def examples(text):
     return found
 
 
+def command_words(command):
+    """An example command's words, as a shell splits them: a comment, such as `# exit 1` marking
+    the status an example exits with, is not one of them."""
+    return shlex.split(command, comments=True)
+
+
 _PRINTED = {}
 
 
 def printed(command):
     """The lines a handbook command prints, run from the handbook's folder: stdout, then stderr."""
     if command not in _PRINTED:
-        words = shlex.split(command)
+        words = command_words(command)
         if not words or words[0] != "python3":
             raise AssertionError("an example that is not a python3 command: %s" % command)
         _, out, err = run(*words[1:], paths=PROGRAMS)
@@ -276,7 +282,7 @@ def true_examples(name, *words_needed):
     Only the examples whose command has every one of words_needed."""
     found = []
     for command, expected in examples(page(name)):
-        words = shlex.split(command)
+        words = command_words(command)
         if all(word in words for word in words_needed) and printed(command) == expected:
             found.append((words, expected))
     return found
