@@ -168,6 +168,8 @@ impl Chat {
             self.release(hirer, None).await?;
         }
         self.list_changed();
+        // A ticket's chat stopped while idle ends its ticket now, not at the next look.
+        self.tickets_changed.notify_one();
         Ok(())
     }
 

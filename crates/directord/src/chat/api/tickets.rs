@@ -320,6 +320,31 @@ mod tests {
         );
     }
 
+    /// With the tickets' task running, a ticket added starts at once and ends as its chat's turn
+    /// does, well before the task's next timed look (`TIMER_CHECK`).
+    #[tokio::test]
+    async fn a_tickets_chat_ending_ends_it_without_waiting_for_the_next_look() {
+        let mut h = harness(vec![vendor_model_prices(), text_reply("Done.")]).await;
+        read_prices_from_the_fake(&mut h);
+        tokio::spawn(Arc::clone(&h.chat).run_tickets());
+        let new = json!({ "title": "Lint", "spec": { "text": "Lint the wiki." } });
+        let (status, _) = call(&app(&h), Method::POST, "/tickets", Some(new)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let ticket = listed(&h).await[0].clone();
+                if ticket["state"] == "done" {
+                    return ticket;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the ticket ends as its chat does");
+        assert_eq!(ended["result"], "Done.");
+        h.chat.shutdown().await;
+    }
+
     /// The Director adds a ticket with `tickets_add`: one naming a machine the account hasn't is
     /// refused; the other waits, and its chat, once it runs, is told an agent added it.
     #[tokio::test]

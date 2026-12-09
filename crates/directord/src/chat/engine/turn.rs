@@ -154,6 +154,8 @@ pub(super) async fn run_turn(
         _ => None,
     };
     chat.list_changed();
+    // A ticket's chat may be over now: the tickets' task looks at once (`Chat::run_tickets`).
+    chat.tickets_changed.notify_one();
     if reports
         && again != Some(true)
         && let Err(err) = chat.tell_if_finished(session).await
