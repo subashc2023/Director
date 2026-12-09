@@ -1545,6 +1545,7 @@ mod tests {
                 "chat_entries_by_sender",
                 "chat_entries_by_session",
                 "chat_entries_by_team",
+                "chat_entries_draw_on_the_key",
                 "chat_entries_draw_on_the_pool",
                 "chat_entries_spend",
                 "chat_entries_stored_delete",

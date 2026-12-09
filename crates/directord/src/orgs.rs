@@ -2725,6 +2725,27 @@ mod tests {
                 true,
             ),
             (
+                "key_balances",
+                Method::GET,
+                format!("/api/teams/{everyone}/pool/keys"),
+                None,
+                false,
+            ),
+            (
+                "enter_key_balance",
+                Method::PUT,
+                format!("/api/teams/{everyone}/pool/keys/anthropic"),
+                Some(json!({ "balance": 1 })),
+                true,
+            ),
+            (
+                "forget_key_balance",
+                Method::DELETE,
+                format!("/api/teams/{everyone}/pool/keys/anthropic"),
+                None,
+                true,
+            ),
+            (
                 "add_team_member",
                 Method::PUT,
                 team_member.clone(),
