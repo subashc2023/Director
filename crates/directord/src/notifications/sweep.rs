@@ -475,7 +475,10 @@ mod tests {
         let (db, ada, got, key, notifier) = team().await;
         db.call(move |conn| {
             insert_agent(conn, 3, ada, None, "foreman");
-            conn.execute("UPDATE chat_sessions SET paused = 'budget' WHERE id = 3", [])?;
+            conn.execute(
+                "UPDATE chat_sessions SET paused = 'budget' WHERE id = 3",
+                [],
+            )?;
             Ok(())
         })
         .await

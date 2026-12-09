@@ -133,8 +133,10 @@ A ticket runs on machines its owner also uses, so its work yields to theirs
 (`plans/work-queue.md`, 5).
 
 - **One lane.** A call from a ticket's tree to a machine's model server first takes that
-  machine's ticket lane (`Chat::ticket_lanes`, `TICKET_LANES`: 1), so a ticket's agents have at
-  most one call in flight there. The user's own chats never wait for it. Stop ends the wait.
+  machine's ticket lane (`Chat::ticket_lane`, `TICKET_LANES`: 1), so a ticket's agents have at
+  most one call in flight there: a turn's, and each of an `llm_map`'s or a compaction's
+  (`fanout::run_calls`). The user's own chats never wait for it, but share the model server with
+  that one call. Stop ends the wait.
 - **Giving way.** Before each step, a chat working for a running ticket (`tickets::in_ticket`: its
   tree's top is a ticket's chat) checks the machines it works and calls its model on (`give_way`).
   While one isn't free, it starts nothing new: it says once why ("Waiting: TOWER isn't free (on

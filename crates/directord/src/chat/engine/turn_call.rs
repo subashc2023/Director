@@ -279,7 +279,7 @@ impl Turn<'_> {
             })
         };
         // A ticket's call to a machine's model waits for its lane; Stop cuts the wait.
-        let _lane = match self.ticket_lane(route).await? {
+        let _lane = match self.chat.ticket_lane(self.session, route).await? {
             Some(lane) => {
                 tokio::select! {
                     permit = lane.acquire_owned() => Some(permit.expect("never closed")),
@@ -327,34 +327,6 @@ impl Turn<'_> {
                 }
             }
         }
-    }
-
-    /// The lanes of `route`'s machine a ticket's calls share (`Chat::ticket_lanes`), when the
-    /// call is to a machine's model and the session works for a running ticket.
-    async fn ticket_lane(
-        &self,
-        route: &Route,
-    ) -> rusqlite::Result<Option<Arc<tokio::sync::Semaphore>>> {
-        let Some(machine) = route.machine.as_ref().map(|machine| machine.id) else {
-            return Ok(None);
-        };
-        let session = self.session;
-        let ticket = self
-            .db
-            .call(move |conn| crate::tickets::in_ticket(conn, session))
-            .await?;
-        if !ticket {
-            return Ok(None);
-        }
-        let mut lanes = self
-            .chat
-            .ticket_lanes
-            .lock()
-            .unwrap_or_else(|_| crate::poison::exit_on_poison("the ticket lanes"));
-        let lane = lanes
-            .entry(machine)
-            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(crate::chat::TICKET_LANES)));
-        Ok(Some(Arc::clone(lane)))
     }
 
     /// Holds the most the next model call can cost against the pool of the session's team, when
@@ -931,11 +903,12 @@ impl Turn<'_> {
             conversation: Some(self.session),
             native_pdfs: false,
         };
+        let lane = self.chat.ticket_lane(self.session, &by.route).await?;
         let ran = fanout::run_calls(
             Arc::clone(self.inference),
             (by.route.clone(), by.model.clone(), options),
             (Arc::from(compaction::RESULT_PROMPT), items, false),
-            self.stop.clone(),
+            (self.stop.clone(), lane),
         )
         .await;
         let spent = Spent {
@@ -1307,6 +1280,36 @@ pub(super) fn cut_reply(live: &Live, model: &str, cost: Option<UsdNanos>) -> Com
         cache_write_tokens: None,
         finish_reason: FinishReason::Other,
         call_ms: None,
+    }
+}
+
+impl Chat {
+    /// The lanes of `route`'s machine a ticket's calls share (`Chat::ticket_lanes`), when the
+    /// call is to a machine's model and session `session` works for a running ticket: its turns'
+    /// calls, and its `llm_map` and compaction calls alike.
+    pub(in crate::chat) async fn ticket_lane(
+        &self,
+        session: i64,
+        route: &Route,
+    ) -> rusqlite::Result<Option<Arc<tokio::sync::Semaphore>>> {
+        let Some(machine) = route.machine.as_ref().map(|machine| machine.id) else {
+            return Ok(None);
+        };
+        let ticket = self
+            .db
+            .call(move |conn| crate::tickets::in_ticket(conn, session))
+            .await?;
+        if !ticket {
+            return Ok(None);
+        }
+        let mut lanes = self
+            .ticket_lanes
+            .lock()
+            .unwrap_or_else(|_| crate::poison::exit_on_poison("the ticket lanes"));
+        let lane = lanes
+            .entry(machine)
+            .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(crate::chat::TICKET_LANES)));
+        Ok(Some(Arc::clone(lane)))
     }
 }
 

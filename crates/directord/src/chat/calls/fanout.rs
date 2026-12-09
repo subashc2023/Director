@@ -148,11 +148,12 @@ impl Chat {
             native_pdfs: false,
         };
         let count = items.len();
+        let lane = self.ticket_lane(session, &route).await?;
         let ran = run_calls(
             Arc::clone(&self.inference),
             (route.clone(), model.clone(), options),
             (Arc::from(map.prompt.as_str()), items, map.json),
-            stop.clone(),
+            (stop.clone(), lane),
         )
         .await;
         let outcomes = &ran.outcomes;
@@ -390,12 +391,13 @@ impl Chat {
 /// Makes a call per item on `route`'s `model` with `options`, the `prompt` as each one's system
 /// prompt, `fanout::IN_FLIGHT` at a time, until they are all answered or `stop` comes: then the
 /// calls in flight are cut, and those not started don't start. With `json`, each reply must be
-/// JSON (`fanout::outcome`). Also a compaction's summaries of long tool results.
+/// JSON (`fanout::outcome`). Also a compaction's summaries of long tool results. With `lane`, a
+/// ticket's lanes of a machine (`Chat::ticket_lane`), each call also waits for one of them.
 pub(in crate::chat) async fn run_calls(
     inference: Arc<Inference>,
     (route, model, options): (Route, String, CallOptions),
     (prompt, items, json): (Arc<str>, Vec<String>, bool),
-    stop: watch::Receiver<Option<StopReason>>,
+    (stop, lane): (watch::Receiver<Option<StopReason>>, Option<Arc<Semaphore>>),
 ) -> Ran {
     let slots = Arc::new(Semaphore::new(fanout::IN_FLIGHT));
     let mut calls = JoinSet::new();
@@ -403,10 +405,18 @@ pub(in crate::chat) async fn run_calls(
     for (i, item) in items.into_iter().enumerate() {
         let (inference, route, model) = (Arc::clone(&inference), route.clone(), model.clone());
         let (prompt, slots, mut stop) = (Arc::clone(&prompt), Arc::clone(&slots), stop.clone());
+        let lane = lane.clone();
         calls.spawn(async move {
             let slot = tokio::select! {
                 slot = slots.acquire_owned() => slot.expect("the semaphore is never closed"),
                 () = stopped_or_never(&mut stop) => return (i, Called::NotRun),
+            };
+            let lane = match lane {
+                Some(lane) => tokio::select! {
+                    lane = lane.acquire_owned() => Some(lane.expect("never closed")),
+                    () = stopped_or_never(&mut stop) => return (i, Called::NotRun),
+                },
+                None => None,
             };
             if stop.borrow().is_some() {
                 return (i, Called::NotRun);
@@ -426,7 +436,7 @@ pub(in crate::chat) async fn run_calls(
             let ended = inference
                 .complete(&route, &call, stopped_or_never(&mut stop))
                 .await;
-            drop(slot);
+            drop((slot, lane));
             (i, Called::Ended(ended))
         });
     }
@@ -590,6 +600,68 @@ mod tests {
         h.ended(SESSION).await;
         let got = results(&h.transcript().await);
         assert!(got[0].1.starts_with("10 of 10 items done"), "{got:?}");
+    }
+
+    /// A ticket's calls to a machine's model share its lane (`Chat::ticket_lane`), and so do
+    /// its map's and its compaction's (`run_calls`): with one lane, a second call waits for the
+    /// first. A call to no machine takes no lane.
+    #[tokio::test]
+    async fn a_tickets_calls_to_a_machines_model_wait_for_its_lane() {
+        let g = gated(vec![text_reply("R0"), text_reply("R1")]);
+        let h = harness(g.replies).await;
+        h.db.call(|conn| {
+            conn.execute(
+                "INSERT INTO tickets (user_id, team_id, title, spec, priority, state, session_id)
+                 SELECT user_id, team_id, 't', '{}', 'soon', 'running', id
+                 FROM chat_sessions WHERE id = ?1",
+                [SESSION],
+            )
+        })
+        .await
+        .unwrap();
+        let plain = super::Route {
+            team: crate::chat::test_support::team_of(&h.db, h.user),
+            provider: crate::providers::find(crate::providers::DEFAULT_PROVIDER).unwrap(),
+            machine: None,
+        };
+        let tower = super::Route {
+            machine: Some(crate::machines::OnMachine {
+                id: 9,
+                name: "TOWER".into(),
+                os: "windows".into(),
+            }),
+            ..plain.clone()
+        };
+        assert!(h.chat.ticket_lane(SESSION, &plain).await.unwrap().is_none());
+        let lane = h.chat.ticket_lane(SESSION, &tower).await.unwrap();
+        assert!(lane.is_some(), "a ticket's call to a machine takes a lane");
+
+        // Sent to the fake, as the machine here is a stand-in, with the ticket's lane.
+        let (_stop, stop) = tokio::sync::watch::channel(None);
+        let ran = tokio::spawn(super::run_calls(
+            std::sync::Arc::clone(&h.chat.inference),
+            (plain, "vendor/model".into(), super::CallOptions::default()),
+            (
+                std::sync::Arc::from("p"),
+                vec!["a".into(), "b".into()],
+                false,
+            ),
+            (stop, lane),
+        ));
+        g.arrived.wait(0).await;
+        let second = tokio::time::timeout(Duration::from_millis(300), g.arrived.0[1].notified());
+        assert!(
+            second.await.is_err(),
+            "a second call started in a one-lane ticket"
+        );
+        g.gates[0].notify_one();
+        g.arrived.wait(1).await;
+        g.gates[1].notify_one();
+        let ran = tokio::time::timeout(Duration::from_secs(10), ran)
+            .await
+            .expect("the calls end")
+            .unwrap();
+        assert_eq!(ran.calls, 2);
     }
 
     #[tokio::test]

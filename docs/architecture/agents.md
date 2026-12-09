@@ -311,8 +311,9 @@ is an account's work for later, run when the machines it needs are free.
   running ticket's chat: an ask waits in it, or it is paused. Its chat names it
   (`Session::ticket_id`), and, like a schedule's run, is listed on the board and pushed when
   paused even if it hired no one.
-- **While it runs,** its tree's calls to a machine's model server take one lane of it, and its
-  steps wait while a machine it uses isn't free ([turns](turns.md#tickets-give-way)).
+- **While it runs,** its tree's calls to a machine's model server (maps and compactions too) take
+  one lane of it, and its steps wait while a machine it uses isn't free
+  ([turns](turns.md#tickets-give-way)).
 - **The routes.** `GET /api/tickets` lists waiting and running ones first, soonest then oldest,
   then the rest, newest first, at most 100. `DELETE /api/tickets/:id` drops a waiting one; a
   running one ends when its chat is stopped.
