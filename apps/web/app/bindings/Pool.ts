@@ -34,6 +34,15 @@ this_hour: UsdNanos,
  */
 go_on: boolean, 
 /**
- * What the pool is topped up to each week (Mondays, UTC), when it is.
+ * What the pool is topped up to: each week (Mondays, UTC), or, kept full, whenever it falls
+ * below a fifth of it.
  */
-refill_to: UsdNanos | null, };
+refill_to: UsdNanos | null, 
+/**
+ * Kept full: the most its top-ups may put in a calendar month (UTC). `None`: weekly.
+ */
+keep_full_most: UsdNanos | null, 
+/**
+ * What its top-ups have put in this calendar month.
+ */
+topped_this_month: UsdNanos, };

@@ -615,6 +615,10 @@ pub struct PoolUpdate {
     /// Left out: unchanged. What the pool is topped up to each week, in nanodollars; 0 stops it.
     #[ts(optional)]
     pub refill_to: Option<UsdNanos>,
+    /// Left out: unchanged. Keeps the pool full, topped up to `refill_to` whenever it falls below
+    /// a fifth of it, at most this much a calendar month, in nanodollars; 0 goes back to weekly.
+    #[ts(optional)]
+    pub keep_full_most: Option<UsdNanos>,
 }
 
 /// Sets the team's most an hour and its weekly top-up, for its org's owners and admins (and a
@@ -633,6 +637,12 @@ async fn set_pool(
     if input.refill_to.is_some_and(|to| to < UsdNanos::ZERO) {
         return Err(ApiError::bad_request("refill_to must be 0 or more"));
     }
+    if input
+        .keep_full_most
+        .is_some_and(|most| most < UsdNanos::ZERO)
+    {
+        return Err(ApiError::bad_request("keep_full_most must be 0 or more"));
+    }
     let pool = in_tx(&orgs.db, move |tx| {
         let id = require_team(tx, user, id)?.admin()?.team();
         if let Some(hourly) = input.hourly {
@@ -640,6 +650,10 @@ async fn set_pool(
         }
         if let Some(to) = input.refill_to {
             pool::set_refill(tx, id, (to > UsdNanos::ZERO).then_some(to))?;
+        }
+        if let Some(most) = input.keep_full_most {
+            pool::set_keep_full(tx, id, (most > UsdNanos::ZERO).then_some(most))?;
+            pool::keep_full(tx, id)?;
         }
         pool::of(tx, id)?
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "the team has no pool"))
@@ -2234,6 +2248,17 @@ mod tests {
             assert_eq!((status, &reply["refill_to"]), (StatusCode::OK, &set));
             assert_eq!(reply["hourly"], json!(2_000_000_000), "left out, it stays");
         }
+        // Kept full, and 0 to go back to weekly.
+        let body =
+            Some(json!({ "refill_to": 20_000_000_000_i64, "keep_full_most": 50_000_000_000_i64 }));
+        let (status, reply) = as_account(&app, &ada, Method::PATCH, &pool, body).await;
+        assert_eq!(
+            (status, &reply["keep_full_most"]),
+            (StatusCode::OK, &json!(50_000_000_000_i64))
+        );
+        let body = Some(json!({ "refill_to": 0, "keep_full_most": 0 }));
+        let (_, reply) = as_account(&app, &ada, Method::PATCH, &pool, body).await;
+        assert_eq!(reply["keep_full_most"], json!(null));
         let go_on = format!("{pool}/go-on");
         let (status, reply) = as_account(&app, &ada, Method::POST, &go_on, None).await;
         assert_eq!((status, &reply["go_on"]), (StatusCode::OK, &json!(true)));

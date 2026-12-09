@@ -138,6 +138,7 @@ impl Chat {
                 let tx = conn.transaction()?;
                 let mut fired = timers::fire_due(&tx)?;
                 crate::pool::refill_due(&tx)?;
+                crate::pool::keep_full_due(&tx)?;
                 for (id, pool) in crate::pool::ready(&tx)? {
                     sessions::unpause(&tx, id)?;
                     let text = format!(

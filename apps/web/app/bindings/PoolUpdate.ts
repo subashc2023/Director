@@ -13,4 +13,9 @@ hourly?: UsdNanos,
 /**
  * Left out: unchanged. What the pool is topped up to each week, in nanodollars; 0 stops it.
  */
-refill_to?: UsdNanos, };
+refill_to?: UsdNanos, 
+/**
+ * Left out: unchanged. Keeps the pool full, topped up to `refill_to` whenever it falls below
+ * a fifth of it, at most this much a calendar month, in nanodollars; 0 goes back to weekly.
+ */
+keep_full_most?: UsdNanos, };

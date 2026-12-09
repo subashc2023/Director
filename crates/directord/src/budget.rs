@@ -27,6 +27,8 @@ pub struct Cap {
     pub spent: UsdNanos,
     pub held: UsdNanos,
     pub hour_spent: Option<UsdNanos>,
+    /// Its monthly most, when it is kept full and this month's top-ups have put that in.
+    pub topped_out: Option<UsdNanos>,
 }
 
 impl Cap {
@@ -52,6 +54,8 @@ pub struct Short {
     pub held_up: bool,
     /// The team's most an hour, when that is what's short: its calls have cost it in this one.
     pub hourly: Option<UsdNanos>,
+    /// The pool's monthly most, when it is kept full and this month's top-ups have put it in.
+    pub topped_out: Option<UsdNanos>,
 }
 
 impl Short {
@@ -75,6 +79,7 @@ pub fn decide(pool: &Cap, worst: UsdNanos) -> Result<(), Short> {
             left: pool.left(),
             held_up: false,
             hourly: Some(hourly),
+            topped_out: None,
         });
     }
     let fits = |held: UsdNanos| {
@@ -90,6 +95,7 @@ pub fn decide(pool: &Cap, worst: UsdNanos) -> Result<(), Short> {
         left: pool.left(),
         held_up: fits(UsdNanos::ZERO),
         hourly: None,
+        topped_out: pool.topped_out,
     })
 }
 
@@ -140,6 +146,7 @@ fn pool_for_call(conn: &Connection, id: i64) -> rusqlite::Result<Option<Cap>> {
             .checked_sub(own)
             .expect("a team holds at least what one of its chats holds"),
         hour_spent: (!pool.hour_has_room()).then_some(pool.hourly),
+        topped_out: pool.keep_full_most.filter(|_| pool.month_topped_out()),
     }))
 }
 
@@ -262,6 +269,7 @@ mod tests {
             spent: usd(spent),
             held: usd(held),
             hour_spent: None,
+            topped_out: None,
         }
     }
 
@@ -281,6 +289,7 @@ mod tests {
                             left: usd((added - spent - held).max(0)),
                             held_up: spent + worst <= added,
                             hourly: None,
+                            topped_out: None,
                         });
                         assert_eq!(decide(&cap, usd(worst)).err(), expected, "{cap:?} {worst}");
                     }
@@ -301,6 +310,7 @@ mod tests {
                 left: usd(0),
                 held_up: false,
                 hourly: None,
+                topped_out: None,
             })
         );
     }
@@ -320,6 +330,7 @@ mod tests {
                 left: usd(90),
                 held_up: false,
                 hourly: Some(usd(5)),
+                topped_out: None,
             })
         );
     }
@@ -365,6 +376,7 @@ mod tests {
                 left: usd(3),
                 held_up: true,
                 hourly: None,
+                topped_out: None,
             })
         );
         let spent = Some(AgentSpend {

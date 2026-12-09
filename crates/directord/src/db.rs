@@ -339,6 +339,12 @@ const MIGRATIONS: &[&str] = &[
          UPDATE key_balances SET spent_nanos = spent_nanos + NEW.cost_nanos
              WHERE team_id = NEW.team_id AND provider = NEW.provider;
      END;",
+    // 89: a pool kept full (`plans/pool-sources.md`, 3): with `refill_to_nanos` set, money is put
+    // in to bring it back to that level whenever it falls below a fifth of it, as `refill`
+    // entries, while this calendar month's (UTC) stay within `keep_full_most_nanos`. A pool kept
+    // full has no weekly top-up.
+    "ALTER TABLE pools ADD COLUMN keep_full_most_nanos INTEGER
+         CHECK (keep_full_most_nanos IS NULL OR keep_full_most_nanos > 0);",
 ];
 
 /// A migration's step that SQL can't do, run right after that migration's SQL, in its

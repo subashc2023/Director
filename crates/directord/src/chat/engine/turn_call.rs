@@ -415,6 +415,7 @@ impl Turn<'_> {
                 let tx = conn.transaction()?;
                 // In one step with the hold, so the room can't change between them. The team's
                 // key, when its balance is known, is room too (`pool::keys`).
+                crate::pool::keep_full(&tx, team)?;
                 let key = key_balances::get(&tx, team, provider)?;
                 let room = match (budget::room(&tx, session)?, key.as_ref()) {
                     (Some(room), Some(key)) => Some(room.min(key.left)),
@@ -471,7 +472,13 @@ impl Turn<'_> {
                 true => "while other calls in flight hold the rest. The next report from an \
                          agent goes on once they land, as does your next message."
                     .to_owned(),
-                false => "left. It goes on once money is added in Settings.".to_owned(),
+                false => match short.topped_out {
+                    Some(most) => format!(
+                        "left, and this month's top-ups have put in their most of ${most}. It \
+                         goes on once money is added in Settings."
+                    ),
+                    None => "left. It goes on once money is added in Settings.".to_owned(),
+                },
             };
             let shortened = match reply < most {
                 true => format!(" with its reply cut to {reply} tokens"),
