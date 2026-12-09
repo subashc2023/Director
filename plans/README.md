@@ -40,6 +40,7 @@ deploy is a tag and a GitHub release (docs/hosting.md), not a commit to the plan
 | [director-rename](director-rename.md) | done | architecture/agents.md (roles) |
 | [eval-leftovers](eval-leftovers.md) | done; deployed as director-0.1.0-8bc7d0b742 (schema 78) | architecture/turns.md, context.md, spend.md, machines.md, providers.md; the manual's tools.md, limits.md, roles-and-hiring.md |
 | [foreman](foreman.md) | done | architecture/agents.md; architecture/spend.md |
+| [free-first](free-first.md) | proposed | To come: architecture/providers.md (tiers); architecture/machines.md (harness agents); architecture/agents.md (hiring, pausing); architecture/spend.md |
 | [harness-core](harness-core.md) | done | architecture/context.md (the system entry, compaction); architecture/turns.md (retries and limits) |
 | [hire-asks](hire-asks.md) | done; deployed as director-0.1.0-008e447889 | architecture/context.md (the system entry: a manager's notes); architecture/tools.md (asks go up) |
 | [hire-new-folder](hire-new-folder.md) | done | architecture/agents.md (hiring); machines (New folder) |
