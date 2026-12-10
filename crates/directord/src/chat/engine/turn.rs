@@ -403,6 +403,7 @@ pub(super) async fn drive_turn(
             live.send_modify(|live| match delta {
                 Delta::Thinking(more) => live.thinking.push_str(more),
                 Delta::Text(more) => live.text.push_str(more),
+                Delta::Prompt { .. } => {}
             });
         };
         let output_limit = settings.options.output_limit();

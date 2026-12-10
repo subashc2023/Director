@@ -310,6 +310,10 @@ impl Turn<'_> {
             };
             tracing::warn!(session = self.session, attempt, error = %err, "model call failed");
             let Some(wait) = retry_wait(&err, attempt, self.first_retry_wait) else {
+                if let ChatError::PaymentRequired(_) = err {
+                    key_balances::refused_for_credit(self.db, route.team.id, route.provider.id)
+                        .await;
+                }
                 return Ok(Called::Failed(err));
             };
             let streamed = {
@@ -492,20 +496,20 @@ impl Turn<'_> {
         }))
     }
 
-    /// A paid provider said the team's key is out of credit (`ChatError::PaymentRequired`): its
-    /// balance is 0 as of now (`pool::keys`), and the session pauses for money (`Paused::Budget`,
-    /// `pool::wait`), to go on, its call made again, once the key has money (`pool::ready`). The
-    /// notice for it.
+    /// A paid provider said the team's key is out of credit (`ChatError::PaymentRequired`), which
+    /// `call_model` has already emptied (`pool::keys::out_of_credit`): the session pauses for
+    /// money (`Paused::Budget`, `pool::wait`), to go on, its call made again, once the key has
+    /// money (`pool::ready`). The notice for it.
     pub(super) async fn out_of_credit(
         &self,
         route: &Route,
         message: &str,
     ) -> rusqlite::Result<String> {
-        let (session, team, provider) = (self.session, route.team.id, route.provider.id);
+        let session = self.session;
+        let provider = route.provider.id;
         self.db
             .call(move |conn| {
                 let tx = conn.transaction()?;
-                key_balances::read(&tx, team, provider, UsdNanos::ZERO)?;
                 sessions::pause(&tx, session, Paused::Budget)?;
                 crate::pool::wait(&tx, session)?;
                 tx.commit()
@@ -734,6 +738,7 @@ impl Turn<'_> {
             self.live.send_modify(|live| match delta {
                 Delta::Thinking(more) => live.thinking.push_str(more),
                 Delta::Text(more) => live.text.push_str(more),
+                Delta::Prompt { .. } => {}
             });
         };
         let call = Call {
@@ -938,6 +943,9 @@ impl Turn<'_> {
             self.stop.clone(),
         )
         .await;
+        if ran.out_of_credit {
+            key_balances::refused_for_credit(self.db, by.route.team.id, by.route.provider.id).await;
+        }
         let spent = Spent {
             calls: ran.calls,
             unpriced: ran.unpriced,
@@ -1010,6 +1018,7 @@ impl Turn<'_> {
             self.live.send_modify(|live| match delta {
                 Delta::Thinking(more) => live.thinking.push_str(more),
                 Delta::Text(more) => live.text.push_str(more),
+                Delta::Prompt { .. } => {}
             });
         };
         let call = Call {

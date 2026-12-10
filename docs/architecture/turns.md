@@ -103,7 +103,10 @@ Stop cuts the model call in flight.
 
 - It drops the request, which closes the connection: the provider's cue to stop generating.
 - What had streamed is stored as the reply: its text and thinking, never tool calls or native
-  content. The cost is unknown, so the spend counts the call as unpriced.
+  content. Its cost isn't reported. A Claude call's is priced at least: the prompt as
+  `message_start` said it came to, and about a token for every 4 characters that streamed
+  (`Inference::cut_cost`). Any other paid provider's is unknown, so the spend counts the call as
+  unpriced.
 - A tool call in progress runs to its end, except a shell command, which Stop kills with
   everything it started. On Unix, what it started in a session of its own (`setsid`) escapes that,
   and its output is read for 2 s more at most, so the call still ends.

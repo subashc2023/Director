@@ -45,6 +45,7 @@ use crate::db::Db;
 use crate::inference::Inference;
 use crate::money::UsdNanos;
 use crate::openrouter::INFERENCE_KEY_VAR;
+use crate::pool::keys as key_balances;
 use crate::providers;
 use crate::sessions::{self, Settings};
 use crate::tools;
@@ -1206,6 +1207,10 @@ impl Sentinel {
                 // The reviewer decides instead. Sent, so it may have been billed: one call,
                 // unpriced.
                 Err(err) => {
+                    if let ChatError::PaymentRequired(_) = err {
+                        key_balances::refused_for_credit(db, team.id, providers::DEFAULT_PROVIDER)
+                            .await;
+                    }
                     tracing::warn!(
                         session,
                         error = %err,
@@ -1221,6 +1226,10 @@ impl Sentinel {
         {
             Ok(reply) => reply,
             Err(err) => {
+                if let ChatError::PaymentRequired(_) = err {
+                    key_balances::refused_for_credit(db, team.id, providers::DEFAULT_PROVIDER)
+                        .await;
+                }
                 let mut review = NewReview::decided(
                     Stage::Unreviewed,
                     Verdict::AskUser,

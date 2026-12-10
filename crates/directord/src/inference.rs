@@ -14,7 +14,7 @@ use ts_rs::TS;
 
 use crate::anthropic;
 use crate::chat_completions::{
-    self, ApiKey, Call, ChatError, Completion, Effort, Endpoint, Incoming,
+    self, ApiKey, Call, ChatError, Completion, Delta, Effort, Endpoint, FinishReason, Incoming,
 };
 use crate::families;
 use crate::files::Reads;
@@ -101,13 +101,41 @@ impl std::fmt::Display for Unpriced {
     }
 }
 
+/// What a call had streamed when Stop cut it, to price it by (`Inference::cut_cost`).
+#[derive(Debug, Default)]
+struct Cut {
+    /// `Delta::Prompt`'s tokens, cached and written, when the provider sent it.
+    prompt: Option<(u32, u32, u32)>,
+    /// The reply's thinking and text so far.
+    reply_chars: usize,
+}
+
+impl Cut {
+    fn add(&mut self, delta: &Delta<'_>) {
+        match *delta {
+            Delta::Thinking(more) | Delta::Text(more) => self.reply_chars += more.chars().count(),
+            Delta::Prompt {
+                tokens,
+                cached,
+                written,
+            } => self.prompt = Some((tokens, cached, written)),
+        }
+    }
+}
+
+/// The longest a reply Stop cut waits for the price list (`Inference::cut_cost`).
+const CUT_PRICE_WAIT: Duration = Duration::from_secs(2);
+
 /// How a model call that was started ended.
 #[derive(Debug)]
 pub enum Ended {
     Replied(Completion),
     /// `stop` finished first. The request was dropped, which closes its connection: the
     /// provider's cue to stop generating. What had streamed went to `on_delta`. The provider
-    /// reports no usage for it: `cost` is zero for a free provider, otherwise unknown.
+    /// reports no usage for it: `cost` is zero for a free provider; a lower bound when the
+    /// provider said what the prompt came to before the cut (`Delta::Prompt`, Anthropic's), with
+    /// the reply as about a token for every 4 characters streamed (`cut_cost`); otherwise
+    /// unknown.
     Stopped {
         cost: Option<UsdNanos>,
     },
@@ -300,8 +328,8 @@ impl Inference {
     /// Makes `call` on `route` (see each wire's `complete`, and `complete_on_machine`) unless
     /// `stop` finishes first, and sets the reply's cost: as the provider reported it, estimated
     /// from OpenRouter's prices, or zero for a local server. A reply that has arrived is priced
-    /// and returned whatever `stop` does. Without the key, or the machine, it is `NotConfigured`
-    /// and nothing is sent.
+    /// and returned whatever `stop` does; one `stop` cuts is priced as `Ended::Stopped` says.
+    /// Without the key, or the machine, it is `NotConfigured` and nothing is sent.
     pub async fn complete(
         &self,
         route: &Route,
@@ -309,6 +337,16 @@ impl Inference {
         stop: impl Future<Output = ()>,
     ) -> Result<Ended, ChatError> {
         let provider = route.provider;
+        // What streamed, for pricing a reply `stop` cuts.
+        let streamed = Mutex::new(Cut::default());
+        let on_delta = |delta: Delta<'_>| {
+            streamed.lock().expect("never poisoned").add(&delta);
+            (call.on_delta)(delta);
+        };
+        let call = &Call {
+            on_delta: &on_delta,
+            ..*call
+        };
         let reply = async {
             if let Base::Machine = provider.base {
                 return self.complete_on_machine(route, call).await;
@@ -337,9 +375,12 @@ impl Inference {
             biased;
             reply = reply => reply?,
             () = stop => {
+                let cut = std::mem::take(&mut *streamed.lock().expect("never poisoned"));
                 let cost = match provider.pricing {
                     Pricing::Free | Pricing::Subscription => Some(UsdNanos::ZERO),
-                    Pricing::Reported | Pricing::Catalog { .. } => None,
+                    Pricing::Reported | Pricing::Catalog { .. } => {
+                        self.cut_cost(route, call.model, cut).await
+                    }
                 };
                 return Ok(Ended::Stopped { cost });
             }
@@ -355,6 +396,36 @@ impl Inference {
             Pricing::Free | Pricing::Subscription => Some(UsdNanos::ZERO),
         };
         Ok(Ended::Replied(completion))
+    }
+
+    /// The least a reply Stop cut on `route`'s paid provider cost (`Ended::Stopped`): the prompt
+    /// as the provider said it came to, and about a token for every 4 characters of the reply
+    /// that streamed, at `model`'s prices. `None` when the provider said nothing of the prompt
+    /// before the cut, or the price list can't say within 2 seconds: Stop doesn't wait longer.
+    async fn cut_cost(&self, route: &Route, model: &str, cut: Cut) -> Option<UsdNanos> {
+        let (prompt, cached, written) = cut.prompt?;
+        let reply = Completion {
+            text: None,
+            thinking: None,
+            tool_calls: Vec::new(),
+            native: None,
+            model: model.to_owned(),
+            cost: None,
+            prompt_tokens: Some(prompt),
+            completion_tokens: Some(crate::compaction::tokens(cut.reply_chars)),
+            cached_tokens: Some(cached),
+            cache_write_tokens: Some(written),
+            finish_reason: FinishReason::Other,
+            call_ms: None,
+        };
+        let priced = self.priced(route, model, None, |priced| {
+            Some(pricing::estimate(priced, &reply))
+        });
+        tokio::time::timeout(CUT_PRICE_WAIT, priced)
+            .await
+            .ok()?
+            .ok()
+            .flatten()
     }
 
     /// `call` through the model server the session's machine offers, its body built and its
@@ -1372,6 +1443,64 @@ mod tests {
         assert_eq!(completion.tool_calls.len(), 1);
         // 1000 prompt tokens at $1/M and 100 completion tokens at $5/M.
         assert_eq!(completion.cost.map(UsdNanos::nanos), Some(1_500_000));
+    }
+
+    /// A Claude reply Stop cuts costs at least its prompt, as `message_start` said it came to,
+    /// and its reply so far at about 4 characters a token.
+    #[tokio::test]
+    async fn a_cut_claude_reply_is_priced_from_its_prompt_and_what_streamed() {
+        use tokio::sync::Notify;
+
+        use crate::chat_completions::fake::{Part, sse_bytes};
+
+        let held = Arc::new(Notify::new());
+        let events = [
+            json!({ "type": "message_start", "message": {
+                "id": "msg_1", "type": "message", "role": "assistant",
+                "model": "claude-haiku-5-5-20261007", "content": [], "stop_reason": null,
+                "usage": { "input_tokens": 1000, "output_tokens": 1 } } }),
+            json!({ "type": "content_block_start", "index": 0,
+                    "content_block": { "type": "text", "text": "" } }),
+            json!({ "type": "content_block_delta", "index": 0,
+                    "delta": { "type": "text_delta", "text": "x".repeat(400) } }),
+        ];
+        let fake = FakeEndpoint::start(vec![
+            claude_list(),
+            Reply::stream(vec![
+                Part::Bytes(sse_bytes(&events)),
+                Part::Wait(Arc::clone(&held)),
+            ]),
+            catalog_reply(),
+        ])
+        .await;
+        let inference = inference(&fake, all_keys());
+        let messages = user();
+        let stop_now = Notify::new();
+        let on_delta = |delta: Delta<'_>| {
+            if let Delta::Text(_) = delta {
+                stop_now.notify_one();
+            }
+        };
+        let call = Call {
+            model: "claude-haiku-5-5",
+            options: CallOptions::default(),
+            messages: &messages,
+            tools: &[],
+            on_delta: &on_delta,
+        };
+        let route = on(Team::FIRST, provider("anthropic"));
+        let ended = tokio::time::timeout(
+            Duration::from_secs(10),
+            inference.complete(&route, &call, stop_now.notified()),
+        )
+        .await
+        .expect("the cut ends within 10 s");
+
+        let Ended::Stopped { cost } = ended.unwrap() else {
+            panic!("the reply wasn't cut")
+        };
+        // 1000 prompt tokens at $1/M and 100 reply tokens at $5/M.
+        assert_eq!(cost.map(UsdNanos::nanos), Some(1_500_000));
     }
 
     #[tokio::test]

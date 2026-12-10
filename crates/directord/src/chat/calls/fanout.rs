@@ -23,6 +23,7 @@ use crate::fanout::{self, Items, MapCall, Outcome as Item, Pick};
 use crate::inference::{Ended, Inference, Route};
 use crate::machines;
 use crate::money::UsdNanos;
+use crate::pool::keys as key_balances;
 use crate::providers::Base;
 use crate::sessions;
 use crate::teams::{self, Team};
@@ -45,6 +46,9 @@ pub(in crate::chat) struct Ran {
     pub(in crate::chat) cost: UsdNanos,
     pub(in crate::chat) prompt_tokens: u64,
     pub(in crate::chat) completion_tokens: u64,
+    /// A call was refused for want of credit: the key is empty
+    /// (`pool::keys::refused_for_credit`).
+    pub(in crate::chat) out_of_credit: bool,
 }
 
 impl Chat {
@@ -155,6 +159,9 @@ impl Chat {
             stop.clone(),
         )
         .await;
+        if ran.out_of_credit {
+            key_balances::refused_for_credit(db, route.team.id, route.provider.id).await;
+        }
         let outcomes = &ran.outcomes;
         let done = outcomes
             .iter()
@@ -437,6 +444,7 @@ pub(in crate::chat) async fn run_calls(
         cost: UsdNanos::ZERO,
         prompt_tokens: 0,
         completion_tokens: 0,
+        out_of_credit: false,
     };
     let count_cost = |ran: &mut Ran, cost: Option<UsdNanos>| {
         ran.calls += 1;
@@ -460,7 +468,10 @@ pub(in crate::chat) async fn run_calls(
                 count_cost(&mut ran, cost);
                 Item::Failed("stopped while the model replied".into())
             }
-            Called::Ended(Err(err)) => Item::Failed(format!("the call failed: {err}")),
+            Called::Ended(Err(err)) => {
+                ran.out_of_credit |= matches!(err, ChatError::PaymentRequired(_));
+                Item::Failed(format!("the call failed: {err}"))
+            }
         };
     }
     ran
@@ -480,9 +491,11 @@ mod tests {
     use serde_json::{Value, json};
 
     use crate::chat::test_support::{
-        Harness, SESSION, calls_reply, gated, harness, make_foreman, read_prices_from_the_fake,
-        results, text_reply, vendor_model_prices,
+        Harness, SESSION, calls_reply, gated, harness, make_foreman, notice_text,
+        read_prices_from_the_fake, results, text_reply, vendor_model_prices,
     };
+    use crate::chat_completions::fake::Reply;
+    use crate::money::UsdNanos;
 
     /// The item each of the fake's requests `calls` carried, and the reply it got: requests and
     /// replies pair in the order the requests came.
@@ -559,6 +572,39 @@ mod tests {
                 300
             )
         );
+    }
+
+    /// An item refused for want of credit empties the team's key, as a turn's own call does:
+    /// the turn's next call waits for money instead of being made.
+    #[tokio::test]
+    async fn llm_map_out_of_credit_empties_the_teams_key() {
+        let map = json!({ "prompt": "p", "items": ["a"] }).to_string();
+        let out = Reply::json(
+            402,
+            json!({ "error": { "code": 402, "message": "Insufficient credits" } }),
+        );
+        let mut h = harness(vec![
+            vendor_model_prices(),
+            calls_reply(&[("c1", "llm_map", &map)]),
+            out,
+        ])
+        .await;
+        read_prices_from_the_fake(&mut h);
+        make_foreman(&h, SESSION, 10_000_000_000).await;
+        let entries = h.say("Map it.").await;
+        let got = results(&entries);
+        assert!(got[0].1.starts_with("0 of 1 items done"), "{got:?}");
+        let key =
+            h.db.call(|conn| {
+                let team = crate::pool::team_of(conn, SESSION)?.unwrap();
+                crate::pool::keys::get(conn, team, "openrouter")
+            })
+            .await
+            .unwrap()
+            .expect("the key has a balance");
+        assert_eq!(key.left, UsdNanos::ZERO);
+        let waits = notice_text(entries.last().unwrap());
+        assert!(waits.starts_with("Waiting for money"), "{waits}");
     }
 
     #[tokio::test]
