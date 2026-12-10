@@ -2111,12 +2111,12 @@ fn tickets_specs() -> Vec<ToolSpec> {
                     },
                     "required": ["provider", "model"],
                     "additionalProperties": false,
-                    "description": "The model its chat runs on, from agents_overview, copied as it lists it. Default: the Director's."
+                    "description": "Its chat's model, from agents_overview as it lists it. Default: the user's."
                 },
                 "tier": {
                     "type": "string",
                     "enum": ["fast", "standard", "strong"],
-                    "description": "Instead of model: one of the user's tiers, as agents_overview lists them."
+                    "description": "Instead of model: one of the user's tiers."
                 }
             },
             "required": ["title", "brief"],

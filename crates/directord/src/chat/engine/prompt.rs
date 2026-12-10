@@ -1631,7 +1631,9 @@ mod tests {
     /// user_tell, the Director's message to the user while agents work, since the user no longer
     /// reads its replies to agents (`plans/shared-pages.md`). Raised 2026-12-09 to 30,700 for
     /// tickets_add, work for later that runs when its machine is free (`plans/work-queue.md`).
-    const MOST_DIRECTOR_TOOL_CHARS: usize = 30_700;
+    /// Raised 2026-12-09 to 31,100 for tickets_add's model and tier, so an agent's ticket runs
+    /// on the model its work needs, as the web form's can.
+    const MOST_DIRECTOR_TOOL_CHARS: usize = 31_100;
 
     #[test]
     fn the_directors_tools_stay_within_their_size_limit() {
